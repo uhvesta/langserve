@@ -1,0 +1,360 @@
+/// What an agent or a person at a terminal can ask: one function per question, answering in
+/// compact text. The MCP server and the command line both go through `Tools.call`.
+namespace app
+
+pub struct Spec { pub name: str, pub about: str, pub schema: str }
+
+pub struct Tools {
+    pub ws: langserve.Workspace
+    pub conf: adapters.Config
+    /// Build tools ran, so their answers are in the project.
+    pub built: bool
+    pub auto_sync: bool
+}
+
+/// Where: a symbol by name, or a position.
+const WHERE: str = r#""symbol":{"type":"string","description":"Name such as `Type.method` or `func`; use this or file and line"},"file":{"type":"string","description":"Path, absolute or relative to the root; narrows `symbol` when both are given"},"line":{"type":"integer","description":"1-based"},"column":{"type":"integer","description":"1-based byte column; defaults to the first name on the line that resolves"}"#
+
+fn object(props: str, req: str) -> str { "{\"type\":\"object\",\"properties\":{$props},\"required\":[$req]}" }
+
+pub fn specs() -> Vec<Spec> {
+    [
+        Spec { name: "search_symbols", about: "Find declarations by name across the workspace: exact, prefix, camel-case and substring matches, best first. `Type.member` narrows to a type.", schema: object(r#""query":{"type":"string"},"kind":{"type":"string","description":"class, interface, enum, struct, function, method, field, const, var, target"},"path":{"type":"string","description":"only files whose path contains this"},"limit":{"type":"integer"}"#, "\"query\"") },
+        Spec { name: "search_text", about: "Search file contents with a regular expression (or literal text), in every source file the workspace indexes.", schema: object(r#""pattern":{"type":"string"},"literal":{"type":"boolean"},"ignore_case":{"type":"boolean"},"path":{"type":"string","description":"only files whose path contains this"},"limit":{"type":"integer"}"#, "\"pattern\"") },
+        Spec { name: "describe", about: "What a symbol is: signature, result type, what it can throw, raise or return as an error, documentation, and where it is declared.", schema: object(WHERE, "") },
+        Spec { name: "failures", about: "Every way a function can fail: exceptions, error values and panics, declared or found in its body and the functions it calls, and through which call each arrives.", schema: object("$WHERE,\"depth\":{\"type\":\"integer\",\"description\":\"how many calls deep to look (default 6)\"}", "") },
+        Spec { name: "source", about: "The source text of one declaration, so a whole file need not be read.", schema: object(WHERE, "") },
+        Spec { name: "outline", about: "The declarations of a file, nested, with lines and signatures.", schema: object(r#""file":{"type":"string"}"#, "\"file\"") },
+        Spec { name: "definition", about: "Where the name at a position is declared.", schema: object(WHERE, "\"file\",\"line\"") },
+        Spec { name: "references", about: "Every use of a symbol, resolved. Uses marked `?` could not be resolved and may be another symbol of the same name.", schema: object("$WHERE,\"limit\":{\"type\":\"integer\"}", "") },
+        Spec { name: "callers", about: "Functions that use a symbol, with the lines where they do.", schema: object(WHERE, "") },
+        Spec { name: "callees", about: "Functions a function calls.", schema: object(WHERE, "") },
+        Spec { name: "implementations", about: "Subtypes of a type, implementers of an interface or trait, or overrides of a method.", schema: object(WHERE, "") },
+        Spec { name: "diagnostics", about: "Errors in a file, a directory or the whole workspace: undefined names, unknown members, unresolved imports, wrong argument counts, syntax errors, and compiler errors after `build`.", schema: object(r#""path":{"type":"string","description":"only files whose path contains this"},"hints":{"type":"boolean","description":"also unused imports and other hints"},"limit":{"type":"integer"}"#, "") },
+        Spec { name: "project_status", about: "What is indexed, which build systems were recognised, and what each could and could not resolve.", schema: object("", "") },
+        Spec { name: "build", about: "Ask the project's build tools (go, cargo, maven, gradle, bazel, python, or those in langserve.toml) for exact dependencies and compiler errors. Slow; failures keep partial results.", schema: object(r#""diagnose":{"type":"boolean","description":"also run the compilers for their errors (default true)"},"online":{"type":"boolean","description":"let the tools download dependencies"}"#, "") },
+    ]
+}
+
+fn ok(s: str) -> (bool, str) { (true, s.clone()) }
+fn bad(s: str) -> (bool, str) { (false, s.clone()) }
+
+pub fn Tools.open(root: str, mode: langserve.Mode, conf: adapters.Config) -> Tools needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let langs: u8 = 31
+    if conf.languages.len() > 0 {
+        langs = 0
+        for l in conf.languages { if adapters.lang_of(l) is .Some(x) { langs |= 1 << x.id() } }
+        if langs == 0 { langs = 31 }
+    }
+    let ws = langserve.Workspace.open(root, mode, langs, std.sys.Env.var_non_empty("LANGSERVE_NO_CACHE") is .None)
+    Tools { ws, conf: conf.clone(), built: false, auto_sync: true }
+}
+
+/// The path shown to people: relative to the root when inside it.
+pub fn Tools.short(t: Tools, p: str) -> str { if langserve.under(p, t.ws.root) && p.len() > t.ws.root.len() + 1 { p[t.ws.root.len() + 1..].clone() } else { p.clone() } }
+
+pub fn Tools.full(t: Tools, p: str) -> str { if p.starts_with("/") || p.starts_with("langserve:") { p.clone() } else { langserve.normal("${t.ws.root}/$p") } }
+
+pub fn Tools.place(t: Tools, l: langserve.Loc, code: bool) -> str needs { std.sys.Fs } {
+    let src = t.ws.text(l.path) ?? []
+    let (line, col) = Lines.new(src).at(l.at)
+    let head = "${t.short(l.path)}:${line + 1}:${col + 1}"
+    if code { "$head: ${line_text(src, l.at)}" } else { head }
+}
+
+/// Runs a tool. The flag is false when the answer is an error.
+pub fn Tools.call(mut t: Tools, name: str, a: std.json.Value) -> (bool, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if t.auto_sync && name != "build" { let _ = t.ws.sync() }
+    let limit = (jnum(a, "limit") ?? 50).to_u64()
+    if limit == 0 { limit = 1 }
+    match name {
+        "search_symbols" => t.search_symbols(a, limit),
+        "search_text" => t.search_text(a, limit),
+        "outline" => t.outline(jstr(a, "file")),
+        "diagnostics" => t.diagnostics(a, if jnum(a, "limit") is .None { 100 } else { limit }),
+        "project_status" => ok(t.status()),
+        "build" => t.build(jget(a, "diagnose").as_bool() ?? true, jbool(a, "online")),
+        "definition" => {
+            let (path, pos) = match t.position(a) { .Ok(p) => p, .Err(e) => return bad(e) }
+            let ls = t.ws.definition(path, pos)
+            if ls.len() == 0 { return bad("nothing resolved there") }
+            let o = ""
+            for l in ls { o.push(t.place(l, true)); o.push("\n") }
+            ok(o)
+        }
+        "describe" | "failures" | "source" | "references" | "callers" | "callees" | "implementations" => {
+            let rs = match t.target(a) { .Ok(r) => r, .Err(e) => return bad(e) }
+            t.about(name, rs, a, limit)
+        }
+        _ => bad("unknown tool '$name'"),
+    }
+}
+
+/// A file and byte offset from `file`, `line` and `column`.
+priv fn Tools.position(mut t: Tools, a: std.json.Value) -> Result<(str, u32), str> needs { std.sys.Fs } {
+    let path = t.full(jstr(a, "file"))
+    let line = jnum(a, "line") ?? return .Err("give `symbol`, or `file` and `line`")
+    if t.ws.w.x.find(path) is .None { return .Err("not an indexed source file: ${jstr(a, "file")}") }
+    let src = t.ws.text(path) ?? return .Err("cannot read $path")
+    let ls = Lines.new(src)
+    if line == 0 || line.to_u64() > ls.starts.len() { return .Err("${jstr(a, "file")} has ${ls.starts.len()} lines") }
+    if jnum(a, "column") is .Some(c) && c > 0 { return .Ok((path, ls.offset(src, line - 1, c - 1, true))) }
+    // A declaration on the line, else the first name that resolves.
+    let f = t.ws.w.x.find(path) ?? 0
+    for y in t.ws.w.x.files[f.to_u64()].file.syms { if ls.at(y.at).0 == line - 1 { return .Ok((path, y.at)) } }
+    let i = ls.starts[(line - 1).to_u64()].to_u64()
+    while i < src.len() && src[i] != '\n' {
+        let start = i == 0 || !langserve.ident_byte(src[i - 1])
+        if start && langserve.ident_byte(src[i]) && !(src[i] >= '0' && src[i] <= '9') && t.ws.symbol_at(path, i.to_u32()) is .Some(_) { return .Ok((path, i.to_u32())) }
+        i += 1
+    }
+    .Err("no name on that line resolves; give `column`")
+}
+
+/// The declarations a request names, best first.
+priv fn Tools.target(mut t: Tools, a: std.json.Value) -> Result<Vec<langserve.Ref>, str> needs { std.sys.Fs } {
+    let name = jstr(a, "symbol")
+    if name == "" {
+        let (path, pos) = match t.position(a) { .Ok(p) => p, .Err(e) => return .Err(e) }
+        return if t.ws.symbol_at(path, pos) is .Some(r) { .Ok([r]) } else { .Err("nothing resolved there; try `symbol`") }
+    }
+    let file = jstr(a, "file")
+    let out: Vec<langserve.Ref> = []
+    let near: Vec<str> = []
+    let last = name.clone()
+    for sep in [".", "::", "/"] { let w = std.text.split(last, sep); last = w[w.len() - 1].clone() }
+    for r in t.ws.w.x.search(name.replace("::", ".").replace("/", "."), 200) {
+        let p = t.ws.w.x.path(r.file)
+        if file != "" && !p.contains(file) { continue }
+        if t.ws.w.x.name(r) == last { out.push(r) } else if near.len() < 8 { near.push(t.ws.w.x.qualified(r)) }
+    }
+    if out.len() > 0 { return .Ok(out) }
+    .Err(if near.len() > 0 { "no declaration named '$name'; close: ${std.text.join(near, ", ")}" } else { "no declaration named '$name'" })
+}
+
+priv fn Tools.about(mut t: Tools, what: str, rs: Vec<langserve.Ref>, a: std.json.Value, limit: u64) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let r = rs[0]
+    let o = ""
+    // Say which one was taken when the name was not enough.
+    let others = rs.len() - 1
+    let head = "${langserve.kind_name(t.ws.w.x.sym(r).kind)} ${t.ws.w.x.qualified(r)}  ${t.place(t.ws.w.x.loc(r), false)}\n"
+    match what {
+        "describe" => {
+            for k in 0..rs.len() {
+                if k == 3 { break }
+                let q = rs[k]
+                let h = t.ws.settle({ z => z.describe(q) }) ?? continue
+                if k > 0 { o.push("\n") }
+                o.push("${langserve.kind_name(t.ws.w.x.sym(q).kind)} ${t.ws.w.x.qualified(q)}  ${t.place(t.ws.w.x.loc(q), false)}\n${h.code}\n")
+                if h.ty != "" { o.push("type: ${h.ty}\n") }
+                if h.fails != "" { o.push("${h.fails}\n") }
+                if h.doc != "" { o.push("doc: ${h.doc}\n") }
+            }
+            if rs.len() > 3 { o.push("(${rs.len() - 3} more declarations share the name; narrow with `file`)\n") }
+            return ok(o)
+        }
+        "failures" => {
+            let depth = jnum(a, "depth") ?? 6
+            if !langserve.is_callable(t.ws.w.x.sym(r).kind) { return bad("$head is not a function") }
+            let lang = t.ws.w.x.files[r.file.to_u64()].file.lang
+            let s = t.ws.settle({ z => z.budget = 2000; z.effects(r, depth).show(lang) })
+            o.push(head)
+            o.push(if s == "" { "no failures found: nothing thrown, returned as an error or panicking within $depth calls" } else { s })
+        }
+        "source" => {
+            let y = t.ws.w.x.sym(r)
+            let p = t.ws.w.x.path(r.file)
+            let src = t.ws.text(p) ?? return bad("cannot read $p")
+            let ls = Lines.new(src)
+            let from = ls.at(y.start).0
+            let to = ls.at(if y.end > y.start { y.end - 1 } else { y.end }).0
+            o.push(head)
+            for n in from..to + 1 {
+                if n - from > 600 { o.push("... (${to - n + 1} more lines)\n"); break }
+                let s0 = ls.starts[n.to_u64()].to_u64()
+                let e0 = if n.to_u64() + 1 < ls.starts.len() { ls.starts[n.to_u64() + 1].to_u64() - 1 } else { src.len() }
+                o.push("${n + 1}\t${std.text.from_utf8_lossy(src[s0..if e0 > s0 { e0 } else { s0 }])}\n")
+            }
+        }
+        "references" => {
+            let us = t.ws.uses_of(r)
+            let sure: u64 = 0
+            for u in us { if u.sure { sure += 1 } }
+            o.push("$head$sure uses")
+            if us.len() > sure { o.push(", ${us.len() - sure} unresolved (?)") }
+            o.push("\n")
+            // Resolved ones first.
+            let n: u64 = 0
+            for pass in [true, false] { for u in us { if u.sure == pass && n < limit { n += 1; o.push("${if pass { "" } else { "? " }}${t.place(u.loc, true)}\n") } } }
+            if us.len() > n { o.push("(${us.len() - n} more; raise `limit`)\n") }
+        }
+        "callers" => {
+            let cs = t.ws.callers(r)
+            o.push("$head${cs.len()} callers\n")
+            let n: u64 = 0
+            for c in cs {
+                n += 1
+                if n > limit { o.push("(${cs.len() - limit} more)\n"); break }
+                o.push("${if c.sure { "" } else { "? " }}${t.ws.w.x.qualified(c.from)}\n")
+                for k in 0..c.sites.len() { if k < 3 { o.push("    ${t.place(c.sites[k], true)}\n") } }
+                if c.sites.len() > 3 { o.push("    (${c.sites.len() - 3} more in it)\n") }
+            }
+        }
+        "callees" => {
+            let cs = t.ws.settle({ z => z.calls_from(r) })
+            o.push(head)
+            let seen: Set<langserve.Ref> = Set.new()
+            for c in cs { if !seen.contains(c.to) { seen.insert(c.to); o.push("${t.ws.w.x.qualified(c.to)}  ${t.place(t.ws.w.x.loc(c.to), false)}\n") } }
+            if cs.len() == 0 { o.push("no resolved calls\n") }
+        }
+        _ => {
+            let is = t.ws.settle({ z => z.implementations(r) })
+            o.push("$head${is.len()} implementations\n")
+            for k in 0..is.len() { if k < limit { o.push("${t.ws.w.x.qualified(is[k])}  ${t.place(t.ws.w.x.loc(is[k]), true)}\n") } }
+        }
+    }
+    if others > 0 && jstr(a, "symbol") != "" { o.push("($others other declarations share the name, e.g. ${t.place(t.ws.w.x.loc(rs[1]), false)}; narrow with `file`)\n") }
+    ok(o)
+}
+
+priv fn Tools.search_symbols(t: Tools, a: std.json.Value, limit: u64) -> (bool, str) needs { std.sys.Fs } {
+    let kind = jstr(a, "kind")
+    let part = jstr(a, "path")
+    let o = ""
+    let n: u64 = 0
+    for r in t.ws.w.x.search(jstr(a, "query"), if kind == "" && part == "" { limit } else { 5000 }) {
+        let k = langserve.kind_name(t.ws.w.x.sym(r).kind)
+        if (kind != "" && k != kind) || (part != "" && !t.ws.w.x.path(r.file).contains(part)) { continue }
+        n += 1
+        if n > limit { break }
+        o.push("$k ${t.ws.w.x.qualified(r)}  ${t.place(t.ws.w.x.loc(r), true)}\n")
+    }
+    if n == 0 { bad("no declaration matches '${jstr(a, "query")}'") } else { ok(o) }
+}
+
+priv fn Tools.search_text(t: Tools, a: std.json.Value, limit: u64) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let pat = jstr(a, "pattern")
+    if pat == "" { return bad("give a `pattern`") }
+    if jbool(a, "literal") { pat = escape_re(pat) }
+    if jbool(a, "ignore_case") { pat = "(?i)$pat" }
+    let compiled = try regex.Matcher.compile(pat, regex.CompileOptions {})
+    let m = match move compiled { .Ok(x) => x, .Err(_) => return bad("not a valid regular expression: ${jstr(a, "pattern")}") }
+    let part = jstr(a, "path")
+    let ids: Vec<u32> = []
+    for i in 0..t.ws.w.x.files.len() {
+        let f = t.ws.w.x.files[i]
+        if !f.external && f.file.size > 0 && (part == "" || f.path.contains(part)) { ids.push(i.to_u32()) }
+    }
+    let ws: langserve.Workspace = t.ws
+    let found = std.tasks.par_map_dynamic(ids.view_of(), 16, { i =>
+        let p = ws.w.x.path(i)
+        let hits: Vec<str> = []
+        let b = ws.text(p) ?? []
+        let at: u64 = 0
+        let line: u64 = 1
+        let counted: u64 = 0
+        while at < b.len() && hits.len() < 200 {
+            let h = m.find_bytes_at(b, at) ?? break
+            while counted < h.lo { if b[counted] == '\n' { line += 1 }; counted += 1 }
+            hits.push("$line: ${line_text(b, h.lo.to_u32())}")
+            // One hit a line is enough.
+            at = h.lo
+            while at < b.len() && b[at] != '\n' { at += 1 }
+            at += 1
+        }
+        (i, hits)
+    })
+    let o = ""
+    let n: u64 = 0
+    let total: u64 = 0
+    for f in found {
+        for h in f.1 {
+            total += 1
+            if n < limit { n += 1; o.push("${t.short(t.ws.w.x.path(f.0))}:$h\n") }
+        }
+    }
+    if total == 0 { return ok("no matches in ${ids.len()} files") }
+    if total > n { o.push("(${total - n} more matches; raise `limit` or narrow with `path`)\n") }
+    ok(o)
+}
+
+fn escape_re(s: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) {
+        if c < 128 && !langserve.ident_byte(c) && c != ' ' { out.push('\\') }
+        out.push(c)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn Tools.outline(t: Tools, file: str) -> (bool, str) needs { std.sys.Fs } {
+    let p = t.full(file)
+    let f = t.ws.w.x.find(p) ?? return bad("not an indexed source file: $file")
+    let e = t.ws.w.x.files[f.to_u64()].file
+    let src = t.ws.text(p) ?? return bad("cannot read $p")
+    let ls = Lines.new(src)
+    let o = ""
+    for i in 0..e.syms.len() {
+        let y = e.syms[i]
+        if y.flags & langserve.S_LOCAL != 0 { continue }
+        let q = y.parent
+        while q != langserve.NONE { o.push("  "); q = e.syms[q.to_u64()].parent }
+        let h = langserve.header(e, src, i.to_u32())
+        let one = std.text.join(std.text.split(h, "\n"), " ")
+        if one.len() > 160 { one = "${std.text.from_utf8_lossy(std.bytes.of_str(one)[0..160])}..." }
+        o.push("${ls.at(y.at).0 + 1}-${ls.at(y.end).0 + 1}: $one\n")
+    }
+    ok(if o == "" { "no declarations" } else { o })
+}
+
+priv fn Tools.diagnostics(mut t: Tools, a: std.json.Value, limit: u64) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    if t.ws.mode is .Index { return bad("the workspace is open in index mode, which has no diagnostics") }
+    let part = jstr(a, "path")
+    let hints = jbool(a, "hints")
+    let paths: Vec<str> = []
+    for f in t.ws.w.x.files { if !f.external && (part == "" || f.path.contains(part)) { paths.push(f.path.clone()) } }
+    if paths.len() == 0 { return bad("no indexed file matches '$part'") }
+    let o = ""
+    let n: u64 = 0
+    for r in t.ws.check_all(paths) {
+        let src = t.ws.text(r.0) ?? []
+        let ls = Lines.new(src)
+        for d in r.1 {
+            if d.sev > langserve.D_WARN && !hints { continue }
+            n += 1
+            if n > limit { continue }
+            let (l, c) = ls.at(d.at)
+            let sev = match d.sev { 1 => "error", 2 => "warning", 3 => "info", _ => "hint" }
+            o.push("${t.short(r.0)}:${l + 1}:${c + 1}: $sev: ${d.msg} [${d.code}]\n")
+        }
+    }
+    o.push(if n == 0 { "no problems in ${paths.len()} files" } else if n > limit { "$n problems in ${paths.len()} files; the first $limit are shown" } else { "$n problems in ${paths.len()} files" })
+    if !t.built { o.push(" (from the sources alone; `build` adds compiler errors)") }
+    ok(o)
+}
+
+pub fn Tools.status(t: Tools) -> str {
+    let s = t.ws.stats
+    let o = "root: ${t.ws.root}\n${t.ws.w.x.symbol_count()} symbols in ${s.files} files (${s.bytes / 1000000} MB); opened in ${(s.walk_ns + s.parse_ns + s.index_ns + s.project_ns) / 1000000} ms, ${s.cached} files from cache\n"
+    for x in t.ws.w.proj.status { o.push("${x.adapter}: ${if x.ok { "ok" } else { "partial" }}, ${t.short(x.dir)}: ${x.detail}\n") }
+    for e in t.conf.errors { o.push("config: $e\n") }
+    o
+}
+
+priv fn Tools.build(mut t: Tools, diagnose: bool, online: bool) -> (bool, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let ask = adapters.Ask { root: t.ws.root.clone(), manifests: t.ws.manifests.clone(), offline: !online && t.conf.offline, diagnose, timeout_ns: t.conf.timeout_ns }
+    let outs = adapters.run_all(ask, t.conf)
+    let n = outs.len()
+    t.absorb(move outs)
+    if n == 0 { return ok("no build system recognised; add one in langserve.toml under [[build]]") }
+    ok(t.status())
+}
+
+/// Takes in what the build tools said.
+pub fn Tools.absorb(mut t: Tools, move outs: Vec<adapters.Outcome>) needs { std.sys.Fs, std.sys.Env } {
+    // Start from the build files again, so that errors fixed since the last build go away.
+    t.ws.rescan()
+    for o in move outs { adapters.merge(mut t.ws.w.proj, move o) }
+    t.ws.reset_paths()
+    t.built = true
+}
