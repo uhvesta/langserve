@@ -100,8 +100,10 @@ priv fn Gc.type_spec(mut c: Gc, _s: u32, x: Nd) {
     c.fresh_tok(x.t)
     if x.op == 1 { c.alias_age(x) }
     if x.op == 1 && x.a == 0 {
-        let o = c.declare(h, Obj { k: OB_TYPE, h, at: x.t })
+        let o = c.declare(h, Obj { k: OB_TYPE, h, at: x.t, fl: OF_OPEN })
         let t = c.typ(x.b)
+        if c.obj(o).fl & OF_LOOP != 0 { c.err_tok(x.t, "invalid-cycle", "invalid recursive type $name"); t = 0 }
+        c.objs[o.to_u64()].fl &= 255 - OF_OPEN - OF_LOOP
         if c.note {
             c.t.defs.push(Def { r: Ref { file: NONE, sym: NONE }, name, pkg: "", dir: c.dir, tps: 0, under: t, state: 2, at: x.t, obj: NONE })
             t = c.t.alias(t, (c.t.defs.len() - 1).to_u32(), [])
@@ -109,24 +111,33 @@ priv fn Gc.type_spec(mut c: Gc, _s: u32, x: Nd) {
         c.objs[o.to_u64()].ty = t
         return
     }
-    c.t.defs.push(Def { r: Ref { file: NONE, sym: NONE }, name, pkg: "", dir: c.dir, tps: 0, under: 0, state: 1, at: x.t, obj: NONE })
+    // While it is worked out, `under` holds how deep in function bodies that is.
+    c.t.defs.push(Def { r: Ref { file: NONE, sym: NONE }, name, pkg: "", dir: c.dir, tps: 0, under: c.nested, state: 1, at: x.t, obj: NONE })
     let d = (c.t.defs.len() - 1).to_u32()
     let ty = c.t.named(d, [])
     let _ = c.declare(h, Obj { k: OB_TYPE, h, at: x.t, ty })
     let mark = c.scope.len()
     let block = c.block
     c.block = mark
+    let from = c.diags.len()
     if x.a != 0 { let _ = c.tparams(x.a, d) }
     let t = c.constraint(x.b)
     c.scope.truncate(mark)
     c.block = block
-    c.t.defs[d.to_u64()].rhs = t
+    if c.t.defs[d.to_u64()].rhs == NONE && t != ty {
+        c.forget(from)
+        c.err_tok(x.t, "invalid-cycle", "invalid recursive type ${c.text(x.t)}")
+        c.t.defs[d.to_u64()].rhs = 0
+        c.t.defs[d.to_u64()].state = 2
+        return
+    }
     let u = c.under(t)
+    c.t.defs[d.to_u64()].rhs = t
     if t == ty { c.err_tok(x.t, "invalid-cycle", "invalid recursive type ${c.text(x.t)}"); u = 0 }
     if c.t.k(u) == G_TPARAM { if x.op != 1 || c.own_param(x) { c.err(x.b, "constraint", "cannot use a type parameter as RHS in type declaration") }; u = 0 }
     c.t.defs[d.to_u64()].under = u
     c.t.defs[d.to_u64()].state = 2
-    if c.holds_itself(ty, d) { c.err_tok(x.t, "invalid-cycle", "invalid recursive type ${c.text(x.t)}"); c.t.defs[d.to_u64()].under = 0; c.t.und[ty.to_u64()] = 0 }
+    c.endless(if x.a == 0 { ty } else { c.t.named(d, c.t.ws(c.def_tps(d))) }, x.t)
 }
 /// Whether an alias stands for a type parameter of its own.
 priv fn Gc.own_param(c: Gc, x: Nd) -> bool {
@@ -145,25 +156,118 @@ fn Gc.fresh_tok(mut c: Gc, i: u32) {
     while k > c.block { k -= 1; if c.scope[k].0 == h { c.err_tok(i, "redeclared", "${c.text(i)} redeclared in this block"); return } }
 }
 
-/// Whether a value of `t` has a value of definition `d` inside it, which has no size.
-fn Gc.holds_itself(mut c: Gc, t: u32, d: u32) -> bool { let path: Vec<u32> = []; let u = c.under(t); c.reaches(u, d, mut path) }
-priv fn Gc.reaches(mut c: Gc, t: u32, d: u32, mut path: Vec<u32>) -> bool {
+/// Whether values of `t` end: `false` when one of the types in `nest`, those `t` is part of, is in
+/// itself. A type parameter counts as what the type around it was given. `path` has all types gone
+/// through; its last one is the one found again.
+priv fn Gc.sizable(mut c: Gc, t: u32, mut nest: Vec<u32>, mut path: Vec<u32>) -> bool {
     let r = c.t.at(t)
-    if path.len() > 60 { return false }
-    if r.k == G_NAMED {
-        if r.a == d { path.push(t); return true }
-        if path.contains(t) { return false }
-        // Step by step: the declared types between matter for who is blamed.
-        let b = c.t.defs[r.a.to_u64()].rhs
-        let u = if r.n == 0 && c.t.k(b) == G_NAMED { b } else { c.under(t) }
-        path.push(t)
-        if c.reaches(u, d, mut path) { return true }
-        let _ = path.try_pop()
-        return false
+    match r.k {
+        G_ARRAY => c.sizable(r.a, mut nest, mut path)
+        G_STRUCT => {
+            let i: u32 = 1
+            while i < r.n { if !c.sizable(c.t.w(t, i), mut nest, mut path) { return false }; i += 4 }
+            true
+        }
+        G_IFACE => {
+            if r.a == 0 { return true }
+            let ws = c.t.ws(r.a)
+            let i: u64 = 1
+            while i < ws.len() { if !c.sizable(ws[i], mut nest, mut path) { return false }; i += 2 }
+            true
+        }
+        G_NAMED => {
+            let d = r.a.to_u64()
+            if r.a < 2 || path.len() > 200 || c.t.fine.contains(t) { return true }
+            // Types of other packages know nothing of the ones here, unless told.
+            if r.n == 0 && c.t.defs[d].dir != c.dir { return true }
+            for i in 0..nest.len() {
+                // The first one is what is being declared, not a use of it.
+                if nest[i] != t || i == 0 && r.n > 0 { continue }
+                path.push(t)
+                return false
+            }
+            if c.t.defs[d].state == 0 { c.load(r.a) }
+            if c.t.defs[d].state != 2 { return true }
+            nest.push(t)
+            path.push(t)
+            if !c.sizable(c.t.defs[d].rhs, mut nest, mut path) { return false }
+            let _ = nest.try_pop()
+            let _ = path.try_pop()
+            if !c.t.has_tp(t) { let _ = c.t.fine.insert(t) }
+            true
+        }
+        G_TPARAM => {
+            if nest.is_empty() { return true }
+            let on = nest[nest.len() - 1]
+            let o = c.t.at(on)
+            let l = c.def_tps(o.a)
+            if l == 0 { return true }
+            for i in 0..c.t.at(l).n {
+                if c.t.w(l, i) != t || i >= o.n || c.t.w(on, i) == t { continue }
+                let _ = nest.try_pop()
+                let ok = c.sizable(c.t.w(on, i), mut nest, mut path)
+                nest.push(on)
+                return ok
+            }
+            true
+        }
+        _ => true
     }
-    if r.k == G_ARRAY { return c.reaches(r.a, d, mut path) }
-    if r.k == G_STRUCT { let i: u32 = 1; while i < r.n { let f = c.t.w(t, i); if c.t.k(f) != G_BASIC && c.t.k(f) != G_PTR { if c.reaches(f, d, mut path) { return true } }; i += 4 } }
-    false
+}
+
+/// Reports a declared type that `ty`, whose name is at `at`, leads to and that is part of itself.
+priv fn Gc.endless(mut c: Gc, ty: u32, at: u32) {
+    let nest: Vec<u32> = []
+    let path: Vec<u32> = []
+    if c.sizable(ty, mut nest, mut path) { return }
+    let s = path[path.len() - 1]
+    let k: u64 = 0
+    while path[k] != s || k == 0 && path.len() > 2 && c.t.at(s).n > 0 { k += 1 }
+    let d = c.t.at(s).a
+    let r = c.t.defs[d.to_u64()].r
+    if r.file != NONE {
+        if r.file != c.main { return }
+        // One of the types in the circle is blamed: the first.
+        let here = c.q.w.x.path(c.main)
+        for p in path[k..path.len()] {
+            let q = c.t.defs[c.t.at(p).a.to_u64()].r
+            if c.loops.contains(q) { return }
+            if q.file != NONE && q.file != r.file && c.t.defs[c.t.at(p).a.to_u64()].dir == c.dir && c.q.w.x.path(q.file).cmp(here) is .Less { return }
+        }
+    }
+    let i = if k == 0 { at } else { c.token_of(d) }
+    // One that takes arguments is blamed where it is given them.
+    if c.t.at(s).n > 0 && k > 0 {
+        let j = c.token_of(c.t.at(path[k - 1]).a)
+        let h = hash(std.bytes.of_str(c.t.defs[d.to_u64()].name))
+        if j != NONE { let g = c.given(j, h, NONE); if g != j { i = g } }
+    }
+    if i == NONE { return }
+    c.err_tok(i, "invalid-cycle", "invalid recursive type ${c.t.defs[d.to_u64()].name}")
+    for p in path[k..path.len()] { let _ = c.t.fine.insert(p) }
+    c.t.defs[d.to_u64()].under = 0
+    c.t.defs[d.to_u64()].rhs = 0
+    c.t.und[s.to_u64()] = 0
+    c.t.und[ty.to_u64()] = 0
+}
+/// The first token after `i` and before the offset `end` where the type named `h` is given type
+/// arguments; `i` when there is none.
+priv fn Gc.given(c: Gc, i: u32, h: u32, end: u32) -> u32 {
+    let j = i.to_u64() + 1
+    while j + 1 < c.u.toks.len() && c.u.toks[j].at < end {
+        if c.u.toks[j].h == h && c.u.toks[j].kind == T_IDENT && c.text(j.to_u32() + 1) == "[" { return j.to_u32() }
+        j += 1
+    }
+    i
+}
+/// The token that names definition `d` in the file being checked, or `NONE`.
+priv fn Gc.token_of(c: Gc, d: u32) -> u32 {
+    let e = c.t.defs[d.to_u64()]
+    if e.r.file == NONE { return e.at }
+    if e.r.file != c.main { return NONE }
+    let at = c.q.w.x.sym(e.r).at
+    for i in 0..c.u.toks.len() { if c.u.toks[i].at == at { return i.to_u32() } }
+    NONE
 }
 
 // ---- Files
@@ -260,6 +364,7 @@ pub fn Gc.check_doc(mut c: Gc, d: Doc) {
     c.fixed = Vec.filled(c.facts.len(), false)
     c.mine.clear()
     c.recv.clear()
+    c.mono = GoMono {}
     c.main = d.file
     c.home = go_pkg_id(c.q.w.x.files[d.file.to_u64()])
     c.dir = c.q.w.x.files[d.file.to_u64()].dir
@@ -312,9 +417,13 @@ pub fn Gc.check_doc(mut c: Gc, d: Doc) {
     for e in c.tops.clone() {
         if !c.loops.contains(e.1) { continue }
         let o = c.obj_ref(e.1)
-        c.err_tok(e.0, "invalid-cycle", if c.obj(o).k == OB_TYPE { "invalid recursive type ${c.text(e.0)}" } else { "initialization cycle or refers to itself: ${c.text(e.0)}" })
+        let at = e.0
+        // A generic interface that embeds itself is blamed where it is given arguments.
+        if c.obj(o).k == OB_TYPE && c.def_generic(e.1) && c.q.w.x.sym(e.1).kind == K_INTERFACE { at = c.given(e.0, c.tok(e.0).h, c.q.w.x.sym(e.1).end) }
+        c.err_tok(at, if c.knots.contains(e.1) { "anonymous-cycle" } else { "invalid-cycle" }, if c.obj(o).k == OB_TYPE { "invalid recursive type ${c.text(e.0)}" } else { "initialization cycle or refers to itself: ${c.text(e.0)}" })
     }
     c.init_cycles()
+    if c.diags.is_empty() { c.mono_check() }
     c.imports(d)
 }
 
@@ -398,12 +507,29 @@ priv fn Gc.earlier(mut c: Gc, r: Ref, own: u32) -> bool {
     false
 }
 
+/// Takes back the errors from number `from` on, which a declaration that needs itself led to.
+priv fn Gc.forget(mut c: Gc, from: u64) {
+    let kept: Vec<Diag> = []
+    for i in 0..c.diags.len() { let e = c.diags[i].clone(); if i < from || e.code == "undefined" { kept.push(e) } }
+    c.diags = kept
+}
+
 priv fn Gc.top_type(mut c: Gc, y: Nd, s: u32) {
     let mark = c.scope.len()
     c.block = mark
     if y.op == 1 { c.alias_age(y) }
-    if y.a != 0 { let _ = c.tparams(y.a, NONE) }
+    c.mono.around.clear()
+    if y.a != 0 { let l = c.tparams(y.a, NONE); if s != NONE { let ps = c.t.ws(l); c.mono_own(Ref { file: c.main, sym: s }, ps, true) } }
+    let from = c.diags.len()
     let t = c.constraint(y.b)
+    // What is wrong with a length that depends on the type itself is that.
+    if s != NONE && c.diags.len() > from {
+        let ty = c.t.named(c.def_of(Ref { file: c.main, sym: s }), [])
+        let _ = c.under(ty)
+        if c.loops.contains(Ref { file: c.main, sym: s }) {
+            c.forget(from)
+        }
+    }
     if c.t.k(t) == G_TPARAM { c.err(y.b, "constraint", "cannot use a type parameter as RHS in type declaration") }
     c.scope.truncate(mark)
     if s == NONE || y.op == 1 { return }
@@ -413,22 +539,8 @@ priv fn Gc.top_type(mut c: Gc, y: Nd, s: u32) {
     let l = c.def_tps(d)
     let args = if l == 0 { [] } else { c.t.ws(l) }
     let ty = c.t.named(d, args)
-    let path: Vec<u32> = []
-    let u = c.under(ty)
-    let direct = c.t.defs[d.to_u64()].rhs
-    if c.reaches(if l == 0 && c.t.k(direct) == G_NAMED { direct } else { u }, d, mut path) {
-        // One of the types in the circle is blamed: the first.
-        let here = c.q.w.x.path(c.main)
-        for p in path {
-            let q = c.t.defs[c.t.at(p).a.to_u64()].r
-            if q.file == NONE || q == r { continue }
-            if q.file == c.main { if c.q.w.x.sym(q).at < c.q.w.x.sym(r).at { return } } else if c.q.w.x.path(q.file).cmp(here) is .Less { return }
-        }
-        // A generic type is blamed where it is instantiated.
-        let at = y.t
-        if l != 0 && path.len() == 1 { let x = c.nd(y.b); for i in x.s..x.e { if c.tok(i).h == c.tok(y.t).h && c.tok(i).kind == T_IDENT { at = i; break } } }
-        if !c.loops.contains(r) { c.err_tok(at, "invalid-cycle", "invalid recursive type ${c.text(y.t)}") }
-    }
+    let _ = c.under(ty)
+    c.endless(ty, y.t)
 }
 
 priv fn Gc.func_decl(mut c: Gc, x: Nd, s: u32) {
@@ -437,6 +549,7 @@ priv fn Gc.func_decl(mut c: Gc, x: Nd, s: u32) {
     c.block = mark
     c.cur = NONE
     let r = Ref { file: c.main, sym: s }
+    c.mono.around.clear()
     if x.a != 0 {
         let rs = c.kids(x.a)
         if rs.len() != 1 { c.err(x.a, "receiver", if rs.len() == 0 { "method has no receiver" } else { "method has multiple receivers" }) }
@@ -459,6 +572,7 @@ priv fn Gc.func_decl(mut c: Gc, x: Nd, s: u32) {
     let t = c.sig(x.b, true)
     c.mark(x.t, t)
     let whole = c.t.at(t).b
+    if whole != 0 && s != NONE { let ps = c.t.ws(whole); c.mono_own(r, ps, true) }
     if s != NONE { c.cur = c.obj_ref(r) }
     if x.c != 0 { c.body(x.c, t) } else if whole != 0 { c.err_tok(x.t, "declaration", "generic function is missing function body") }
     c.scope.truncate(mark)
@@ -534,7 +648,7 @@ priv fn Gc.receiver(mut c: Gc, f: u32, _s: u32) -> u32 {
                     let ih = c.tok(k.t).h
                     let _ = c.declare(ih, Obj { k: OB_TYPE, h: ih, at: k.t, ty: if i < ps.len() { ps[i] } else { 0 }, fl: OF_FREE })
                 }
-                if t != 0 { t = c.t.named(c.t.at(t).a, ps) }
+                if t != 0 { t = c.t.named(c.t.at(t).a, ps); c.mono_own(c.t.defs[c.t.at(t).a.to_u64()].r, ps, false) }
             } else if l != 0 { c.err(base, "generic", "cannot use generic type ${c.show(t)} without instantiation"); t = 0 }
         } else if b.k != OB_UNKNOWN { c.err(base, "not-a-type", "${c.src(base)} is not a type") }
     } else { t = c.typ(n) }

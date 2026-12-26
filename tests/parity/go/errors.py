@@ -128,6 +128,8 @@ def main():
         got = collections.defaultdict(list)
         for l in r.stdout.splitlines():
             m = re.match(r'\s*(\S+?\.go):(\d+):(\d+):? (.*)', l)
+            # Circles of interfaces without names are the compiler's to reject, not the checker's.
+            if m and name == 'types' and '[anonymous-cycle]' in m.group(4): continue
             # The checker's own tests declare these two.
             if m and not (name == 'types' and re.search(r'undefined: (assert|trace)\b', m.group(4))): got[(os.path.join(out, m.group(1)), int(m.group(2)))].append(m.group(4))
         total, hit = collections.Counter(), collections.Counter()
