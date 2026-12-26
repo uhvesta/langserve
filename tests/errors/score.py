@@ -5,6 +5,7 @@
 A DIR is one project or a tree of them (default: every one next to this file and in ../spec).
 - `// ERROR reason` at the end of a line: it must be reported, and lines without it must not be.
 - `//^ type: T` below a line: the type shown for what the caret points at.
+In Markdown the comments are `<!-- ERROR reason -->` and `<!-- ^ type: T -->`.
 - `//^ def: 12` or `//^ def: other.go:12`: where its definition is.
 """
 import collections, concurrent.futures, json, os, re, subprocess, sys
@@ -13,7 +14,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 args = [a for a in sys.argv[1:] if a != "-v"]
 loud = "-v" in sys.argv
 tool = os.path.abspath(args[0])
-ENDS = (".go", ".py", ".pyi", ".rs", ".java", ".bzl", ".bazel", "BUILD", "WORKSPACE")
+ENDS = (".go", ".py", ".pyi", ".rs", ".java", ".bzl", ".bazel", ".md", "BUILD", "WORKSPACE")
 
 
 def projects(top):
@@ -63,8 +64,8 @@ def judge(d):
             lines = open(p, encoding="utf-8", errors="replace").read().split("\n")
             code = 0
             for i, l in enumerate(lines):
-                if m := re.search(r"(?://|#) ERROR\b *(.*)", l): want[(os.path.relpath(p, d), i + 1)] = m[1]
-                m = re.match(r"\s*(?://|#)\s*\^+ *(type|def): *(.+?)\s*$", l)
+                if m := re.search(r"(?://|#|<!--) ERROR\b *(.*)", l): want[(os.path.relpath(p, d), i + 1)] = m[1]
+                m = re.match(r"\s*(?://|#|<!--)\s*\^+ *(type|def): *(.+?)\s*(?:-->)?$", l)
                 if m: asks.append((p, code, l.index("^"), m[1], m[2]))
                 else: code = i
     env = {**os.environ, "LANGSERVE_NO_CACHE": "1"}
