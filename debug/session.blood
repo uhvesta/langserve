@@ -20,9 +20,13 @@ pub struct Break {
     pub file: str = ""
     pub line: i64 = 0
     pub function: str = ""
+    /// The function that was asked for, when the debugger had to be given its line.
+    pub named: str = ""
     pub condition: str = ""
     /// Stop only from this hit on, in the debugger's own notation.
     pub hit: str = ""
+    /// Stop when what this expression refers to is written; it is evaluated once, where the program stands.
+    pub watch: str = ""
     /// Print this instead of stopping; `{expr}` is evaluated.
     pub log: str = ""
     pub verified: bool = false
@@ -32,6 +36,15 @@ pub struct Break {
     remote: i64 = -1
     /// Set by us, not by the user.
     pub hidden: bool = false
+    /// Several are on this line but the debugger has only one, so which was hit is found out here.
+    shared: bool = false
+    count: u64 = 0
+    /// For `watch`: how to read the same place from anywhere, what it held last, and the debugger's name for it.
+    read: str = ""
+    last: str = ""
+    data: str = ""
+    /// The debugger dropped it, as when the watched variable went out of scope.
+    gone: bool = false
 }
 
 pub struct Frame { pub id: i64, pub name: str, pub file: str, pub line: i64, pub subtle: bool = false, pub readable: bool = false }
@@ -68,6 +81,10 @@ pub struct Session {
     pub adapter: Adapter
     pub program: str = ""
     pub cwd: str = ""
+    /// The goroutine that breakpoints are limited to, 0 for all.
+    only_thread: i64 = 0
+    /// The directory of the program that was named.
+    pub home: str = ""
     link: Link
     jvm: Jvm
     seq: i64 = 0
@@ -80,6 +97,14 @@ pub struct Session {
     pub detail: str = ""
     pub thread: i64 = 0
     hits: Vec<i64> = []
+    /// Which breakpoints of a shared line were hit.
+    picked: Vec<u64> = []
+    /// Says something that the next answer should mention.
+    remarks: Vec<str> = []
+    /// How the program was launched, for running it again.
+    pub spec: Vec<Launch> = []
+    /// Runs a test: failures are worth a stop.
+    testing: bool = false
     /// Counts stops, to tell a new one from an old one.
     stops: u64 = 0
     pub exit_code: Option<i64> = .None
@@ -221,6 +246,7 @@ pub fn Session.shut(mut s: Session) needs { std.sys.Host } {
 
 fn error_text(m: std.json.Value) -> str {
     let msg = text_of(m, "message")
+    if msg.starts_with("No symbol ") && msg.contains(" in current context") { return "$msg (only variables that exist where the line starts can be used)" }
     if m.get_view("body") is .Some(b) && b.get_view("error") is .Some(e) {
         let f = text_of(e, "format")
         if e.get_view("variables") is .Some(vs) && vs is .Object { keys, .. } {
@@ -268,7 +294,7 @@ fn Session.reverse(mut s: Session, m: std.json.Value) needs { std.sys.Host } {
 
 /// What gdb reports of its own doings as if the program had printed it.
 fn gdb_chatter(t: str) -> bool {
-    (t.starts_with("Breakpoint ") && t.contains(" at 0x")) || t.starts_with("Reading symbols from ") || (t.starts_with("Function \"") && t.contains("not defined.")) || t.starts_with("No source file named ") || t.starts_with("Make breakpoint pending")
+    (t.starts_with("Breakpoint ") && (t.contains(" at 0x") || t.contains(") pending."))) || t.starts_with("Function(s) ") || t.contains("watchpoint ") && t.contains(":") || t.starts_with("Reading symbols from ") || (t.starts_with("Function \"") && t.contains("not defined.")) || t.starts_with("No source file named ") || t.starts_with("Make breakpoint pending")
 }
 
 pub fn Session.absorb(mut s: Session, event: str, body: std.json.Value) {
@@ -298,6 +324,7 @@ pub fn Session.absorb(mut s: Session, event: str, body: std.json.Value) {
             let cat = text_of(body, "category")
             let t = text_of(body, "output")
             match cat {
+                "stdout" if s.adapter.name == "delve" && t.starts_with("Building ") => {},
                 "stdout" | "stderr" if !(s.adapter.eager && (s.phase is .Starting || gdb_chatter(t))) => s.out.add(cat, t),
                 "telemetry" => {},
                 _ => {
@@ -311,7 +338,8 @@ pub fn Session.absorb(mut s: Session, event: str, body: std.json.Value) {
         "process" => s.pid = int_of(body, "systemProcessId"),
         "breakpoint" => if body.get_view("breakpoint") is .Some(b) {
             let id = int_at(b, "id") ?? 0 - 1
-            for i in 0..s.breaks.len() { if s.breaks[i].remote == id && id >= 0 { s.learn(i, b) } }
+            let removed = text_of(body, "reason") == "removed"
+            for i in 0..s.breaks.len() { if s.breaks[i].remote == id && id >= 0 { if s.breaks[i].watch != "" { if removed { s.breaks[i].gone = true } } else if !removed { s.learn(i, b) } } }
         },
         _ => {},
     }
@@ -325,13 +353,31 @@ fn Session.learn(mut s: Session, i: u64, b: std.json.Value) {
     s.breaks[i].note = text_of(b, "message")
 }
 
+/// gdb says nothing when it could not carry out a step it had agreed to; its program stands still then.
+fn Session.really_stopped(mut s: Session) -> bool needs { std.sys.Host } {
+    if !s.adapter.eager || s.thread == 0 || !(s.phase is .Running) { return false }
+    let o = Obj.new()
+    o.n("threadId", s.thread); o.n("levels", 1)
+    let r: Option<std.json.Value> = try s.ask("stackTrace", o.done())
+    if r is .None || !(s.phase is .Running) { return s.phase is .Stopped }
+    s.phase = .Stopped
+    s.reason = "step"
+    s.detail = ""
+    s.remarks.push("gdb could not do this step; the program has not moved")
+    true
+}
+
 /// Waits until the program stops or ends; false on timeout.
 pub fn Session.settle(mut s: Session, wait: u64) -> bool needs { std.sys.Host } {
     let until = std.sys.Clock.now().saturating_add(wait)
-    while s.phase is .Running || s.phase is .Starting {
-        let now = std.sys.Clock.now()
-        if now >= until { return false }
-        s.pump(until - now)
+    loop {
+        while s.phase is .Running || s.phase is .Starting {
+            let now = std.sys.Clock.now()
+            if now >= until { if s.really_stopped() { break }; return false }
+            s.pump(until - now)
+        }
+        if s.phase is .Stopped && s.passes() { continue }
+        break
     }
     if s.phase is .Ended { s.finish() }
     true
@@ -350,8 +396,11 @@ fn Session.finish(mut s: Session) needs { std.sys.Host } {
             s.leaving = true
             let o = Obj.new()
             o.b("terminateDebuggee", !s.attached)
-            let _ = try s.send("disconnect", o.done())
+            let n: Option<i64> = try s.send("disconnect", o.done())
             if s.adapter.transport == "jdwp" { break }
+            // Its answer comes after everything else it had to say; some debuggers then take their time to leave.
+            if n is .Some(k) { let _ = try s.reply(k, 1_500_000_000) }
+            break
         }
         s.pump(100_000_000)
     }
@@ -360,15 +409,27 @@ fn Session.finish(mut s: Session) needs { std.sys.Host } {
 
 /// Sends the breakpoints of one file; the protocol always wants all of them.
 pub fn Session.sync_file(mut s: Session, file: str) needs { std.sys.Host } fails { Fault } {
-    let idx: Vec<u64> = []
+    // The breakpoints behind each one sent.
+    let idx: Vec<Vec<u64>> = []
     let list: Vec<std.json.Value> = []
     for i in 0..s.breaks.len() {
         if s.breaks[i].file != file { continue }
+        let line = s.breaks[i].line
+        let same: Vec<u64> = [i]
+        if s.adapter.transport != "jdwp" {
+            for k in 0..s.breaks.len() { if k != i && s.breaks[k].file == file && s.breaks[k].line == line { same.push(k) } }
+            s.breaks[i].shared = same.len() > 1
+            if same.any({ k => k < i }) { continue }
+        }
         let b = Obj.new()
-        b.n("line", s.breaks[i].line)
-        s.break_options(i, mut b)
+        b.n("line", line)
+        if same.len() == 1 { s.break_options(i, mut b) }
+        else if !same.any({ k => s.breaks[k].condition == "" }) {
+            // Any of the conditions; which one it was is asked at the stop.
+            b.s("condition", s.narrowed(std.text.join(["(${s.breaks[k].condition})" for k in same], if s.adapter.languages.contains("python") { " or " } else { " || " })))
+        } else if s.only_thread != 0 { b.s("condition", s.narrowed("")) }
         list.push(b.done())
-        idx.push(i)
+        idx.push(same)
     }
     let src = Obj.new()
     src.s("path", file)
@@ -377,7 +438,7 @@ pub fn Session.sync_file(mut s: Session, file: str) needs { std.sys.Host } fails
     o.v("source", src.done())
     o.v("breakpoints", jlist(list))
     let r = s.ask_still("setBreakpoints", o.done())?
-    for k in 0..idx.len() { if k < count_of(r, "breakpoints") { s.learn(idx[k], item_of(r, "breakpoints", k)) } }
+    for k in 0..idx.len() { if k < count_of(r, "breakpoints") { let v = item_of(r, "breakpoints", k); for i in idx[k] { s.learn(i, v) } } }
 }
 
 pub fn Session.sync_functions(mut s: Session) needs { std.sys.Host } fails { Fault } {
@@ -401,8 +462,26 @@ pub fn Session.sync_functions(mut s: Session) needs { std.sys.Host } fails { Fau
     for k in 0..idx.len() { if k < count_of(r, "breakpoints") { s.learn(idx[k], item_of(r, "breakpoints", k)) } }
 }
 
+/// A condition that holds only in the goroutine being stepped, if one is.
+fn Session.narrowed(s: Session, cond: str) -> str {
+    if s.only_thread == 0 { cond.clone() } else if cond == "" { "runtime.curg.goid == ${s.only_thread}" } else { "runtime.curg.goid == ${s.only_thread} && ($cond)" }
+}
+
+/// Delve gives up a step for good when another goroutine meets a breakpoint, so while one is
+/// stepped the breakpoints count for it alone.
+fn Session.narrow(mut s: Session, thread: i64) needs { std.sys.Host } fails { Fault } {
+    if s.only_thread == thread || !s.breaks.any({ b => !b.hidden && b.watch == "" }) { return }
+    s.only_thread = thread
+    let files: Vec<str> = []
+    for b in s.breaks { if b.file != "" && !files.contains(b.file) { files.push(b.file.clone()) } }
+    for f in files { s.sync_file(f)? }
+    if s.breaks.any({ b => b.function != "" }) { s.sync_functions()? }
+}
+
 fn Session.break_options(s: Session, i: u64, mut b: Obj) {
-    if s.breaks[i].condition != "" { b.s("condition", s.breaks[i].condition) }
+    let c = s.narrowed(s.breaks[i].condition)
+    if s.breaks[i].hidden || s.breaks[i].log != "" { c = s.breaks[i].condition.clone() }
+    if c != "" { b.s("condition", c) }
     if s.breaks[i].hit != "" { b.s("hitCondition", s.breaks[i].hit) }
     if s.breaks[i].log != "" { b.s("logMessage", if s.breaks[i].log.ends_with("\n") || s.adapter.name != "gdb" && s.adapter.name != "rust-gdb" { s.breaks[i].log.clone() } else { "${s.breaks[i].log}\n" }) }
 }
@@ -434,6 +513,67 @@ pub fn Session.choose_filters(mut s: Session, want: Vec<str>) fails { Fault } {
         for p in pick { if have.contains(p) && !out.contains(p) { out.push(p.clone()) } }
     }
     s.filters = out
+}
+
+/// Whether this stop is only the test runner reporting what was seen before: pytest leaving, or a
+/// failed Go subtest failing its parent too.
+fn Session.runner_noise(mut s: Session) -> bool needs { std.sys.Host } {
+    if s.adapter.languages.contains("python") {
+        if s.reason != "exception" { return false }
+        let f: Vec<Frame> = s.load_stack(s.thread, 0, 1) ?? []
+        return f.len() > 0 && f[0].file.ends_with("/pytest/__main__.py")
+    }
+    if !s.adapter.languages.contains("go") || !s.breaks.any({ b => b.hidden && b.function == "testing.(*common).Fail" && s.hits.contains(b.remote) }) { return false }
+    if s.breaks.any({ b => !b.hidden && s.hits.contains(b.remote) }) { return false }
+    let f: Vec<Frame> = s.load_stack(s.thread, 0, 2) ?? []
+    f.len() > 1 && f[1].name.contains("testing.(*common).Fail") && !f[1].name.contains("FailNow")
+}
+
+/// At a stop: whether the program should go on at once, because the breakpoints of a shared line
+/// that were hit have conditions that do not hold, or only log. Lets it go on in that case.
+fn Session.passes(mut s: Session) -> bool needs { std.sys.Host } {
+    if s.testing && s.picked.len() == 0 && s.runner_noise() { let t = s.thread; let r = try s.go("continue", t); return r is .Ok(_) }
+    let mine: Vec<u64> = []
+    for i in 0..s.breaks.len() { if s.breaks[i].shared && s.hits.contains(s.breaks[i].remote) { mine.push(i) } }
+    if mine.len() == 0 || s.picked.len() > 0 { return false }
+    let other = s.breaks.any({ b => !b.shared && s.hits.contains(b.remote) })
+    let f: Vec<Frame> = s.load_stack(s.thread, 0, 1) ?? []
+    if f.len() == 0 { return false }
+    let at = f[0].id
+    for i in mine {
+        let cond = s.breaks[i].condition.clone()
+        if cond != "" {
+            let t = Tree {}
+            let r = try s.value_of(at, cond, "watch", mut t)
+            if r is .Err(e) { s.remarks.push("the condition of breakpoint #${s.breaks[i].id} failed: ${clip(e.msg, 200)}") }
+            else if ["false", "False", "0", "None", ""].any({ x => x == t.nodes[0].value }) { continue }
+        }
+        s.breaks[i].count += 1
+        if s.breaks[i].hit != "" { let want = std.num.parse_u64(s.breaks[i].hit.trim()) ?? 0; if s.breaks[i].count < want { continue } }
+        if s.breaks[i].log != "" { let t = s.filled(s.breaks[i].log.clone(), at); s.out.add("log", if t.ends_with("\n") { t } else { "$t\n" }); continue }
+        s.picked.push(s.breaks[i].id)
+    }
+    if s.picked.len() > 0 || other { return false }
+    let t = s.thread
+    let r = try s.go("continue", t)
+    r is .Ok(_)
+}
+
+/// A log message with its `{expr}` parts evaluated in a frame.
+fn Session.filled(mut s: Session, msg: str, frame: i64) -> str needs { std.sys.Host } {
+    let out = ""
+    let i: u64 = 0
+    while i < msg.len() {
+        let open = msg.find_from("{", i) ?? msg.len()
+        let end = if open < msg.len() { msg.find_from("}", open) ?? msg.len() } else { msg.len() }
+        out.push(msg[i..open])
+        if end >= msg.len() { out.push(msg[open..]); break }
+        let x = msg[open + 1..end].clone()
+        let t = Tree {}
+        match try s.value_of(frame, x, "watch", mut t) { .Ok(_) => out.push(clip(t.nodes[0].value, 500)), .Err(e) => out.push("<${clip(e.msg, 100)}>") }
+        i = end + 1
+    }
+    out
 }
 
 /// Asks something some debuggers only take while the program is stopped, stopping it for a moment
@@ -484,11 +624,13 @@ pub fn Session.halt(mut s: Session, wait: u64) needs { std.sys.Host } fails { Fa
 
 /// Lets a stopped program go on with `command` and returns at once.
 pub fn Session.go(mut s: Session, command: str, thread: i64) needs { std.sys.Host } fails { Fault } {
+    if s.adapter.languages.contains("go") { s.narrow(if command == "continue" { 0 } else { thread })? }
     let o = Obj.new()
     o.n("threadId", thread)
     s.phase = .Running
     s.frames = []
     s.hits = []
+    s.picked = []
     let before = s.stops
     let n = s.send(command, o.done())?
     let r = try s.reply(n, ASK_NS)

@@ -6,6 +6,8 @@ pub struct Launch {
     /// A binary, script, Go package directory or `.go` file, Java class name, `.java` or `.jar` file.
     pub program: str
     pub args: Vec<str> = []
+    /// One test to run by name: `TestX/sub`, `module::tests::name`, `test_x`, `pkg.Class#method`.
+    pub only: str = ""
     /// "" for the directory of the caller.
     pub cwd: str = ""
     /// `K=V` entries added to the environment.
@@ -59,6 +61,7 @@ pub struct Debugger {
 
 /// `extra` adapters come before the built-in ones, and replace those of the same name.
 pub fn Debugger.new(root: str, extra: Vec<Adapter>) -> Debugger needs { std.sys.Host } {
+    sweep()
     let all = extra.clone()
     for a in builtin_adapters() { if !all.any({ x => x.name == a.name }) { all.push(a.clone()) } }
     Debugger { adapters: all, root: std.sys.Fs.resolve(if root == "" { "." } else { root }) ?? "/", sessions: Vec.new_linear() }
@@ -187,6 +190,7 @@ fn Session.begin(mut s: Session, command: str, move args: std.json.Value) needs 
     if s.adapter.eager {
         let until = std.sys.Clock.now() + 300_000_000
         while !s.initialized && !s.closed && std.sys.Clock.now() < until { s.pump(20_000_000) }
+        s.find_functions()
         s.configure()?
         s.phase = .Running
         n = s.send(command, move args)?
@@ -246,15 +250,22 @@ fn Session.prepare(mut s: Session, asked: Vec<Break>, base: str) needs { std.sys
 /// Adds a breakpoint to the list without telling the debugger. The same place again replaces it.
 fn Session.add_break(mut s: Session, b: Break, base: str) -> u64 needs { std.sys.Host } fails { Fault } {
     let n = b.clone()
-    if n.file == "" && n.function == "" { fail Fault { msg: "a breakpoint needs file and line, or function" } }
+    if n.watch != "" { fail Fault { msg: "a watch needs a stopped program to find the place to watch; stop it first, then add the watch with debug_breakpoints" } }
+    if n.file == "" && n.function == "" { fail Fault { msg: "a breakpoint needs file and line, or function, or watch" } }
     if n.file != "" {
         if n.line <= 0 { fail Fault { msg: "a breakpoint in ${n.file} needs a line" } }
+        let near = absolute(s.home, n.file)
         n.file = absolute(base, n.file)
+        // Also as seen from the program, such as a test file in the package that was named.
+        if s.home != "" && !(std.sys.Fs.exists(n.file) ?? false) && (std.sys.Fs.exists(near) ?? false) { n.file = near }
         n.function = ""
         if !(std.sys.Fs.exists(n.file) ?? false) && s.adapter.transport != "jdwp" { fail Fault { msg: "there is no file ${n.file}" } }
     }
     for i in 0..s.breaks.len() {
-        if !s.breaks[i].hidden && s.breaks[i].file == n.file && s.breaks[i].line == n.line && s.breaks[i].function == n.function { n.id = s.breaks[i].id; let id = n.id; s.breaks[i] = n; return id }
+        if s.breaks[i].hidden || s.breaks[i].watch != "" || s.breaks[i].file != n.file || s.breaks[i].line != n.line || s.breaks[i].function != n.function { continue }
+        // One that logs and one that stops, or two with different conditions, can share a line.
+        let alike = (s.breaks[i].log == "") == (n.log == "") && (s.breaks[i].condition == n.condition || s.breaks[i].condition == "" || n.condition == "" || n.function != "")
+        if alike { n.id = s.breaks[i].id; let id = n.id; s.breaks[i] = n; return id }
     }
     n.id = s.next_break
     s.next_break += 1
@@ -278,52 +289,84 @@ fn Debugger.keep(mut d: Debugger, move s: Session) -> u64 needs { std.sys.Host }
 
 /// Starts a program under a debugger and waits for its first stop, its end, or `wait_ns`.
 pub fn Debugger.launch(mut d: Debugger, spec: Launch) -> Snapshot needs { std.sys.Host } fails { Fault } {
-    if spec.program == "" { fail Fault { msg: "program is missing" } }
+    if spec.program == "" && spec.only == "" { fail Fault { msg: "program is missing" } }
     let cwd = if spec.cwd == "" { d.root.clone() } else { absolute(d.root, spec.cwd) }
     if !(std.sys.Fs.exists(cwd) ?? false) { fail Fault { msg: "there is no directory $cwd" } }
-    let path = absolute(cwd, spec.program)
+    // `tests/test_a.py::test_b` names a file and a test at once.
+    let asked = spec.program.clone()
+    let only = spec.only.clone()
+    if (try asked.find("::")) is .Ok(i) && asked[..i].ends_with(".py") { only = asked.clone(); asked = asked[..i].clone() }
+    if asked == "" { if (try only.find(".py::")) is .Ok(i) { asked = only[..i + 3].clone() } else if only.contains("#") { asked = only.clone() } else { asked = "." } }
+    let testing = only != ""
+    let path = absolute(cwd, asked)
     let there = std.sys.Fs.exists(path) ?? false
-    let lang = if spec.language != "" { spec.language.clone() } else { language_of(if there { path } else { spec.program }) }
+    let lang = if spec.language != "" { spec.language.clone() } else { if spec.classpath.len() > 0 || (testing && only.contains("#")) { "java" } else { language_of(if there { path } else { asked }) } }
+    if lang == "" && testing && there && is_dir(path) { lang = if above(path, "Cargo.toml") != "" { "rust" } else if above(path, "go.mod") != "" { "go" } else { "python" } }
     if lang == "" && spec.adapter == "" && !there { fail Fault { msg: "there is no file $path" } }
     let picks = d.candidates(lang, spec.adapter)?
     let program = path.clone()
     let mode = "exec"
     if picks[0].languages.contains("java") {
-        if !there { program = spec.program.clone(); if program.contains("/") || program.ends_with(".java") || program.ends_with(".jar") { fail Fault { msg: "there is no file $path" } } }
+        if testing { program = spec.program.clone() }
+        else if !there { program = spec.program.clone(); if program.contains("/") || program.ends_with(".java") || program.ends_with(".jar") { fail Fault { msg: "there is no file $path" } } }
     } else {
         if !there { fail Fault { msg: "there is no file $path" } }
         if picks[0].languages.contains("go") {
             if path.ends_with(".go") { mode = if path.ends_with("_test.go") { "test" } else { "debug" }; program = dir_name(path) }
             else if is_dir(path) { mode = "debug" }
         } else {
-            for (ext, how) in [(".c", "gcc -g -O0 -o prog"), (".cc", "g++ -g -O0 -o prog"), (".cpp", "g++ -g -O0 -o prog"), (".cxx", "g++ -g -O0 -o prog"), (".rs", "cargo build, or rustc -g")] {
-                if path.ends_with(ext) { fail Fault { msg: "$path is source code; compile it with debug information first ($how ${base_name(path)}) and launch the binary" } }
-            }
+            if path.ends_with(".rs") && !testing && above(dir_name(path), "Cargo.toml") != "" { fail Fault { msg: "$path belongs to a Cargo package: run cargo build and launch the binary under target/debug, or pass test to run one of its tests" } }
+            if is_dir(path) && !testing { fail Fault { msg: "$path is a directory; name a program in it" } }
         }
+    }
+    let spec = spec.clone()
+    let scratch = ""
+    let run_cwd = ""
+    if testing {
+        spec.only = only
+        spec.program = asked.clone()
+        let t = test_target(spec, if picks[0].languages.contains("java") { "java" } else { lang }, path, there, cwd)?
+        program = t.program.clone()
+        mode = t.mode.clone()
+        spec.args = t.args.clone()
+        scratch = t.scratch.clone()
+        run_cwd = t.cwd.clone()
+        if t.extra != "" { spec.options = if spec.options == "" { t.extra.clone() } else { merged(std.json.Value.parse(t.extra) ?? .Null, std.json.Value.parse(spec.options) ?? .Null).encode() } }
+    } else if [".c", ".cc", ".cpp", ".cxx", ".rs"].any({ e => path.ends_with(e) }) && there {
+        scratch = new_scratch()
+        let r = try compile_one(path, scratch, cwd)
+        match r { .Ok(p) => program = p.clone(), .Err(e) => { std.sys.Fs.remove_tree(scratch) ?? (); fail Fault { msg: e.msg.clone() } } }
     }
     let why: Vec<str> = []
     for a in picks {
         let s = Session.new("s${d.next}", a)
+        s.testing = testing
+        s.spec = [spec.clone()]
+        s.spec[0].program = if program == "" { path.clone() } else { program.clone() }
+        s.spec[0].only = ""
+        s.spec[0].cwd = if run_cwd != "" { run_cwd.clone() } else { cwd.clone() }
+        s.scratch = scratch.clone()
         s.cwd = cwd.clone()
-        s.program = spec.program.clone()
+        s.home = if there && is_dir(path) { path.clone() } else { dir_name(path) }
+        s.program = if testing { "test ${spec.only} of ${spec.program}" } else { spec.program.clone() }
         let f = Fields {}
         f.text("program", program)
         f.text("program_dir", if mode == "exec" { dir_name(program) } else { program })
         f.set("args", jstrs(spec.args))
-        f.text("cwd", cwd)
+        f.text("cwd", if run_cwd != "" { run_cwd.clone() } else { cwd.clone() })
         f.set("env", env_object(spec.env))
         f.set("env_list", jstrs(spec.env))
         f.set("stop_on_entry", std.json.Value.Bool { value: spec.stop_on_entry })
         f.text("python", python_for(spec.python, cwd))
         f.text("go_mode", mode)
         if a.launch.contains("{scratch}") || a.transport == "jdwp" {
-            s.scratch = "${std.sys.temp_dir()}/langserve-debug-${std.sys.Clock.now()}"
-            std.sys.Fs.make_dir_all(s.scratch) ?? ()
+            if s.scratch == "" { s.scratch = new_scratch() }
             f.text("scratch", s.scratch)
         }
         let booted = try s.boot(mut f, spec.env)
         if booted is .Err(e) {
-            why.push("${a.name}: ${e.msg}")
+            why.push("${a.name}: ${if e.msg.contains("No module named 'debugpy'") { "debugpy is not installed for ${python_for(spec.python, cwd)}: run ${a.install}, or pass python with the interpreter of an environment that has it" } else { e.msg.clone() }}")
+            s.scratch = ""
             s.drop()
             continue
         }
@@ -338,11 +381,18 @@ pub fn Debugger.launch(mut d: Debugger, spec: Launch) -> Snapshot needs { std.sy
         let i = d.keep(move s)
         return d.sessions[i].first_look(spec.wait_ns)
     }
+    if scratch != "" { std.sys.Fs.remove_tree(scratch) ?? () }
     fail Fault { msg: if why.len() == 1 { "no debugger for this program: ${why[0]}" } else { "no debugger for this program works:\n- ${std.text.join(why, "\n- ")}" } }
 }
 
 fn Session.launch_with(mut s: Session, spec: Launch, f: Fields, root: str) needs { std.sys.Host } fails { Fault } {
     s.choose_filters(spec.exceptions)?
+    if s.testing && s.filters.len() > 0 {
+        // A test runner catches what a test throws, so a failure is not uncaught.
+        if s.adapter.languages.contains("python") { s.filters.push("userUnhandled") }
+        if s.adapter.transport == "jdwp" { s.filters.push("unhandled") }
+        if s.adapter.languages.contains("go") { s.breaks.push(Break { id: 0, function: "testing.(*common).Fail", hidden: true }) }
+    }
     s.prepare(spec.breaks, s.cwd)?
     let args: std.json.Value = if s.adapter.transport == "jdwp" {
         let o = Obj.new()
@@ -367,18 +417,25 @@ fn Session.first_look(mut s: Session, waited: u64) -> Snapshot needs { std.sys.H
     let base = s.cwd.clone()
     let snap = s.snapshot()
     if snap.phase is .Running { snap.waited_ms = waited / 1_000_000 }
-    for b in s.breaks { if !b.hidden && (!b.verified || (b.at > 0 && b.at != b.line && b.file != "")) { snap.notes.push(b.text(base)) } }
+    for b in s.breaks { if !b.hidden && b.watch == "" && (b.named == "" || !b.verified) && (!b.verified || (b.at > 0 && b.at != b.line && b.file != "")) { snap.notes.push(b.text(base)) } }
     snap
 }
 
 pub fn Break.text(b: Break, base: str) -> str {
     let out = "breakpoint #${b.id} "
-    out.push(if b.file != "" { "${if base.len() > 1 && b.file.starts_with("$base/") { b.file[base.len() + 1..].clone() } else { b.file.clone() }}:${b.line}" } else { b.function.clone() })
+    out.push(if b.file != "" { "${if base.len() > 1 && b.file.starts_with("$base/") { b.file[base.len() + 1..].clone() } else { b.file.clone() }}:${b.line}" } else if b.watch != "" { "watch ${b.watch}" } else { b.function.clone() })
+    if b.watch != "" { out.push(" (now ${clip(b.last, 100)})") }
+    if b.named != "" {
+        let inside = base.len() > 1 && b.file.starts_with("$base/")
+        out = "breakpoint #${b.id} ${b.named} at ${if inside { b.file[base.len() + 1..].clone() } else { b.file.clone() }}:${if b.at > 0 { b.at } else { b.line }}"
+    }
     if b.condition != "" { out.push(" if ${b.condition}") }
     if b.hit != "" { out.push(" on hit ${b.hit}") }
     if b.log != "" { out.push(" logs \"${b.log}\"") }
+    if b.note != "" && b.watch != "" { out.push(": ${b.note}") }
+    if b.watch != "" { return out }
     if !b.verified { out.push(" is not set${if b.note != "" { ": ${b.note}" } else { " yet: no code found for it so far" }}") }
-    else if b.at > 0 && b.at != b.line && b.file != "" { out.push(" moved to line ${b.at}, the nearest with code") }
+    else if b.at > 0 && b.at != b.line && b.file != "" && b.named == "" { out.push(" moved to line ${b.at}, the nearest with code") }
     out
 }
 
@@ -455,25 +512,37 @@ pub fn Debugger.go_on(mut d: Debugger, id: str, to: str, wait_ns: u64) -> Snapsh
     if line <= 0 || file == "" { fail Fault { msg: "to must be file:line or a line of the current file, not '$to'" } }
     let base = d.sessions[i].cwd.clone()
     let full = absolute(base, file)
-    if d.sessions[i].breaks.any({ b => b.file == full && b.line == line }) { return d.sessions[i].resume("continue", 0, wait_ns)? }
+    if d.sessions[i].breaks.any({ b => b.file == full && b.line == line && b.condition == "" && b.hit == "" && b.log == "" }) { return d.sessions[i].resume("continue", 0, wait_ns)? }
     let bid = d.sessions[i].add_break(Break { id: 0, file: full.clone(), line }, base)?
     d.sessions[i].sync_file(full)?
+    let k = d.sessions[i].breaks.find_index({ b => b.id == bid })
+    // Code of a module or class may still be loaded; a compiled program has it all now.
+    if k is .Some(at) && !d.sessions[i].breaks[at].verified && (d.sessions[i].adapter.eager || d.sessions[i].adapter.languages.contains("go")) {
+        let why = d.sessions[i].breaks[at].note.clone()
+        let _ = try d.sessions[i].breaks.remove(at)
+        let _ = try d.sessions[i].sync_file(full)
+        fail Fault { msg: "there is no code at line $line of ${base_name(full)}${if why == "" { "" } else { ": $why" }}; the program was not run" }
+    }
     let r = try d.sessions[i].resume("continue", 0, wait_ns)
     let k = d.sessions[i].breaks.find_index({ b => b.id == bid })
     let note = ""
     if k is .Some(at) { if !d.sessions[i].breaks[at].verified { note = d.sessions[i].breaks[at].text(base) }; let _ = try d.sessions[i].breaks.remove(at) }
     if !d.sessions[i].closed { let _ = try d.sessions[i].sync_file(full) }
     match move r {
-        .Ok(x) => { let snap = x.clone(); snap.hits = [h for h in x.hits if h != bid]; if note != "" { snap.notes.push(note) }; snap },
+        .Ok(x) => { let snap = x.clone(); snap.hits = [h for h in x.hits if h != bid]; if snap.hits.len() < x.hits.len() && snap.hits.len() == 0 { snap.reason = "reached the line" }; if note != "" { snap.notes.push(note) }; snap },
         .Err(e) => fail Fault { msg: e.msg.clone() },
     }
 }
 
 fn Session.resume(mut s: Session, command: str, thread: i64, wait_ns: u64) -> Snapshot needs { std.sys.Host } fails { Fault } {
     let t = if thread != 0 { thread } else { s.thread }
-    s.go(command, t)?
+    let cmd = command.clone()
+    if cmd == "stepOut" && s.total_frames == 1 && s.frames.len() == 1 && t == s.thread { cmd = "continue"; s.remarks.push("this was the outermost function, so the program ran on") }
+    let stepping = cmd != "continue"
+    s.go(cmd, t)?
     let there = s.settle(wait_ns)
     let snap = s.snapshot()
+    if stepping && snap.phase is .Stopped && snap.thread != t && t != 0 { snap.notes.push("this is another thread than the one that was stepped, which is $t; pass thread=$t to go on with that one") }
     if !there { snap.waited_ms = wait_ns / 1_000_000 }
     snap
 }
@@ -520,42 +589,64 @@ pub fn Debugger.set_breakpoints(mut d: Debugger, id: str, add: Vec<Break>, remov
     if d.sessions[i].phase is .Ended { fail Fault { msg: "${d.sessions[i].over_text()}; pass breakpoints to debug_launch when starting it again" } }
     let files: Vec<str> = []
     let functions = false
+    let watches = false
     let kept: Vec<Break> = []
-    for b in d.sessions[i].breaks {
-        if !b.hidden && (clear || remove.contains(b.id)) { if b.file != "" { if !files.contains(b.file) { files.push(b.file.clone()) } } else { functions = true } }
+    for r in remove { if !d.sessions[i].breaks.any({ b => b.id == r && !b.hidden }) { fail Fault { msg: "there is no breakpoint #$r" } } }
+    // Watches first: they can fail, and then nothing has changed.
+    let going: Vec<u64> = [b.id for b in d.sessions[i].breaks if !b.hidden && (clear || remove.contains(b.id))]
+    for b in add { if b.watch != "" { let _ = d.stopped(id)?; d.sessions[i].add_watch(b, going)?; watches = true } }
+    for b in d.sessions[i].breaks.clone() {
+        if going.contains(b.id) && !b.hidden { if b.watch != "" { watches = true; d.sessions[i].unwatch(b) } else if b.file != "" { if !files.contains(b.file) { files.push(b.file.clone()) } } else { functions = true } }
         else { kept.push(b.clone()) }
     }
-    for r in remove { if !d.sessions[i].breaks.any({ b => b.id == r && !b.hidden }) { fail Fault { msg: "there is no breakpoint #$r" } } }
     let before = d.sessions[i].breaks.clone()
     d.sessions[i].breaks = kept
     let base = d.sessions[i].cwd.clone()
     for b in add {
+        if b.watch != "" { continue }
         let r = try d.sessions[i].add_break(b, base)
         match r {
             .Err(e) => { d.sessions[i].breaks = before; fail Fault { msg: e.msg.clone() } },
             .Ok(n) => for x in d.sessions[i].breaks { if x.id == n { if x.file != "" { if !files.contains(x.file) { files.push(x.file.clone()) } } else { functions = true } } },
         }
     }
+    if functions && add.any({ b => b.function != "" }) {
+        d.sessions[i].find_functions()
+        for b in d.sessions[i].breaks { if b.file != "" && !b.verified && !files.contains(b.file) { files.push(b.file.clone()) } }
+    }
     if exceptions.len() > 0 { d.sessions[i].choose_filters(exceptions)?; d.sessions[i].sync_filters()? }
     for f in files { d.sessions[i].sync_file(f)? }
     if functions { d.sessions[i].sync_functions()? }
+    if watches { d.sessions[i].sync_watches()? }
     [b.clone() for b in d.sessions[i].breaks if !b.hidden]
 }
 
-pub struct ThreadInfo { pub id: i64, pub name: str, pub current: bool, pub top: str = "" }
+pub struct ThreadInfo {
+    pub id: i64
+    pub name: str
+    pub current: bool
+    /// Where it is in the user's own code; "" when it is in none.
+    pub top: str = ""
+}
+
+/// Without delve's own repetition of number, state and function: `* [Go 5] main.f (Thread 9)`.
+fn thread_name(n: str) -> str { if n.contains("[Go ") { "goroutine" } else { n.clone() } }
 
 /// Threads, and where each stands when the program is stopped (the first 50).
 pub fn Debugger.threads(mut d: Debugger, id: str) -> Vec<ThreadInfo> needs { std.sys.Host } fails { Fault } {
     let i = d.stopped(id)?
     let v = d.sessions[i].ask("threads", .Null)?
     let out: Vec<ThreadInfo> = []
-    for k in 0..count_of(v, "threads") { let t = item_of(v, "threads", k); out.push(ThreadInfo { id: int_of(t, "id"), name: text_of(t, "name"), current: int_of(t, "id") == d.sessions[i].thread }) }
+    for k in 0..count_of(v, "threads") { let t = item_of(v, "threads", k); out.push(ThreadInfo { id: int_of(t, "id"), name: thread_name(text_of(t, "name")), current: int_of(t, "id") == d.sessions[i].thread }) }
     let total = d.sessions[i].total_frames
     let base = d.sessions[i].cwd.clone()
     for k in 0..out.len() {
         if k >= 50 { break }
-        let f: Vec<Frame> = d.sessions[i].load_stack(out[k].id, 0, 1) ?? []
-        if f.len() > 0 { out[k].top = "${f[0].name}${place(f[0], base)}" }
+        let f: Vec<Frame> = d.sessions[i].load_stack(out[k].id, 0, FRAMES) ?? []
+        if f.len() == 0 { if out[k].current { out[k].top = "no stack" }; continue }
+        // Where it is in the user's code says more than the wait inside the runtime.
+        if f.find_index({ x => d.sessions[i].own(x) }) is .Some(at) { out[k].top = "${f[at].name}${place(f[at], base)}${if at > 0 { " (in ${f[0].name})" } else { "" }}" }
+        else if out[k].current { out[k].top = "${f[0].name}${place(f[0], base)}" }
     }
     d.sessions[i].total_frames = total
     out
@@ -614,9 +705,88 @@ fn Session.value_of(mut s: Session, frame: i64, expr: str, context: str, mut t: 
     o.s("expression", expr)
     o.n("frameId", frame)
     o.s("context", context)
-    let v = s.ask("evaluate", o.done())?
+    let r = try s.ask("evaluate", o.done())
+    if r is .Err(e) {
+        if context != "watch" || s.adapter.transport == "jdwp" || s.adapter.languages.contains("python") { fail Fault { msg: e.msg.clone() } }
+        if s.closed || !s.value_by_path(frame, expr, mut t) { fail Fault { msg: e.msg.clone() } }
+        return
+    }
+    let v: std.json.Value = match r { .Ok(x) => x.clone(), .Err(_) => .Null }
     t.roots.push(0)
     t.nodes.push(Node { name: expr.clone(), type_name: text_of(v, "type"), value: text_of(v, "result").trim().clone(), handle: int_of(v, "variablesReference"), members: (int_of(v, "namedVariables") + int_of(v, "indexedVariables")).to_u64() })
+}
+
+/// The ways to go on from the value in front of `x[at]`: `.name`, `->name` or `[index]`. Answers the
+/// member's name and where it ends; "" when it is something else.
+fn path_part(x: str, at: u64) -> (str, u64) {
+    let i = at
+    if x[at..].starts_with("->") { i = at + 2 } else if x.byte(at) == '.' { i = at + 1 }
+    else if x.byte(at) == '[' {
+        let e = x.find_from("]", at) ?? return ("", at)
+        let inner = x[at + 1..e].clone()
+        return (inner.trim().clone(), e + 1)
+    } else { return ("", at) }
+    let e = i
+    while e < x.len() && is_word(x.byte(e)) { e += 1 }
+    (x[i..e].clone(), e)
+}
+
+fn value_node(name: str, v: std.json.Value) -> Node {
+    Node { name: name.clone(), type_name: text_of(v, "type"), value: text_of(v, "result").trim().clone(), handle: int_of(v, "variablesReference"), members: (int_of(v, "namedVariables") + int_of(v, "indexedVariables")).to_u64() }
+}
+
+/// Finds what a path such as `store.items[2].name` stands for by going through members, as the
+/// debugger shows them, for values that it can show but not index: vectors, maps, boxes.
+fn Session.value_by_path(mut s: Session, frame: i64, expr: str, mut t: Tree) -> bool needs { std.sys.Host } {
+    let x = expr.trim().clone()
+    let e: u64 = 0
+    while e < x.len() && is_word(x.byte(e)) { e += 1 }
+    if e == 0 { return false }
+    if e < x.len() && x.byte(e) == '(' && s.focus < s.frames.len() {
+        // The function's own module, which Rust wants spelled out for a call.
+        let name = s.frames[s.focus].name.clone()
+        let cut: u64 = 0
+        for i in 0..name.len() { if i + 1 < name.len() && name.byte(i) == ':' && name.byte(i + 1) == ':' { cut = i + 2 } }
+        if cut == 0 { return false }
+        let o = Obj.new()
+        o.s("expression", "${name[..cut]}$x"); o.n("frameId", frame); o.s("context", "watch")
+        let v: std.json.Value = s.ask("evaluate", o.done()) ?? return false
+        t.roots.push(0)
+        t.nodes.push(value_node(expr, v))
+        return true
+    }
+    let parts: Vec<str> = []
+    let at = e
+    while at < x.len() { let (p, n) = path_part(x, at); if p == "" { return false }; parts.push(p); at = n }
+    if parts.len() == 0 { return false }
+    let o = Obj.new()
+    o.s("expression", x[..e]); o.n("frameId", frame); o.s("context", "watch")
+    let v: std.json.Value = s.ask("evaluate", o.done()) ?? return false
+    let here = value_node("", v)
+    for p in parts {
+        let found = false
+        // A pointer or a box in between has one member of its own.
+        for _ in 0..3 {
+            if here.handle <= 0 { break }
+            let u = Tree { nodes: [here.clone()], roots: [0] }
+            let from: u64 = (try std.num.parse_u64(p)).ok() ?? 0
+            let lim = if from > 0 && from < here.members { Limits { depth: 1, width: 1, from, total: 10 } } else { Limits { depth: 1, width: 500, total: 1000 } }
+            let r = try s.open(mut u, [0], lim)
+            if r is .Err(_) { return false }
+            u.tidy()
+            let next: Option<Node> = .None
+            for k in u.nodes[0].kids { let n = u.nodes[k].name.clone(); if n == p || n == "[$p]" { next = .Some(u.nodes[k].clone()) } }
+            if next is .Some(n) { here = n.clone(); found = true; break }
+            if u.nodes[0].kids.len() != 1 { break }
+            here = u.nodes[u.nodes[0].kids[0]].clone()
+        }
+        if !found { return false }
+    }
+    here.name = expr.clone()
+    here.kids = []
+    t.roots.push(0)
+    t.nodes.push(here)
+    true
 }
 
 /// Evaluates an expression of the program's language. With `command`, gives the text to the
