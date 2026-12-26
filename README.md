@@ -37,8 +37,9 @@ build/langserve ask failures symbol=Session.send --root ~/src/requests
 ### Editors
 
 Run `langserve serve` on stdin/stdout. It supports hover, definition, type definition,
-implementation, references, highlight, symbols, completion, signature help, rename, call hierarchy,
-inlay hints (failures a declaration does not mention) and diagnostics. `rename` edits only uses it
+implementation, references, highlight, symbols, completion (with the import a name needs), signature
+help, rename, call and type hierarchy, semantic tokens, folding, selection, inlay hints (failures a
+declaration does not mention), diagnostics, quick fixes and formatting through the usual formatters. `rename` edits only uses it
 resolved, and says how many it left alone. The commands `langserve.build` and `langserve.status`
 run the build tools and report on them.
 
@@ -47,6 +48,11 @@ run the build tools and report on them.
 ```json
 { "mcpServers": { "langserve": { "command": "langserve", "args": ["mcp", "--root", "/path/to/repo"] } } }
 ```
+
+The same server debugs: `debug_launch`, `debug_attach`, breakpoints, stepping, stacks, variables and
+evaluation for Go (delve), Python (debugpy), Rust and native programs (gdb or lldb) and Java (built
+in, needs only a JDK). Each answer says why the program stopped and shows the source, stack and
+locals there. `langserve debug` gives the same tools in a terminal.
 
 ## Modes
 
@@ -78,6 +84,9 @@ detect = ["pants.toml"]         # run where this file is; omit to run once at th
 command = ["./tools/langserve-model"]
 format = "json"                 # or "paths": one source root a line, with `language`
 replaces = ["python"]
+
+[format]                        # default: gofmt, rustfmt, ruff or black, google-java-format, buildifier
+python = ["black", "-q", "-"]   # reads standard input; {path} is the file
 
 [[debugger]]
 name = "my-debugger"
