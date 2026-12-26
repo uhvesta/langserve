@@ -25,7 +25,7 @@ CERTS = '/etc/ssl/certs/java/cacerts'
 
 BOILERPLATE = re.compile(
     r'^ERROR: (Build did NOT complete|command succeeded, but (not all targets|there were (errors|loading phase errors))|'
-    r'Analysis of target .* failed|Analysis of aspect .* failed|Build failed|'
+    r'Errors encountered while applying Starlark transition|Analysis of target .* failed|Analysis of aspect .* failed|Build failed|'
     r'Couldn\'t complete|Evaluation of query|Analysis failed|cycles detected during target parsing)')
 
 # summaries Bazel prints next to an error it has already located
