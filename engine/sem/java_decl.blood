@@ -1,0 +1,1197 @@
+/// Whole-class and declaration checks for Java (JLS 7.6, 8.1, 8.4, 9.8).
+namespace langserve
+
+const JD_OVERRIDE: u32 = hash(b"Override")
+const JD_FI: u32 = hash(b"FunctionalInterface")
+const JD_NON: u32 = hash(b"non")
+const JD_SEALED: u32 = hash(b"sealed")
+const JD_ABSTRACT: u32 = hash(b"abstract")
+const JD_FINAL: u32 = hash(b"final")
+const JD_PERMITS: u32 = hash(b"permits")
+const JD_EQUALS: u32 = hash(b"equals")
+const JD_HASHCODE: u32 = hash(b"hashCode")
+const JD_TOSTRING: u32 = hash(b"toString")
+const JD_CLONE: u32 = hash(b"clone")
+const JD_FINALIZE: u32 = hash(b"finalize")
+
+/// Access level ranking for override checks: private < package < protected < public.
+priv fn java_access_rank(y: Sym, parent_kind: u8) -> u8 {
+    if parent_kind == K_INTERFACE && y.flags & S_PRIVATE == 0 { return 3 }
+    if y.flags & S_PUBLIC != 0 { return 3 }
+    if y.flags & S_PROTECTED != 0 { return 2 }
+    if y.flags & S_PRIVATE != 0 { return 0 }
+    1
+}
+
+/// Checks whether a method symbol declared in an interface redeclares a public Object method.
+priv fn Q.jd_is_iface_object_method(mut q: Q, r: Ref, y: Sym) -> bool {
+    if y.flags & S_PUBLIC == 0 && q.w.x.sym(Ref { file: r.file, sym: y.parent }).kind != K_INTERFACE { return false }
+    if (y.h == JD_HASHCODE || y.h == JD_TOSTRING) && y.pmin == 0 && y.pmax == 0 { return true }
+    if y.h == JD_EQUALS && y.pmin == 1 && y.pmax == 1 {
+        let ps = q.java_params_of(r)
+        if ps.len() == 1 && q.is_java(ps[0], JV_OBJECT) { return true }
+    }
+    false
+}
+
+/// Checks whether a method matches one of java.lang.Object's overridable methods.
+priv fn Q.jd_is_object_method(mut q: Q, r: Ref, y: Sym) -> bool {
+    if (y.h == JD_HASHCODE || y.h == JD_TOSTRING || y.h == JD_CLONE || y.h == JD_FINALIZE) && y.pmin == 0 && y.pmax == 0 { return true }
+    if y.h == JD_EQUALS && y.pmin == 1 && y.pmax == 1 {
+        let ps = q.java_params_of(r)
+        if ps.len() == 1 && q.is_java(ps[0], JV_OBJECT) { return true }
+    }
+    false
+}
+
+/// Extracts the stem of a `.java` path (without directories or `.java`), or `""` if not applicable.
+priv fn jd_java_stem(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let n = b.len()
+    if n < 6 { return "" }
+    if n >= 10 && b[0] == 'l' && b[1] == 'a' && b[2] == 'n' && b[3] == 'g' && b[4] == 's' && b[5] == 'e' && b[6] == 'r' && b[7] == 'v' && b[8] == 'e' && b[9] == ':' { return "" }
+    if b[n - 5] != '.' || b[n - 4] != 'j' || b[n - 3] != 'a' || b[n - 2] != 'v' || b[n - 1] != 'a' { return "" }
+    let start: u64 = 0
+    for i in 0..n { if b[i] == '/' || b[i] == '\\' { start = i + 1 } }
+    if start + 5 >= n { return "" }
+    std.text.from_utf8_lossy(b[start..n - 5])
+}
+
+/// Finds an annotation `@name_h` in token range `[a, b)`, returning its token index or `NONE`.
+priv fn jd_find_ann(toks: [Tok], a: u64, b: u64, name_h: u32) -> u32 {
+    let i = a
+    while i + 1 < b {
+        if is_punct(toks[i], AT) && toks[i + 1].kind == T_IDENT {
+            if toks[i + 1].h == name_h { return i.to_u32() }
+            if i + 2 < b && is_punct(toks[i + 2], LP) { i = past_group(toks, i + 2); continue }
+        }
+        i += 1
+    }
+    NONE
+}
+
+/// Detects the contextual `non-sealed` modifier in token range `[a, b)`.
+priv fn jd_has_non_sealed(toks: [Tok], a: u64, b: u64) -> bool {
+    let i = a
+    while i + 2 < b {
+        if toks[i].kind == T_IDENT && toks[i].h == JD_NON && is_punct(toks[i + 1], MINUS) && toks[i + 2].kind == T_IDENT && toks[i + 2].h == JD_SEALED {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Resolves the comma-separated types listed in a sealed type's `permits` clause (`y.params`).
+/// Returns `(resolved_refs, all_resolved)`.
+priv fn Q.jd_permits(mut q: Q, r: Ref) -> (Vec<Ref>, bool) {
+    let out: Vec<Ref> = []
+    let y = q.w.x.sym(r)
+    if y.params.len == 0 { return (out, true) }
+    let src = q.w.x.files[r.file.to_u64()].file.bytes(y.params).to_vec()
+    let toks: Vec<Tok> = []
+    lex(.Java, src, mut toks)
+    let none: Vec<Local> = []
+    let ord: Vec<u32> = []
+    let cx = Cx { src, toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file: r.file, lang: .Java, owner: y.parent, env: Env {} }
+    let n = toks.len() - 1
+    let a: u64 = 0
+    let i: u64 = 0
+    let all_ok = true
+    while i <= n {
+        let k = toks[i]
+        if i == n || is_punct(k, COMMA) {
+            if i > a {
+                let t = q.java_type_at(cx, a, i)
+                if t.k == TY_INST { out.push(t.r) } else { all_ok = false }
+            }
+            a = i + 1
+        }
+        i = if is_punct(k, LT) { past_angles(toks, i) } else { i + 1 }
+    }
+    (out, all_ok)
+}
+
+/// Returns whether `a` is strictly earlier than `b` for deterministic cycle reporting.
+priv fn Q.jd_ref_before(q: Q, a: Ref, b: Ref) -> bool {
+    if a.file != b.file { return a.file < b.file }
+    q.w.x.sym(a).at < q.w.x.sym(b).at
+}
+
+/// Checks whether `me` lies on a direct-inheritance cycle (bounded BFS, <= 64 nodes)
+/// and whether `me` is the earliest node on the cycle.
+priv fn Q.jd_is_cycle_head(mut q: Q, me: Ref) -> bool {
+    let direct = q.java_written(me).0
+    if direct.len() == 0 { return false }
+    let seen: Set<Ref> = Set.new()
+    let queue: Vec<Ref> = []
+    for b in direct {
+        if b.k != TY_INST { continue }
+        if b.r == me { return true }
+        if !seen.contains(b.r) {
+            seen.insert(b.r)
+            queue.push(b.r)
+        }
+    }
+    let head: u64 = 0
+    let found = false
+    while head < queue.len() && queue.len() <= 64 {
+        let cur = queue[head]
+        head += 1
+        let bs = q.java_written(cur).0
+        for b in bs {
+            if b.k != TY_INST { continue }
+            if b.r == me { found = true; break }
+            if !seen.contains(b.r) && queue.len() < 64 {
+                seen.insert(b.r)
+                queue.push(b.r)
+            }
+        }
+        if found { break }
+    }
+    if !found { return false }
+    // Ensure `me` is the earliest node among visited types that can reach `me`.
+    for cand in queue {
+        if !q.jd_ref_before(cand, me) { continue }
+        // Check if `cand` can reach `me` as well (bounded).
+        let s2: Set<Ref> = Set.new()
+        let q2: Vec<Ref> = [cand]
+        s2.insert(cand)
+        let h2: u64 = 0
+        let reaches = false
+        while h2 < q2.len() && q2.len() <= 64 {
+            let c2 = q2[h2]
+            h2 += 1
+            for b in q.java_written(c2).0 {
+                if b.k != TY_INST { continue }
+                if b.r == me { reaches = true; break }
+                if !s2.contains(b.r) && q2.len() < 64 { s2.insert(b.r); q2.push(b.r) }
+            }
+            if reaches { break }
+        }
+        if reaches { return false }
+    }
+    true
+}
+
+priv fn jd_has_kw(toks: [Tok], a: u64, b: u64, kw: u32) -> bool {
+    for i in a..b { if toks[i].kind == T_IDENT && toks[i].h == kw { return true } }
+    false
+}
+
+/// Unknown-safe parameter signature match for not-abstract, @Override, and @FunctionalInterface checks.
+priv fn Q.jd_maybe_same_params(mut q: Q, a: JCand, b: JCand) -> bool {
+    let (pa, pb) = (q.w.x.sym(a.r).pmax, q.w.x.sym(b.r).pmax)
+    if pa == 0 || pb == 0 { return pa == pb }
+    let x = q.java_seen(a)
+    let y = q.java_seen(b)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if !x[i].known() || !y[i].known() { continue }
+        if !q.java_same_erased(x[i], y[i]) { return false }
+    }
+    true
+}
+
+/// Checks whether candidate `cm` concretely implements abstract method `am` with compatible erased/instantiated parameter types.
+priv fn Q.jd_implements(mut q: Q, cm: JCand, am: JCand) -> bool {
+    if !q.jd_maybe_same_params(cm, am) { return false }
+    // Catch cases like Shape<Integer>.accept(Integer) vs Wrong.accept(Object).
+    if am.args.len() > 0 {
+        let cs = q.java_seen(cm)
+        let as = q.java_seen(am)
+        if cs.len() != as.len() { return false }
+        for p in 0..cs.len() {
+            if cs[p].k == TY_INST && as[p].k == TY_INST && cs[p].r != as[p].r {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Checks whether two method candidates have the same signature (name + same erased params).
+priv fn Q.jd_same_sig(mut q: Q, a: JCand, b: JCand) -> bool {
+    let ya = q.w.x.sym(a.r)
+    let yb = q.w.x.sym(b.r)
+    if ya.h != yb.h { return false }
+    q.java_same_params(a, b)
+}
+
+/// Whole-class and declaration checks for a `J_CLASS` node.
+pub fn Q.jc_decl(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
+    let n = c.tree.node(id)
+    let me = c.syms.lookup(cx.toks[n.t.to_u64()].at) ?? return
+    let me_ref = Ref { file: cx.file, sym: me }
+    let y = q.w.x.sym(me_ref)
+    if !is_type_kind(y.kind) { return }
+    let me_name = q.w.x.name(me_ref)
+
+    q.jc_fresh()
+    let my_pkg = q.w.x.files[cx.file.to_u64()].file.pkg
+    let n_syms = q.w.x.files[cx.file.to_u64()].file.syms.len()
+
+    // ---- 1. Top-level type rules (JLS 7.6)
+    if y.parent == NONE && y.flags & S_LOCAL == 0 {
+        if y.flags & (S_PRIVATE | S_PROTECTED | S_STATIC) != 0 {
+            c.say(q, cx, n.t, n.t + 1, n.t, "illegal-modifier", "modifier not allowed on top-level type")
+        }
+        if y.flags & S_PUBLIC != 0 {
+            let stem = jd_java_stem(q.w.x.files[cx.file.to_u64()].path)
+            if stem != "" && stem != "package-info" && stem != "module-info" && stem != me_name {
+                c.say(q, cx, n.t, n.t + 1, n.t, "public-class-filename", "class $me_name is public, should be declared in a file named $me_name.java")
+            }
+        }
+        for i in 0..me.to_u64() {
+            let s = q.w.x.files[cx.file.to_u64()].file.syms[i]
+            if s.parent == NONE && s.flags & S_LOCAL == 0 && is_type_kind(s.kind) && s.h == y.h {
+                c.say(q, cx, n.t, n.t + 1, n.t, "duplicate-type", "duplicate class: $me_name")
+                break
+            }
+        }
+    }
+
+    // ---- 2. Superclass / superinterface / repeated interface / cycle checks (JLS 8.1.4, 8.1.5, 9.1.3)
+    if y.kind == K_CLASS || y.kind == K_INTERFACE {
+        let hi = n.t.to_u64() + 1
+        let lim = n.b.to_u64()
+        while hi < lim && !is_punct(cx.toks[hi], LC) {
+            let tk = cx.toks[hi]
+            if is_punct(tk, LT) { hi = past_angles(cx.toks, hi); continue }
+            if is_punct(tk, LP) { hi = past_group(cx.toks, hi); continue }
+            if tk.kind == T_IDENT && (tk.h == JV_EXTENDS || tk.h == JV_IMPLEMENTS) { break }
+            hi += 1
+        }
+        let enum_ref = q.java_lang("Enum")
+        let seen_if: Set<Ref> = Set.new()
+        let mode: u8 = 0 // 1 = extends, 2 = implements
+        while hi < lim && !is_punct(cx.toks[hi], LC) {
+            let tk = cx.toks[hi]
+            if tk.kind == T_IDENT && tk.h == JV_EXTENDS { mode = 1; hi += 1; continue }
+            if tk.kind == T_IDENT && tk.h == JV_IMPLEMENTS { mode = 2; seen_if.clear(); hi += 1; continue }
+            if tk.kind == T_IDENT && tk.h == JD_PERMITS { mode = 0; hi += 1; continue }
+            if mode == 0 {
+                hi = if is_punct(tk, LT) { past_angles(cx.toks, hi) } else { hi + 1 }
+                continue
+            }
+            let ta = hi
+            while hi < lim && !is_punct(cx.toks[hi], COMMA) && !is_punct(cx.toks[hi], LC) {
+                let t2 = cx.toks[hi]
+                if t2.kind == T_IDENT && (t2.h == JV_IMPLEMENTS || t2.h == JD_PERMITS) { break }
+                hi = if is_punct(t2, LT) { past_angles(cx.toks, hi) } else { hi + 1 }
+            }
+            let tb = hi
+            if tb > ta {
+                let bt = q.java_type_at(cx, ta, tb)
+                if bt.k == TY_INST {
+                    let by = q.w.x.sym(bt.r)
+                    let bname = q.w.x.name(bt.r)
+                    if y.kind == K_CLASS && mode == 1 {
+                        if by.kind == K_INTERFACE {
+                            c.say(q, cx, ta.to_u32(), tb.to_u32(), ta.to_u32(), "no-interface-expected", "no interface expected here")
+                        } else if by.flags & (S_FINAL | S_RECORD) != 0 || by.kind == K_ENUM {
+                            c.say(q, cx, ta.to_u32(), tb.to_u32(), ta.to_u32(), "cannot-inherit-final", "cannot inherit from final $bname")
+                        } else if enum_ref.k == TY_INST && bt.r == enum_ref.r {
+                            c.say(q, cx, ta.to_u32(), tb.to_u32(), ta.to_u32(), "extend-enum", "classes cannot directly extend java.lang.Enum")
+                        }
+                    } else {
+                        if by.kind != K_INTERFACE {
+                            c.say(q, cx, ta.to_u32(), tb.to_u32(), ta.to_u32(), "interface-expected", "interface expected here")
+                        } else if seen_if.contains(bt.r) {
+                            c.say(q, cx, ta.to_u32(), tb.to_u32(), ta.to_u32(), "repeated-interface", "repeated interface")
+                        } else {
+                            seen_if.insert(bt.r)
+                        }
+                    }
+                }
+            }
+            if hi < lim && is_punct(cx.toks[hi], COMMA) { hi += 1 }
+        }
+        if q.jd_is_cycle_head(me_ref) {
+            c.say(q, cx, n.t, n.t + 1, n.t, "cyclic-inheritance", "cyclic inheritance involving $me_name")
+        }
+    }
+
+    // ---- 3. Sealed class & non-sealed rules (JLS 8.1.1.2, 8.1.6)
+    let is_non_sealed = jd_has_non_sealed(cx.toks, n.a.to_u64(), n.t.to_u64())
+    let is_sealed = y.flags & S_SEALED != 0 || (!is_non_sealed && jd_has_kw(cx.toks, n.a.to_u64(), n.t.to_u64(), JD_SEALED))
+    let is_final = y.flags & (S_FINAL | S_RECORD) != 0 || y.kind == K_ENUM || jd_has_kw(cx.toks, n.a.to_u64(), n.t.to_u64(), JD_FINAL)
+    let is_abstract = y.flags & S_ABSTRACT != 0 || jd_has_kw(cx.toks, n.a.to_u64(), n.t.to_u64(), JD_ABSTRACT)
+    let (dbases, dsure) = q.java_written(me_ref)
+    let has_sealed_parent = false
+    for b in dbases {
+        if b.k != TY_INST { continue }
+        let by = q.w.x.sym(b.r)
+        if by.flags & S_SEALED == 0 { continue }
+        has_sealed_parent = true
+        if y.flags & S_LOCAL != 0 {
+            c.say(q, cx, n.t, n.t + 1, n.t, "sealed-local", "local classes must not extend sealed classes")
+        } else {
+            if y.kind != K_ENUM && y.flags & S_RECORD == 0 && !is_sealed && !is_final && !is_non_sealed {
+                c.say(q, cx, n.t, n.t + 1, n.t, "sealed-modifier", "sealed, non-sealed or final modifiers expected")
+            }
+            if by.params.len > 0 {
+                let (perm, all_ok) = q.jd_permits(b.r)
+                if all_ok {
+                    let allowed = false
+                    for pr in perm { if pr == me_ref { allowed = true; break } }
+                    if !allowed {
+                        c.say(q, cx, n.t, n.t + 1, n.t, "not-permitted", "class is not allowed to extend sealed class: ${q.w.x.name(b.r)}")
+                    }
+                }
+            }
+        }
+    }
+    if is_non_sealed && !has_sealed_parent && dsure {
+        c.say(q, cx, n.t, n.t + 1, n.t, "illegal-non-sealed", "modifier non-sealed not allowed here")
+    }
+    if is_sealed {
+        if y.params.len > 0 {
+            let (perm, _all_ok) = q.jd_permits(me_ref)
+            for pr in perm {
+                let (pbases, psure) = q.java_written(pr)
+                if !psure { continue }
+                let extends_me = false
+                for pb in pbases { if pb.k == TY_INST && pb.r == me_ref { extends_me = true; break } }
+                if !extends_me {
+                    c.say(q, cx, n.t, n.t + 1, n.t, "invalid-permits", "invalid permits clause: ${q.w.x.name(pr)} must directly extend $me_name")
+                    break
+                }
+            }
+        } else {
+            let has_sub = false
+            for i in 0..n_syms {
+                if i == me.to_u64() { continue }
+                let os = q.w.x.files[cx.file.to_u64()].file.syms[i]
+                if !is_type_kind(os.kind) { continue }
+                let obases = q.java_written(Ref { file: cx.file, sym: i.to_u32() }).0
+                for ob in obases { if ob.k == TY_INST && ob.r == me_ref { has_sub = true; break } }
+                if has_sub { break }
+            }
+            if !has_sub {
+                c.say(q, cx, n.t, n.t + 1, n.t, "sealed-no-subclasses", "sealed class must have subclasses")
+            }
+        }
+    }
+
+    // ---- 4. Abstract method modifier rules & missing abstract implementations (JLS 8.1.1.1, 8.4.3.1)
+    let has_own_abstract = false
+    for i in 0..n.n.to_u64() {
+        let mk = c.tree.kid(n, i)
+        let m = c.tree.node(mk)
+        if m.k != J_METHOD || m.f & JF_CTOR != 0 { continue }
+        let msym = c.syms.lookup(cx.toks[m.t.to_u64()].at) ?? continue
+        let my = q.w.x.sym(Ref { file: cx.file, sym: msym })
+        if my.flags & S_ABSTRACT == 0 { continue }
+        has_own_abstract = true
+        if my.flags & S_PRIVATE != 0 {
+            c.say(q, cx, m.t, m.t + 1, m.t, "illegal-modifier", "illegal combination of modifiers: abstract and private")
+        }
+        if my.flags & S_STATIC != 0 {
+            c.say(q, cx, m.t, m.t + 1, m.t, "illegal-modifier", "illegal combination of modifiers: abstract and static")
+        }
+        if my.flags & S_FINAL != 0 {
+            c.say(q, cx, m.t, m.t + 1, m.t, "illegal-modifier", "illegal combination of modifiers: abstract and final")
+        }
+        if m.f & JF_BODY != 0 {
+            c.say(q, cx, m.t, m.t + 1, m.t, "abstract-body", "abstract methods cannot have a body")
+        }
+    }
+
+    let lid = q.java_line(me_ref)
+    let line_sure = q.line(lid).sure
+    let self_args = q.java_self(me_ref).args
+
+    if y.kind == K_CLASS && !is_abstract {
+        if has_own_abstract {
+            c.say(q, cx, n.t, n.t + 1, n.t, "not-abstract", "$me_name is not abstract and does not override abstract method")
+        } else if !q.doubt && line_sure && q.jc_plain_class(me_ref) {
+            // Collect concrete non-static non-private methods on `me` and on `kin`.
+            let conc: Vec<JCand> = []
+            for i in me.to_u64() + 1..n_syms {
+                let sy = q.w.x.files[cx.file.to_u64()].file.syms[i]
+                if sy.start >= y.end { break }
+                if sy.parent != me || sy.kind != K_METHOD { continue }
+                if sy.flags & (S_STATIC | S_PRIVATE | S_ABSTRACT) != 0 { continue }
+                conc.push(JCand { r: Ref { file: cx.file, sym: i.to_u32() }, args: self_args.clone() })
+            }
+            let rec_parts: Vec<Ref> = if y.flags & S_RECORD != 0 { q.jp_parts(me_ref) } else { [] }
+            let nkin = q.line(lid).kin.len()
+            let kin_list: Vec<Kin> = []
+            for k in 0..nkin { kin_list.push(q.line(lid).kin[k].clone()) }
+            for sup in kin_list {
+                let sy0 = q.w.x.files[sup.r.file.to_u64()].file.syms[sup.r.sym.to_u64()]
+                let sfn = q.w.x.files[sup.r.file.to_u64()].file.syms.len()
+                for i in sup.r.sym.to_u64() + 1..sfn {
+                    let sy = q.w.x.files[sup.r.file.to_u64()].file.syms[i]
+                    if sy.start >= sy0.end { break }
+                    if sy.parent != sup.r.sym || sy.kind != K_METHOD { continue }
+                    if sy.flags & (S_STATIC | S_PRIVATE) != 0 { continue }
+                    let sref = Ref { file: sup.r.file, sym: i.to_u32() }
+                    if !q.java_abstract(sref) {
+                        conc.push(JCand { r: sref, args: sup.args.clone() })
+                    }
+                }
+            }
+            let reported = false
+            for sup in kin_list {
+                if reported { break }
+                let sy0 = q.w.x.files[sup.r.file.to_u64()].file.syms[sup.r.sym.to_u64()]
+                let sfn = q.w.x.files[sup.r.file.to_u64()].file.syms.len()
+                for i in sup.r.sym.to_u64() + 1..sfn {
+                    let am = q.w.x.files[sup.r.file.to_u64()].file.syms[i]
+                    if am.start >= sy0.end { break }
+                    if am.parent != sup.r.sym || am.kind != K_METHOD { continue }
+                    if am.flags & (S_STATIC | S_PRIVATE) != 0 { continue }
+                    let am_ref = Ref { file: sup.r.file, sym: i.to_u32() }
+                    if !q.java_abstract(am_ref) { continue }
+                    if sy0.kind == K_INTERFACE && q.jd_is_iface_object_method(am_ref, am) { continue }
+                    if y.flags & S_RECORD != 0 && q.jd_is_object_method(am_ref, am) { continue }
+                    let am_c = JCand { r: am_ref, args: sup.args.clone() }
+                    let done = false
+                    for rp in rec_parts {
+                        if am.pmax == 0 && q.w.x.files[cx.file.to_u64()].file.syms[rp.sym.to_u64()].h == am.h { done = true; break }
+                    }
+                    if !done {
+                        for cm in conc {
+                            let cmy = q.w.x.sym(cm.r)
+                            if cmy.h != am.h { continue }
+                            let c_own = Ref { file: cm.r.file, sym: cmy.parent }
+                            if c_own == sup.r || (c_own != me_ref && q.java_is_sub(sup.r, c_own)) { continue }
+                            if q.jd_implements(cm, am_c) { done = true; break }
+                        }
+                    }
+                    if !done {
+                        c.say(q, cx, n.t, n.t + 1, n.t, "not-abstract", "$me_name is not abstract and does not override abstract method ${q.w.x.name(am_ref)}")
+                        reported = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 5. Override rules (JLS 8.4.8)
+    let nkin2 = q.line(lid).kin.len()
+    let kin2: Vec<Kin> = []
+    for k in 0..nkin2 { kin2.push(q.line(lid).kin[k].clone()) }
+    let obj_ty = q.java_lang("Object")
+    for i in 0..n.n.to_u64() {
+        let mk = c.tree.kid(n, i)
+        let m = c.tree.node(mk)
+        if m.k != J_METHOD || m.f & JF_CTOR != 0 { continue }
+        let msym = c.syms.lookup(cx.toks[m.t.to_u64()].at) ?? continue
+        let m_ref = Ref { file: cx.file, sym: msym }
+        let my = q.w.x.sym(m_ref)
+        let ov_tok = jd_find_ann(cx.toks, m.a.to_u64(), m.t.to_u64(), JD_OVERRIDE)
+        if my.flags & S_PRIVATE != 0 {
+            if ov_tok != NONE {
+                c.say(q, cx, ov_tok, ov_tok + 2, ov_tok, "bad-override", "method does not override or implement a method from a supertype")
+            }
+            continue
+        }
+        let m_cand = JCand { r: m_ref, args: self_args.clone() }
+        let matches: Vec<(Ref, Vec<Ty>, Ref)> = []
+        let maybe_match = false
+        for sup in kin2 {
+            let sy0 = q.w.x.files[sup.r.file.to_u64()].file.syms[sup.r.sym.to_u64()]
+            let sfn = q.w.x.files[sup.r.file.to_u64()].file.syms.len()
+            let spkg = q.w.x.files[sup.r.file.to_u64()].file.pkg
+            for j in sup.r.sym.to_u64() + 1..sfn {
+                let sy = q.w.x.files[sup.r.file.to_u64()].file.syms[j]
+                if sy.start >= sy0.end { break }
+                if sy.parent != sup.r.sym || sy.kind != K_METHOD || sy.h != my.h { continue }
+                if sy.flags & S_PRIVATE != 0 { continue }
+                if sy.flags & (S_PUBLIC | S_PROTECTED) == 0 && sy0.kind != K_INTERFACE && spkg != my_pkg { continue }
+                let sref = Ref { file: sup.r.file, sym: j.to_u32() }
+                let s_cand = JCand { r: sref, args: sup.args.clone() }
+                if q.java_same_params(m_cand, s_cand) {
+                    matches.push((sref, sup.args.clone(), sup.r))
+                    maybe_match = true
+                } else if q.jd_maybe_same_params(m_cand, s_cand) {
+                    maybe_match = true
+                }
+            }
+        }
+        let is_obj_match = q.jd_is_object_method(m_ref, my)
+        if ov_tok != NONE && line_sure && !q.doubt {
+            if my.flags & S_STATIC != 0 || (!maybe_match && !is_obj_match) {
+                c.say(q, cx, ov_tok, ov_tok + 2, ov_tok, "bad-override", "method does not override or implement a method from a supertype")
+            }
+        }
+        let m_err = false
+        for mt in matches {
+            if m_err { break }
+            let sref = mt.0
+            let s_args = mt.1
+            let sup_r = mt.2
+            let sy = q.w.x.sym(sref)
+            let sup_kind = q.w.x.sym(sup_r).kind
+            let m_static = my.flags & S_STATIC != 0
+            let s_static = sy.flags & S_STATIC != 0
+            if !m_static && s_static {
+                c.say(q, cx, m.t, m.t + 1, m.t, "override-static", "overridden method is static")
+                m_err = true
+                continue
+            }
+            if m_static && !s_static {
+                if sup_kind != K_INTERFACE {
+                    c.say(q, cx, m.t, m.t + 1, m.t, "override-static", "overriding method is static")
+                    m_err = true
+                    continue
+                }
+            }
+            if sy.flags & S_FINAL != 0 {
+                c.say(q, cx, m.t, m.t + 1, m.t, "override-final", "overridden method is final")
+                m_err = true
+                continue
+            }
+            if java_access_rank(my, y.kind) < java_access_rank(sy, sup_kind) {
+                c.say(q, cx, m.t, m.t + 1, m.t, "weaker-access", "attempting to assign weaker access privileges")
+                m_err = true
+                continue
+            }
+            if !m_static && !s_static {
+                // Return type compatibility (skip generic methods to avoid false errors).
+                if my.tparams.len == 0 && sy.tparams.len == 0 {
+                    let rt = q.java_sig(m_ref)
+                    let st = java_subst(q.java_sig(sref), sup_r, s_args)
+                    if rt.known() && st.known() && !q.doubt {
+                        let bad_ret = false
+                        if rt.is_b("void") || st.is_b("void") {
+                            if rt.is_b("void") != st.is_b("void") { bad_ret = true }
+                        } else if java_rank_of(rt) < 99 || java_rank_of(st) < 99 {
+                            if rt.name != st.name { bad_ret = true }
+                        } else if rt.k != TY_VAR && st.k != TY_VAR {
+                            let raw_ok = rt.k == TY_INST && rt.args.len() == 0 && q.w.x.sym(rt.r).tparams.len > 0 && st.k == TY_INST && q.java_is_sub(rt.r, st.r)
+                            if !raw_ok && q.java_goes(st, rt) == MISFIT { bad_ret = true }
+                        }
+                        if bad_ret {
+                            c.say(q, cx, m.t, m.t + 1, m.t, "incompatible-return", "incompatible return type")
+                            m_err = true
+                            continue
+                        }
+                    }
+                }
+                // Checked throws compatibility.
+                let (m_ex, _m_ok) = q.java_throws(m_ref)
+                let (s_ex, s_ok) = q.java_throws(sref)
+                if s_ok && m_ex.len() > 0 && !q.doubt {
+                    for e in m_ex {
+                        if e.k == TY_VAR || q.ex_checked(e) != FITS { continue }
+                        let allowed = false
+                        for se0 in s_ex {
+                            let se = java_subst(se0, sup_r, s_args)
+                            if se.k == TY_VAR || q.ex_under(e, se) != MISFIT { allowed = true; break }
+                        }
+                        if !allowed {
+                            c.say(q, cx, m.t, m.t + 1, m.t, "override-throws", "overridden method does not throw ${q.jshow(e)}")
+                            m_err = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        // Check java.lang.Object method overrides (final / weaker access / static) if not already matched in kin2.
+        if !m_err && obj_ty.k == TY_INST && is_obj_match && y.kind != K_INTERFACE {
+            let oy0 = q.w.x.files[obj_ty.r.file.to_u64()].file.syms[obj_ty.r.sym.to_u64()]
+            let ofn = q.w.x.files[obj_ty.r.file.to_u64()].file.syms.len()
+            for j in obj_ty.r.sym.to_u64() + 1..ofn {
+                let sy = q.w.x.files[obj_ty.r.file.to_u64()].file.syms[j]
+                if sy.start >= oy0.end { break }
+                if sy.parent != obj_ty.r.sym || sy.kind != K_METHOD || sy.h != my.h || sy.flags & S_PRIVATE != 0 { continue }
+                let sref = Ref { file: obj_ty.r.file, sym: j.to_u32() }
+                if !q.java_same_params(m_cand, JCand { r: sref, args: [] }) { continue }
+                if sy.flags & S_FINAL != 0 {
+                    c.say(q, cx, m.t, m.t + 1, m.t, "override-final", "overridden method is final")
+                    break
+                }
+                if my.flags & S_STATIC != 0 {
+                    c.say(q, cx, m.t, m.t + 1, m.t, "override-static", "overriding method is static")
+                    break
+                }
+                if java_access_rank(my, y.kind) < java_access_rank(sy, K_CLASS) {
+                    c.say(q, cx, m.t, m.t + 1, m.t, "weaker-access", "attempting to assign weaker access privileges")
+                    break
+                }
+            }
+        }
+    }
+
+    // ---- 6. @FunctionalInterface check (JLS 9.8)
+    let fi_tok = jd_find_ann(cx.toks, n.a.to_u64(), n.t.to_u64(), JD_FI)
+    if fi_tok != NONE {
+        if y.kind != K_INTERFACE {
+            c.say(q, cx, fi_tok, fi_tok + 2, fi_tok, "not-functional", "$me_name is not a functional interface")
+        } else if line_sure && !q.doubt {
+            let defs: Vec<JCand> = []
+            let abs: Vec<JCand> = []
+            for i in me.to_u64() + 1..n_syms {
+                let sy = q.w.x.files[cx.file.to_u64()].file.syms[i]
+                if sy.start >= y.end { break }
+                if sy.parent != me || sy.kind != K_METHOD || sy.flags & (S_STATIC | S_PRIVATE) != 0 { continue }
+                let sref = Ref { file: cx.file, sym: i.to_u32() }
+                let cand = JCand { r: sref, args: self_args.clone() }
+                if !q.java_abstract(sref) { defs.push(cand); continue }
+                if q.jd_is_iface_object_method(sref, sy) { continue }
+                let dup = false
+                for ex in abs { if q.jd_same_sig(ex, cand) { dup = true; break } }
+                if !dup { abs.push(cand) }
+            }
+            for sup in kin2 {
+                let sy0 = q.w.x.files[sup.r.file.to_u64()].file.syms[sup.r.sym.to_u64()]
+                let sfn = q.w.x.files[sup.r.file.to_u64()].file.syms.len()
+                for i in sup.r.sym.to_u64() + 1..sfn {
+                    let sy = q.w.x.files[sup.r.file.to_u64()].file.syms[i]
+                    if sy.start >= sy0.end { break }
+                    if sy.parent != sup.r.sym || sy.kind != K_METHOD || sy.flags & (S_STATIC | S_PRIVATE) != 0 { continue }
+                    let sref = Ref { file: sup.r.file, sym: i.to_u32() }
+                    if !q.java_abstract(sref) { defs.push(JCand { r: sref, args: sup.args.clone() }) }
+                }
+            }
+            for sup in kin2 {
+                let sy0 = q.w.x.files[sup.r.file.to_u64()].file.syms[sup.r.sym.to_u64()]
+                let sfn = q.w.x.files[sup.r.file.to_u64()].file.syms.len()
+                for i in sup.r.sym.to_u64() + 1..sfn {
+                    let sy = q.w.x.files[sup.r.file.to_u64()].file.syms[i]
+                    if sy.start >= sy0.end { break }
+                    if sy.parent != sup.r.sym || sy.kind != K_METHOD || sy.flags & (S_STATIC | S_PRIVATE) != 0 { continue }
+                    let sref = Ref { file: sup.r.file, sym: i.to_u32() }
+                    if !q.java_abstract(sref) || q.jd_is_iface_object_method(sref, sy) { continue }
+                    let cand = JCand { r: sref, args: sup.args.clone() }
+                    let overridden = false
+                    for d in defs {
+                        if q.w.x.sym(d.r).h == sy.h && q.jd_maybe_same_params(d, cand) { overridden = true; break }
+                    }
+                    if overridden { continue }
+                    let dup = false
+                    for ex in abs { if q.jd_same_sig(ex, cand) { dup = true; break } }
+                    if !dup { abs.push(cand) }
+                }
+            }
+            if abs.len() != 1 {
+                c.say(q, cx, fi_tok, fi_tok + 2, fi_tok, "not-functional", "$me_name is not a functional interface")
+            }
+        }
+    }
+
+    // ---- 7. Record constructor & accessor rules (JLS 8.10.4)
+    if y.flags & S_RECORD != 0 {
+        let rec_parts = q.jp_parts(me_ref)
+        let rec_part_hs: Set<u32> = Set.new()
+        for rp in rec_parts {
+            rec_part_hs.insert(q.w.x.files[cx.file.to_u64()].file.syms[rp.sym.to_u64()].h)
+        }
+        let parent_kind = if y.parent == NONE { K_CLASS } else { q.w.x.sym(Ref { file: cx.file, sym: y.parent }).kind }
+        let rec_rank = java_access_rank(y, parent_kind)
+        for i in 0..n.n.to_u64() {
+            let mk = c.tree.kid(n, i)
+            let m = c.tree.node(mk)
+            if m.k != J_METHOD { continue }
+            let msym = c.syms.lookup(cx.toks[m.t.to_u64()].at) ?? continue
+            let m_ref = Ref { file: cx.file, sym: msym }
+            let my = q.w.x.sym(m_ref)
+            if m.f & JF_COMPACT != 0 {
+                if java_access_rank(my, K_CLASS) < rec_rank {
+                    c.say(q, cx, m.t, m.t + 1, m.t, "weaker-access", "attempting to assign weaker access privileges")
+                }
+                if m.f & JF_BODY != 0 {
+                    q.jd_compact_body(cx, mut c, c.tree.kid(m, m.n.to_u64() - 1), rec_part_hs, 0)
+                }
+            } else if m.f & JF_CTOR != 0 {
+                let e = m.n.to_u64() - (if m.f & JF_BODY != 0 { 1 } else { 0 })
+                let is_canon = e == rec_parts.len()
+                if is_canon {
+                    let m_ps = q.java_params_of(m_ref)
+                    if m_ps.len() != e {
+                        is_canon = false
+                    } else {
+                        for k in 0..e {
+                            let ct = q.java_sig(rec_parts[k])
+                            if !m_ps[k].known() || !ct.known() || !q.java_same_erased(m_ps[k], ct) {
+                                is_canon = false
+                                break
+                            }
+                        }
+                    }
+                }
+                if is_canon {
+                    if java_access_rank(my, K_CLASS) < rec_rank {
+                        c.say(q, cx, m.t, m.t + 1, m.t, "weaker-access", "attempting to assign weaker access privileges")
+                    }
+                    for k in 0..e {
+                        let pn = c.tree.node(c.tree.kid(m, k))
+                        let ph = cx.toks[pn.t.to_u64()].h
+                        let rh = q.w.x.files[cx.file.to_u64()].file.syms[rec_parts[k].sym.to_u64()].h
+                        if ph != rh {
+                            c.say(q, cx, m.t, m.t + 1, m.t, "record-param-name", "invalid canonical constructor: parameter names must match record components")
+                            break
+                        }
+                    }
+                } else if m.f & JF_BODY != 0 && !c.first_call(cx, m, KW_THIS) {
+                    c.say(q, cx, m.t, m.t + 1, m.t, "record-delegate", "constructor is not canonical, so its first statement must invoke another constructor")
+                }
+            } else if my.pmax == 0 {
+                for rp in rec_parts {
+                    let rh = q.w.x.files[cx.file.to_u64()].file.syms[rp.sym.to_u64()].h
+                    if my.h != rh { continue }
+                    let rt = q.java_sig(m_ref)
+                    let ct = q.java_sig(rp)
+                    if rt.known() && ct.known() && !q.doubt {
+                        let bad_acc = rt.is_b("void")
+                            || ((java_rank_of(rt) < 99 || java_rank_of(ct) < 99) && rt.name != ct.name)
+                            || (java_rank_of(rt) >= 99 && java_rank_of(ct) >= 99 && rt.k == TY_INST && ct.k == TY_INST && rt.r != ct.r)
+                        if bad_acc {
+                            c.say(q, cx, m.t, m.t + 1, m.t, "record-accessor-type", "invalid accessor method: return type must match record component")
+                        } else if my.flags & S_PUBLIC == 0 {
+                            c.say(q, cx, m.t, m.t + 1, m.t, "weaker-access", "attempting to assign weaker access privileges")
+                        } else if my.flags & S_STATIC != 0 {
+                            c.say(q, cx, m.t, m.t + 1, m.t, "override-static", "accessor method cannot be static")
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    // ---- 8. Default method diamond conflicts (JLS 9.4.1, 8.4.8.4)
+    if line_sure && !q.doubt && kin2.len() >= 2 && (y.kind == K_CLASS || y.kind == K_INTERFACE) {
+        let if_ms: Vec<(JCand, Ref, bool)> = [] // (cand, owner_iface, is_default)
+        let cls_ms: Vec<JCand> = []
+        let rec_hs: Set<u32> = Set.new()
+        if y.flags & S_RECORD != 0 {
+            for rp in q.jp_parts(me_ref) {
+                rec_hs.insert(q.w.x.files[cx.file.to_u64()].file.syms[rp.sym.to_u64()].h)
+            }
+        }
+        for i in me.to_u64() + 1..n_syms {
+            let sy = q.w.x.files[cx.file.to_u64()].file.syms[i]
+            if sy.start >= y.end { break }
+            if sy.parent != me || sy.kind != K_METHOD || sy.flags & (S_STATIC | S_PRIVATE) != 0 { continue }
+            let sref = Ref { file: cx.file, sym: i.to_u32() }
+            if y.kind == K_CLASS && !q.java_abstract(sref) {
+                cls_ms.push(JCand { r: sref, args: self_args.clone() })
+            } else if y.kind == K_INTERFACE {
+                cls_ms.push(JCand { r: sref, args: self_args.clone() })
+            }
+        }
+        for sup in kin2 {
+            let skind = q.w.x.sym(sup.r).kind
+            let sy0 = q.w.x.files[sup.r.file.to_u64()].file.syms[sup.r.sym.to_u64()]
+            let sfn = q.w.x.files[sup.r.file.to_u64()].file.syms.len()
+            for i in sup.r.sym.to_u64() + 1..sfn {
+                let sy = q.w.x.files[sup.r.file.to_u64()].file.syms[i]
+                if sy.start >= sy0.end { break }
+                if sy.parent != sup.r.sym || sy.kind != K_METHOD || sy.flags & (S_STATIC | S_PRIVATE) != 0 { continue }
+                let sref = Ref { file: sup.r.file, sym: i.to_u32() }
+                if skind == K_INTERFACE {
+                    if q.jd_is_iface_object_method(sref, sy) { continue }
+                    let is_def = !q.java_abstract(sref)
+                    if_ms.push((JCand { r: sref, args: sup.args.clone() }, sup.r, is_def))
+                } else if skind == K_CLASS && !q.java_abstract(sref) {
+                    cls_ms.push(JCand { r: sref, args: sup.args.clone() })
+                }
+            }
+        }
+        let max_if: Vec<(JCand, Ref, bool)> = []
+        for idx in 0..if_ms.len() {
+            let a = if_ms[idx]
+            let ya = q.w.x.sym(a.0.r)
+            let shadowed = false
+            for jdx in 0..if_ms.len() {
+                if idx == jdx { continue }
+                let b = if_ms[jdx]
+                if b.1 == a.1 || !q.java_is_sub(b.1, a.1) { continue }
+                if q.w.x.sym(b.0.r).h == ya.h && q.jd_maybe_same_params(b.0, a.0) {
+                    shadowed = true
+                    break
+                }
+            }
+            if !shadowed { max_if.push(a.clone()) }
+        }
+        let reported_diamond = false
+        for idx in 0..max_if.len() {
+            if reported_diamond { break }
+            let a = max_if[idx]
+            if !a.2 { continue }
+            let ya = q.w.x.sym(a.0.r)
+            if ya.pmax == 0 && rec_hs.contains(ya.h) { continue }
+            let handled = false
+            for cm in cls_ms {
+                if q.w.x.sym(cm.r).h == ya.h && q.jd_maybe_same_params(cm, a.0) { handled = true; break }
+            }
+            if handled { continue }
+            for jdx in 0..max_if.len() {
+                if idx == jdx { continue }
+                let b = max_if[jdx]
+                if a.1 == b.1 || q.java_is_sub(a.1, b.1) || q.java_is_sub(b.1, a.1) { continue }
+                if q.w.x.sym(b.0.r).h != ya.h { continue }
+                if !q.java_same_params(a.0, b.0) { continue }
+                let aname = q.w.x.name(a.0.r)
+                if b.2 {
+                    c.say(q, cx, n.t, n.t + 1, n.t, "default-conflict", "$me_name inherits unrelated defaults for $aname")
+                } else {
+                    c.say(q, cx, n.t, n.t + 1, n.t, "default-conflict", "$me_name inherits abstract and default for $aname")
+                }
+                reported_diamond = true
+                break
+            }
+        }
+    }
+
+    // ---- 9. Same-class & subclass-vs-superclass erasure clashes (JLS 8.4.2, 8.4.8.3)
+    if !q.doubt {
+        let own_ms: Vec<(Ref, u32, bool)> = []
+        for i in 0..n.n.to_u64() {
+            let mk = c.tree.kid(n, i)
+            let m = c.tree.node(mk)
+            if m.k != J_METHOD { continue }
+            let msym = c.syms.lookup(cx.toks[m.t.to_u64()].at) ?? continue
+            own_ms.push((Ref { file: cx.file, sym: msym }, m.t, m.f & JF_CTOR != 0))
+        }
+        // Same-class clashes.
+        for j in 0..own_ms.len() {
+            let rj = own_ms[j].0
+            let tj = own_ms[j].1
+            let cj = own_ms[j].2
+            let yj = q.w.x.sym(rj)
+            let pj = q.java_params_of(rj)
+            let pj_ok = yj.pmax == 0 || pj.len() > 0
+            for t in pj { if !t.known() { pj_ok = false } }
+            if !pj_ok { continue }
+            let cand_j = JCand { r: rj, args: self_args.clone() }
+            for i in 0..j {
+                let ri = own_ms[i].0
+                let ci = own_ms[i].2
+                if ci != cj { continue }
+                let yi = q.w.x.sym(ri)
+                if !cj && yi.h != yj.h { continue }
+                let pi = q.java_params_of(ri)
+                let pi_ok = yi.pmax == 0 || pi.len() > 0
+                for t in pi { if !t.known() { pi_ok = false } }
+                if !pi_ok { continue }
+                if q.java_same_params(JCand { r: ri, args: self_args.clone() }, cand_j) {
+                    let same_tv = true
+                    if pi.len() == pj.len() {
+                        for p in 0..pi.len() {
+                            let a = pi[p].clone()
+                            let b = pj[p].clone()
+                            while a.is_b("array") && b.is_b("array") { a = a.arg(0); b = b.arg(0) }
+                            if a.k == TY_VAR && b.k == TY_VAR {
+                                let bi = q.java_bounds(a)
+                                let bj = q.java_bounds(b)
+                                let ri0 = if bi.len() > 0 && bi[0].k == TY_INST && !q.is_java(bi[0], JV_OBJECT) { bi[0].r } else { NOWHERE }
+                                let rj0 = if bj.len() > 0 && bj[0].k == TY_INST && !q.is_java(bj[0], JV_OBJECT) { bj[0].r } else { NOWHERE }
+                                if ri0 != rj0 { same_tv = false; break }
+                            }
+                        }
+                    }
+                    if !same_tv { continue }
+                    let jname = q.w.x.name(rj)
+                    let iname = q.w.x.name(ri)
+                    c.say(q, cx, tj, tj + 1, tj, "erasure-clash", "name clash: $jname has the same erasure as $iname")
+                    break
+                }
+            }
+        }
+        // Subclass-vs-superclass erasure clashes.
+        if line_sure {
+            for ent in own_ms {
+                if ent.2 { continue }
+                let m_ref = ent.0
+                let mt = ent.1
+                let my = q.w.x.sym(m_ref)
+                if my.flags & (S_PRIVATE | S_STATIC) != 0 { continue }
+                let m_cand = JCand { r: m_ref, args: self_args.clone() }
+                let ms = q.java_seen(m_cand)
+                if ms.len() == 0 { continue }
+                let ms_known = true
+                for t in ms { if !t.known() { ms_known = false } }
+                if !ms_known { continue }
+                // Check if m cleanly overrides any visible inherited method with same name and arity.
+                let did_override = false
+                for sup in kin2 {
+                    let sy0 = q.w.x.files[sup.r.file.to_u64()].file.syms[sup.r.sym.to_u64()]
+                    let sfn = q.w.x.files[sup.r.file.to_u64()].file.syms.len()
+                    let spkg = q.w.x.files[sup.r.file.to_u64()].file.pkg
+                    for j in sup.r.sym.to_u64() + 1..sfn {
+                        let sy = q.w.x.files[sup.r.file.to_u64()].file.syms[j]
+                        if sy.start >= sy0.end { break }
+                        if sy.parent != sup.r.sym || sy.kind != K_METHOD || sy.h != my.h { continue }
+                        if sy.flags & (S_PRIVATE | S_STATIC) != 0 { continue }
+                        if sy.flags & (S_PUBLIC | S_PROTECTED) == 0 && sy0.kind != K_INTERFACE && spkg != my_pkg { continue }
+                        let sref = Ref { file: sup.r.file, sym: j.to_u32() }
+                        if q.java_same_params(m_cand, JCand { r: sref, args: sup.args.clone() }) {
+                            did_override = true
+                            break
+                        }
+                    }
+                    if did_override { break }
+                }
+                if did_override { continue }
+                let clashed = false
+                for sup in kin2 {
+                    if clashed { break }
+                    if sup.args.len() == 0 { continue }
+                    let sy0 = q.w.x.files[sup.r.file.to_u64()].file.syms[sup.r.sym.to_u64()]
+                    let sfn = q.w.x.files[sup.r.file.to_u64()].file.syms.len()
+                    let spkg = q.w.x.files[sup.r.file.to_u64()].file.pkg
+                    for j in sup.r.sym.to_u64() + 1..sfn {
+                        let sy = q.w.x.files[sup.r.file.to_u64()].file.syms[j]
+                        if sy.start >= sy0.end { break }
+                        if sy.parent != sup.r.sym || sy.kind != K_METHOD || sy.h != my.h { continue }
+                        if sy.flags & (S_PRIVATE | S_STATIC) != 0 { continue }
+                        if sy.flags & (S_PUBLIC | S_PROTECTED) == 0 && sy0.kind != K_INTERFACE && spkg != my_pkg { continue }
+                        let sref = Ref { file: sup.r.file, sym: j.to_u32() }
+                        let s_cand = JCand { r: sref, args: sup.args.clone() }
+                        let ss_sub = q.java_seen(s_cand)
+                        let ss_raw = q.java_params_of(sref)
+                        if ss_sub.len() != ms.len() || ss_raw.len() != ms.len() { continue }
+                        let same_er = true
+                        let diff_inst = false
+                        for p in 0..ms.len() {
+                            if !ss_sub[p].known() || !ss_raw[p].known() { same_er = false; break }
+                            if !q.java_same_erased(ms[p], ss_raw[p]) { same_er = false; break }
+                            if ms[p].k == TY_INST && ss_sub[p].k == TY_INST && ms[p].r != ss_sub[p].r { diff_inst = true }
+                        }
+                        if same_er && diff_inst {
+                            let mname = q.w.x.name(m_ref)
+                            let sname = q.w.x.name(sref)
+                            c.say(q, cx, mt, mt + 1, mt, "erasure-clash", "name clash: $mname has the same erasure as $sname, yet neither overrides the other")
+                            clashed = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 10. Interface method body rules (JLS 9.4)
+    if y.kind == K_INTERFACE {
+        for i in 0..n.n.to_u64() {
+            let mk = c.tree.kid(n, i)
+            let m = c.tree.node(mk)
+            if m.k != J_METHOD || m.f & JF_CTOR != 0 { continue }
+            let msym = c.syms.lookup(cx.toks[m.t.to_u64()].at) ?? continue
+            let my = q.w.x.sym(Ref { file: cx.file, sym: msym })
+            let has_default = jd_has_kw(cx.toks, m.a.to_u64(), m.t.to_u64(), JV_DEFAULT)
+            let has_static = my.flags & S_STATIC != 0
+            let has_private = my.flags & S_PRIVATE != 0
+            let has_body = m.f & JF_BODY != 0
+            if (has_default || has_static || has_private) && !has_body {
+                c.say(q, cx, m.t, m.t + 1, m.t, "missing-method-body", "missing method body, or declare abstract")
+            } else if !has_default && !has_static && !has_private && has_body {
+                c.say(q, cx, m.t, m.t + 1, m.t, "interface-abstract-body", "interface abstract methods cannot have body")
+            }
+        }
+    }
+
+    // ---- 11. Implicit super() availability & recursive this(...) checks (JLS 8.8.7)
+    if y.kind == K_CLASS && y.flags & S_RECORD == 0 && !q.doubt {
+        let ctors: Vec<(u32, u32)> = [] // (node_id, sym_idx)
+        for i in 0..n.n.to_u64() {
+            let mk = c.tree.kid(n, i)
+            let m = c.tree.node(mk)
+            if m.k == J_METHOD && m.f & JF_CTOR != 0 {
+                if c.syms.lookup(cx.toks[m.t.to_u64()].at) is .Some(msym) {
+                    ctors.push((mk, msym))
+                }
+            }
+        }
+        // Implicit super() check.
+        if dsure {
+            let sup_r = NOWHERE
+            let obj_r = if obj_ty.k == TY_INST { obj_ty.r } else { NOWHERE }
+            for b in dbases {
+                if b.k == TY_INST && b.r != obj_r && q.w.x.sym(b.r).kind == K_CLASS {
+                    sup_r = b.r
+                    break
+                }
+            }
+            if sup_r.file != NONE && q.jc_plain_class(sup_r) {
+                let sy0 = q.w.x.files[sup_r.file.to_u64()].file.syms[sup_r.sym.to_u64()]
+                let sfn = q.w.x.files[sup_r.file.to_u64()].file.syms.len()
+                let n_ctors: u64 = 0
+                let has_noarg = false
+                for j in sup_r.sym.to_u64() + 1..sfn {
+                    let cy = q.w.x.files[sup_r.file.to_u64()].file.syms[j]
+                    if cy.start >= sy0.end { break }
+                    if cy.parent != sup_r.sym || cy.kind != K_CTOR { continue }
+                    n_ctors += 1
+                    if cy.pmin == 0 && q.java_open(cx.file, sup_r, cy, false) { has_noarg = true }
+                }
+                if n_ctors == 0 { has_noarg = true }
+                if !has_noarg {
+                    let sname = q.w.x.name(sup_r)
+                    if ctors.len() == 0 {
+                        if q.jc_plain_class(me_ref) && y.name.len > 0 {
+                            c.say(q, cx, n.t, n.t + 1, n.t, "missing-super-ctor", "constructor $sname in class $sname cannot be applied to given types")
+                        }
+                    } else {
+                        for ct in ctors {
+                            let m = c.tree.node(ct.0)
+                            if m.f & JF_BODY != 0 && !c.first_call(cx, m, KW_THIS) && !c.first_call(cx, m, KW_SUPER) {
+                                c.say(q, cx, m.t, m.t + 1, m.t, "missing-super-ctor", "constructor $sname in class $sname cannot be applied to given types")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Recursive this(...) constructor invocation check.
+        if ctors.len() > 0 {
+            let ctor_next: Map<u32, u32> = Map.new()
+            for ct in ctors {
+                let m = c.tree.node(ct.0)
+                if m.f & JF_BODY == 0 || !c.first_call(cx, m, KW_THIS) { continue }
+                let b = c.tree.node(c.tree.kid(m, m.n.to_u64() - 1))
+                let e = c.tree.node(c.tree.kid(b, 0))
+                let x = c.tree.node(c.tree.kid(e, 0))
+                let h = q.java_ref(cx, x.t.to_u64())
+                if h.def == DEF_SYM && h.r.file == cx.file && q.w.x.sym(h.r).kind == K_CTOR && q.w.x.sym(h.r).parent == me {
+                    ctor_next.insert(ct.1, h.r.sym)
+                }
+            }
+            for ct in ctors {
+                let start = ct.1
+                let cur = start
+                let is_cyc = false
+                let max_at = q.w.x.files[cx.file.to_u64()].file.syms[start.to_u64()].at
+                for _step in 0..16u32 {
+                    if ctor_next.lookup(cur) is .Some(nxt) {
+                        if nxt == start { is_cyc = true; break }
+                        let na = q.w.x.files[cx.file.to_u64()].file.syms[nxt.to_u64()].at
+                        if na > max_at { max_at = na }
+                        cur = nxt
+                    } else {
+                        break
+                    }
+                }
+                if is_cyc && q.w.x.files[cx.file.to_u64()].file.syms[start.to_u64()].at == max_at {
+                    let m = c.tree.node(ct.0)
+                    c.say(q, cx, m.t, m.t + 1, m.t, "recursive-ctor", "recursive constructor invocation")
+                }
+            }
+        }
+    }
+}
+
+/// Walks a compact record constructor body, rejecting `return` and `this.<component>` assignments.
+priv fn Q.jd_compact_body(mut q: Q, cx: Cx, mut c: JCheck, id: u32, parts: Set<u32>, depth: u32) {
+    if depth > 64 { return }
+    let n = c.tree.node(id)
+    if n.k == J_LAMBDA || n.k == J_CLASS || n.k == J_BODY { return }
+    if n.k == J_RETURN {
+        c.at(q, cx, id, "compact-return", "compact constructor must not contain return statements")
+        return
+    }
+    if n.k == J_ASSIGN || n.k == J_POST || (n.k == J_UN && n.f & JF_BODY != 0) {
+        if n.n > 0 {
+            let lhs = c.tree.node(c.tree.kid(n, 0))
+            if lhs.k == J_FIELD && lhs.n > 0 {
+                let recv = c.tree.node(c.tree.kid(lhs, 0))
+                if recv.k == J_THIS && parts.contains(cx.toks[lhs.t.to_u64()].h) {
+                    c.at(q, cx, id, "compact-assign", "cannot assign a value to final variable")
+                }
+            }
+        }
+    }
+    for i in 0..n.n.to_u64() {
+        q.jd_compact_body(cx, mut c, c.tree.kid(n, i), parts, depth + 1)
+    }
+}
+
+/// Splits type arguments in `[a, b)` on commas at angle depth 0.
+priv fn jd_type_commas(toks: [Tok], a: u64, b: u64) -> Vec<u64> {
+    let out: Vec<u64> = [a]
+    let i = a
+    let d: u64 = 0
+    while i < b {
+        let t = toks[i]
+        if is_punct(t, LT) { d += 1; i += 1; continue }
+        if is_punct(t, GT) { if d > 0 { d -= 1 }; i += 1; continue }
+        if d == 0 && is_punct(t, COMMA) { out.push(i + 1); i += 1; continue }
+        i = if is_open(t) { past_group(toks, i) } else { i + 1 }
+    }
+    out.push(b + 1)
+    out
+}
+
+/// Checks generic type-argument count, primitive arguments, and declared bounds on token range `[a, b)`.
+pub fn Q.jc_type_check(mut q: Q, cx: Cx, mut c: JCheck, a: u64, b: u64) {
+    if a >= b || b > cx.toks.len || q.doubt { return }
+    let lt = a
+    while lt < b && !is_punct(cx.toks[lt], LT) {
+        if is_punct(cx.toks[lt], LB) { return }
+        lt += 1
+    }
+    if lt >= b || lt + 1 >= b || is_punct(cx.toks[lt + 1], GT) { return }
+    let gt = past_angles(cx.toks, lt) - 1
+    // Only check when this `<...>` belongs to the final type segment (skip `Outer<A>.Inner`).
+    if gt <= lt + 1 || gt != b - 1 { return }
+    let parts = jd_type_commas(cx.toks, lt + 1, gt)
+    if parts.len() < 2 { return }
+    let written = parts.len() - 1
+    // Check for primitive type arguments (e.g., List<int>), allowing arrays (int[]).
+    for k in 0..written {
+        let pa = parts[k]
+        let pb = parts[k + 1] - 1
+        if pb == pa + 1 && cx.toks[pa].kind == T_IDENT {
+            let at = q.java_type_at(cx, pa, pb)
+            if java_rank_of(at) < 99 {
+                c.say(q, cx, pa.to_u32(), pb.to_u32(), pa.to_u32(), "primitive-type-arg", "unexpected type: required reference, found ${at.name}")
+                return
+            }
+        }
+    }
+    let ty = q.java_type_at(cx, a, b)
+    while ty.is_b("array") { ty = ty.arg(0) }
+    if ty.k != TY_INST || q.doubt { return }
+    let self_args = q.java_self(ty.r).args
+    let np = self_args.len()
+    let tname = q.w.x.name(ty.r)
+    if np == 0 && written > 0 {
+        c.say(q, cx, a.to_u32(), b.to_u32(), a.to_u32(), "wrong-type-args", "type $tname does not take parameters")
+        return
+    }
+    if np > 0 && written != np {
+        c.say(q, cx, a.to_u32(), b.to_u32(), a.to_u32(), "wrong-type-args", "wrong number of type arguments; required $np")
+        return
+    }
+    if ty.args.len() != np { return }
+    for k in 0..np {
+        let arg = ty.args[k]
+        if !arg.known() || arg.k == TY_VAR || (arg.k == TY_INST && arg.ptr == 1) || arg.w == W_SUPER || arg.w >= W_LOWER { continue }
+        if arg.k == TY_INST {
+            let alid = q.java_line(arg.r)
+            if !q.line(alid).sure { continue }
+        }
+        let bds = q.java_bounds(self_args[k])
+        for b0 in bds {
+            let bd = java_subst(b0, ty.r, ty.args)
+            if !bd.known() || bd.k == TY_VAR || q.is_java(bd, JV_OBJECT) || has_unknown(bd) { continue }
+            if arg.w == W_EXTENDS {
+                if arg.k == TY_INST && bd.k == TY_INST && !q.java_is_sub(arg.r, bd.r) && !q.java_is_sub(bd.r, arg.r) {
+                    let ak = q.w.x.sym(arg.r).kind
+                    let bk = q.w.x.sym(bd.r).kind
+                    let af = q.w.x.sym(arg.r).flags & S_FINAL != 0
+                    let bf = q.w.x.sym(bd.r).flags & S_FINAL != 0
+                    if (ak != K_INTERFACE && bk != K_INTERFACE) || af || bf {
+                        c.say(q, cx, a.to_u32(), b.to_u32(), a.to_u32(), "type-arg-bound", "type argument ? extends ${q.jshow(java_plain(arg))} is not within bounds of type-variable ${self_args[k].name}")
+                        return
+                    }
+                }
+            } else {
+                let is_raw_sub = arg.k == TY_INST && arg.args.len() == 0 && q.w.x.sym(arg.r).tparams.len > 0 && bd.k == TY_INST && q.java_is_sub(arg.r, bd.r)
+                if !is_raw_sub && q.java_goes(bd, arg) == MISFIT {
+                    c.say(q, cx, a.to_u32(), b.to_u32(), a.to_u32(), "type-arg-bound", "type argument ${q.jshow(arg)} is not within bounds of type-variable ${self_args[k].name}")
+                    return
+                }
+            }
+        }
+    }
+}
+
