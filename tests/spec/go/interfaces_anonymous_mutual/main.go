@@ -1,13 +1,14 @@
-// Interfaces may name each other in the interfaces their methods return.
+// The type checker lets interfaces name each other in the interfaces their methods return; the
+// compiler does not when those have no names.
 package p
 
-type A interface {
+type A interface { // ERROR invalid recursive type
 	a() interface {
 		AB
 	}
 }
 
-type B interface {
+type B interface { // ERROR invalid recursive type
 	b() interface {
 		AB
 	}
@@ -24,7 +25,7 @@ type AB interface {
 	}
 }
 
-type T interface {
+type T interface { // ERROR invalid recursive type
 	m() interface{ T }
 	E
 }
