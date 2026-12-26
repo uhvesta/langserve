@@ -1,0 +1,232 @@
+/// Watchpoints: stopping when a value is written, by whatever means each debugger has.
+namespace debugger
+
+/// Compares the watched expressions on every line that runs, through `sys.monitoring`, and stops
+/// where one has changed. Python has nothing else that sees all writes.
+const PY_WATCH: str = r#"
+import sys, types, threading, reprlib
+m = sys.modules.get('_ls_watch')
+if m is None:
+    m = types.ModuleType('_ls_watch')
+    m.w = {}; m.hit = []; m.prev = {}; m.tool = None
+    def show(v):
+        try: t = repr(v)
+        except Exception as e: t = '<%s>' % type(e).__name__
+        return t if len(t) <= 300 else t[:300] + '...'
+    def read(x):
+        f = x[0]
+        try: v = eval(x[1], f.f_globals, f.f_locals)
+        except Exception as e: return ('gone', '<not there: %s>' % type(e).__name__)
+        try: n = len(v)
+        except Exception: n = 0
+        return ((id(v), n, reprlib.repr(v)), show(v))
+    def line(code, no):
+        n = code.co_filename
+        if '/pydevd' in n or '/debugpy/' in n or '/lib/python3' in n or n.startswith('<'): return sys.monitoring.DISABLE
+        t = threading.get_ident(); p = m.prev.get(t); m.prev[t] = (n, no, code.co_name)
+        for k, x in list(m.w.items()):
+            now = read(x)
+            if now[0] != x[2]:
+                m.hit.append((k, x[3], now[1], p)); x[2], x[3] = now
+                import pydevd
+                pydevd.settrace(suspend=True, trace_only_current_thread=True, stop_at_frame=sys._getframe(1))
+    def add(k, file, no, text):
+        frame = None
+        for f in sys._current_frames().values():
+            while f and frame is None:
+                if f.f_lineno == no and f.f_code.co_filename.endswith(file.rsplit('/', 1)[-1]): frame = f
+                f = f.f_back
+        if frame is None: raise ValueError('that frame was not found')
+        x = [frame, compile(text, '<watch>', 'eval'), None, None]
+        x[2], x[3] = read(x)
+        if x[2] == 'gone': raise ValueError('cannot read ' + text + ' here: ' + x[3])
+        m.w[k] = x
+        if m.tool is None:
+            M = sys.monitoring
+            m.tool = next(i for i in (4, 3, 2, 1) if M.get_tool(i) is None)
+            M.use_tool_id(m.tool, 'watch'); M.register_callback(m.tool, M.events.LINE, line)
+        sys.monitoring.set_events(m.tool, sys.monitoring.events.LINE); sys.monitoring.restart_events()
+        return x[3]
+    def drop(k):
+        m.w.pop(k, None)
+        if not m.w and m.tool is not None: sys.monitoring.set_events(m.tool, 0)
+    def take():
+        h, m.hit = m.hit, []
+        return '\x1e'.join('\x1f'.join([str(k), a, b] + ([p[0], str(p[1]), p[2]] if p else ['', '0', ''])) for k, a, b, p in h)
+    m.add, m.drop, m.take = add, drop, take
+    sys.modules['_ls_watch'] = m
+"#
+
+/// A Python string literal.
+fn py_text(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+/// Reads the place that `expr` stands for from any frame: `*(int *) 0x7ffe10` and the like.
+fn Session.fixed_place(mut s: Session, frame: i64, expr: str) -> str needs { std.sys.Host } fails { Fault } {
+    let t = Tree {}
+    s.value_of(frame, "&($expr)", "watch", mut t)?
+    let v = t.nodes[0].value.clone()
+    if s.adapter.languages.contains("go") {
+        let u = Tree {}
+        s.value_of(frame, "uintptr(&($expr))", "watch", mut u)?
+        v = u.nodes[0].value.clone()
+    }
+    let at = v.find("0x") ?? fail Fault { msg: "'$expr' has no address to watch" }
+    let e = at + 2
+    while e < v.len() && is_word(v.byte(e)) { e += 1 }
+    let addr = v[at..e].clone()
+    let ty = t.nodes[0].type_name.clone()
+    if ty == "" && v.starts_with("(") { ty = v[1..v.find(") 0x") ?? 1].clone() }
+    if s.adapter.languages.contains("go") { return "*($ty)($addr)" }
+    if ty.starts_with("*") || ty.starts_with("&") { return "*($addr as $ty)" }
+    // A C++ reference type has no pointer to itself.
+    if ty == "" { return expr.clone() }
+    "*(${ty.replace("&", "")})$addr"
+}
+
+/// The value of `expr` in one line, short.
+fn Session.glance(mut s: Session, frame: i64, expr: str) -> str needs { std.sys.Host } fails { Fault } {
+    let t = Tree {}
+    s.value_of(frame, expr, "watch", mut t)?
+    s.open(mut t, [0], Limits { depth: 1, width: 8, total: 20, lazy: true })?
+    t.tidy()
+    clip(t.inline(0), 300)
+}
+
+/// Starts watching `b.watch`, evaluated in the frame that is shown.
+fn Session.add_watch(mut s: Session, b: Break, going: Vec<u64>) needs { std.sys.Host } fails { Fault } {
+    let n = b.clone()
+    n.id = s.next_break
+    n.file = ""
+    n.function = ""
+    n.verified = true
+    let f = s.frame_id(-1)?
+    if s.breaks.any({ x => x.watch == n.watch && !going.contains(x.id) }) { fail Fault { msg: "${n.watch} is already watched; remove that one first to watch it anew" } }
+    if s.adapter.transport == "jdwp" {
+        let o = Obj.new()
+        o.s("expression", n.watch); o.n("frameId", f)
+        let r = s.ask("watch", o.done())?
+        n.remote = int_of(r, "id")
+        n.last = text_of(r, "value")
+    } else if s.adapter.eager {
+        n.last = s.glance(f, n.watch)?
+        n.read = s.fixed_place(f, n.watch)?
+        // A plain local is watched for as long as it lives; anything else stays where it is.
+        let local = true
+        for i in 0..n.watch.len() { if !is_word(n.watch.byte(i)) { local = false } }
+        let said = s.gdb("watch ${if local { "" } else { "-l " }}${n.watch}${if n.condition != "" { " if ${n.condition}" } else { "" }}")?
+        let at = said.find("atchpoint ") ?? fail Fault { msg: "gdb could not watch '${n.watch}': ${clip(said.trim(), 300)}" }
+        n.remote = std.num.parse_i64(said[at + 10..said.find_from(":", at) ?? said.len()].trim()) ?? -1
+        if !said.contains("Hardware") { n.note = "watched by single-stepping, which is very slow" }
+    } else if s.adapter.languages.contains("python") {
+        let _ = s.python("exec(${py_text(PY_WATCH)}, {})", f)?
+        let at = s.frames[s.focus].clone()
+        let _ = s.python("__import__('sys').modules['_ls_watch'].add(${n.id}, ${py_text(at.file)}, ${at.line}, ${py_text(n.watch)})", f)?
+        n.last = s.glance(f, n.watch)?
+    } else if s.can("supportsDataBreakpoints") {
+        n.last = s.glance(f, n.watch)?
+        n.read = s.fixed_place(f, n.watch)?
+        let o = Obj.new()
+        o.s("name", n.watch); o.n("frameId", f)
+        let r = s.ask("dataBreakpointInfo", o.done())?
+        n.data = text_of(r, "dataId")
+        if n.data == "" { fail Fault { msg: "${s.adapter.name} cannot watch '${n.watch}': ${text_of(r, "description")}" } }
+    } else { fail Fault { msg: "${s.adapter.name} has no watchpoints${if s.adapter.name == "lldb" { "; launch with \"adapter\":\"gdb\" for them" } else { "" }}" } }
+    s.next_break += 1
+    s.breaks.push(n)
+}
+
+/// Evaluates a Python expression as a statement of the debugger's own.
+fn Session.python(mut s: Session, code: str, frame: i64) -> str needs { std.sys.Host } fails { Fault } {
+    let o = Obj.new()
+    o.s("expression", code); o.n("frameId", frame); o.s("context", "repl")
+    match try s.ask("evaluate", o.done()) {
+        .Ok(v) => text_of(v, "result"),
+        // Only the last line of the traceback, which is about our own code.
+        .Err(e) => {
+            let l = ""
+            for x in e.msg.trim().split("\n") { l = x.clone() }
+            fail Fault { msg: if l.starts_with("ValueError: ") { l[12..].clone() } else if l.contains("monitoring") { "watching needs Python 3.12 or newer" } else { l } }
+        },
+    }
+}
+
+fn Session.unwatch(mut s: Session, b: Break) needs { std.sys.Host } {
+    if b.gone { return }
+    if s.adapter.transport == "jdwp" { let o = Obj.new(); o.n("id", b.remote); let _ = try s.ask("unwatch", o.done()) }
+    else if s.adapter.eager { let _ = try s.gdb("delete ${b.remote}") }
+    else if s.adapter.languages.contains("python") { if s.frames.len() > 0 { let f = s.frames[0].id; let _ = try s.python("__import__('sys').modules['_ls_watch'].drop(${b.id})", f) } }
+}
+
+/// Sends the watches that the debug protocol itself carries.
+fn Session.sync_watches(mut s: Session) needs { std.sys.Host } fails { Fault } {
+    if s.adapter.eager || !s.can("supportsDataBreakpoints") { return }
+    let list: Vec<std.json.Value> = []
+    let idx: Vec<u64> = []
+    for i in 0..s.breaks.len() {
+        if s.breaks[i].data == "" || s.breaks[i].gone { continue }
+        let o = Obj.new()
+        o.s("dataId", s.breaks[i].data); o.s("accessType", "write")
+        if s.breaks[i].condition != "" { o.s("condition", s.breaks[i].condition) }
+        list.push(o.done())
+        idx.push(i)
+    }
+    let o = Obj.new()
+    o.v("breakpoints", jlist(list))
+    let r = s.ask("setDataBreakpoints", o.done())?
+    for k in 0..idx.len() {
+        let v = item_of(r, "breakpoints", k)
+        let i = idx[k]
+        s.breaks[i].remote = int_at(v, "id") ?? -1
+        if !bool_of(v, "verified") { let why = text_of(v, "message"); let w = s.breaks[i].watch.clone(); let _ = try s.breaks.remove(i); fail Fault { msg: "cannot watch '$w': $why" } }
+    }
+}
+
+/// Says what was written by a watched write, and forgets watches whose variable is gone.
+fn Session.explain_watch(mut s: Session, mut snap: Snapshot) needs { std.sys.Host } {
+    if !s.breaks.any({ b => b.watch != "" }) { return }
+    if s.adapter.languages.contains("python") {
+        if s.frames.len() == 0 { return }
+        let f = s.frames[0].id
+        let said: str = s.python("__import__('sys').modules['_ls_watch'].take()", f) ?? return
+        let v = said.clone()
+        // The answer is a Python literal.
+        if v.len() >= 2 && (v.starts_with("'") || v.starts_with("\"")) {
+            v = said[1..said.len() - 1].clone()
+            for (a, b) in [("\\x1e", "\u{1e}"), ("\\x1f", "\u{1f}"), ("\\\\", "\\"), ("\\'", "'")] { let w = v.replace(a, b); v = w.clone() }
+        }
+        for one in v.split("\u{1e}") {
+            let p = one.split("\u{1f}")
+            if p.len() < 6 { continue }
+            for i in 0..s.breaks.len() {
+                if s.breaks[i].watch == "" || "${s.breaks[i].id}" != p[0] { continue }
+                let more = snap.reason == "watchpoint"
+                snap.reason = "watchpoint"
+                snap.hits.push(s.breaks[i].id)
+                s.breaks[i].last = p[2].clone()
+                s.detail = "${if more { "${s.detail}; " } else { "" }}${s.breaks[i].watch}: ${p[1]} -> ${p[2]}${if p[3] == "" { "" } else { ", written by the line before: ${place(Frame { id: 0, name: "", file: p[3].clone(), line: std.num.parse_i64(p[4]) ?? 0 }, s.cwd)[4..]} in ${p[5]}" }}"
+            }
+        }
+        return
+    }
+    for i in 0..s.breaks.len() {
+        if s.breaks[i].watch == "" { continue }
+        let w = s.breaks[i].watch.clone()
+        if s.breaks[i].gone { s.remarks.push("$w went out of scope and is no longer watched"); continue }
+        if !(s.hits.contains(s.breaks[i].remote) || (s.reason == "data breakpoint" && s.hits.len() == 0)) { continue }
+        let now = if s.adapter.transport == "jdwp" { s.breaks[i].last.clone() } else {
+            let at = if s.frames.len() > 0 { s.frames[0].id } else { 0 }
+            s.glance(at, s.breaks[i].read) ?? "?"
+        }
+        if s.adapter.transport == "jdwp" { continue }
+        if now == s.breaks[i].last && s.reason == "data breakpoint" && s.hits.len() == 0 { continue }
+        let was = "$w: ${s.breaks[i].last} -> $now"
+        s.breaks[i].last = now
+        s.detail = if snap.reason == "watchpoint" { "${s.detail}; $was" } else { was }
+        snap.reason = "watchpoint"
+        if !snap.hits.contains(s.breaks[i].id) { snap.hits.push(s.breaks[i].id) }
+    }
+    if s.adapter.transport == "jdwp" && snap.hits.len() > 0 && s.reason == "data breakpoint" { snap.reason = "watchpoint" }
+    if snap.reason == "stopped" { snap.reason = "step" }
+    let left = [b.clone() for b in s.breaks if !b.gone]
+    s.breaks = left
+}

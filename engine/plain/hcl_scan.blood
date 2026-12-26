@@ -1,0 +1,404 @@
+/// One fast pass over an HCL file: the blocks and arguments it declares and every name it uses.
+/// It never fails; what is wrong with a file is found by the parser in `hcl.blood`.
+namespace langserve
+
+/// Sorts of top-level blocks of Terraform, told by their first word.
+const HB_OTHER: u8 = 0
+const HB_VARIABLE: u8 = 1
+const HB_LOCALS: u8 = 2
+const HB_OUTPUT: u8 = 3
+const HB_MODULE: u8 = 4
+const HB_RESOURCE: u8 = 5
+const HB_DATA: u8 = 6
+const HB_EPHEMERAL: u8 = 7
+const HB_PROVIDER: u8 = 8
+const HB_CHECK: u8 = 9
+const HB_TERRAFORM: u8 = 10
+const HB_MOVED: u8 = 11
+const HB_IMPORT: u8 = 12
+const HB_REMOVED: u8 = 13
+const HB_ACTION: u8 = 14
+
+/// How the declarations of Terraform show up as symbols. The block a symbol comes from follows
+/// from its kind and flags: a data source is a `K_TARGET` with `S_STATIC`, and so on.
+const S_DATA: u16 = 1024
+const S_EPHEMERAL: u16 = 2048
+const S_PROVIDER: u16 = 4096
+const S_GENERIC: u16 = 8192
+
+/// `pmin` of a resource or module: made once, by `count`, by `for_each`. Of a variable: 1 when it
+/// has no default.
+const TF_ONE: u8 = 0
+const TF_COUNT: u8 = 1
+const TF_EACH: u8 = 2
+
+@inline fn hcl_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }
+@inline fn hcl_part(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || (c >= '0' && c <= '9') || c >= 128 }
+
+fn hcl_block(t: [u8]) -> u8 {
+    let n = t.len()
+    if n == 4 && std.bytes.eq(t, b"data") { return HB_DATA }
+    if n == 5 { if std.bytes.eq(t, b"check") { return HB_CHECK }; if std.bytes.eq(t, b"moved") { return HB_MOVED } }
+    if n == 6 {
+        if std.bytes.eq(t, b"locals") { return HB_LOCALS }
+        if std.bytes.eq(t, b"module") { return HB_MODULE }
+        if std.bytes.eq(t, b"output") { return HB_OUTPUT }
+        if std.bytes.eq(t, b"import") { return HB_IMPORT }
+        if std.bytes.eq(t, b"action") { return HB_ACTION }
+    }
+    if n == 7 && std.bytes.eq(t, b"removed") { return HB_REMOVED }
+    if n == 8 {
+        if std.bytes.eq(t, b"variable") { return HB_VARIABLE }
+        if std.bytes.eq(t, b"resource") { return HB_RESOURCE }
+        if std.bytes.eq(t, b"provider") { return HB_PROVIDER }
+    }
+    if n == 9 { if std.bytes.eq(t, b"terraform") { return HB_TERRAFORM }; if std.bytes.eq(t, b"ephemeral") { return HB_EPHEMERAL } }
+    HB_OTHER
+}
+
+/// Bytes that end a run of dull ones inside an expression.
+priv fn hot() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 { if hcl_start(i.to_u8()) { t[i] = 1 } else if i >= 48 && i < 58 { t[i] = 2 } }
+    t[10] = 3; t[34] = 3; t[35] = 3; t[47] = 3; t[60] = 3
+    t[40] = 3; t[41] = 3; t[91] = 3; t[93] = 3; t[123] = 3; t[125] = 3
+    t
+}
+const HOT: [u8; 256] = hot()
+
+struct Scan {
+    s: [u8]
+    i: u64
+    f: File
+    /// Open-addressed set of the names seen.
+    table: Vec<u32>
+    /// Blocks may end where a line starts another one: read this way when brackets do not pair up.
+    loose: bool
+    /// Something was still open at the end of the file.
+    lost: bool
+    depth: u32
+    /// End of the last thing that was not blank.
+    last: u64
+}
+
+fn hcl_scan(src: [u8]) -> File {
+    let f = hcl_scan_as(src, false)
+    if f.1 { hcl_scan_as(src, true).0 } else { f.0 }
+}
+
+priv fn hcl_scan_as(src: [u8], loose: bool) -> (File, bool) {
+    let c = Scan { s: src, i: 0, f: File.new(.Terraform), table: Vec.filled<u32>(128, 0), loose, lost: false, depth: 0, last: 0 }
+    if src.len() >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 { c.i = 3 }
+    while c.i < src.len() {
+        let at = c.i
+        c.body(HB_OTHER, false, NONE)
+        // A closing brace that opened nowhere.
+        if c.i == at { c.i += 1 }
+    }
+    let lost = c.lost
+    let Scan { f: done, .. } = move c
+    done.uses.sort_unstable()
+    (done, lost)
+}
+
+@inline fn Scan.seen(mut c: Scan, h: u32) {
+    let mask = c.table.len() - 1
+    let i = (h.to_u64() ^ (h.to_u64() >> 15)) & mask
+    loop {
+        let x = c.table[i]
+        if x == h { return }
+        if x == 0 { break }
+        i = (i + 1) & mask
+    }
+    c.table[i] = h
+    c.f.uses.push(h)
+    if c.f.uses.len() * 2 > c.table.len() { c.grow() }
+}
+
+priv fn Scan.grow(mut c: Scan) {
+    let n = c.table.len() * 4
+    c.table = Vec.filled<u32>(n, 0)
+    for k in 0..c.f.uses.len() {
+        let h = c.f.uses[k]
+        let i = (h.to_u64() ^ (h.to_u64() >> 15)) & (n - 1)
+        while c.table[i] != 0 { i = (i + 1) & (n - 1) }
+        c.table[i] = h
+    }
+}
+
+/// Reads the name at `i` and notes it.
+@inline @overflow(wrap)
+fn Scan.name(mut c: Scan) -> u32 {
+    let h: u32 = 2166136261
+    let i = c.i
+    let s = c.s
+    while i < s.len() && hcl_part(s[i]) { h = (h ^ s[i].to_u32()) * 16777619; i += 1 }
+    c.i = i
+    c.last = i
+    c.seen(h)
+    h
+}
+
+priv fn Scan.line_end(mut c: Scan) { let s = c.s; let i = c.i; while i < s.len() && s[i] != '\n' { i += 1 }; c.i = i }
+
+priv fn Scan.long_comment(mut c: Scan) {
+    let s = c.s
+    let i = c.i + 2
+    while i + 1 < s.len() && !(s[i] == '*' && s[i + 1] == '/') { i += 1 }
+    c.i = if i + 2 < s.len() { i + 2 } else { s.len() }
+}
+
+/// Skips blanks and comments, and line ends when `lines`.
+priv fn Scan.blank(mut c: Scan, lines: bool) {
+    while c.i < c.s.len() {
+        let b = c.s[c.i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' && lines { c.i += 1 }
+        else if b == '#' || b == '/' && c.i + 1 < c.s.len() && c.s[c.i + 1] == '/' { c.line_end() }
+        else if b == '/' && c.i + 1 < c.s.len() && c.s[c.i + 1] == '*' { c.long_comment() }
+        else { return }
+    }
+}
+
+priv fn Scan.keep(mut c: Scan, a: u64, b: u64) -> Txt {
+    if b <= a { return Txt {} }
+    let at = c.f.text.len().to_u32()
+    c.f.text.reserve(b - a)
+    for i in a..b { let x = c.s[i]; c.f.text.push_byte(x) }
+    Txt { at, len: (b - a).to_u32() }
+}
+
+priv fn Scan.sym(mut c: Scan, a: u64, b: u64, kind: u8, start: u64) -> u64 {
+    let name = c.keep(a, b)
+    c.f.syms.push(Sym { h: hash(c.s[a..b]), name, at: a.to_u32(), start: start.to_u32(), head: b.to_u32(), end: b.to_u32(), kind })
+    c.f.syms.len() - 1
+}
+
+/// Arguments and blocks up to the `}` that closes them, or the end of the file. `sym` is the
+/// symbol of the block they are in.
+priv fn Scan.body(mut c: Scan, of: u8, inner: bool, sym: u32) {
+    let n = c.s.len()
+    c.depth += 1
+    if c.depth > 200 { c.i = n; return }
+    loop {
+        c.blank(true)
+        if c.i >= n { if inner { c.lost = true }; break }
+        let b = c.s[c.i]
+        if b == '}' { if inner { c.i += 1; c.last = c.i }; break }
+        if !hcl_start(b) { if b == '"' { c.quoted() } else { c.i += 1 }; continue }
+        let at = c.i
+        if inner && c.loose && hcl_top_line(c.s, at) { break }
+        c.name()
+        let end = c.i
+        c.blank(false)
+        if c.i >= n { break }
+        b = c.s[c.i]
+        if b == '=' {
+            c.i += 1
+            c.blank(false)
+            let from = c.i
+            c.last = from
+            c.code(false)
+            c.argument(of, inner, sym, at, end, from, c.last)
+            continue
+        }
+        // Labels, then a brace.
+        let l0: (u64, u64) = (0, 0)
+        let l1: (u64, u64) = (0, 0)
+        let labels: u64 = 0
+        while c.i < n {
+            b = c.s[c.i]
+            let a = c.i
+            if b == '"' { c.quoted(); if c.i > a + 1 { l0 = l1; l1 = (a + 1, if c.s[c.i - 1] == '"' { c.i - 1 } else { c.i }); labels += 1; let h = hash(c.s[l1.0..l1.1]); c.seen(h) } }
+            else if hcl_start(b) { let _ = c.name(); l0 = l1; l1 = (a, c.i); labels += 1 }
+            else { break }
+            c.blank(false)
+        }
+        if c.i >= n || c.s[c.i] != '{' { c.code(false); continue }
+        c.i += 1
+        let kind = if !inner { hcl_block(c.s[at..end]) } else if of == HB_CHECK && std.bytes.eq(c.s[at..end], b"data") { HB_DATA } else { HB_OTHER }
+        let me = NONE
+        if !inner || kind == HB_DATA {
+            let k = K_TARGET
+            let fl: u16 = 0
+            if kind == HB_VARIABLE { k = K_VAR; }
+            else if kind == HB_OUTPUT { k = K_FIELD }
+            else if kind == HB_MODULE { k = K_MODULE }
+            else if kind == HB_DATA { fl = S_DATA }
+            else if kind == HB_EPHEMERAL { fl = S_EPHEMERAL }
+            else if kind == HB_PROVIDER { fl = S_PROVIDER }
+            else if kind != HB_RESOURCE { fl = S_GENERIC }
+            // `locals` only holds declarations.
+            if kind != HB_LOCALS {
+                let nm = if labels > 0 && l1.1 > l1.0 { l1 } else { (at, end) }
+                me = c.sym(nm.0, nm.1, k, at).to_u32()
+                let y = me.to_u64()
+                c.f.syms[y].flags = fl
+                if kind == HB_VARIABLE { c.f.syms[y].pmin = 1 }
+                if labels > 1 && l0.1 > l0.0 { c.f.syms[y].own = hash(c.s[l0.0..l0.1]); let t = c.keep(l0.0, l0.1); c.f.syms[y].ty = t }
+                else if labels > 0 && fl == S_GENERIC { let t = c.keep(at, end); c.f.syms[y].ty = t }
+            }
+        }
+        c.body(kind, true, me)
+        if me != NONE { let e = c.last.to_u32(); c.f.syms[me.to_u64()].end = e; c.f.syms[me.to_u64()].head = e }
+    }
+    c.depth -= 1
+}
+
+/// What an argument says about the block around it.
+priv fn Scan.argument(mut c: Scan, of: u8, inner: bool, sym: u32, at: u64, end: u64, from: u64, to: u64) {
+    if !inner || of == HB_LOCALS {
+        let y = c.sym(at, end, if inner { K_CONST } else { K_FIELD }, at)
+        c.f.syms[y].end = to.to_u32()
+        c.f.syms[y].head = to.to_u32()
+        return
+    }
+    if sym == NONE || of == HB_OTHER { return }
+    let w = c.s[at..end]
+    let y = sym.to_u64()
+    if of == HB_VARIABLE {
+        if std.bytes.eq(w, b"type") { let t = c.keep(from, to); c.f.syms[y].ty = t }
+        else if std.bytes.eq(w, b"default") { c.f.syms[y].pmin = 0 }
+    } else if of == HB_RESOURCE || of == HB_DATA || of == HB_MODULE || of == HB_EPHEMERAL {
+        if std.bytes.eq(w, b"count") { c.f.syms[y].pmin = TF_COUNT }
+        else if std.bytes.eq(w, b"for_each") { c.f.syms[y].pmin = TF_EACH }
+        else if of == HB_MODULE && std.bytes.eq(w, b"source") && to > from + 2 && c.s[from] == '"' && c.s[to - 1] == '"' {
+            let path = c.keep(from + 1, to - 1)
+            c.f.imports.push(Imp { path, alias: c.f.syms[y].name, alias_h: c.f.syms[y].h, at: (from + 1).to_u32(), end: (to - 1).to_u32() })
+        }
+    } else if of == HB_PROVIDER && std.bytes.eq(w, b"alias") && to > from + 2 && c.s[from] == '"' {
+        c.f.syms[y].own = hash(c.s[from + 1..to - 1])
+        let t = c.keep(from + 1, to - 1)
+        c.f.syms[y].ty = t
+    }
+}
+
+/// An expression: up to the end of its line, or with `hole` up to and past the `}` that closes the
+/// template sequence it is in.
+priv fn Scan.code(mut c: Scan, hole: bool) {
+    let n = c.s.len()
+    c.depth += 1
+    if c.depth > 200 { c.i = n; return }
+    let open: u64 = 0
+    while c.i < n {
+        let b = c.s[c.i]
+        let k = HOT[b.to_u64()]
+        if k == 1 { let _ = c.name(); continue }
+        if k == 0 { if b != ' ' && b != '\t' && b != '\r' { c.last = c.i + 1 }; c.i += 1; continue }
+        if k == 2 {
+            // `10` and `1e5`, so that no `e5` counts as a name.
+            while c.i < n && (hcl_part(c.s[c.i]) && c.s[c.i] != '-') { c.i += 1 }
+            c.last = c.i
+            continue
+        }
+        if b == '\n' {
+            if open == 0 && !hole { break }
+            if c.loose && !hole && hcl_top_line(c.s, c.i + 1) { break }
+            c.i += 1
+        }
+        else if b == '"' { c.quoted() }
+        else if b == '(' || b == '[' || b == '{' { open += 1; c.i += 1; c.last = c.i }
+        else if b == ')' || b == ']' || b == '}' {
+            if open == 0 { if b == '}' { if hole { c.i += 1; c.last = c.i }; c.depth -= 1; return } } else { open -= 1 }
+            c.i += 1
+            c.last = c.i
+        }
+        else if b == '#' || b == '/' && c.i + 1 < n && c.s[c.i + 1] == '/' { c.line_end() }
+        else if b == '/' && c.i + 1 < n && c.s[c.i + 1] == '*' { c.long_comment() }
+        else if b == '<' {
+            let m = hcl_heredoc(c.s, c.i)
+            if m.1 == 0 { c.i += 1; c.last = c.i } else { c.i = m.2; c.heredoc(m.0, m.1) }
+        }
+        else { c.i += 1; c.last = c.i }
+    }
+    if c.i >= n && open > 0 { c.lost = true }
+    c.depth -= 1
+}
+
+/// Whether a template sequence starts at `i`; `$${` is text.
+@inline fn hcl_hole(s: [u8], i: u64) -> bool { (s[i] == '$' || s[i] == '%') && i + 1 < s.len() && s[i + 1] == '{' }
+@inline fn hcl_escaped(s: [u8], i: u64) -> bool { i + 2 < s.len() && s[i + 1] == s[i] && s[i + 2] == '{' }
+
+priv fn Scan.quoted(mut c: Scan) {
+    let n = c.s.len()
+    c.i += 1
+    while c.i < n {
+        let b = c.s[c.i]
+        if b == '"' { c.i += 1; break }
+        if b == '\\' { c.i += 2; continue }
+        if b == '\n' { break }
+        if b == '$' || b == '%' {
+            if hcl_hole(c.s, c.i) { c.i += 2; c.code(true); continue }
+            if hcl_escaped(c.s, c.i) { c.i += 2 }
+        }
+        c.i += 1
+    }
+    if c.i > n { c.i = n }
+    c.last = c.i
+}
+
+/// For `<<EOT` at `i`: where its marker starts and ends, and the text begins. Zeros otherwise.
+fn hcl_heredoc(s: [u8], i: u64) -> (u64, u64, u64) {
+    let n = s.len()
+    if i + 3 >= n || s[i + 1] != '<' { return (0, 0, 0) }
+    let a = i + 2
+    if s[a] == '-' { a += 1 }
+    if a >= n || !hcl_start(s[a]) { return (0, 0, 0) }
+    let b = a
+    while b < n && hcl_part(s[b]) { b += 1 }
+    let e = b
+    if e < n && s[e] == '\r' { e += 1 }
+    if e >= n || s[e] != '\n' { return (0, 0, 0) }
+    (a, b, e + 1)
+}
+
+/// Where the line at `i` ends if it holds only `mark`: the end of the mark, else 0.
+fn hcl_marker(s: [u8], i: u64, mark: [u8]) -> u64 {
+    let n = s.len()
+    let a = i
+    while a < n && (s[a] == ' ' || s[a] == '\t') { a += 1 }
+    let e = a + mark.len()
+    if e >= n || s[a] != mark[0] || !std.bytes.eq(s[a..e], mark) { return 0 }
+    let z = e
+    while z < n && (s[z] == ' ' || s[z] == '\t' || s[z] == '\r') { z += 1 }
+    if z < n && s[z] == '\n' { e } else { 0 }
+}
+
+/// The lines of a heredoc, past its closing mark.
+priv fn Scan.heredoc(mut c: Scan, m0: u64, m1: u64) {
+    let n = c.s.len()
+    let start = true
+    while c.i < n {
+        if start {
+            let e = hcl_marker(c.s, c.i, c.s[m0..m1])
+            if e > 0 { c.i = e; c.last = e; return }
+            start = false
+        }
+        let b = c.s[c.i]
+        if b == '\n' { start = true }
+        else if b == '$' || b == '%' {
+            if hcl_hole(c.s, c.i) { c.i += 2; c.code(true); continue }
+            if hcl_escaped(c.s, c.i) { c.i += 2 }
+        }
+        c.i += 1
+    }
+    c.lost = true
+    c.last = n
+}
+
+/// Whether a block starts at column 0 at `i`: `word "label" {` alone on its line.
+fn hcl_top_line(s: [u8], i: u64) -> bool {
+    let n = s.len()
+    if i >= n || !hcl_start(s[i]) || i > 0 && s[i - 1] != '\n' { return false }
+    let j = i
+    while j < n && hcl_part(s[j]) { j += 1 }
+    while j < n && s[j] != '\n' && s[j] != '{' {
+        let b = s[j]
+        if b == '"' { j += 1; while j < n && s[j] != '"' && s[j] != '\n' { j += 1 }; if j >= n || s[j] == '\n' { return false } }
+        else if b != ' ' && !hcl_part(b) { return false }
+        j += 1
+    }
+    if j >= n || s[j] != '{' { return false }
+    j += 1
+    while j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r') { j += 1 }
+    j >= n || s[j] == '\n' || s[j] == '#' || s[j] == '}'
+}

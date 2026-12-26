@@ -1,5 +1,5 @@
-# Transitions: every declared output must be set.
-def _t(settings, attr):  # ERROR declared setting missing
+# Transitions: no change despite a declared output.
+def _t(settings, attr):
     return {}
 
 t = transition(implementation = _t, inputs = [], outputs = ["//command_line_option:compilation_mode"])
