@@ -219,6 +219,21 @@ priv fn Q.jd_same_sig(mut q: Q, a: JCand, b: JCand) -> bool {
 }
 
 /// Whole-class and declaration checks for a `J_CLASS` node.
+/// Whether `t` is fully concrete (no unknowns, raw generic types, type variables, or wildcards).
+priv fn Q.jd_is_concrete_ty(q: Q, t: Ty, depth: u32) -> bool {
+    if depth > 8 || !t.known() || t.k == TY_VAR || t.w != 0 { return false }
+    if t.k == TY_INST && t.args.len() == 0 && t.r.file != NONE && q.w.x.sym(t.r).tparams.len > 0 { return false }
+    for a in t.args { if !q.jd_is_concrete_ty(a, depth + 1) { return false } }
+    true
+}
+
+/// Whether two erased-equal parameter types are same-erasure parameterized types with incompatible concrete args.
+priv fn Q.jd_concrete_arg_clash(mut q: Q, a: Ty, b: Ty) -> bool {
+    if a.k != TY_INST || b.k != TY_INST || a.r != b.r || a.args.len() == 0 || a.args.len() != b.args.len() { return false }
+    if !q.jd_is_concrete_ty(a, 0) || !q.jd_is_concrete_ty(b, 0) { return false }
+    q.java_goes(a, b) == MISFIT && q.java_goes(b, a) == MISFIT
+}
+
 pub fn Q.jc_decl(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
     let n = c.tree.node(id)
     let me = c.syms.lookup(cx.toks[n.t.to_u64()].at) ?? return
@@ -1505,14 +1520,26 @@ pub fn Q.jc_decl(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
                         let s_cand = JCand { r: sref, args: sup.args.clone() }
                         if q.java_same_params(m_cand, s_cand) {
                             let ss_sub = q.java_seen(s_cand)
+                            let ss_raw0 = q.java_params_of(sref)
                             let tv_clash = false
+                            let conc_clash = false
                             if ss_sub.len() == ms.len() {
                                 for p in 0..ms.len() {
                                     if ms[p].k == TY_VAR && ss_sub[p].k == TY_VAR && ms[p].r == me_ref && ss_sub[p].r == me_ref && ms[p].ptr != ss_sub[p].ptr {
                                         tv_clash = true
                                         break
                                     }
+                                    if my.tparams.len == 0 && sy.tparams.len == 0 && p < ss_raw0.len() && ss_raw0[p].known() && q.java_same_erased(ms[p], ss_raw0[p]) && q.jd_concrete_arg_clash(ms[p], ss_sub[p]) {
+                                        conc_clash = true
+                                    }
                                 }
+                            }
+                            if conc_clash {
+                                let mname = q.w.x.name(m_ref)
+                                let sname = q.w.x.name(sref)
+                                c.say(q, cx, mt, mt + 1, mt, "erasure-clash", "name clash: $mname has the same erasure as $sname, yet neither overrides the other")
+                                did_override = true
+                                break
                             }
                             if !tv_clash {
                                 did_override = true
@@ -1554,6 +1581,62 @@ pub fn Q.jc_decl(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
                             let sname = q.w.x.name(sref)
                             c.say(q, cx, mt, mt + 1, mt, "erasure-clash", "name clash: $mname has the same erasure as $sname, yet neither overrides the other")
                             clashed = true
+                            break
+                        }
+                    }
+                }
+            }
+            // Inherited-vs-inherited same-erasure-no-override clashes across unrelated supertypes.
+            if kin2.len() >= 2 {
+                let inh_ms: Vec<(JCand, Ref)> = []
+                for sup in kin2 {
+                    let sy0 = q.w.x.files[sup.r.file.to_u64()].file.syms[sup.r.sym.to_u64()]
+                    let sfn = q.w.x.files[sup.r.file.to_u64()].file.syms.len()
+                    let spkg = q.w.x.files[sup.r.file.to_u64()].pkg_h
+                    for j in sup.r.sym.to_u64() + 1..sfn {
+                        let sy = q.w.x.files[sup.r.file.to_u64()].file.syms[j]
+                        if sy.start >= sy0.end { break }
+                        if sy.parent != sup.r.sym || sy.kind != K_METHOD || sy.tparams.len > 0 { continue }
+                        if sy.flags & (S_PRIVATE | S_STATIC) != 0 { continue }
+                        if sy.flags & (S_PUBLIC | S_PROTECTED) == 0 && sy0.kind != K_INTERFACE && spkg != my_pkg { continue }
+                        inh_ms.push((JCand { r: Ref { file: sup.r.file, sym: j.to_u32() }, args: sup.args.clone() }, sup.r))
+                    }
+                }
+                let reported_inh2 = false
+                for ai in 0..inh_ms.len() {
+                    if reported_inh2 { break }
+                    let (ac, oa) = inh_ms[ai]
+                    let ay_m = q.w.x.sym(ac.r)
+                    if ay_m.pmax == 0 { continue }
+                    let pa = q.java_seen(ac)
+                    let pa_raw = q.java_params_of(ac.r)
+                    let has_conc_a = false
+                    for p in pa { if p.k == TY_INST && p.args.len() > 0 && q.jd_is_concrete_ty(p, 0) { has_conc_a = true; break } }
+                    if !has_conc_a { continue }
+                    let overridden_by_me = false
+                    for ent in own_ms {
+                        if ent.2 { continue }
+                        let oy = q.w.x.sym(ent.0)
+                        if oy.h == ay_m.h && q.java_same_params(JCand { r: ent.0, args: self_args.clone() }, ac) { overridden_by_me = true; break }
+                    }
+                    if overridden_by_me { continue }
+                    for bi in ai + 1..inh_ms.len() {
+                        let (bc, ob) = inh_ms[bi]
+                        if oa == ob || q.java_is_sub(oa, ob) || q.java_is_sub(ob, oa) { continue }
+                        let by_m = q.w.x.sym(bc.r)
+                        if by_m.h != ay_m.h || by_m.pmax != ay_m.pmax { continue }
+                        if !q.java_same_params(ac, bc) { continue }
+                        let pb = q.java_seen(bc)
+                        let pb_raw = q.java_params_of(bc.r)
+                        if pb.len() != pa.len() || pa_raw.len() != pa.len() || pb_raw.len() != pa.len() { continue }
+                        let conc_clash = false
+                        for p in 0..pa.len() {
+                            if pa_raw[p].known() && pb_raw[p].known() && q.java_same_erased(pa_raw[p], pb_raw[p]) && q.jd_concrete_arg_clash(pa[p], pb[p]) { conc_clash = true; break }
+                        }
+                        if conc_clash {
+                            let aname = q.w.x.name(ac.r)
+                            c.say(q, cx, n.t, n.t + 1, n.t, "erasure-clash", "name clash: $aname in ${q.w.x.name(ob)} and ${q.w.x.name(oa)} have the same erasure, yet neither overrides the other")
+                            reported_inh2 = true
                             break
                         }
                     }
@@ -2687,6 +2770,60 @@ priv fn jd_is_mod_kw(h: u32) -> bool {
     h == hash(b"public") || h == hash(b"protected") || h == hash(b"private") || h == hash(b"static") || h == hash(b"final") || h == hash(b"abstract") || h == hash(b"synchronized") || h == hash(b"native") || h == hash(b"strictfp") || h == hash(b"transient") || h == hash(b"volatile") || h == hash(b"default") || h == hash(b"sealed") || h == hash(b"non")
 }
 
+/// Parses and caches source `@interface` metadata (`@Repeatable`, `@Target`, elements, required elements).
+priv fn Q.jd_ann_meta(mut q: Q, cx: Cx, ann_r: Ref) -> JAnnMeta {
+    let key = (ann_r.file.to_u64() << 32) | ann_r.sym.to_u64()
+    if q.jt.ann_meta.lookup(key) is .Some(cached) { return cached }
+    let ay = q.w.x.sym(ann_r)
+    let hdr_a = ay.start.to_u64()
+    let hdr_b = ay.at.to_u64()
+    let meta = JAnnMeta { src_ok: false, is_rep: false, has_tgt: false, targets: Set.new(), elems: Set.new(), reqs: [] }
+    if ann_r.file == cx.file {
+        if hdr_b <= cx.src.len && hdr_a < hdr_b {
+            meta.src_ok = true
+            let hdr = cx.src[hdr_a..hdr_b]
+            meta.is_rep = jd_bytes_has(hdr, "Repeatable")
+            let tt = jd_parse_targets(hdr)
+            meta.targets = tt.0
+            meta.has_tgt = tt.1
+            let af_n = q.w.x.files[ann_r.file.to_u64()].file.syms.len()
+            for j in ann_r.sym.to_u64() + 1..af_n {
+                let ey = q.w.x.files[ann_r.file.to_u64()].file.syms[j]
+                if ey.start >= ay.end { break }
+                if ey.parent != ann_r.sym || ey.kind != K_METHOD { continue }
+                meta.elems.insert(ey.h)
+                let ea0 = ey.at.to_u64()
+                let eb0 = ey.head.to_u64()
+                let has_def = eb0 <= cx.src.len && ea0 < eb0 && jd_ident_has(cx.src[ea0..eb0], "default")
+                if !has_def { meta.reqs.push(ey.h) }
+            }
+        }
+    } else if q.text(ann_r.file) is .Some(tvec) {
+        let af_src = tvec.view_of()
+        if hdr_b <= af_src.len && hdr_a < hdr_b {
+            meta.src_ok = true
+            let hdr = af_src[hdr_a..hdr_b]
+            meta.is_rep = jd_bytes_has(hdr, "Repeatable")
+            let tt = jd_parse_targets(hdr)
+            meta.targets = tt.0
+            meta.has_tgt = tt.1
+            let af_n = q.w.x.files[ann_r.file.to_u64()].file.syms.len()
+            for j in ann_r.sym.to_u64() + 1..af_n {
+                let ey = q.w.x.files[ann_r.file.to_u64()].file.syms[j]
+                if ey.start >= ay.end { break }
+                if ey.parent != ann_r.sym || ey.kind != K_METHOD { continue }
+                meta.elems.insert(ey.h)
+                let ea0 = ey.at.to_u64()
+                let eb0 = ey.head.to_u64()
+                let has_def = eb0 <= af_src.len && ea0 < eb0 && jd_ident_has(af_src[ea0..eb0], "default")
+                if !has_def { meta.reqs.push(ey.h) }
+            }
+        }
+    }
+    q.jt.ann_meta.insert(key, meta.clone())
+    meta
+}
+
 /// Checks annotation usage on declarations in token range `[a, b)` for target `target_h`.
 pub fn Q.jc_anns(mut q: Q, cx: Cx, mut c: JCheck, a: u64, b: u64, target_h: u32) {
     q.jc_anns_d(cx, mut c, a, b, target_h, 0)
@@ -2794,59 +2931,11 @@ priv fn Q.jc_anns_d(mut q: Q, cx: Cx, mut c: JCheck, a: u64, b: u64, target_h: u
         if has_args { q.jc_ann_elem_types(cx, mut c, ann_r, lp, next_i) }
         if q.w.x.files[ann_r.file.to_u64()].file.str_of(ay.ty) != "java.lang.annotation.Annotation" { i = next_i; continue }
         if !q.w.x.files[ann_r.file.to_u64()].path.ends_with(".java") { i = next_i; continue }
-        let hdr_a = ay.start.to_u64()
-        let hdr_b = ay.at.to_u64()
-        let is_rep = false
-        let (targets, has_tgt): (Set<u32>, bool) = (Set.new(), false)
-        let elems: Set<u32> = Set.new()
-        let reqs: Vec<u32> = []
-        let src_ok = false
-        if ann_r.file == cx.file {
-            if hdr_b <= cx.src.len && hdr_a < hdr_b {
-                src_ok = true
-                let hdr = cx.src[hdr_a..hdr_b]
-                is_rep = jd_bytes_has(hdr, "Repeatable")
-                let tt = jd_parse_targets(hdr)
-                targets = tt.0
-                has_tgt = tt.1
-                let af_n = q.w.x.files[ann_r.file.to_u64()].file.syms.len()
-                for j in ann_r.sym.to_u64() + 1..af_n {
-                    let ey = q.w.x.files[ann_r.file.to_u64()].file.syms[j]
-                    if ey.start >= ay.end { break }
-                    if ey.parent != ann_r.sym || ey.kind != K_METHOD { continue }
-                    elems.insert(ey.h)
-                    let ea0 = ey.at.to_u64()
-                    let eb0 = ey.head.to_u64()
-                    let has_def = eb0 <= cx.src.len && ea0 < eb0 && jd_ident_has(cx.src[ea0..eb0], "default")
-                    if !has_def { reqs.push(ey.h) }
-                }
-            }
-        } else if q.text(ann_r.file) is .Some(tvec) {
-            let af_src = tvec.view_of()
-            if hdr_b <= af_src.len && hdr_a < hdr_b {
-                src_ok = true
-                let hdr = af_src[hdr_a..hdr_b]
-                is_rep = jd_bytes_has(hdr, "Repeatable")
-                let tt = jd_parse_targets(hdr)
-                targets = tt.0
-                has_tgt = tt.1
-                let af_n = q.w.x.files[ann_r.file.to_u64()].file.syms.len()
-                for j in ann_r.sym.to_u64() + 1..af_n {
-                    let ey = q.w.x.files[ann_r.file.to_u64()].file.syms[j]
-                    if ey.start >= ay.end { break }
-                    if ey.parent != ann_r.sym || ey.kind != K_METHOD { continue }
-                    elems.insert(ey.h)
-                    let ea0 = ey.at.to_u64()
-                    let eb0 = ey.head.to_u64()
-                    let has_def = eb0 <= af_src.len && ea0 < eb0 && jd_ident_has(af_src[ea0..eb0], "default")
-                    if !has_def { reqs.push(ey.h) }
-                }
-            }
-        }
-        if !src_ok { i = next_i; continue }
+        let meta = q.jd_ann_meta(cx, ann_r)
+        if !meta.src_ok { i = next_i; continue }
         // 1. Duplicate non-repeatable annotation.
         if seen_anns.contains(ann_r) {
-            if !is_rep {
+            if !meta.is_rep {
                 c.say(q, cx, at_tok, (nt + 1).to_u32(), at_tok, "not-repeatable", "$aname is not a repeatable annotation interface")
             }
         } else {
@@ -2858,15 +2947,15 @@ priv fn Q.jc_anns_d(mut q: Q, cx: Cx, mut c: JCheck, a: u64, b: u64, target_h: u
             let void_meth_h = hash(b"VOID_METHOD")
             let rec_comp_h = hash(b"RECORD_COMPONENT")
             let tgt_ok = if target_h == type_use_h {
-                has_tgt && targets.contains(type_use_h)
+                meta.has_tgt && meta.targets.contains(type_use_h)
             } else if target_h == type_param_h {
-                !has_tgt || targets.contains(type_param_h) || targets.contains(type_use_h)
+                !meta.has_tgt || meta.targets.contains(type_param_h) || meta.targets.contains(type_use_h)
             } else if target_h == void_meth_h {
-                !has_tgt || targets.contains(hash(b"METHOD"))
+                !meta.has_tgt || meta.targets.contains(hash(b"METHOD"))
             } else if target_h == rec_comp_h {
-                !has_tgt || targets.contains(rec_comp_h) || targets.contains(hash(b"FIELD")) || targets.contains(hash(b"METHOD")) || targets.contains(hash(b"PARAMETER")) || targets.contains(type_use_h)
+                !meta.has_tgt || meta.targets.contains(rec_comp_h) || meta.targets.contains(hash(b"FIELD")) || meta.targets.contains(hash(b"METHOD")) || meta.targets.contains(hash(b"PARAMETER")) || meta.targets.contains(type_use_h)
             } else {
-                !has_tgt || targets.contains(target_h) || targets.contains(type_use_h) || (target_h == ann_type_h && targets.contains(type_h))
+                !meta.has_tgt || meta.targets.contains(target_h) || meta.targets.contains(type_use_h) || (target_h == ann_type_h && meta.targets.contains(type_h))
             }
             if !tgt_ok {
                 let msg = if target_h == type_use_h { "annotation @$aname not applicable in this type context" } else { "annotation interface not applicable to this kind of declaration" }
@@ -2886,7 +2975,7 @@ priv fn Q.jc_anns_d(mut q: Q, cx: Cx, mut c: JCheck, a: u64, b: u64, target_h: u
                     let vb = eb
                     if ea + 1 < eb && cx.toks[ea].kind == T_IDENT && is_punct(cx.toks[ea + 1], EQ) {
                         let kh = cx.toks[ea].h
-                        if elems.len() > 0 && !elems.contains(kh) {
+                        if meta.elems.len() > 0 && !meta.elems.contains(kh) {
                             c.say(q, cx, ea.to_u32(), (ea + 1).to_u32(), ea.to_u32(), "unknown-ann-element", "cannot find symbol: annotation element")
                         }
                         va = ea + 2
@@ -2910,7 +2999,7 @@ priv fn Q.jc_anns_d(mut q: Q, cx: Cx, mut c: JCheck, a: u64, b: u64, target_h: u
                 }
             }
         }
-        for rq in reqs {
+        for rq in meta.reqs {
             if !provided.contains(rq) {
                 c.say(q, cx, at_tok, (nt + 1).to_u32(), at_tok, "missing-ann-value", "annotation @$aname is missing a default value for the element")
                 break
