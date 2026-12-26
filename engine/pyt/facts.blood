@@ -1,0 +1,299 @@
+/// What the checker learns about every name of a file: its type and where it is declared. This is
+/// what hover, definition and references ask for.
+namespace langserve
+
+/// One name: its type as text (a position in `PyFacts.texts`), and the declaration it leads to:
+/// a file of the index or `NONE`, `FACT_LIB` for the library's stubs, and the byte in it.
+@derive(Copy)
+pub struct Fact { pub at: u32, pub ty: u32, pub file: u32, pub pos: u32 }
+
+pub const FACT_LIB: u32 = 0xFFFFFFFE
+
+pub struct PyFacts { pub list: Vec<Fact>, pub texts: Vec<str> }
+
+/// The fact about the name that starts at byte `at`.
+pub fn PyFacts.at(p: PyFacts, at: u32) -> Option<Fact> {
+    let lo: u64 = 0
+    let hi = p.list.len()
+    while lo < hi { let m = (lo + hi) / 2; if p.list[m].at < at { lo = m + 1 } else { hi = m } }
+    if lo < p.list.len() && p.list[lo].at == at { .Some(p.list[lo]) } else { .None }
+}
+
+/// Facts about each of `files`, which share what is read for them.
+pub fn py_facts(w: World, files: [u32]) -> (Vec<(u32, PyFacts)>, Vec<Want>) needs { std.sys.Fs } {
+    let out: Vec<(u32, PyFacts)> = []
+    let c = Ck.new(w)
+    c.guess = true
+    c.p.keep = true
+    c.start()
+    for f in files {
+        let m = c.open_file(f)
+        if m == 0 { out.push((f, PyFacts { list: [], texts: [] })); continue }
+        c.note_on = true
+        c.notes.clear()
+        c.check_mod(m)
+        c.note_decls(m)
+        c.note_on = false
+        out.push((f, c.facts()))
+    }
+    (out, c.q.want.clone())
+}
+
+/// Remembers what the name at byte `at` of the module being checked is. `y` is its entry, or 0.
+pub fn Ck.note(mut c: Ck, m: u32, at: u32, ty: u32, y: u32) needs { std.sys.Fs } {
+    if !c.note_on || m != c.cur { return }
+    // What is seen on the way through the code is better than what is known apart from it.
+    if c.no_env && c.notes.contains(at) { return }
+    let to = c.site(y)
+    if ty == UNK && c.quiet > 0 { if c.notes.lookup(at) is .Some(o) { if o.0 != UNK { return } } }
+    c.notes.insert(at, (ty, to.0, to.1))
+}
+pub fn Ck.note_at(mut c: Ck, m: u32, at: u32, ty: u32, to: (u32, u32)) { if c.note_on && m == c.cur { c.notes.insert(at, (ty, to.0, to.1)) } }
+
+/// Where entry `y` is declared: a module, and the byte of the name in it.
+pub fn Ck.site(mut c: Ck, y: u32) -> (u32, u32) needs { std.sys.Fs } {
+    if y == 0 { return (0, 0) }
+    let r = c.follow(y)
+    if r.0 == 0 { return (r.1, 0) }
+    let m = c.scopes[c.syms[r.0.to_u64()].scope.to_u64()].m
+    let ds = c.decls_of(r.0)
+    if ds.len() == 0 { return (m, 0) }
+    // What is written with a type speaks for the rest; then the first assignment.
+    let best = ds[0]
+    let k = ds.len()
+    while k > 0 { k -= 1; if ds[k].k == DK_ANN || ds[k].k == DK_CLASS || ds[k].k == DK_PARAM { best = ds[k]; return (m, best.at) } }
+    for d in ds { if d.k == DK_DEF { return (m, d.at) } }
+    if best.k == DK_IMPORT {
+        let st = c.nd(m, best.node)
+        let path = c.src(m, st.c, st.d)
+        let q = c.import(m, path, 0)
+        if q.0 != 0 || ds.len() == 1 { return (q.0, 0) }
+    }
+    // An import that leads nowhere: what stands in for it.
+    if best.k == DK_IMPORT || best.k == DK_FROM { for d in ds { if d.k != DK_IMPORT && d.k != DK_FROM && d.k != DK_DEL { return (m, d.at) } } }
+    if best.k == DK_IMPORT { return (0, 0) }
+    (m, best.at)
+}
+
+/// The entry that attribute `name` of a value of type `on` comes from, or a module.
+priv fn Ck.attr_site(mut c: Ck, on: u32, name: u32, text: str) -> (u32, u32) needs { std.sys.Fs } {
+    let g = c.p.g(on)
+    if g.k == V_MOD {
+        let y = c.in_module(g.a, name, false)
+        if y != 0 { return c.site(y) }
+        let t = c.mod_member(g.a, name, text)
+        let tg = c.p.g(t)
+        return if tg.k == V_MOD { (tg.a, 0) } else { (0, 0) }
+    }
+    for p in c.p.parts(on) {
+        if c.p.kind(p) == V_NONE && g.k == V_UNION { continue }
+        let f = c.member(p, name)
+        if f.y != 0 { return c.site(f.y) }
+        if f.k != 0 { if c.field(f.k, name) is .Some(q) { if q.at != 0 { return (c.classes[(if q.cls != 0 { q.cls } else { f.k }).to_u64()].m, q.at) } } }
+    }
+    (0, 0)
+}
+
+/// The type `n` has right here.
+pub fn Ck.expr_quiet_flow(mut c: Ck, x: PAt, n: u32) -> u32 needs { std.sys.Fs } { c.quiet += 1; let t = c.expr(x, n, 0); c.quiet -= 1; t }
+
+/// Remembers what pattern `n` binds name `h` to.
+pub fn Ck.note_pat(mut c: Ck, x: PAt, n: u32, h: u32, ty: u32) needs { std.sys.Fs } {
+    if !c.note_on || h == 0 || x.m != c.cur { return }
+    let y = c.lookup(x.s, h)
+    let at = c.pat_at(x.m, n)
+    c.note(x.m, at, if ty == 0 { UNK } else { ty }, y)
+}
+
+/// Remembers a name or an attribute that has been read or assigned.
+pub fn Ck.note_expr(mut c: Ck, x: PAt, d: PyNd, ty: u32) needs { std.sys.Fs } {
+    if !c.note_on || x.m != c.cur { return }
+    if d.k == E_NAME { let y = c.lookup(x.s, d.a); if y == 0 && is_mod_name(d.a) { c.note_at(x.m, d.at, ty, (x.m, 0)); return }; c.note(x.m, d.at, ty, y); return }
+    if d.k != E_ATTR || d.b == 0 { return }
+    if ty == UNK && c.quiet > 0 { if c.notes.lookup(d.c) is .Some(o) { if o.0 != UNK { return } } }
+    if c.no_env && c.notes.contains(d.c) { return }
+    c.quiet += 1
+    let on = c.expr(x, d.a, 0)
+    let to = c.attr_site(on, d.b, c.src(x.m, d.c, d.end))
+    c.quiet -= 1
+    c.note_at(x.m, d.c, ty, to)
+}
+
+/// The named argument at byte `at` of a call of `f`: the parameter it is for.
+pub fn Ck.note_arg(mut c: Ck, x: PAt, at: u32, v: u32, given: u32, f: u32, name: u32, ty0: u32) needs { std.sys.Fs } {
+    let m = x.m
+    if !c.note_on || m != c.cur || f == 0 { return }
+    if c.no_env && c.notes.contains(at) { return }
+    let fi = c.first_fd(c.p.g(f))
+    if fi == 0 { return }
+    let fd = c.fds[fi.to_u64()]
+    for p in c.kids(fd.m, c.rec(fd.m, fd.node, D_ARGS)) { let d = c.nd(fd.m, p); if d.a == name {
+        let ty = ty0
+        // What a parameter without a type may be is what it is given.
+        if c.p.unk(ty) && d.b == 0 {
+            c.quiet += 1
+            if d.c != 0 && c.nd(fd.m, d.c).k == E_CONST && c.nd(fd.m, d.c).op == 0 { ty = NONE_T }
+            else if d.c != 0 { let hs = c.outer_scope(fd.m, fd.node, fd.up); ty = c.default_type(PAt { m: fd.m, s: hs }, d.c) }
+            else { let w = if v != 0 { c.expr(x, v, 0) } else { given }; ty = c.widen(w) }
+            c.quiet -= 1
+        }
+        c.note_at(m, at, ty, (fd.m, d.at))
+        return
+    } }
+}
+
+/// Declarations whose names nothing has looked at get the type of what they declare.
+priv fn Ck.note_decls(mut c: Ck, m: u32) needs { std.sys.Fs } {
+    let ys = c.syms.len()
+    for y in 1..ys {
+        let s = c.syms[y]
+        if c.scopes[s.scope.to_u64()].m != m { continue }
+        for d in c.decls_of(y.to_u32()) {
+            if d.at == 0 && d.k == DK_IMPORT || c.notes.contains(d.at) || d.k == DK_DEL { continue }
+            if c.scopes[s.scope.to_u64()].kind == SC_COMP { continue }
+            c.quiet += 1
+            let t = if d.k == DK_DEF { let f = c.fd_of(m, d.node, s.scope); c.fd_type(f) } else if s.declared && d.k == DK_ASSIGN { c.sym_type(y.to_u32()) } else { c.decl_type(y.to_u32(), d) }
+            c.quiet -= 1
+            if d.k == DK_IMPORT { continue }
+            if d.k == DK_FROM {
+                let to = c.site(y.to_u32())
+                if t != 0 && (to.0 != 0 || t != UNK) { c.note_at(m, d.at, t, to); let al = c.nd(m, d.node); if al.c != d.at { c.note_at(m, al.c, t, to) } }
+                continue
+            }
+            c.note_at(m, d.at, if t == 0 { UNK } else { t }, (m, d.at))
+        }
+    }
+}
+
+priv fn Ck.facts(mut c: Ck) -> PyFacts {
+    let out = PyFacts { list: [], texts: [""] }
+    let ids: Map<u32, u32> = Map.new()
+    let all: Vec<(u32, u32, u32, u32)> = []
+    c.notes.for_each { at, v => all.push((at, v.0, v.1, v.2)) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    for e in all {
+        let ty: u32 = 0
+        if e.1 != UNK && e.1 != 0 {
+            if ids.lookup(e.1) is .Some(i) { ty = i } else { ty = out.texts.len().to_u32(); let s = c.show(e.1); out.texts.push(s); ids.insert(e.1, ty) }
+        }
+        let m = e.2.to_u64()
+        let file = if m == 0 { NONE } else if c.mods[m].shed { FACT_LIB } else { c.mods[m].file }
+        out.list.push(Fact { at: e.0, ty, file, pos: e.3 })
+    }
+    out
+}
+
+// ---- Results of functions that do not say
+
+/// The result of function `f` whose body tells it. The caller has put `f`'s type in place, so a
+/// function that calls itself sees an unknown result.
+pub fn Ck.infer_ret(mut c: Ck, f: u32) -> u32 needs { std.sys.Fs } {
+    let d = c.fds[f.to_u64()]
+    if c.infers > 7 || c.depth > 55 { if !c.mods[d.m.to_u64()].stub { c.cut = 0 }; return UNK }
+    if c.mods[d.m.to_u64()].stub { return UNK }
+    let body = c.rec(d.m, d.node, D_BODY)
+    if d.fl & (FF_ABSTRACT | FF_OVERLOAD) != 0 { return UNK }
+    if c.only_dots(d.m, body) {
+        // `pass` does nothing on purpose; the rest is left to be written.
+        for n in c.kids(d.m, body) { if c.guess && c.nd(d.m, n).k == PY_ST_PASS { return NONE_T } }
+        return UNK
+    }
+    if d.cls != 0 && c.classes[d.cls.to_u64()].fl & CF_PROTO != 0 { return UNK }
+    let sol = std.mem.take(mut c.sol.v)
+    let later = std.mem.take(mut c.later)
+    let env = c.no_env
+    let flow = c.flowing
+    let cls = c.cls_now
+    let on = c.note_on
+    c.note_on = false
+    c.no_env = false
+    c.flowing = true
+    c.quiet += 1
+    c.infers += 1
+    c.clock += 1
+    let ep = c.epoch
+    c.epoch = c.clock
+    c.check_fn(f, d.up)
+    let r = c.last_ret
+    c.epoch = ep
+    c.infers -= 1
+    c.quiet -= 1
+    c.flowing = flow
+    c.no_env = env
+    c.cls_now = cls
+    c.note_on = on
+    c.sol.v = move sol
+    c.later = move later
+    r
+}
+
+/// The result `r` of a call of `f`, better known where the arguments say what the body works on.
+pub fn Ck.call_site(mut c: Ck, x: PAt, f: u32, args: Vec<CArg>, r: u32) -> u32 needs { std.sys.Fs } {
+    if !c.guess || c.p.fl(r) & TF_UNK == 0 || c.infers > 2 || args.len() == 0 || args.len() > 6 { return r }
+    let g = c.p.g(f)
+    if g.k != V_FUNC || g.a == 0 || c.p.sflags(g.c) & SF_LOOSE == 0 { return r }
+    let d = c.fds[g.a.to_u64()]
+    let nd = c.nd(d.m, d.node)
+    if c.mods[d.m.to_u64()].stub || c.rec(d.m, d.node, D_RET) != 0 || d.fl & FF_ASYNC != 0 || d.name == N_INIT || nd.end - nd.at > 6000 { return r }
+    let ps = c.p.pars(g.c)
+    let given: Vec<(u32, u32)> = []
+    let key: Vec<u32> = [g.a]
+    let i: u64 = 0
+    for a in args {
+        if a.k == AK_STAR || a.k == AK_KWS { return r }
+        let name = a.name
+        if a.k == AK_POS { if i >= ps.len() || ps[i].k() == PK_ARGS.to_u32() { return r }; name = ps[i].name; i += 1 }
+        let t = if a.v != 0 { c.known(x, a.v) } else { a.ty }
+        if c.p.unk(t) || t == 0 { continue }
+        let w = c.widen(t)
+        if c.p.fl(w) & TF_TV != 0 { continue }
+        given.push((name, w))
+        key.push(name)
+        key.push(w)
+    }
+    if given.len() == 0 { return r }
+    let k = c.p.list(key).to_u64()
+    if c.sites.lookup(k) is .Some(s) { return if s == 0 { r } else { s } }
+    c.sites.insert(k, 0)
+    c.given = move given
+    let t = c.infer_ret(g.a)
+    c.given.clear()
+    let bs = c.body_scope(d.m, d.node, d.up)
+    if t == UNK || c.p.fl(t) & TF_TV != 0 || c.scopes[bs.to_u64()].yields { return r }
+    c.sites.insert(k, t)
+    t
+}
+
+/// The result of the body just checked, from its returns and yields.
+pub fn Ck.body_ret(mut c: Ck, fd: Fd, gen: bool) -> u32 needs { std.sys.Fs } {
+    let v = c.rets.clone()
+    if !c.dead { v.push(NONE_T) }
+    let r = if v.len() == 0 { if c.not_done(fd) || gen { UNK } else { NEVER } } else { c.p.union(v) }
+    if !gen { return r }
+    let ys = c.yields.clone()
+    let y = if ys.len() == 0 { UNK } else { c.p.union(ys) }
+    if fd.fl & FF_ASYNC != 0 { return c.bt(B_AGEN, [y, ANY]) }
+    c.bt(B_GEN, [y, ANY, if v.len() == 0 { NONE_T } else { r }])
+}
+
+/// Whether the function only says that others have to write it.
+priv fn Ck.not_done(c: Ck, fd: Fd) -> bool {
+    if fd.fl & FF_ABSTRACT != 0 || fd.cls != 0 { return true }
+    for n in c.kids(fd.m, c.rec(fd.m, fd.node, D_BODY)) {
+        let d = c.nd(fd.m, n)
+        if d.k != ST_RAISE || d.a == 0 { continue }
+        let e = c.nd(fd.m, d.a)
+        let h = if e.k == PY_E_CALL { c.nd(fd.m, e.a).a } else { e.a }
+        if h == hash(b"NotImplementedError") { return true }
+    }
+    false
+}
+
+/// The type of a parameter that has a default and no annotation.
+pub fn Ck.default_type(mut c: Ck, x: PAt, n: u32) -> u32 needs { std.sys.Fs } {
+    let k = c.nd(x.m, n).k
+    if k == E_LAMBDA { return UNK }
+    let t = c.expr_quiet(x, n)
+    if t == NONE_T || t == 0 { return UNK }
+    c.widen(t)
+}
