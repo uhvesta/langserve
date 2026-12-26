@@ -5,6 +5,9 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import org.gradle.tooling.*;
 import org.gradle.tooling.model.idea.*;
 
@@ -18,9 +21,15 @@ import org.gradle.tooling.model.idea.*;
 public class RpcServer {
     private final Map<String, ProjectConnection> conns = new LinkedHashMap<>();
     private final PrintStream rpcOut;
+    private final ScheduledExecutorService timer;
 
     RpcServer(PrintStream rpcOut) {
         this.rpcOut = rpcOut;
+        this.timer = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "langserve-rpc-timer");
+            t.setDaemon(true);
+            return t;
+        });
     }
 
     public static void main(String[] args) throws Exception {
@@ -35,6 +44,7 @@ public class RpcServer {
             server.serve(new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)));
         } finally {
             server.closeAll();
+            server.timer.shutdownNow();
         }
     }
 
@@ -61,6 +71,7 @@ public class RpcServer {
 
                 if ("shutdown".equals(method)) {
                     closeAll();
+                    timer.shutdownNow();
                     Map<String, Object> res = new LinkedHashMap<>();
                     res.put("bye", Boolean.TRUE);
                     respondOk(id, res);
@@ -81,7 +92,7 @@ public class RpcServer {
                 res.put("pong", Boolean.TRUE);
                 res.put("javaVersion", System.getProperty("java.version", ""));
                 res.put("pid", Long.valueOf(ProcessHandle.current().pid()));
-                res.put("capabilities", Arrays.asList("gradle.model", "gradle.compile", "jdi.info"));
+                res.put("capabilities", Arrays.asList("gradle.model", "gradle.compile", "gradle.diagnose-single-pass", "gradle.cancel", "jdi.info"));
                 return res;
             }
             case "gradle.model":
@@ -119,24 +130,59 @@ public class RpcServer {
         conns.clear();
     }
 
+    private boolean withTimeout(long timeoutMs, Consumer<CancellationToken> runner) {
+        CancellationTokenSource cts = GradleConnector.newCancellationTokenSource();
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        ScheduledFuture<?> future = null;
+        if (timeoutMs > 0) {
+            future = timer.schedule(() -> {
+                cancelled.set(true);
+                try {
+                    cts.cancel();
+                } catch (Throwable ignored) {}
+            }, timeoutMs, TimeUnit.MILLISECONDS);
+        }
+        try {
+            runner.accept(cts.token());
+        } finally {
+            if (future != null) future.cancel(false);
+        }
+        return cancelled.get();
+    }
+
     private Map<String, Object> gradleModel(Map<String, Object> params) throws IOException {
         String dir = asString(params.get("dir"), "");
         if (dir.isEmpty()) throw new IllegalArgumentException("missing dir");
         boolean offline = asBool(params.get("offline"), true);
+        boolean diagnose = asBool(params.get("diagnose"), false);
+        long timeoutMs = asLong(params.get("timeoutMs"), 0L);
         String initPath = asString(params.get("initPath"), "");
         String gradleHome = asString(params.get("gradleHome"), "");
+        File daemonJava = findDaemonJavaHome(asString(params.get("javaHome"), ""));
         String strategy = asString(params.get("strategy"), "init");
+        List<String> compileTasks = asStringList(params.get("compileTasks"));
+        if (compileTasks.isEmpty()) compileTasks = Collections.singletonList("testClasses");
 
         ProjectConnection conn = connect(dir, gradleHome);
         String facts = "";
         String stderr = "";
         boolean ok = false;
+        boolean compileOk = !diagnose;
+        boolean timedOut = false;
         String used = strategy;
 
         if ("init".equals(strategy) && !initPath.isEmpty()) {
             Path tmpFacts = Files.createTempFile("langserve-gradle-", ".facts");
             ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
             ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            List<String> tasks = new ArrayList<>();
+            tasks.add("langserveModel");
+            if (diagnose) {
+                for (String t : compileTasks) {
+                    if (t != null && !t.isEmpty() && !tasks.contains(t)) tasks.add(t);
+                }
+            }
+            boolean ranClean = false;
             try {
                 List<String> args = new ArrayList<>();
                 args.add("--console=plain");
@@ -147,14 +193,20 @@ public class RpcServer {
                 args.add(initPath);
                 args.add("-Dlangserve.out=" + tmpFacts.toAbsolutePath().toString());
                 if (offline) args.add("--offline");
-                BuildLauncher build = conn.newBuild()
-                    .forTasks("langserveModel")
-                    .withArguments(args)
-                    .setStandardOutput(outBuf)
-                    .setStandardError(errBuf);
-                build.run();
-                ok = true;
+                String[] taskArr = tasks.toArray(new String[0]);
+                timedOut = withTimeout(timeoutMs, tok -> {
+                    BuildLauncher build = conn.newBuild()
+                        .forTasks(taskArr)
+                        .withArguments(args)
+                        .withCancellationToken(tok)
+                        .setStandardOutput(outBuf)
+                        .setStandardError(errBuf);
+                    if (daemonJava != null) build.setJavaHome(daemonJava);
+                    build.run();
+                });
+                ranClean = !timedOut;
             } catch (Throwable t) {
+                if (t instanceof BuildCancelledException) timedOut = true;
                 stderr = errBuf.toString(StandardCharsets.UTF_8);
                 if (stderr.isEmpty()) stderr = describe(t);
             } finally {
@@ -166,21 +218,31 @@ public class RpcServer {
                 try { Files.deleteIfExists(tmpFacts); } catch (Throwable ignored) {}
             }
             if (stderr.isEmpty()) stderr = errBuf.toString(StandardCharsets.UTF_8);
-            if (facts.isEmpty() || !facts.contains("done\n")) {
-                IdeaResult idea = queryIdeaModel(conn, offline);
+            if (ranClean) {
+                ok = true;
+                compileOk = true;
+            } else if (!facts.isEmpty()) {
+                // Init script already ran and emitted facts (either done\n with javac compile errors,
+                // or problem\t lines for a broken script). Do not double-run IdeaProject.
+                ok = true;
+                compileOk = false;
+            } else if (!timedOut) {
+                IdeaResult idea = queryIdeaModel(conn, offline, timeoutMs, daemonJava);
                 if (idea.ok && !idea.facts.isEmpty()) {
-                    facts = facts.isEmpty() ? idea.facts : (facts + "\n" + idea.facts);
+                    facts = idea.facts;
                     ok = true;
                     used = "idea-fallback";
-                } else if (stderr.isEmpty()) {
-                    stderr = idea.stderr;
+                } else {
+                    if (idea.timedOut) timedOut = true;
+                    if (stderr.isEmpty()) stderr = idea.stderr;
                 }
             }
         } else {
-            IdeaResult idea = queryIdeaModel(conn, offline);
+            IdeaResult idea = queryIdeaModel(conn, offline, timeoutMs, daemonJava);
             facts = idea.facts;
             stderr = idea.stderr;
             ok = idea.ok;
+            timedOut = idea.timedOut;
             used = "idea";
         }
 
@@ -188,34 +250,78 @@ public class RpcServer {
         res.put("facts", facts);
         res.put("stderr", stderr);
         res.put("ok", Boolean.valueOf(ok));
+        res.put("compileOk", Boolean.valueOf(compileOk));
+        res.put("timedOut", Boolean.valueOf(timedOut));
         res.put("strategyUsed", used);
         return res;
+    }
+
+    private static File findDaemonJavaHome(String requested) {
+        if (requested != null && !requested.isEmpty()) {
+            File f = new File(requested);
+            if (f.isDirectory()) return f;
+        }
+        String env = System.getenv("JAVA_HOME");
+        if (env != null && !env.isEmpty() && new File(env, "bin/javac").isFile()) {
+            return new File(env);
+        }
+        String self = System.getProperty("java.home", "");
+        if (!self.isEmpty() && new File(self, "bin/javac").isFile()) {
+            return new File(self);
+        }
+        String path = System.getenv("PATH");
+        if (path != null) {
+            for (String p : path.split(File.pathSeparator)) {
+                if (p.isEmpty()) continue;
+                File jc = new File(p, "javac");
+                if (jc.isFile() && jc.canExecute()) {
+                    try {
+                        File real = jc.toPath().toRealPath().toFile();
+                        File bin = real.getParentFile();
+                        if (bin != null && bin.getParentFile() != null) return bin.getParentFile();
+                    } catch (IOException ignored) {}
+                }
+            }
+        }
+        return null;
     }
 
     private static final class IdeaResult {
         final String facts;
         final String stderr;
         final boolean ok;
-        IdeaResult(String facts, String stderr, boolean ok) {
+        final boolean timedOut;
+        IdeaResult(String facts, String stderr, boolean ok, boolean timedOut) {
             this.facts = facts;
             this.stderr = stderr;
             this.ok = ok;
+            this.timedOut = timedOut;
         }
     }
 
-    private IdeaResult queryIdeaModel(ProjectConnection conn, boolean offline) {
+    private IdeaResult queryIdeaModel(ProjectConnection conn, boolean offline, long timeoutMs, File daemonJava) {
         ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
         StringBuilder sb = new StringBuilder();
+        boolean timedOut = false;
         try {
             List<String> args = new ArrayList<>();
             args.add("--console=plain");
             if (offline) args.add("--offline");
-            ModelBuilder<IdeaProject> mb = conn.model(IdeaProject.class)
-                .withArguments(args)
-                .setStandardOutput(outBuf)
-                .setStandardError(errBuf);
-            IdeaProject idea = mb.get();
+            final IdeaProject[] holder = new IdeaProject[1];
+            timedOut = withTimeout(timeoutMs, tok -> {
+                ModelBuilder<IdeaProject> mb = conn.model(IdeaProject.class)
+                    .withArguments(args)
+                    .withCancellationToken(tok)
+                    .setStandardOutput(outBuf)
+                    .setStandardError(errBuf);
+                if (daemonJava != null) mb.setJavaHome(daemonJava);
+                holder[0] = mb.get();
+            });
+            IdeaProject idea = holder[0];
+            if (idea == null) {
+                return new IdeaResult(sb.toString(), "timed out", false, timedOut);
+            }
             Set<String> jars = new LinkedHashSet<>();
             for (IdeaModule m : idea.getModules()) {
                 String path = m.getGradleProject() != null ? m.getGradleProject().getPath() : ":";
@@ -231,7 +337,7 @@ public class RpcServer {
                     for (IdeaSourceDirectory td : cr.getTestDirectories()) {
                         File d = td.getDirectory();
                         if (d != null && d.isDirectory()) {
-                            appendFact(sb, "root", name, d.getPath(), "test");
+                            appendFact(sb, "root", name, d.getPath(), td.isGenerated() ? "generated" : "test");
                         }
                     }
                 }
@@ -245,11 +351,12 @@ public class RpcServer {
             }
             for (String j : jars) appendFact(sb, "jar", j);
             appendFact(sb, "done");
-            return new IdeaResult(sb.toString(), errBuf.toString(StandardCharsets.UTF_8), true);
+            return new IdeaResult(sb.toString(), errBuf.toString(StandardCharsets.UTF_8), true, false);
         } catch (Throwable t) {
+            if (t instanceof BuildCancelledException) timedOut = true;
             String err = errBuf.toString(StandardCharsets.UTF_8);
             if (err.isEmpty()) err = describe(t);
-            return new IdeaResult(sb.toString(), err, false);
+            return new IdeaResult(sb.toString(), err, false, timedOut);
         }
     }
 
@@ -257,7 +364,9 @@ public class RpcServer {
         String dir = asString(params.get("dir"), "");
         if (dir.isEmpty()) throw new IllegalArgumentException("missing dir");
         boolean offline = asBool(params.get("offline"), true);
+        long timeoutMs = asLong(params.get("timeoutMs"), 0L);
         String gradleHome = asString(params.get("gradleHome"), "");
+        File daemonJava = findDaemonJavaHome(asString(params.get("javaHome"), ""));
         List<String> tasks = asStringList(params.get("tasks"));
         if (tasks.isEmpty()) tasks = Collections.singletonList("testClasses");
 
@@ -265,26 +374,34 @@ public class RpcServer {
         ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
         boolean ok = false;
+        boolean timedOut = false;
         try {
             List<String> args = new ArrayList<>();
             args.add("--console=plain");
             args.add("--continue");
             if (offline) args.add("--offline");
-            conn.newBuild()
-                .forTasks(tasks.toArray(new String[0]))
-                .withArguments(args)
-                .setStandardOutput(outBuf)
-                .setStandardError(errBuf)
-                .run();
-            ok = true;
+            String[] taskArr = tasks.toArray(new String[0]);
+            timedOut = withTimeout(timeoutMs, tok -> {
+                BuildLauncher build = conn.newBuild()
+                    .forTasks(taskArr)
+                    .withArguments(args)
+                    .withCancellationToken(tok)
+                    .setStandardOutput(outBuf)
+                    .setStandardError(errBuf);
+                if (daemonJava != null) build.setJavaHome(daemonJava);
+                build.run();
+            });
+            ok = !timedOut;
         } catch (Throwable t) {
             ok = false;
+            if (t instanceof BuildCancelledException) timedOut = true;
             if (errBuf.size() == 0) {
                 errBuf.write(describe(t).getBytes(StandardCharsets.UTF_8));
             }
         }
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("ok", Boolean.valueOf(ok));
+        res.put("timedOut", Boolean.valueOf(timedOut));
         res.put("stdout", outBuf.toString(StandardCharsets.UTF_8));
         res.put("stderr", errBuf.toString(StandardCharsets.UTF_8));
         return res;
@@ -359,6 +476,11 @@ public class RpcServer {
 
     private static boolean asBool(Object o, boolean dflt) {
         if (o instanceof Boolean) return ((Boolean) o).booleanValue();
+        return dflt;
+    }
+
+    private static long asLong(Object o, long dflt) {
+        if (o instanceof Number) return ((Number) o).longValue();
         return dflt;
     }
 

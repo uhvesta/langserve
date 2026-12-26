@@ -48,25 +48,55 @@ priv fn gradle_build_rpc(mut rpc: JavaRpc, ask: Ask, dir: str, init: str, mut o:
     let use_wrapper = (std.sys.Fs.exists("$dir/gradlew") ?? false) && (!ask.offline || wrapper_ready(dir))
     let use_home = if use_wrapper { "" } else { rpc.gradle_home.clone() }
     let off_s = if ask.offline { "true" } else { "false" }
-    let params = "{\"dir\":${json_quote(dir)},\"offline\":$off_s,\"initPath\":${json_quote(init)},\"gradleHome\":${json_quote(use_home)},\"strategy\":\"init\"}"
-    let resp = rpc.call("gradle.model", params, ask.timeout_ns) ?? return false
+    let diag_s = if ask.diagnose { "true" } else { "false" }
+    let timeout_ms = ask.timeout_ns / 1000000
+    let params = "{\"dir\":${json_quote(dir)},\"offline\":$off_s,\"diagnose\":$diag_s,\"compileTasks\":[\"testClasses\"],\"timeoutMs\":$timeout_ms,\"initPath\":${json_quote(init)},\"gradleHome\":${json_quote(use_home)},\"strategy\":\"init\"}"
+    let resp = rpc.call("gradle.model", params, ask.timeout_ns + 5000000000) ?? return false
     if !rpc_bool(resp, "ok", false) { return false }
     let facts = ""
-    if resp.get_view("result") is .Some(rv) { facts = rpc_str(rv, "facts") }
+    let err = ""
+    let strategy = "init"
+    let compile_ok = true
+    let timed_out = false
+    if resp.get_view("result") is .Some(rv) {
+        facts = rpc_str(rv, "facts")
+        err = rpc_str(rv, "stderr")
+        strategy = rpc_str(rv, "strategyUsed")
+        compile_ok = rpc_bool(rv, "compileOk", true)
+        timed_out = rpc_bool(rv, "timedOut", false)
+    }
     if facts == "" { return false }
     let (done, shaky) = read_facts(facts, mut o)
     place(mut o.problems)
-    o.status.ok = done && shaky == 0
-    if !done { return false }
+    o.status.ok = done && shaky == 0 && !timed_out
+    if !done {
+        let why = if timed_out { "timed out after ${ask.timeout_ns / 1000000000} s" } else { gradle_failure(err) }
+        o.status.detail = "partial: ${o.status.detail}; $why"
+    }
     if ask.diagnose {
-        let cp_params = "{\"dir\":${json_quote(dir)},\"tasks\":[\"testClasses\"],\"offline\":$off_s,\"gradleHome\":${json_quote(use_home)}}"
-        if rpc.call("gradle.compile", cp_params, ask.timeout_ns) is .Some(cr) && rpc_bool(cr, "ok", false) {
-            if cr.get_view("result") is .Some(cv) {
-                let err = rpc_str(cv, "stderr")
-                let ok_c = rpc_bool(cv, "ok", false)
-                let n = add_javac(err, false, mut o)
-                place(mut o.problems)
-                if !ok_c && n == 0 { o.status.ok = false; o.status.detail = "${o.status.detail}; compiling: ${gradle_failure(err)}" }
+        if strategy == "idea" || strategy == "idea-fallback" {
+            let cp_params = "{\"dir\":${json_quote(dir)},\"tasks\":[\"testClasses\"],\"offline\":$off_s,\"timeoutMs\":$timeout_ms,\"gradleHome\":${json_quote(use_home)}}"
+            if rpc.call("gradle.compile", cp_params, ask.timeout_ns + 5000000000) is .Some(cr) && rpc_bool(cr, "ok", false) {
+                if cr.get_view("result") is .Some(cv) {
+                    let cerr = rpc_str(cv, "stderr")
+                    let ok_c = rpc_bool(cv, "ok", false)
+                    let to_c = rpc_bool(cv, "timedOut", false)
+                    let n = add_javac(cerr, false, mut o)
+                    place(mut o.problems)
+                    if !ok_c && n == 0 {
+                        o.status.ok = false
+                        let why = if to_c { "timed out" } else { gradle_failure(cerr) }
+                        o.status.detail = "${o.status.detail}; compiling: $why"
+                    }
+                }
+            }
+        } else {
+            let n = add_javac(err, false, mut o)
+            place(mut o.problems)
+            if !compile_ok && n == 0 && done {
+                o.status.ok = false
+                let why = if timed_out { "timed out" } else { gradle_failure(err) }
+                o.status.detail = "${o.status.detail}; compiling: $why"
             }
         }
     }
@@ -225,7 +255,7 @@ def describe = { p ->
     def told = new HashSet()
     def made = false
     def jars = new LinkedHashSet()
-    def build = p.layout.buildDirectory.get().asFile
+    def build = p.hasProperty('layout') ? p.layout.buildDirectory.get().asFile : p.buildDir
     sets.each { set ->
         quiet {
             def kind = set.name.toLowerCase().contains('test') ? 'test' : 'main'
@@ -274,25 +304,49 @@ def describe = { p ->
     say('module', name, p.projectDir, p.version, sure && !foreign && (made || !generates))
 }
 
+def doneSent = false
+def sendDone = { ->
+    if (!doneSent) { doneSent = true; say('done') }
+}
 gradle.projectsEvaluated { g ->
     if (g.parent != null) {
         // An included build runs none of our tasks, so only its shape is known.
         g.rootProject.allprojects { p -> quiet {
             def sets = p.extensions.findByName('sourceSets')
-            sets?.each { set -> set.java.srcDirs.each { d -> if (d.isDirectory()) say('root', p.path, d, 'main') } }
+            def bdir = p.hasProperty('layout') ? p.layout.buildDirectory.get().asFile : p.buildDir
+            sets?.each { set ->
+                def kind = set.name.toLowerCase().contains('test') ? 'test' : 'main'
+                set.java.srcDirs.each { d -> if (d.isDirectory()) say('root', p.path, d, d.path.startsWith(bdir.path) ? 'generated' : kind) }
+            }
             if (sets) say('module', p.path, p.projectDir, p.version, false)
         } }
         return
     }
     g.rootProject.allprojects { p ->
         def t = p.tasks.create('langserveModel')
-        t.doLast { quiet { describe(p) } }
+        t.doLast {
+            quiet { describe(p) }
+            if (p == g.rootProject) {
+                def bs = new File(p.projectDir, 'buildSrc/src/main/java')
+                if (bs.isDirectory()) {
+                    say('root', ':buildSrc', bs, 'main')
+                    say('module', ':buildSrc', new File(p.projectDir, 'buildSrc'), '', false)
+                }
+            }
+        }
         if (t.respondsTo('notCompatibleWithConfigurationCache')) t.notCompatibleWithConfigurationCache('reads the project')
     }
 }
-gradle.buildFinished { r ->
-    if (gradle.parent != null) return
-    if (r.failure == null) say('done')
-    else { def at = blame(r.failure, null); if (at[0]) say('problem', 'error', at[0], at[1], 0, reason(r.failure)); say('note', reason(r.failure)) }
+try {
+    gradle.buildFinished { r ->
+        if (gradle.parent != null) return
+        if (r.failure == null) sendDone()
+        else { def at = blame(r.failure, null); if (at[0]) say('problem', 'error', at[0], at[1], 0, reason(r.failure)); say('note', reason(r.failure)) }
+    }
+} catch (Throwable t) {
+    // Gradle 9+ removes buildFinished; emit done after the root langserveModel task finishes.
+    gradle.rootProject { rp ->
+        rp.tasks.matching { it.name == 'langserveModel' }.all { it.doLast { sendDone() } }
+    }
 }
 "#

@@ -99,8 +99,6 @@ pub struct GoMemo {
     pub spans: Map<u32, (u32, u32, bool)>
     pub imps: Vec<GoImp>
     pub places: Vec<str>
-    /// The module each directory belongs to.
-    pub homes: Map<u32, u64>
     /// Files that Bazel rules compile together, by directory.
     pub groups: Map<str, Vec<Vec<u32>>>
     pub cfg: GoCfg
@@ -109,6 +107,8 @@ pub struct GoMemo {
     /// Where imports lead, by the number of the importing directory and the path: nowhere is empty,
     /// and true while something is still to be loaded.
     pub dirs: Map<(u32, u64), (str, bool)> = Map.new()
+    /// The module and vendor directories of each directory.
+    homes: Map<u32, GoHome> = Map.new()
     /// Members of declared types and of packages, and the operands of open documents by first token
     /// and limit.
     pub sels: Map<(u64, u32), Hit> = Map.new()
@@ -137,7 +137,7 @@ priv fn GoMemo.reset(mut m: GoMemo) {
     m.operands.clear()
 }
 
-pub fn GoMemo.new() -> GoMemo { GoMemo { homes: Map.new(), names: Map.new(), locals: Map.new(), syms: Map.new(), rets: Map.new(), lits: Map.new(), pkgs: Map.new(), sigs: Map.new(), spans: Map.new(), imps: [], places: [], groups: Map.new(), cfg: GoCfg { os: "linux", arch: "amd64", tags: [], cgo: true, minor: 0 }, at: "" } }
+pub fn GoMemo.new() -> GoMemo { GoMemo { names: Map.new(), locals: Map.new(), syms: Map.new(), rets: Map.new(), lits: Map.new(), pkgs: Map.new(), sigs: Map.new(), spans: Map.new(), imps: [], places: [], groups: Map.new(), cfg: GoCfg { os: "linux", arch: "amd64", tags: [], cgo: true, minor: 0 }, at: "" } }
 
 /// An import: the name it has in the file and its place in `GoMemo.places`.
 @derive(Copy)
@@ -235,6 +235,50 @@ priv fn name_platform(path: str) -> (str, str) {
     if listed(GO_OSES, os) { (os, last) } else { ("", last) }
 }
 
+/// The minor version of the language file `f` is written in, by its module and its own build
+/// constraint; 0 when unknown.
+pub fn Q.go_language(q: Q, f: u32) -> u64 {
+    let path = q.w.x.path(f)
+    let m: u64 = q.w.proj.go_minor
+    if q.w.proj.owner(.Go, path) is .Some(i) {
+        let o = q.w.proj.mods[i]
+        if o.external || path.contains("/vendor/") { return 0 }
+        if o.edition > 0 { m = o.edition }
+    }
+    let cond = q.w.x.str_of(f, q.w.x.files[f.to_u64()].file.cond)
+    let own = if cond.contains("go1.") { cond_least(cond, 0, 0).0 } else { 0 }
+    if own == 0 { m } else if own < 21 { 21 } else { own }
+}
+/// The Go release every way to meet a build constraint needs; 0 for none.
+priv fn cond_least(s: str, from: u64, depth: u32) -> (u64, u64) {
+    let all: u64 = 0
+    let one: u64 = 0
+    let first = true
+    let i = from
+    loop {
+        i = blanks(s, i)
+        let no = false
+        while i < s.len() && s.byte(i) == '!' { no = !no; i = blanks(s, i + 1) }
+        let v: u64 = 0
+        if i < s.len() && s.byte(i) == '(' && depth < 40 { let r = cond_least(s, i + 1, depth + 1); v = r.0; i = if r.1 < s.len() { r.1 + 1 } else { r.1 } }
+        else {
+            let e = i
+            while e < s.len() && (ident_byte(s.byte(e)) || s.byte(e) == '.') { e += 1 }
+            if e == i { return (0, s.len()) }
+            if s[i..e].starts_with("go1.") { v = std.text.parse_u64(s[i + 4..e]) ?? 0 }
+            i = e
+        }
+        if !no && v > one { one = v }
+        i = blanks(s, i)
+        if i + 1 < s.len() && s.byte(i) == '&' { i += 2; continue }
+        all = if first || one < all { one } else { all }
+        first = false
+        one = 0
+        if i + 1 < s.len() && s.byte(i) == '|' { i += 2; continue }
+        return (all, i)
+    }
+}
+
 pub fn go_builds(path: str, cond: str, c: GoCfg) -> bool {
     let p = name_platform(path)
     if p.0 != "" && !cfg_tag(c, p.0) || p.1 != "" && !cfg_tag(c, p.1) { return false }
@@ -317,30 +361,52 @@ fn Q.go_home(mut q: Q) {
 
 // ---- Packages
 
-/// The directories an import path may name.
-pub fn Q.go_import_dir(q: Q, from: str, path: str) -> Vec<str> { q.go_import_from(from, path, q.w.proj.owner(.Go, from)) }
+/// What import paths written in a directory go through: the module it is in, and the `vendor`
+/// directories at or above it.
+pub struct GoHome {
+    owner: Option<u64>
+    vendors: Vec<str>
+    /// The same for all directories where a path means the same, 0 where that depends on the
+    /// directory.
+    kin: u64 = 0
+}
 
-/// The same where the module `from` belongs to is known.
-priv fn Q.go_import_from(q: Q, from: str, path: str, owner: Option<u64>) -> Vec<str> {
-    let out: Vec<str> = []
-    let p = q.w.proj
-    if owner is .Some(o) {
-        if !p.mods[o].external { out.push("${p.mods[o].dir}/vendor/$path") }
-    }
+priv fn Q.go_home_of(q: Q, from: str) -> GoHome {
+    let vendors: Vec<str> = []
     // A `go.work` vendors at its root, above the modules it uses.
     let up = dir_of(from)
     while up.len() > 1 {
-        let d = "$up/vendor/$path"
-        if q.w.x.dir_id(d) is .Some(_) && !out.contains(d) { out.push(d) }
+        let v = "$up/vendor"
+        if q.w.x.has_dir(v) { vendors.push(move v) }
         let n = dir_of(up)
         if n.len() >= up.len() { break }
         up = n
+    }
+    let owner = q.w.proj.owner(.Go, from)
+    let native = q.w.proj.goroot.len() > 0 && under(from, q.w.proj.goroot)
+    let kin: u64 = 0
+    if owner is .Some(o) { kin = std.hash.wyhash(std.bytes.of_str("$o $native ${std.text.join(vendors, " ")}"), 5) | 1 }
+    GoHome { owner, vendors, kin }
+}
+
+/// The directories an import path may name.
+pub fn Q.go_import_dir(q: Q, from: str, path: str) -> Vec<str> { q.go_dirs_from(q.go_home_of(from), from, path) }
+
+priv fn Q.go_dirs_from(q: Q, home: GoHome, from: str, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let p = q.w.proj
+    if home.owner is .Some(o) {
+        if !p.mods[o].external { out.push("${p.mods[o].dir}/vendor/$path") }
+    }
+    for v in home.vendors {
+        let d = "$v/$path"
+        if q.w.x.dir_id(d) is .Some(_) && !out.contains(d) { out.push(d) }
     }
     if p.go_module(path) is .Some(i) { out.push(if path.len() == p.mods[i].name.len() { p.mods[i].dir.clone() } else { "${p.mods[i].dir}/${path[p.mods[i].name.len() + 1..]}" }) }
     let slash: u64 = 0
     while slash < path.len() && path.byte(slash) != '/' { slash += 1 }
     if !path[0..slash].contains(".") && p.goroot.len() > 0 { out.push("${p.goroot}/src/$path") }
-    if owner is .None && !(p.goroot.len() > 0 && under(from, p.goroot)) { q.go_loose(from, path, mut out) }
+    if home.owner is .None && !(p.goroot.len() > 0 && under(from, p.goroot)) { q.go_loose(from, path, mut out) }
     if p.goroot.len() > 0 && under(from, p.goroot) { out.push("${p.goroot}/src/vendor/$path") }
     out
 }
@@ -370,18 +436,19 @@ priv fn Q.go_loose(q: Q, from: str, path: str, mut out: Vec<str>) {
 
 /// The loaded directory for an import, asking for it when it is not there yet.
 pub fn Q.go_dir(mut q: Q, file: u32, path: str) -> Option<str> {
-    let key = (q.w.x.files[file.to_u64()].dir, std.hash.wyhash(std.bytes.of_str(path), 3))
+    let own = q.w.x.files[file.to_u64()].dir
+    if !q.go.homes.contains(own) { let h = q.go_home_of(q.w.x.path(file)); q.go.homes.insert(own, h) }
+    let kin: u64 = 0
+    if q.go.homes.get_view(own) is .Some(h) { kin = h.kin }
+    let key = (if kin == 0 { own } else { NONE }, std.hash.wyhash(std.bytes.of_str(path), 3 ^ kin))
     if q.go.dirs.lookup(key) is .Some(d) {
         if d.0 != "" { return .Some(d.0) }
         if d.1 { q.missed += 1 }
         return .None
     }
     let missed = q.missed
-    let from = q.w.x.path(file)
-    let home = q.w.x.files[file.to_u64()].dir
-    let own = q.go.homes.lookup(home) ?? NO_LEN
-    if own == NO_LEN { own = q.w.proj.owner(.Go, from) ?? NO_LEN - 1; q.go.homes.insert(home, own) }
-    let dirs = q.go_import_from(from, path, if own == NO_LEN - 1 { .None } else { .Some(own) })
+    let dirs: Vec<str> = []
+    if q.go.homes.get_view(own) is .Some(h) { dirs = q.go_dirs_from(h, q.w.x.path(file), path) }
     for d in dirs { if q.w.x.dir_id(d) is .Some(_) && q.go_pkg_name(d).len() > 0 { q.go.dirs.insert(key, (d.clone(), false)); return .Some(d.clone()) } }
     for d in dirs { q.need(.Dir(d.clone())) }
     q.go.dirs.insert(key, ("", q.missed != missed))
@@ -505,6 +572,17 @@ priv fn Q.go_name_at(mut q: Q, file: u32, h: u32) -> Hit {
         if m.how == GI_LOST { return Hit { def: DEF_FILE, path: "", ty: Ty {} } }
         return pkg_hit(q.go.places[m.place.to_u64()])
     }
+    // What `import .` brings is in the scope of the file, inside that of the package.
+    if stars { for i in from..from + n {
+        let m = q.go.imps[i.to_u64()]
+        if m.how != GI_STAR { continue }
+        let d = q.go.places[m.place.to_u64()].clone()
+        if q.w.x.dir_id(d) is .Some(di) {
+            let own = dir_of(q.w.x.path(file)) == d
+            let s = q.go_pick(di, 0, h, q.go_pkg_name(d), own, file)
+            if s.0.file != NONE && is_upper(q.w.x.name(s.0)) { return q.sym_hit(s.0, []) }
+        }
+    } }
     let pkg = q.w.x.str_of(file, q.w.x.files[file.to_u64()].file.pkg)
     let r = q.go_pick(q.w.x.files[file.to_u64()].dir, 0, h, pkg, true, file)
     // Where tests or another platform declare `new`, the rest of the package still has Go's.
@@ -514,16 +592,6 @@ priv fn Q.go_name_at(mut q: Q, file: u32, h: u32) -> Hit {
         hit.more = r.1
         return hit
     }
-    if stars { for i in from..from + n {
-        let m = q.go.imps[i.to_u64()]
-        if m.how != GI_STAR { continue }
-        let d = q.go.places[m.place.to_u64()].clone()
-        if q.w.x.dir_id(d) is .Some(di) {
-            let own = dir_of(q.w.x.path(file)) == d
-            let s = q.go_pick(di, 0, h, q.go_pkg_name(d), own, file)
-            if s.0.file != NONE { return q.sym_hit(s.0, []) }
-        }
-    } }
     for i in 0..22u64 { if GO_TYPES[i] == h { return Hit.builtin(GO_TYPE_NAMES[i], Ty { k: TY_BUILTIN_TYPE, name: GO_TYPE_NAMES[i].clone() }) } }
     if has(GO_FUNCS, h) {
         let ty = if h == KW_NIL { Ty.builtin("untyped nil") } else if h == KW_TRUE || h == KW_FALSE { Ty.builtin("untyped bool") } else if h == hash(b"iota") { Ty.builtin("untyped int") } else { Ty {} }
@@ -540,6 +608,7 @@ pub fn Q.go_pkg_member(mut q: Q, dir: str, h: u32) -> Hit {
         if h == hash(b"String") { return Hit.builtin("unsafe", Ty.of("func", [Ty.builtin("string"), Ty {}, Ty {}])) }
         if h == hash(b"Slice") { return Hit.builtin("unsafe", Ty.of("func", [Ty {}, Ty {}, Ty {}])) }
         if h == hash(b"SliceData") || h == hash(b"StringData") { return Hit.builtin("unsafe", Ty.of("func", [Ty {}, Ty {}])) }
+        if h != hash(b"Sizeof") && h != hash(b"Offsetof") && h != hash(b"Alignof") { return Hit.absent() }
         return Hit.builtin("unsafe", Ty.of("func", [Ty.builtin("uintptr"), Ty {}]))
     }
     let d = q.w.x.dir_id(dir) ?? return Hit.none()

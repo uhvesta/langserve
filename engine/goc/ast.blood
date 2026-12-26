@@ -144,6 +144,8 @@ pub struct Gp { pub src: [u8], pub toks: [Tok], pub i: u64, pub nodes: Vec<Nd>, 
     pub depth: u32
     /// Skip function bodies.
     pub flat: bool
+    /// Nothing is reported until the parser is back in step.
+    pub bad: bool
 }
 
 const K_BREAK: u32 = hash(b"break")
@@ -156,7 +158,7 @@ const K_GO: u32 = hash(b"go")
 const NO_TOK: u64 = 1 << 40
 
 pub fn Gp.new(src: [u8], toks: [Tok], flat: bool) -> Gp {
-    Gp { src, toks, i: 0, nodes: [Nd {}], kids: [], errs: [], soft: [], past: NO_TOK, lev: 0, depth: 0, flat }
+    Gp { src, toks, i: 0, nodes: [Nd {}], kids: [], errs: [], soft: [], past: NO_TOK, lev: 0, depth: 0, flat, bad: false }
 }
 pub fn Gp.done(move p: Gp) -> Tree {
     let Gp { nodes, kids, errs, soft, .. } = move p
@@ -182,7 +184,16 @@ priv fn Gp.auto_at(p: Gp, i: u64) -> bool {
 @inline priv fn Gp.is(p: Gp, h: u32) -> bool { let t = p.toks[p.i]; t.kind == T_PUNCT && t.h == h && !(t.flags & F_NL != 0 && p.auto()) }
 @inline priv fn Gp.kw(p: Gp, h: u32) -> bool { let t = p.toks[p.i]; t.kind == T_IDENT && t.h == h && !(t.flags & F_NL != 0 && p.auto()) }
 priv fn Gp.eat(mut p: Gp, h: u32) -> bool { if p.is(h) { p.bump(); true } else { false } }
-priv fn Gp.err(mut p: Gp, msg: str) { if p.errs.len() < 50 { p.errs.push((p.i.to_u32(), msg.clone())) } }
+priv fn Gp.err(mut p: Gp, msg: str) {
+    if p.bad || p.errs.len() > 0 && p.tk().kind == T_EOF { return }
+    p.bad = true
+    if p.errs.len() >= 50 { return }
+    // A statement that ends too early is wrong where it ends.
+    if p.i > 0 && p.i != p.past && p.auto_at(p.i) { p.errs.push(((p.i - 1).to_u32(), "unexpected ${if p.tk().kind == T_EOF { "end of file" } else { "newline" }}, $msg")) }
+    else { p.errs.push((p.i.to_u32(), msg.clone())) }
+}
+/// An error at token `i` that leaves no doubt about the rest.
+priv fn Gp.mild(mut p: Gp, i: u64, msg: str) { if !p.bad && p.soft.len() < 50 { p.soft.push((i.to_u32(), msg.clone())) } }
 priv fn Gp.want(mut p: Gp, h: u32, what: str) {
     if p.eat(h) { return }
     let m = "expected $what"
@@ -304,7 +315,13 @@ priv fn Gp.unary(mut p: Gp) -> u32 {
             return p.add(Nd { k: N_STAR, s: s.to_u32(), t: s.to_u32(), a: x })
         }
         if t.h == CHANOP {
-            if p.pk(1).kind == T_IDENT && p.pk(1).h == GO_CHAN { let ty = p.chan_type(); return p.postfix(ty) }
+            if p.pk(1).kind == T_IDENT && p.pk(1).h == GO_CHAN {
+                // `<-chan int(x)` receives from a conversion, unless no call follows.
+                let at = p.i
+                let ty = p.chan_type()
+                if !p.is(LP) { return p.postfix(ty) }
+                p.i = at
+            }
             p.bump()
             p.depth += 1
             let x = p.unary()
@@ -440,18 +457,31 @@ priv fn Gp.postfix(mut p: Gp, from: u32) -> u32 {
             p.depth -= 1
             p.lev = l
             let close = p.i.to_u32()
-            p.want(RP, "')' or ',' in the argument list")
+            if !p.eat(RP) { p.err("expected ')' or ',' in the argument list"); p.list_end() }
             x = p.add(Nd { k: N_CALL, op: if dots > 0 { 1 } else { 0 }, s, t: at, a: x, b: dots, c: close })
             p.with(x, args)
             continue
         }
-        if t.h == LC && p.literal_type(x) {
-            x = p.literal(x)
+        let bare = x
+        while p.kind(bare) == N_PAREN { bare = p.nodes[bare.to_u64()].a }
+        if t.h == LC && p.literal_type(bare) {
+            if bare != x { let at = p.i; p.mild(at, "cannot parenthesize type in composite literal") }
+            x = p.literal(bare)
             continue
         }
         return x
     }
     x
+}
+
+/// After an error in a list: goes past what closes it, unless a statement starts before.
+priv fn Gp.list_end(mut p: Gp) {
+    while p.tk().kind != T_EOF && !is_close(p.tk()) {
+        let t = p.tk()
+        if t.kind == T_IDENT && t.flags & F_NL != 0 && is_keyword(.Go, t.h) && t.h != GO_FUNC && t.h != GO_STRUCT && t.h != GO_MAP && t.h != GO_CHAN && t.h != GO_INTERFACE { return }
+        if is_open(t) { p.i = past_group(p.toks, p.i) } else { p.bump() }
+    }
+    p.bump()
 }
 
 priv fn Gp.index(mut p: Gp, x: u32) -> u32 {
@@ -526,7 +556,7 @@ priv fn Gp.literal(mut p: Gp, ty: u32) -> u32 {
     p.depth -= 1
     p.lev = l
     let close = p.i.to_u32()
-    if !p.eat(RC) { if p.i > 0 && p.tk().flags & F_BOL != 0 { p.errs.push(((p.i - 1).to_u32(), "missing ',' before newline in composite literal")) } else { p.err("expected '}' or ',' in the composite literal") } }
+    if !p.eat(RC) { p.err("expected '}' or ',' in the composite literal"); p.list_end() }
     let n = p.add(Nd { k: N_COMPOSITE, s: s.to_u32(), t: at.to_u32(), a: ty, c: close })
     p.with(n, ks)
     n
@@ -639,7 +669,7 @@ priv fn Gp.struct_type(mut p: Gp) -> u32 {
             while p.eat(COMMA) { names.push(p.ident()) }
             ty = p.ty()
         } else {
-            if p.is(LP) { p.err("cannot parenthesize embedded type") }
+            if p.is(LP) || p.is(STAR) && p.pk(1).h == LP && p.pk(1).kind == T_PUNCT { let at = p.i; p.mild(at, "cannot parenthesize embedded type") }
             embed = 1
             ty = p.ty()
         }
@@ -650,6 +680,7 @@ priv fn Gp.struct_type(mut p: Gp) -> u32 {
         ks.push(f)
         if !p.at_close() && !p.semi() { p.err("expected ';' or newline after the field"); while p.tk().kind != T_EOF && !p.semi() && !p.at_close() { p.bump() } }
         let _ = p.eat_semi()
+        p.bad = false
         if p.i == b { p.bump() }
     }
     p.close_brace()
@@ -689,6 +720,7 @@ priv fn Gp.interface_type(mut p: Gp) -> u32 {
         }
         if !p.at_close() && !p.semi() { p.err("expected ';' or newline after the element"); while p.tk().kind != T_EOF && !p.semi() && !p.at_close() { p.bump() } }
         let _ = p.eat_semi()
+        p.bad = false
         if p.i == b { p.bump() }
     }
     p.close_brace()
@@ -776,7 +808,7 @@ pub fn Gp.params(mut p: Gp) -> u32 {
         if !p.eat(COMMA) { break }
         if p.i == b { p.bump() }
     }
-    p.want(RP, "')'")
+    if !p.eat(RP) { p.err("expected ')' or ',' in the parameter list"); p.list_end() }
     let ks: Vec<u32> = []
     if !named {
         for e in es { ks.push(p.add(Nd { k: N_FIELD, s: e.2, t: e.2, a: e.1 })) }
@@ -817,7 +849,7 @@ pub fn Gp.tparams(mut p: Gp) -> u32 {
     p.bump()
     let ks: Vec<u32> = []
     let names: Vec<u32> = []
-    if p.is(RB) { p.err("empty type parameter list") }
+    if p.is(RB) { let at = p.i; p.mild(at, "empty type parameter list") }
     while !p.is(RB) && p.tk().kind != T_EOF {
         let b = p.i
         names.push(p.ident())
@@ -852,7 +884,13 @@ priv fn Gp.body(mut p: Gp) -> u32 {
 
 priv fn Gp.block(mut p: Gp) -> u32 {
     let s = p.i.to_u32()
-    if !p.is(LC) { p.err("expected '{'"); let i = p.i; return p.node(N_BLOCK, i, i) }
+    if !p.is(LC) {
+        p.err("expected '{'")
+        // The brace may be further on, as on the next line.
+        while p.tk().kind != T_EOF && !(p.tk().kind == T_PUNCT && (p.tk().h == LC || p.tk().h == RC)) { p.bump() }
+        if p.tk().h != LC { let i = p.i; return p.node(N_BLOCK, i, i) }
+        p.bad = false
+    }
     p.bump()
     let l = p.lev
     p.lev = 0
@@ -865,6 +903,16 @@ priv fn Gp.block(mut p: Gp) -> u32 {
     b
 }
 
+/// Goes to the next clause of a `switch` or `select`, whatever else is there.
+priv fn Gp.to_clause(mut p: Gp) -> bool {
+    while !p.clause() && !p.at_close() && p.tk().kind != T_EOF {
+        p.err("expected case or default or }")
+        while p.tk().kind != T_EOF && !p.clause() && !p.at_close() && !p.is(COLON) { if is_open(p.tk()) { p.i = past_group(p.toks, p.i) } else { p.bump() } }
+        if p.is(COLON) { p.bump(); let _ = p.clause_body() }
+    }
+    p.bad = false
+    p.clause()
+}
 priv fn Gp.clause(p: Gp) -> bool { p.tk().kind == T_IDENT && (p.tk().h == GO_CASE || p.tk().h == GO_DEFAULT) }
 
 priv fn Gp.stmts(mut p: Gp) -> Vec<u32> {
@@ -877,11 +925,12 @@ priv fn Gp.stmts(mut p: Gp) -> Vec<u32> {
         if p.is(SEMI) { p.bump(); continue }
         let st = p.stmt()
         if st != 0 { ks.push(st) }
-        if !p.at_close() && !p.semi() && !p.clause() {
+        if !p.at_close() && !p.semi() {
             p.err("expected ';' or newline at the end of the statement")
-            while p.tk().kind != T_EOF && !p.semi() && !p.at_close() { if is_open(p.tk()) { p.i = past_group(p.toks, p.i) } else { p.bump() } }
+            while p.tk().kind != T_EOF && !p.semi() && !p.at_close() && !p.clause() { if is_open(p.tk()) { p.i = past_group(p.toks, p.i) } else { p.bump() } }
         }
         let _ = p.eat_semi()
+        p.bad = false
         if p.i == b { p.bump() }
     }
     p.depth -= 1
@@ -994,12 +1043,14 @@ priv fn Gp.stmt(mut p: Gp) -> u32 {
         if t.h == K_GO || t.h == K_DEFER {
             p.bump()
             let x = p.expr()
+            if p.kind(x) == N_PAREN { let m = if t.h == K_GO { "expression in go must not be parenthesized" } else { "expression in defer must not be parenthesized" }; p.mild(s + 1, m) }
             return p.add(Nd { k: if t.h == K_GO { N_GO } else { N_DEFER }, s: su, t: su, a: x })
         }
         if !is_keyword(.Go, t.h) && p.pk(1).kind == T_PUNCT && p.pk(1).h == COLON {
             p.bump()
             p.bump()
             if p.auto_at(p.i) { p.past = p.i }
+            if p.clause() { p.mild(s, "missing statement after label"); p.bad = true }
             let x = if p.at_close() || p.clause() || p.is(SEMI) { 0 } else { p.stmt() }
             return p.add(Nd { k: N_LABELED, s: su, t: su, a: x })
         }
@@ -1020,22 +1071,33 @@ priv fn Gp.stmt(mut p: Gp) -> u32 {
 }
 
 /// Init statement and condition of `if`, `switch`: `[init;] [cond]`. The last is a statement.
-priv fn Gp.header(mut p: Gp) -> (u32, u32) {
+priv fn Gp.header(mut p: Gp, what: str) -> (u32, u32) {
     let l = p.lev
     p.lev = -1
     let a: u32 = 0
     let b: u32 = 0
     if !p.is(LC) {
-        if !p.is(SEMI) { b = p.simple(false) }
+        if !p.is(SEMI) { p.no_var(what); b = p.simple(false) }
         if p.semi() {
+            let at = if p.auto() { p.i - 1 } else { p.i }
+            let nl = p.auto()
             let _ = p.eat_semi()
             a = b
             b = 0
-            if !p.is(LC) { b = p.simple(false) }
+            if !p.is(LC) { b = p.simple(false) } else if what == "if" { p.mild(at, if nl { "unexpected newline, expected { after if clause" } else { "missing condition in if statement" }) }
         }
-    }
+    } else if what == "if" { let at = p.i; p.mild(at, "missing condition in if statement") }
     p.lev = l
     (a, b)
+}
+
+priv fn Gp.no_var(mut p: Gp, what: str) {
+    if p.kw(GO_VAR) {
+        let at = p.i
+        let m = "var declaration not allowed in $what initializer"
+        p.mild(at, m)
+        p.i += 1
+    }
 }
 
 /// The expression of a statement used as a condition or tag.
@@ -1043,7 +1105,7 @@ priv fn Gp.value_of(mut p: Gp, s: u32) -> u32 {
     if s == 0 { return 0 }
     let n = p.nodes[s.to_u64()]
     if n.k == N_EXPR { return n.a }
-    p.errs.push((n.s, "cannot use this statement as a value"))
+    p.mild(n.s.to_u64(), "cannot use this statement as a value")
     0
 }
 
@@ -1051,14 +1113,13 @@ priv fn Gp.if_stmt(mut p: Gp) -> u32 {
     let s = p.i.to_u32()
     p.bump()
     p.depth += 1
-    let h = p.header()
-    if h.1 == 0 { p.err("missing condition in if statement") }
+    let h = p.header("if")
     let c = p.value_of(h.1)
     let b = p.block()
     let e: Vec<u32> = []
     if p.kw(GO_ELSE) {
         p.bump()
-        if p.kw(GO_IF) && p.depth < 390 { e.push(p.if_stmt()) } else if p.is(LC) { e.push(p.block()) } else { p.err("else must be followed by if or statement block") }
+        if p.kw(GO_IF) && p.depth < 390 { e.push(p.if_stmt()) } else if p.is(LC) { e.push(p.block()) } else { p.err("else must be followed by if or statement block"); while p.tk().kind != T_EOF && !p.semi() && !p.at_close() { p.bump() } }
     }
     p.depth -= 1
     let r = p.add(Nd { k: N_IF, s, t: s, a: h.0, b: c, c: b })
@@ -1076,7 +1137,7 @@ priv fn Gp.for_stmt(mut p: Gp) -> u32 {
     let post: Vec<u32> = []
     if !p.is(LC) {
         let first: u32 = 0
-        if !p.is(SEMI) { first = p.simple(true) }
+        if !p.is(SEMI) { p.no_var("for"); first = p.simple(true) }
         if first != 0 && p.kind(first) == N_RANGE {
             p.lev = l
             let body = p.block()
@@ -1090,8 +1151,13 @@ priv fn Gp.for_stmt(mut p: Gp) -> u32 {
             a = first
             if p.is(LC) { p.err("expected for loop condition") }
             if !p.semi() && !p.is(LC) { b = p.simple(false) }
-            let _ = p.eat_semi()
-            if !p.is(LC) { post.push(p.simple(false)) }
+            if !p.eat_semi() && !p.is(LC) { p.err("expected for loop condition") }
+            if !p.is(LC) {
+                let x = p.simple(false)
+                let y = p.nodes[x.to_u64()]
+                if y.k == N_ASSIGN && y.op == DEFINE { p.mild(y.s.to_u64(), "cannot declare in post statement of for loop") }
+                post.push(x)
+            }
         } else { b = first }
     }
     p.lev = l
@@ -1120,12 +1186,12 @@ priv fn Gp.guard(p: Gp, n: u32) -> bool {
 priv fn Gp.switch_stmt(mut p: Gp) -> u32 {
     let s = p.i.to_u32()
     p.bump()
-    let h = p.header()
+    let h = p.header("switch")
     let types = h.1 != 0 && p.guard(h.1)
     let tag: u32 = if types { h.1 } else { p.value_of(h.1) }
     p.want(LC, "'{'")
     let ks: Vec<u32> = []
-    while p.clause() {
+    while p.to_clause() {
         let cs = p.i.to_u32()
         let def: u8 = if p.tk().h == GO_DEFAULT { 1 } else { 0 }
         p.bump()
@@ -1152,6 +1218,7 @@ priv fn Gp.clause_body(mut p: Gp) -> u32 {
     let s = p.i.to_u32()
     let l = p.lev
     p.lev = 0
+    p.bad = false
     let body = p.stmts()
     p.lev = l
     let b = p.add(Nd { k: N_BLOCK, s, t: p.i.to_u32() })
@@ -1164,7 +1231,7 @@ priv fn Gp.select_stmt(mut p: Gp) -> u32 {
     p.bump()
     p.want(LC, "'{'")
     let ks: Vec<u32> = []
-    while p.clause() {
+    while p.to_clause() {
         let cs = p.i.to_u32()
         let def: u8 = if p.tk().h == GO_DEFAULT { 1 } else { 0 }
         p.bump()
@@ -1202,6 +1269,7 @@ priv fn Gp.decl(mut p: Gp) -> u32 {
             ks.push(k)
             iota += 1
             if !p.is(RP) && !p.semi() { p.err("expected ';' or newline"); while p.tk().kind != T_EOF && !p.semi() && !p.is(RP) { p.bump() } }
+            p.bad = false
             if p.i == b { p.bump() }
         }
         p.bump()
@@ -1217,7 +1285,7 @@ priv fn Gp.spec(mut p: Gp, what: u32, iota: u32, last: u32) -> u32 {
         let n: u32 = 0
         if p.is(DOT) { p.bump() } else if p.tk().kind == T_IDENT { n = p.ident() }
         let at = p.i.to_u32()
-        if p.tk().kind == T_STR { p.bump() } else { p.err("missing import path; require quoted string"); while p.tk().kind != T_EOF && !p.semi() && !p.is(RP) { p.bump() } }
+        if p.tk().kind == T_STR { p.bump() } else if p.tk().kind == T_NUM || p.tk().kind == T_CHAR { p.mild(at.to_u64(), "import path must be a string"); p.bump() } else { p.err("missing import path; require quoted string"); while p.tk().kind != T_EOF && !p.semi() && !p.is(RP) { p.bump() } }
         return p.add(Nd { k: N_IMPORT, s, t: at, a: n })
     }
     if what == GO_TYPE {
@@ -1226,7 +1294,7 @@ priv fn Gp.spec(mut p: Gp, what: u32, iota: u32, last: u32) -> u32 {
         if p.is(LB) && p.tparams_here() { tp = p.tparams() }
         let alias: u8 = 0
         if p.eat(EQ) { alias = 1 }
-        let ty = p.ty()
+        let ty = if p.is(ELLIPSIS) { p.err("in type declaration"); 0 } else { p.ty() }
         return p.add(Nd { k: N_TYPESPEC, op: alias, s, t: s, a: tp, b: ty })
     }
     let names: Vec<u32> = [p.ident()]
@@ -1235,6 +1303,7 @@ priv fn Gp.spec(mut p: Gp, what: u32, iota: u32, last: u32) -> u32 {
     let ty: u32 = 0
     let vals: u32 = 0
     let op: u8 = 0
+    if p.is(ELLIPSIS) { p.err("expected a type") }
     if !p.semi() && !p.is(EQ) && !p.is(RP) { ty = p.ty() }
     if p.eat(EQ) {
         let at = p.i.to_u32()
@@ -1307,7 +1376,9 @@ priv fn Gp.func_decl(mut p: Gp) -> u32 {
 /// The declarations of a file, after its package clause.
 pub fn Gp.file(mut p: Gp) -> Vec<u32> {
     let out: Vec<u32> = []
-    if p.tk().kind == T_IDENT && p.tk().h == GO_PACKAGE { p.bump(); p.bump() } else { p.err("package statement must be first") }
+    if p.tk().kind == T_IDENT && p.tk().h == GO_PACKAGE { p.bump(); let _ = p.ident() } else { p.err("package statement must be first") }
+    if !p.semi() { p.err("after package clause") }
+    if p.bad { return out }
     let others = false
     while p.tk().kind != T_EOF {
         let b = p.i
@@ -1315,17 +1386,21 @@ pub fn Gp.file(mut p: Gp) -> Vec<u32> {
         let t = p.tk()
         if t.kind == T_IDENT && t.h == GO_FUNC { out.push(p.func_decl()); others = true }
         else if t.kind == T_IDENT && (t.h == GO_VAR || t.h == GO_CONST || t.h == GO_TYPE || t.h == GO_IMPORT) {
-            if t.h == GO_IMPORT && others { p.err("imports must appear before other declarations") }
-            if t.h != GO_IMPORT { others = true }
+            if t.h == GO_IMPORT && others { p.mild(b, "imports must appear before other declarations") }
+            others = t.h != GO_IMPORT
             out.push(p.decl())
         } else {
-            p.err("non-declaration statement outside function body")
+            p.err(if t.kind == T_PUNCT && t.h == LC && out.len() > 0 && p.kind(out[out.len() - 1]) == N_FUNC && p.nodes[out[out.len() - 1].to_u64()].c == 0 { "unexpected semicolon or newline before {" } else { "non-declaration statement outside function body" })
+            // What came before may have ended too early.
+            if out.len() > 0 { p.nodes[out[out.len() - 1].to_u64()].e = p.i.to_u32() + 1 }
             p.sync()
         }
         if p.tk().kind != T_EOF && !p.semi() {
             p.err("after top level declaration")
+            if out.len() > 0 { p.nodes[out[out.len() - 1].to_u64()].e = p.i.to_u32() + 1 }
             p.sync()
         }
+        p.bad = false
         if p.i == b { p.bump() }
     }
     out
