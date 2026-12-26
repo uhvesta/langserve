@@ -43,7 +43,8 @@ output "a" { value = module.good.id }
 #                                ^ def: net/main.tf:1
 output "b" { value = module.good.idd } # ERROR no such output
 output "c" { value = module.many["a"].id }
-output "d" { value = module.many.id } # ERROR one for each key
+output "d" { value = module.many.a.id }
+output "k" { value = module.many.a.idd } # ERROR no such output
 output "e" { value = module.count[0].id }
 output "f" { value = module.count.id } # ERROR a list of modules
 output "g" { value = module.count[*].id }
