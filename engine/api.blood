@@ -54,6 +54,9 @@ pub struct Workspace {
     pub rust_wide: bool = false
     pub rust_reports: bool = false
     rust_kept: RsKept = RsKept {}
+    /// What the last question left for the next.
+    go_kept: GoKept = GoKept {}
+    open: Option<Doc> = .None
 }
 
 pub struct Stats { pub files: u64 = 0, pub bytes: u64 = 0, pub cached: u64 = 0, pub kept: u64 = 0, pub walk_ns: u64 = 0, pub parse_ns: u64 = 0, pub index_ns: u64 = 0, pub project_ns: u64 = 0
@@ -306,7 +309,12 @@ priv fn Workspace.settle_in<R>(mut ws: Workspace, f: u32, ask: |mut Q| -> R) -> 
 pub fn Workspace.settle<R>(mut ws: Workspace, f: |mut Q| -> R) -> R needs { std.sys.Fs } {
     for _round in 0..16 {
         let q = Q.new(ws.w)
+        ws.go_kept.most = ws.w.perf.go_types()
+        std.mem.swap(mut q.go_kept, mut ws.go_kept)
+        std.mem.swap(mut q.open, mut ws.open)
         let r = f(mut q)
+        std.mem.swap(mut q.go_kept, mut ws.go_kept)
+        std.mem.swap(mut q.open, mut ws.open)
         if q.want.len() == 0 { return r }
         let want: Vec<Want> = []
         for n in q.want { want.push(n.clone()) }
@@ -421,11 +429,33 @@ priv fn java_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+/// The Rust files of the crate whose sources are in `dir`, or none when it is too large to be worth
+/// reading for a few impls: bindings to a whole system have hundreds.
+priv fn rust_sources(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let todo: Vec<(str, bool)> = [(dir.clone(), true)]
+    while todo.len() > 0 {
+        let (d, top) = todo.pop() ?? break
+        for e in std.sys.Fs.list(d) ?? [] {
+            if e.name.ends_with(".rs") { out.push("$d/${e.name}") } else if e.kind is .Dir && !(top && (e.name == "bin" || e.name == "tests")) { todo.push(("$d/${e.name}", false)) }
+        }
+        if out.len() > 200 || todo.len() > 200 { return [] }
+    }
+    out
+}
+
 priv fn Workspace.external(ws: Workspace, path: str) -> bool { !under(path, ws.root) }
 
 /// Reads one file into the index if it exists and is not there yet.
 pub fn Workspace.load_file(mut ws: Workspace, path: str) -> bool needs { std.sys.Fs } {
     if ws.w.x.find(path) is .Some(_) { return true }
+    if path.starts_with("langserve:/stdlib/") {
+        let text = shed_text(path[18..path.len() - 4]) ?? return false
+        let sc = Scratch.new()
+        let f = parse(.Python, text, false, mut sc)
+        let _ = ws.w.x.put(path, move f, true, .Some(text), 0, 0)
+        return true
+    }
     let name = base_of(path)
     if detect(name) is .None && !nameless(name) { return false }
     let b = std.bytes.Bytes.new()
@@ -445,15 +475,15 @@ priv fn Workspace.load_many(mut ws: Workspace, wants: Vec<Want>) needs { std.sys
     for n in wants {
         match n {
             .File(p) => if ws.w.x.find(p) is .None { paths.push(p.clone()) }
-            .Dir(_) => ()
+            .Dir(_) | .Tree(_) => ()
             _ => rest.push(n.clone())
         }
     }
     let files = paths.len()
-    for ps in std.tasks.par_map_dynamic(wants.view_of(), 1, { n => if n is .Dir(d) { go_sources(d) } else { [] } }) {
+    for ps in std.tasks.par_map_dynamic(wants.view_of(), 1, { n => if n is .Dir(d) { go_sources(d) } else if n is .Tree(d) { rust_sources(d) } else { [] } }) {
         for p in ps { if ws.w.x.find(p) is .None { paths.push(p.clone()) } }
     }
-    for n in wants { if n is .Dir(_) { ws.w.tried.insert(n.clone()) } }
+    for n in wants { if n is .Dir(_) { ws.w.tried.insert(n.clone()) } else if n is .Tree(d) { ws.w.tried.insert(n.clone()); if rust_sources(d).len() == 0 { ws.w.here.insert(d.clone()) } } }
     for f in move parse_all(paths) {
         let Parsed { path, file, .. } = move f
         let ext = ws.external(path)
@@ -549,7 +579,16 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
         match n {
             .File(p) => { if !ws.load_file(p) && (std.sys.Fs.exists(p) ?? false) { ws.w.here.insert(p.clone()) } else { let _ = ws.w.here.remove(p) } }
             .Dir(d) => {
+                // Nothing worked out so far can depend on a directory not seen before.
+                let was = ws.w.x.go_decls
+                let fresh = ws.w.x.dir_id(d) is .None
                 for p in go_sources(d) { let _ = ws.load_file(p) }
+                if fresh { ws.w.x.go_decls = was }
+            }
+            .Tree(d) => {
+                let ps = rust_sources(d)
+                if ps.len() == 0 { ws.w.here.insert(d.clone()) }
+                for p in ps { let _ = ws.load_file(p) }
             }
             .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { ws.put_class(read_class(ws.jars, at)) } }
             .Jars => { for p in jar_paths(ws.w.proj) { ws.add_jar(Jar.open(p)) }; ws.w.jars_known = true }
@@ -1262,7 +1301,7 @@ pub fn Workspace.trace(mut ws: Workspace, path: str) -> Vec<Trace> needs { std.s
                 let ls = q.locs(d, h)
                 let l = Loc { path: h.path.clone(), at: 0, end: 0 }
                 if ls.len() > 0 && h.def != DEF_FILE { l = Loc { path: ls[0].path.clone(), at: ls[0].at, end: ls[0].end } }
-                out.push(Trace { at: d.toks[i].at, def: h.def, loc: l, ty: if d.lang is .Go { if i < names.len() { names[i].clone() } else { "" } } else if d.lang is .Java { q.java_trace_ty(d, i, h) } else if d.lang is .Starlark { q.star_type(d, i) } else if h.shown != "" { h.shown.clone() } else { q.show(h.ty, d.lang) } })
+                out.push(Trace { at: d.toks[i].at, def: h.def, loc: l, ty: if d.lang is .Go { if i < names.len() { names[i].clone() } else { "" } } else if d.lang is .Java { q.java_trace_ty(d, i, h) } else if d.lang is .Starlark { q.star_type(d, i) } else if h.shown != "" { h.shown.clone() } else if d.lang is .Rust && q.rs_wide() && h.def == DEF_SYM && q.rust_bare(h.ty) { "" } else { q.show(h.ty, d.lang) } })
             }
         }
         out

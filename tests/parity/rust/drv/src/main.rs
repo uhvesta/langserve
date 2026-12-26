@@ -14,7 +14,8 @@ impl<'tcx> V<'tcx> {
         let o = self.tcx.sess.source_map().lookup_byte_offset(sp.lo());
         let n = o.sf.name.prefer_local_unconditionally().to_string();
         let n = if n.starts_with('/') || n.starts_with('<') { n } else { format!("{}/{}", std::env::current_dir().unwrap().display(), n) };
-        Some((n, o.pos.0))
+        // Counted in the file as it is: the compiler counts without the CR of CRLF.
+        Some((n, o.sf.original_relative_byte_pos(sp.lo()).0))
     }
     fn emit(&mut self, id: Ident, kind: &str, def: Option<Span>, ty: String) {
         if id.span.from_expansion() || id.span.is_dummy() { return }
@@ -41,7 +42,17 @@ impl<'tcx> V<'tcx> {
             _ => self.emit(id, "Other", None, ty),
         }
     }
-    fn ety(&self, h: HirId) -> String { self.tables.and_then(|t| t.node_type_opt(h)).map(|t| ty::print::with_no_trimmed_paths!(t.to_string())).unwrap_or_default() }
+    fn ety(&self, h: HirId) -> String { self.tables.and_then(|t| t.node_type_opt(h).map(|y| (t.hir_owner.to_def_id(), y))).map(|(o, y)| self.show(o, y)).unwrap_or_default() }
+    /// A type as the compiler writes it. The signature of a function is worked out: left alone it says
+    /// `<X as Future>::Output` of what is known.
+    fn show(&self, o: DefId, y: ty::Ty<'tcx>) -> String {
+        if let ty::FnDef(d, _) = y.kind() {
+            let sig = y.fn_sig(self.tcx);
+            let env = ty::TypingEnv::non_body_analysis(self.tcx, o);
+            if let Ok(s) = self.tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new(sig)) { return ty::print::with_no_trimmed_paths!(format!("{s} {{{}}}", self.tcx.def_path_str(*d))) }
+        }
+        ty::print::with_no_trimmed_paths!(y.to_string())
+    }
 }
 
 impl<'tcx> Visitor<'tcx> for V<'tcx> {
