@@ -30,25 +30,32 @@ pub struct Workspace {
     pub mode: Mode
     pub w: World
     /// Bit per language to index.
-    pub langs: u8
+    pub langs: u16
     pub manifests: Vec<str>
     jars: Vec<Jar>
     pub stats: Stats
     /// Names whose declarations changed since `take_changes`, when `track` is on.
     pub track: bool = false
-    changed: Set<u32> = Set.new()
+    changed: Map<u32, u8> = Map.new()
     /// Something changed whose reach cannot be told by name, such as a base class.
-    changed_all: bool = false
+    changed_star: bool = false
+    /// Files affected by changes that `take_changes` has not told yet.
+    affected: Set<str> = Set.new()
+    affected_all: bool = false
+    /// What checking found, for files nothing has touched since, when `track` is on.
+    known: Map<u32, Known> = Map.new()
+    /// How many of those are not in the cache on disk.
+    unsaved: u64 = 0
 }
 
-pub struct Stats { pub files: u64 = 0, pub bytes: u64 = 0, pub cached: u64 = 0, pub walk_ns: u64 = 0, pub parse_ns: u64 = 0, pub index_ns: u64 = 0, pub project_ns: u64 = 0 }
+pub struct Stats { pub files: u64 = 0, pub bytes: u64 = 0, pub cached: u64 = 0, pub kept: u64 = 0, pub walk_ns: u64 = 0, pub parse_ns: u64 = 0, pub index_ns: u64 = 0, pub project_ns: u64 = 0 }
 
 /// An empty in-memory workspace. Add sources with `put`; nothing touches the disk.
 pub fn Workspace.new() -> Workspace {
     let w = World.new()
     w.closed = true
     add_stubs(mut w.x)
-    Workspace { root: "", mode: .Source, w, langs: 31, manifests: [], jars: [], stats: Stats {} }
+    Workspace { root: "", mode: .Source, w, langs: ALL_LANGS, manifests: [], jars: [], stats: Stats {} }
 }
 
 /// Adds or replaces a source held in memory. The language comes from the name.
@@ -60,18 +67,12 @@ pub fn Workspace.put_bytes(mut ws: Workspace, path: str, move text: Vec<u8>, ver
     let f = parse(lang, text, false, mut sc)
     let same = false
     if ws.track {
-        let old: Option<Vec<u8>> = .None
-        if ws.w.x.find(path) is .Some(o) {
-            let e = ws.w.x.files[o.to_u64()]
-            if e.text is .Some(t) { old = .Some(t.clone()) } else if e.key != 0 && e.key == std.hash.wyhash(text, lang.id().to_u64()) { old = .Some(text.clone()) }
-            if old is .Some(t) {
-                if t != text {
-                    let (names, all) = shape_diff(e.file, t, f, text)
-                    same = names.is_empty() && same_order(e.file, f)
-                    ws.note(names, all)
-                } else { same = true }
-            } else { ws.note_file(path); ws.note(names_of(f), false) }
-        } else { ws.note_file(path); ws.note(names_of(f), false) }
+        if ws.w.x.find(path) is .Some(o) && ws.w.x.files[o.to_u64()].file.size > 0 {
+            let names = shape_diff(ws.w.x.files[o.to_u64()].file, f)
+            same = names.is_empty() && same_order(ws.w.x.files[o.to_u64()].file, f)
+            ws.note(names)
+            ws.touch(o)
+        } else { ws.note_file(path); ws.note(names_of(f)) }
     }
     let _ = ws.w.x.put(path, move f, false, .Some(text), version, 0)
     if !same && (lang is .Java) { ws.w.unlink() }
@@ -81,32 +82,90 @@ pub fn Workspace.put_bytes(mut ws: Workspace, path: str, move text: Vec<u8>, ver
 /// Files that may read differently after the changes since the last call: those that mention a
 /// changed name. `None` when every file may.
 pub fn Workspace.take_changes(mut ws: Workspace) -> Option<Vec<str>> {
-    let names = std.mem.replace<Set<u32>>(mut ws.changed, Set.new())
-    if ws.changed_all { ws.changed_all = false; return .None }
+    ws.spread()
+    let list = std.mem.replace<Set<str>>(mut ws.affected, Set.new())
+    if ws.affected_all { ws.affected_all = false; return .None }
     let out: Vec<str> = []
-    if names.is_empty() { return .Some(out) }
-    let hs: Vec<u32> = []
-    for h in names.items_view() { hs.push(h) }
-    for e in ws.w.x.files {
-        if e.external || e.file.size == 0 { continue }
-        for h in hs { if e.file.mentions(h) { out.push(e.path.clone()); break } }
-    }
+    for p in list.items_view() { out.push(p.clone()) }
+    out.sort_unstable()
     .Some(out)
 }
 
-priv fn Workspace.note(mut ws: Workspace, names: Vec<u32>, all: bool) {
-    for h in names { ws.changed.insert(h) }
-    if all { ws.changed_all = true }
+/// Finds the files that changes reach and forgets what was known about them.
+priv fn Workspace.spread(mut ws: Workspace) {
+    if ws.changed.is_empty() && !ws.changed_star { return }
+    let names = std.mem.replace<Map<u32, u8>>(mut ws.changed, Map.new())
+    let star = ws.changed_star
+    ws.changed_star = false
+    let got = reach(ws.w.x, names, star)
+    if move got is .Some(hit) {
+        for f in hit { let _ = ws.known.remove(f); let _ = ws.affected.insert(ws.w.x.path(f)) }
+    } else { ws.known = Map.new(); ws.affected_all = true }
 }
+
+/// How far a changed declaration reaches, besides the files that mention its name.
+const R_NAME: u8 = 0
+/// A method: also conversions to the interfaces that ask for it, which name neither.
+const R_METHOD: u8 = 1
+/// A type that came or went: also whatever goes through a declaration that mentions it.
+const R_TYPE: u8 = 2
+/// A type that is made differently now: everything, since values pass through files unnamed.
+const R_ALL: u8 = 3
+
+/// The files that changes of `names` reach; `None` for all.
+fn reach(x: Index, names: Map<u32, u8>, star: bool) -> Option<Vec<u32>> {
+    let hs: Vec<(u32, u8)> = []
+    for h in names.keys_view() { let r = names.lookup(h) ?? 0; if r == R_ALL { return .None }; hs.push((h, r)) }
+    let hit: Vec<u32> = []
+    for i in 0..x.files.len() {
+        let e = x.files[i]
+        if e.file.size == 0 && !e.external { continue }
+        // Labels are strings, which `mentions` does not see; checking these files is quick.
+        let mine = star && !e.external && e.file.lang is .Starlark
+        for h in hs {
+            if e.external && h.1 != R_METHOD || !e.file.mentions(h.0) { continue }
+            mine = true
+            if h.1 == R_TYPE && !declares(e.file, h.0) { return .None }
+            if h.1 == R_METHOD && asks_for(e.file, h.0) { return .None }
+        }
+        if mine && !e.external { hit.push(i.to_u32()) }
+    }
+    .Some(hit)
+}
+
+priv fn declares(f: File, h: u32) -> bool { for s in f.syms { if s.h == h { return true } }; false }
+
+/// Whether an interface, or a Python class that may be a protocol or be overridden, has member `h`.
+priv fn asks_for(f: File, h: u32) -> bool {
+    for s in f.syms {
+        if s.h != h || s.parent == NONE { continue }
+        let k = f.syms[s.parent.to_u64()].kind
+        if k == K_INTERFACE || f.lang is .Python && k == K_CLASS { return true }
+    }
+    false
+}
+
+priv fn Workspace.touch(mut ws: Workspace, f: u32) {
+    if ws.w.x.files[f.to_u64()].file.lang is .Starlark { ws.changed_star = true }
+    let _ = ws.known.remove(f)
+}
+
+priv fn Workspace.note(mut ws: Workspace, names: Vec<(u32, u8)>) {
+    for n in names { widen(mut ws.changed, n.0, n.1) }
+}
+
+fn widen(mut m: Map<u32, u8>, h: u32, r: u8) { if (m.lookup(h) ?? 0) <= r { m.insert(h, r) } }
 
 /// Everything a file declares, and the names it can be imported by.
 priv fn Workspace.note_file(mut ws: Workspace, path: str) {
-    if ws.w.x.find(path) is .Some(f) { ws.note(names_of(ws.w.x.files[f.to_u64()].file), false) }
+    if ws.w.x.find(path) is .Some(f) { ws.touch(f); let ns = names_of(ws.w.x.files[f.to_u64()].file); ws.note(ns) }
     let b = base_of(path)
     let dot = std.text.find(b, ".") ?? b.len()
-    let dir = base_of(dir_of(path))
-    ws.changed.insert(hash(std.bytes.of_str(b[0..dot])))
-    let _ = ws.changed.insert(hash(std.bytes.of_str(dir)))
+    // Any directory above it may have come or gone with it.
+    let d = dir_of(path)
+    widen(mut ws.changed, hash(std.bytes.of_str(base_of(d))), R_NAME)
+    while d.len() > ws.root.len() && under(d, ws.root) { widen(mut ws.changed, hash(std.bytes.of_str(base_of(d))), R_NAME); d = dir_of(d) }
+    widen(mut ws.changed, hash(std.bytes.of_str(b[0..dot])), R_NAME)
 }
 
 /// Whether what refers to `a`'s declarations by position still means the same in `b`.
@@ -116,44 +175,53 @@ priv fn same_order(a: File, b: File) -> bool {
     true
 }
 
-priv fn names_of(f: File) -> Vec<u32> { let out: Vec<u32> = []; for s in f.syms { out.push(s.h) }; out }
+/// What a file that comes or goes changes.
+priv fn names_of(f: File) -> Vec<(u32, u8)> { let out: Vec<(u32, u8)> = []; for r in outline_of(f) { out.push((r.0, if r.2 == R_ALL { R_TYPE } else { r.2 })) }; out }
 
-/// Names whose declarations differ between two versions of a file, and whether a type's bases do.
-priv fn shape_diff(a: File, at: [u8], b: File, bt: [u8]) -> (Vec<u32>, bool) {
-    let x = outline_of(a, at)
-    let y = outline_of(b, bt)
-    let out: Vec<u32> = []
-    let all = false
+/// Names whose declarations differ between two versions of a file, and how far that reaches.
+priv fn shape_diff(a: File, b: File) -> Vec<(u32, u8)> { outline_diff(outline_of(a), outline_of(b)) }
+
+fn outline_diff(x: Vec<(u32, u32, u8)>, y: Vec<(u32, u32, u8)>) -> Vec<(u32, u8)> {
+    let out: Vec<(u32, u8)> = []
     let i: u64 = 0
     let j: u64 = 0
     while i < x.len() || j < y.len() {
-        if i < x.len() && j < y.len() && x[i] == y[j] { i += 1; j += 1; continue }
-        let first = j == y.len() || i < x.len() && (x[i].0 < y[j].0 || x[i].0 == y[j].0 && x[i].1 < y[j].1)
-        let e = if first { x[i] } else { y[j] }
-        if first { i += 1 } else { j += 1 }
-        out.push(e.0)
-        if e.2 { all = true }
+        // All declarations of one name.
+        let h = if j == y.len() || i < x.len() && x[i].0 < y[j].0 { x[i].0 } else { y[j].0 }
+        let i0 = i
+        let j0 = j
+        let r: u8 = R_NAME
+        while i < x.len() && x[i].0 == h { if x[i].2 > r { r = x[i].2 }; i += 1 }
+        while j < y.len() && y[j].0 == h { if y[j].2 > r { r = y[j].2 }; j += 1 }
+        let same = i - i0 == j - j0
+        for k in 0..i - i0 { if same && x[i0 + k].1 != y[j0 + k].1 { same = false } }
+        if same { continue }
+        // Nothing can have held a value of a type that was not there.
+        if r == R_ALL && (i == i0 || j == j0) { r = R_TYPE }
+        out.push((h, r))
     }
-    (out, all)
+    out
 }
 
-/// Sorted (name, hash of the declaration without its body, is a type or implementation).
-priv fn outline_of(f: File, t: [u8]) -> Vec<(u32, u64, bool)> {
-    let out: Vec<(u32, u64, bool)> = []
+/// Sorted (name, hash of the declaration, how far a change of it reaches).
+fn outline_of(f: File) -> Vec<(u32, u32, u8)> {
+    let out: Vec<(u32, u32, u8)> = []
     for s in f.syms {
-        let from = s.start.to_u64()
-        let to = s.head.to_u64()
-        let kind = s.kind
-        // The type of these comes from the body or the value when it is not written.
-        if f.lang is .Python || f.lang is .Starlark {
-            if kind == K_FUNC || kind == K_METHOD { if f.bytes(s.ty).len() == 0 { to = s.end.to_u64() } } else if kind != K_CLASS { to = s.end.to_u64() }
-        } else if kind == K_FIELD || kind == K_CONST || kind == K_VAR || kind == K_ALIAS || kind == K_MACRO || kind == K_VARIANT { to = s.end.to_u64() }
-        if to > t.len() { to = t.len() }
-        let h = if from < to { std.hash.wyhash(t[from..to], s.kind.to_u64() + (s.own.to_u64() << 8)) } else { 0 }
-        h = h ^ std.hash.wyhash(f.bytes(s.ty), s.flags.to_u64())
-        out.push((s.h, h, kind == K_IMPL || kind == K_CLASS || kind == K_INTERFACE || kind == K_ENUM || kind == K_STRUCT))
+        let k = s.kind
+        let up = if s.parent == NONE { 0 } else { f.syms[s.parent.to_u64()].kind }
+        let r = if k == K_IMPL || k == K_CLASS || k == K_INTERFACE || k == K_ENUM || k == K_STRUCT || k == K_ALIAS { R_ALL }
+            else if k == K_METHOD || k == K_FUNC && s.own != 0 { R_METHOD } else { R_NAME }
+        out.push((s.h, s.sig, r))
+        // What a type takes in from others, and what an interface or abstract class asks for, make
+        // the type.
+        if s.own != 0 && (up == K_INTERFACE || k == K_IMPL || k == K_VARIANT || k == K_FIELD && s.flags & S_EMBED != 0 && f.lang is .Go || k == K_METHOD && f.lang is .Java && s.flags & S_BODY == 0) { out.push((s.own, s.sig, R_ALL)) }
     }
-    for m in f.imports { out.push((m.alias_h, std.hash.wyhash(f.bytes(m.path), 5) ^ std.hash.wyhash(f.bytes(m.name), 6), f.bytes(m.name) == std.bytes.of_str("*"))) }
+    for m in f.imports {
+        let h = std.hash.wyhash(f.bytes(m.path), 5) ^ std.hash.wyhash(f.bytes(m.name), 6)
+        // A glob import that others import through brings names no one can list here.
+        let glob = f.bytes(m.name) == std.bytes.of_str("*") && (f.lang is .Python || f.lang is .Rust)
+        out.push((m.alias_h, (h & 0xffffffff).to_u32(), if glob { R_ALL } else { R_NAME }))
+    }
     out.sort_unstable_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
     out
 }
@@ -179,7 +247,7 @@ pub fn Workspace.settle<R>(mut ws: Workspace, f: |mut Q| -> R) -> R needs { std.
 }
 
 /// Finds and indexes everything under `root`.
-pub fn Workspace.open(root: str, mode: Mode, langs: u8, use_cache: bool = false) -> Workspace needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+pub fn Workspace.open(root: str, mode: Mode, langs: u16, use_cache: bool = false) -> Workspace needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
     let ws = Workspace.new()
     ws.w.closed = false
     ws.root = root.clone()
@@ -244,7 +312,7 @@ pub fn Workspace.sync(mut ws: Workspace) -> u64 needs { std.sys.Fs, std.sys.Env,
     for p in move fresh {
         let Parsed { path, file, key, stamp, .. } = move p
         if ws.w.x.find(path) is .Some(f) { let _ = ws.w.texts.remove(f) }
-        if ws.track { ws.note(names_of(file), false) }
+        if ws.track { let ns = names_of(file); ws.note(ns) }
         let _ = ws.w.x.put(path, move file, false, .None, stamp, key)
     }
     for p in gone { ws.w.x.remove(p) }
@@ -256,6 +324,7 @@ pub fn Workspace.sync(mut ws: Workspace) -> u64 needs { std.sys.Fs, std.sys.Env,
 
 /// Reads the build files again.
 pub fn Workspace.rescan(mut ws: Workspace) needs { std.sys.Fs, std.sys.Env } {
+    ws.known = Map.new()
     let p = scan_project(ws.root, ws.manifests, ws.w.x, ws.langs)
     ws.w.proj = p
     ws.w.lists = Map.new()
@@ -493,8 +562,9 @@ pub fn Workspace.refresh(mut ws: Workspace, path: str) needs { std.sys.Fs } {
     let sc = Scratch.new()
     let f = parse(lang, b, false, mut sc)
     let ext = ws.external(path)
-    if ws.track { ws.note(names_of(f), false) }
-    let _ = ws.w.x.put(path, move f, ext, .None, 0, 0)
+    if ws.track { let ns = names_of(f); ws.note(ns) }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let _ = ws.w.x.put(path, move f, ext, .None, if st is .Some(t) { stamp_of(t) } else { 1 }, std.hash.wyhash(b, lang.id().to_u64()))
     // Something that was missing may exist now.
     ws.w.lists = Map.new()
     ws.w.tried.clear()
@@ -505,6 +575,7 @@ pub fn Workspace.refresh(mut ws: Workspace, path: str) needs { std.sys.Fs } {
 /// Uses that could not be resolved come back with `sure: false`.
 pub fn Workspace.references(mut ws: Workspace, path: str, pos: u32) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } {
     let file = ws.w.x.find(path) ?? return []
+    if ws.w.x.files[file.to_u64()].file.lang.plain() { return ws.settle({ q => q.plain_references(file, pos) }) }
     let got = ws.settle({ q => q.use_target(file, pos) })
     let target = got.0
     if target.file == NONE { return got.1 }
@@ -601,7 +672,7 @@ pub fn Workspace.hover(mut ws: Workspace, path: str, pos: u32) -> Option<Hover> 
 pub fn Workspace.check(mut ws: Workspace, path: str) -> Vec<Diag> needs { std.sys.Fs } {
     if ws.mode is .Index { return [] }
     let f = ws.w.x.find(path) ?? return []
-    let out = ws.settle({ q => if q.doc(f) is .Some(d) { q.check(d) } else { [] } })
+    let out = ws.settle({ q => if q.w.x.files[f.to_u64()].file.lang.plain() { q.plain_check(f) } else if q.doc(f) is .Some(d) { q.check(d) } else { [] } })
     for p in ws.w.proj.problems { if p.path == path { out.push(Diag { at: p.at, end: p.end, sev: p.sev, code: "build", msg: p.msg.clone() }) } }
     out
 }
@@ -612,7 +683,15 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<
     if ws.mode is .Index { return out }
     let todo: Vec<Todo> = []
     let java = false
+    let found: Map<u32, Vec<Diag>> = Map.new()
+    ws.spread()
     for p in paths { if ws.w.x.find(p) is .Some(f) {
+        if ws.known.lookup(f) is .Some(k) {
+            let ds: Vec<Diag> = []
+            for d in k.diags { ds.push(Diag { at: d.at, end: d.end, sev: d.sev, code: d.code.clone(), msg: d.msg.clone() }) }
+            if !ds.is_empty() { found.insert(f, ds) }
+            continue
+        }
         todo.push(Todo { file: f })
         if ws.w.x.files[f.to_u64()].file.lang is .Java { java = true }
     } }
@@ -620,8 +699,7 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<
     if java && (ws.w.linked > 0 || paths.len() > 8) { ws.link_java() }
     let ids: Vec<u32> = []
     for t in todo { ids.push(t.file) }
-    ws.py_prepare(ids)
-    let found: Map<u32, Vec<Diag>> = Map.new()
+    if !ids.is_empty() { ws.py_prepare(ids) }
     for round in 0..16 {
         let w: World = ws.w
         let parts = std.tasks.par_map_dynamic(todo.view_of(), 1, { t =>
@@ -631,6 +709,12 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<
             let ds: Vec<Diag> = []
             if ws_read(w, t.file) is .Some(src) { 
                 let lang = w.x.files[t.file.to_u64()].file.lang
+                if lang.plain() {
+                    ds = q.plain_check_in(t.file, src)
+                    left.imports = q.want.len() > 0 && round < 15
+                    if left.imports { ds.clear() }
+                    return (left, ds, q.want.clone())
+                }
                 let d = Doc.open(t.file, lang, move src)
                 if lang is .Java { ds = q.check_part(d, mut left) } else {
                     // Anything missing means the whole file again.
@@ -656,6 +740,15 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<
         if todo.len() == 0 { break }
         ws.load_all(want)
     }
+    if ws.track { for f in ids {
+        let e = ws.w.x.files[f.to_u64()]
+        // Bazel files refer to files that are not indexed.
+        if e.external || e.key == 0 || e.text is .Some(_) || e.file.lang is .Starlark { continue }
+        let ds: Vec<Diag> = []
+        if found.lookup(f) is .Some(l) { for d in l { ds.push(Diag { at: d.at, end: d.end, sev: d.sev, code: d.code.clone(), msg: d.msg.clone() }) } }
+        ws.known.insert(f, Known { key: e.key, diags: ds })
+        ws.unsaved += 1
+    } }
     for e in move found.into_entries() {
         let (f, ds) = move e
         ds.sort_by { a, b => a.at.cmp(b.at) }
@@ -718,6 +811,11 @@ pub fn Workspace.reset_paths(mut ws: Workspace) needs { std.sys.Fs } {
 /// Uses of the name at `pos` within its own file.
 pub fn Workspace.uses_here(mut ws: Workspace, path: str, pos: u32) -> Vec<Use> needs { std.sys.Fs } {
     let f = ws.w.x.find(path) ?? return []
+    if ws.w.x.files[f.to_u64()].file.lang.plain() {
+        let own: Vec<Use> = []
+        for u in ws.settle({ q => q.plain_references(f, pos) }) { if u.loc.path == path { own.push(Use { loc: u.loc.clone(), sure: u.sure }) } }
+        return own
+    }
     ws.settle({ q =>
         let got = q.use_target(f, pos)
         if got.0.file == NONE { got.1 } else {

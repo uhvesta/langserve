@@ -228,17 +228,24 @@ def markers(root):
 
 
 def compile_errors(tmp):
-    tests = any(n.endswith("_test.go") for _, _, ns in os.walk(tmp) for n in ns)
-    cmd = ["go", "test", "-vet=off", "-run=^$"] if tests else ["go", "build"]
-    r = subprocess.run(cmd + ["-p=1", "-gcflags=./...=-e", "./..."], cwd=tmp, env=ENV,
-                       capture_output=True, text=True, timeout=600)
-    out = r.stdout + r.stderr
-    found = set()
-    for m in re.finditer(r"^(?:vet: )?(\S+?\.go):(\d+)(?::\d+)?: ", out, re.M):
-        path = m.group(1)
-        path = os.path.relpath(path, tmp) if os.path.isabs(path) else os.path.normpath(path)
-        found.add((path, int(m.group(2))))
-    return r.returncode, found, out
+    """go build, and for projects with test files also go test: the errors of both."""
+    cmds = [["go", "build"]]
+    if any(n.endswith("_test.go") for _, _, ns in os.walk(tmp) for n in ns):
+        cmds.append(["go", "test", "-vet=off", "-run=^$"])
+    code, found, out = 0, set(), ""
+    for cmd in cmds:
+        r = subprocess.run(cmd + ["-p=1", "-gcflags=./...=-e", "./..."], cwd=tmp, env=ENV,
+                           capture_output=True, text=True, timeout=600)
+        code = code or r.returncode
+        text = r.stdout + r.stderr
+        out += text
+        # The second pattern is the go command's own refusal, which it indents.
+        for m in re.finditer(r"^(?:vet: )?(\S+?\.go):(\d+)(?::\d+)?: |"
+                             r"^\t(\S+?\.go):(\d+):\d+: use of internal package", text, re.M):
+            path, line = m.group(1) or m.group(3), m.group(2) or m.group(4)
+            path = os.path.relpath(path, tmp) if os.path.isabs(path) else os.path.normpath(path)
+            found.add((path, int(line)))
+    return code, found, out
 
 
 def main():

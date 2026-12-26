@@ -15,7 +15,7 @@ Markers, in comments:
   #^ def: [file:]line                 where the name (or label) above the caret leads
 A case may hold expected_graph.json (from `bazel mod graph --output=json`).
 """
-import json, os, re, shutil, subprocess, sys, tempfile
+import functools, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BAZEL = os.environ.get('BAZEL', 'bazel')
@@ -26,7 +26,11 @@ CERTS = '/etc/ssl/certs/java/cacerts'
 BOILERPLATE = re.compile(
     r'^ERROR: (Build did NOT complete|command succeeded, but (not all targets|there were errors)|'
     r'Analysis of target .* failed|Analysis of aspect .* failed|Build failed|'
-    r'Couldn\'t complete|Evaluation of query|Analysis failed)')
+    r'Couldn\'t complete|Evaluation of query|Analysis failed|cycles detected during target parsing)')
+
+# summaries Bazel prints next to an error it has already located
+SUMMARY = re.compile(r'^ERROR: (package contains errors|error loading package \'[^\']*\': malformed load statements|'
+                     r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping )')
 
 
 def is_source(name):
@@ -84,10 +88,35 @@ def instrument(ws, types):
         open(p, 'w', encoding='utf-8').write('\n'.join(lines))
 
 
+class Files(http.server.SimpleHTTPRequestHandler):
+    """/bcr/... is the Central Registry copy, /case/... the registry of the case being checked."""
+
+    def __init__(self, *args, roots, **kwargs):
+        self.roots = roots
+        super().__init__(*args, **kwargs)
+
+    def translate_path(self, path):
+        parts = [p for p in path.split('?')[0].split('/') if p not in ('', '.', '..')]
+        if not parts or parts[0] not in self.roots:
+            return '/nonexistent'
+        return os.path.join(self.roots[parts[0]], *parts[1:])
+
+    def log_message(self, *args):
+        pass
+
+
 class Runner:
     def __init__(self, tmp):
         self.tmp = os.path.realpath(tmp)
         self.ws = os.path.join(self.tmp, 'ws')
+        # Registries are served over HTTP: Bazel 9.1 crashes (URI.getHost() is null) when a read
+        # from a file:// registry is slow enough to report progress, as on a busy machine.
+        self.url = None
+        if BCR:
+            roots = {'bcr': BCR, 'case': os.path.join(self.ws, 'registry')}
+            server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Files, roots=roots))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.url = 'http://127.0.0.1:%d' % server.server_address[1]
 
     def bazel(self, args, registry_flags=True):
         cmd = [BAZEL, '--nohome_rc', '--nosystem_rc', '--output_user_root=' + os.path.join(self.tmp, 'out'),
@@ -97,18 +126,38 @@ class Runner:
         cmd += args
         if registry_flags and args[0] != 'shutdown':
             cmd.append('--lockfile_mode=off')
-            if BCR:
+            if self.url:
                 if os.path.isdir(os.path.join(self.ws, 'registry')):
-                    cmd.append('--registry=file://' + os.path.join(self.ws, 'registry'))
-                cmd.append('--registry=file://' + BCR)
+                    cmd.append('--registry=' + self.url + '/case')
+                cmd.append('--registry=' + self.url + '/bcr')
             if REPO_CACHE:
                 cmd.append('--repository_cache=' + REPO_CACHE)
-        return subprocess.run(cmd, cwd=self.ws if os.path.isdir(self.ws) else self.tmp,
+        # offline: no proxy, and no JVM options of the surrounding machine
+        env = {k: v for k, v in os.environ.items()
+               if not k.lower().endswith('_proxy') and k not in ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS')}
+        return subprocess.run(cmd, env=env, cwd=self.ws if os.path.isdir(self.ws) else self.tmp,
                               capture_output=True, text=True, timeout=600)
 
     def setup(self, case, nonce):
-        shutil.rmtree(self.ws, ignore_errors=True)
-        shutil.copytree(case, self.ws, symlinks=True)
+        # the directory itself stays: a Bazel server exits when its workspace directory is removed
+        os.makedirs(self.ws, exist_ok=True)
+        for entry in os.scandir(self.ws):
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+            else:
+                os.remove(entry.path)
+        shutil.copytree(case, self.ws, symlinks=True, dirs_exist_ok=True)
+        # the flags of this script name the registries instead; local_path sources need an
+        # absolute base path when the registry is not a file:// one
+        conf = os.path.join(self.ws, 'registry', 'bazel_registry.json')
+        if self.url and os.path.exists(conf):
+            rc = os.path.join(self.ws, '.bazelrc')
+            if os.path.exists(rc):
+                os.remove(rc)
+            data = json.load(open(conf))
+            data['module_base_path'] = os.path.normpath(
+                os.path.join(self.ws, 'registry', data.get('module_base_path', '.')))
+            json.dump(data, open(conf, 'w'))
         # a different trailing comment per case, so no cached evaluation is reused between cases
         for rel in sources(self.ws):
             with open(os.path.join(self.ws, rel), 'a', encoding='utf-8') as f:
@@ -135,6 +184,9 @@ class Runner:
     def where(self, block):
         frames = [self.locate(f, n) for f, n in re.findall(r'File "([^"]+)", line (\d+)', block)]
         frames = [f for f in frames if f]
+        # for a call that does not fit, Bazel adds a frame for the callee: the mistake is the call
+        if len(frames) > 1 and re.search(r'^Error: (\w+\(\) (missing|accepts|got|does not)|function \S+ called recursively)', block, re.M):
+            frames.pop()
         if frames:
             return frames[-1]
         for f, n in re.findall(r'(/[^\s:"\']+):(\d+):\d+', block):
@@ -156,7 +208,7 @@ class Runner:
                 m = re.search(r'@T(\d+)@ (\S+)', b)
                 if m:
                     seen_types[int(m.group(1))] = m.group(2)
-            if not b.startswith('ERROR: '):
+            if not b.startswith('ERROR: ') or re.search(r'previously declared[\w -]* here$', b.rstrip()):
                 continue
             at = self.where(b)
             if at:
@@ -172,12 +224,11 @@ class Runner:
                 problems.append('no unlocated error containing %r (%s:%d)' % (text, rel, line))
         for b in loose:
             explained = any(text in b for _, _, text in unlocated)
-            # an unlocated summary of errors that are already located says nothing new
-            if not explained and not got and not unlocated:
+            if not explained and not (got and SUMMARY.match(b)):
                 problems.append('unexplained error: ' + b[:600])
-            elif not explained and not errors:
-                problems.append('unexplained error: ' + b[:600])
-        if r.returncode != 0 and not (errors or unlocated):
+        if r.returncode not in (0, 1):
+            problems.append('bazel stopped with status %d: %s' % (r.returncode, r.stderr[:2000]))
+        elif r.returncode != 0 and not (errors or unlocated):
             problems.append('bazel failed (%d): %s' % (r.returncode, r.stderr[-900:]))
         for n, (rel, line, nm, want) in enumerate(types):
             if seen_types.get(n) != want:

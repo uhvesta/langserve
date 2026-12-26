@@ -8,6 +8,8 @@ Usage: verify.py [project ...]
 """
 import json, os, re, shutil, subprocess, sys, tempfile
 
+sys.dont_write_bytecode = True
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -140,6 +142,7 @@ def check_types(d, edition, types):
     if p.returncode:
         return ['MIR dump failed: ' + p.stderr[-1000:]]
     got = {}
+    lines = {(f, i): l for f in sources(d) for i, l in enumerate(open(os.path.join(d, f)).read().split('\n'), 1)}
     for body in re.split(r'^(?=\S.*\{$)', p.stdout, flags=re.M):
         decl = {}
         head = body.split('\n', 1)[0]
@@ -154,11 +157,18 @@ def check_types(d, edition, types):
             local = re.fullmatch(r'_\d+', place)
             upvar = re.search(r'\(.*?: (.*)\)\)?$', place)
             ty = decl.get(place) if local else upvar and upvar.group(1)
+            # A `mut x` or `ref x` binding's span starts at the keyword.
+            text = lines.get((f, int(line)), '')[int(col) - 1:]
+            col = int(col) + len(re.match(r'(?:ref )?(?:mut )?', text).group(0))
             if ty:
                 got.setdefault((f, int(line), int(col), name), []).append(ty)
     bad = []
+    local = hir_locals(d, edition)
     for f, line, col, name, want in types:
         seen = got.get((f, line, col, name))
+        if not seen and (f, line, col) in local:  # a use: take the type of the binding it names
+            bf, bline = local[(f, line, col)]
+            seen = [t for (g, l, _, n), ts in got.items() if (g, l, n) == (bf, bline, name) for t in ts]
         if not seen:
             bad.append('%s:%d: no compiler type for `%s`' % (f, line, name))
         elif plain(want) not in [plain(t) for t in seen]:
@@ -235,7 +245,7 @@ def verify(name):
 
 
 def main():
-    names = sys.argv[1:] or sorted(n for n in os.listdir(HERE) if os.path.isdir(os.path.join(HERE, n)))
+    names = sys.argv[1:] or sorted(n for n in os.listdir(HERE) if os.path.isfile(os.path.join(HERE, n, 'Cargo.toml')))
     failed, total = 0, [0, 0, 0]
     for n in names:
         bad, counts = verify(n)

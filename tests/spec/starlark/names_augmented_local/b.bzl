@@ -1,7 +1,12 @@
-# Name binding: a method call mutates the global without binding it.
+# Name binding: a method call and element assignment do not bind the global.
 items = []
 
-def extend():
+def _fill():
     items.append(1)
     items[0] += 1
+    return len(items)
+
+COUNT = _fill()
+
+def extend():
     return items
