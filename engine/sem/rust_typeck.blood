@@ -1,0 +1,2160 @@
+/// The Rust type checker: walks the body of each function, constant and static once, inferring
+/// the type of every expression and reporting what the compiler refuses. A type that could not
+/// be worked out is unknown, and nothing is said about it.
+namespace langserve
+
+pub struct RsLocal {
+    pub h: u32
+    /// The token that binds it.
+    pub tok: u32
+    pub ty: u32
+    pub mut_: bool = false
+    pub param: bool = false
+    /// Bound without a value: `let x;`
+    pub late: bool = false
+}
+
+pub const LOOP_LOOP: u8 = 0
+pub const LOOP_WHILE: u8 = 1
+pub const LOOP_BLOCK: u8 = 2
+pub struct RsLoop { pub label: u32, pub ty: u32, pub kind: u8, pub broke: bool = false }
+
+pub struct Tc {
+    pub file: u32
+    pub owner: u32
+    pub ast: RsAst = RsAst {}
+    /// The type of each node, and what each path or method call names; a local has no file.
+    pub tys: Vec<u32> = []
+    pub uses: Vec<Ref> = []
+    /// Per node: for a method call one more than how its receiver is passed, for a pattern how it
+    /// binds.
+    pub how: Vec<u8> = []
+    pub locals: Vec<RsLocal> = []
+    pub scope: Vec<(u32, u32)> = []
+    pub loops: Vec<RsLoop> = []
+    /// What `return` and `?` leave with; `NONE` in a constant.
+    pub ret: u32 = T_UNK
+    /// Whether control reaches here: 0 it does, 1 it does not, 2 a macro may have left.
+    pub div: u8 = 0
+    pub mute: u32 = 0
+    pub unsafe_: bool = false
+    pub async_: bool = false
+    pub closure: bool = false
+    /// Casts to look at once all is known: node, from, to.
+    pub casts: Vec<(u32, u32, u32)> = []
+    pub out: Vec<Diag> = []
+    pub pat_from: u64 = 0
+}
+
+fn Tc.say(mut c: Tc, d: Doc, tok: u32, code: str, msg: str) {
+    if c.mute > 0 || tok.to_u64() >= d.toks.len() { return }
+    let t = d.toks[tok.to_u64()]
+    // One complaint about a place is enough.
+    for x in c.out { if x.at == t.at && x.code == code { return } }
+    c.out.push(rs_err(t, code, msg))
+}
+
+priv fn Tc.set(mut c: Tc, n: u32, t: u32) -> u32 { if n.to_u64() < c.tys.len() { c.tys[n.to_u64()] = t }; t }
+
+pub fn Q.rs_strref(mut q: Q) -> u32 { q.rs.tab.ref_to(T_STRT, 0) }
+
+priv fn Q.rs_libty(mut q: Q, name: str, args: [u32]) -> u32 {
+    let r = q.rs_lang(name)
+    if r.file == NONE { return T_UNK }
+    q.rs.tab.adt(r, args)
+}
+
+/// Checks every body of the open document.
+pub fn Q.rs_bodies(mut q: Q, d: Doc, mut out: Vec<Diag>) {
+    let main = q.w.x.find(RS_API) ?? return
+    // The checker reads the full library, and keeps what it learns apart from the answers made
+    // from the short one.
+    if q.rs_body.std != main { q.rs_body = RsMemo { std: main, tab: RTab.new() } }
+    std.mem.swap(mut q.rs, mut q.rs_body)
+    q.rs.here = d.file
+    q.rs_near(d.file)
+    for i in 0..d.f.syms.len() {
+        let y = d.f.syms[i]
+        if y.flags & S_OFF != 0 { continue }
+        if y.kind == K_FUNC || y.kind == K_METHOD { q.rs_body_of(d, i.to_u32(), y, mut out) }
+        else if (y.kind == K_CONST || y.kind == K_VAR) && y.flags & S_DEFAULT != 0 { q.rs_value_of(d, i.to_u32(), y, mut out) }
+    }
+    std.mem.swap(mut q.rs, mut q.rs_body)
+}
+
+/// The first token that starts at or after byte `pos`.
+fn rs_tok_from(toks: [Tok], pos: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = toks.len()
+    while lo < hi { let m = (lo + hi) / 2; if toks[m].at < pos { lo = m + 1 } else { hi = m } }
+    lo
+}
+
+priv fn Q.rs_inside_off(q: Q, file: u32, owner: u32) -> bool {
+    let s = owner
+    while s != NONE { let y = q.w.x.sym(Ref { file, sym: s }); if y.flags & S_OFF != 0 { return true }; s = y.parent }
+    false
+}
+
+priv fn Q.rs_body_of(mut q: Q, d: Doc, sym: u32, y: Sym, mut out: Vec<Diag>) {
+    if y.flags & S_DEFAULT == 0 || sym.to_u64() >= q.w.x.files[d.file.to_u64()].file.syms.len() || q.rs_inside_off(d.file, sym) { return }
+    let n = d.main
+    let i = rs_tok_from(d.toks, y.at) + 1
+    if i < n && is_punct(d.toks[i], LT) { i = past_angles(d.toks, i) }
+    if i >= n || !is_punct(d.toks[i], LP) { return }
+    let lp = i
+    let rp = past_group(d.toks, i)
+    i = rp
+    let ret_tok = lp.to_u32()
+    if i < n && is_punct(d.toks[i], ARROW) { ret_tok = (i + 1).to_u32() }
+    while i < n && !is_punct(d.toks[i], LC) { if is_punct(d.toks[i], SEMI) { return }; i = if is_punct(d.toks[i], LT) { past_angles(d.toks, i) } else if is_open(d.toks[i]) { past_group(d.toks, i) } else { i + 1 } }
+    if i >= n { return }
+    let end = past_group(d.toks, i)
+    let r = Ref { file: d.file, sym }
+    q.rs_reset()
+    q.rs_enter(d.file, sym)
+    let c = Tc { file: d.file, owner: sym }
+    c.unsafe_ = y.flags & S_UNSAFE != 0
+    c.async_ = y.flags & S_ASYNC != 0
+    let fi = q.rs_fn(r).to_u64()
+    let p = rs_parser(d.toks, d.src, lp + 1, rp - 1)
+    let pats: Vec<(u32, u32)> = []
+    let j = lp + 1
+    let k: u64 = 0
+    while j + 1 < rp {
+        let z = rs_part_end(d.toks, j, rp - 1)
+        let s = j
+        j = z + 1
+        while s < z && is_punct(d.toks[s], HASH) { s = past_group(d.toks, s + 1) }
+        if s >= z { continue }
+        let m = s
+        while m < z && (is_punct(d.toks[m], AMP) || d.toks[m].kind == T_LIFETIME || rs_kw(d.toks[m], RS_MUT)) { m += 1 }
+        if m < z && rs_kw(d.toks[m], RS_SELF) {
+            let lt = q.rs.fns[fi].self_
+            c.scope.push((RS_SELF, c.locals.len().to_u32()))
+            c.locals.push(RsLocal { h: RS_SELF, tok: m.to_u32(), ty: lt, mut_: !is_punct(d.toks[s], AMP) && m > s, param: true })
+            continue
+        }
+        let co = rs_find_colon(d.toks, s, z)
+        if co >= z { continue }
+        if k < q.rs.fns[fi].params.len() {
+            p.i = s
+            p.end = co
+            let pat = p.pattern()
+            pats.push((pat, q.rs.fns[fi].params[k]))
+        }
+        k += 1
+    }
+    p.i = i
+    p.end = end
+    let body = p.block(0, 0, i.to_u32())
+    c.ast = move p.out
+    c.ready()
+    for x in pats {
+        c.pat_from = c.scope.len()
+        let t = q.rs_norm(x.1)
+        q.tc_pat(d, mut c, x.0, t, 0)
+    }
+    for l in 0..c.locals.len() { c.locals[l].param = true }
+    // The body decides what an `impl Trait` in the result is.
+    let ret0 = q.rs.fns[fi].ret
+    if y.flags & S_ASYNC != 0 { ret0 = q.rs.tab.arg(ret0, 0) }
+    let ret1 = q.rs_reveal(ret0, r, 0)
+    let ret = q.rs_norm(ret1)
+    c.ret = ret
+    q.tc_body(d, mut c, body, ret, ret_tok)
+    q.tc_finish(d, mut c)
+    for x in c.out { out.push(x.clone()) }
+}
+
+/// A constant's or static's initialiser against its type.
+priv fn Q.rs_value_of(mut q: Q, d: Doc, sym: u32, y: Sym, mut out: Vec<Diag>) {
+    if sym.to_u64() >= q.w.x.files[d.file.to_u64()].file.syms.len() || q.rs_inside_off(d.file, sym) { return }
+    let i = rs_tok_from(d.toks, y.at)
+    let n = d.main
+    while i < n && !is_punct(d.toks[i], EQ) { if is_punct(d.toks[i], SEMI) { return }; i = if is_punct(d.toks[i], LT) { past_angles(d.toks, i) } else if is_open(d.toks[i]) { past_group(d.toks, i) } else { i + 1 } }
+    let e = i
+    while e < n && !is_punct(d.toks[e], SEMI) { e = if is_open(d.toks[e]) { past_group(d.toks, e) } else { e + 1 } }
+    if i + 1 >= e || e > n { return }
+    q.rs_reset()
+    q.rs_enter(d.file, sym)
+    let c = Tc { file: d.file, owner: sym, ret: NONE }
+    let p = rs_parser(d.toks, d.src, i + 1, e)
+    let x = p.expr()
+    if p.i < e { return }
+    c.ast = move p.out
+    c.ready()
+    let t0 = q.rs_alias(Ref { file: d.file, sym })
+    let t = q.rs_norm(t0)
+    let _ = q.tc_to(d, mut c, x, t)
+    q.tc_finish(d, mut c)
+    for v in c.out { out.push(v.clone()) }
+}
+
+priv fn Tc.ready(mut c: Tc) {
+    let n = c.ast.nodes.len()
+    c.tys.reserve(n)
+    c.uses.reserve(n)
+    c.how.reserve(n)
+    for _i in 0..n { c.tys.push(T_UNK); c.uses.push(NOREF); c.how.push(0) }
+}
+
+priv fn Q.rs_reset(mut q: Q) {
+    q.rs.tab.obls.clear()
+    q.rs.tab.vars.clear()
+    q.rs.tab.trail.clear()
+    q.fuel = 4000
+    q.depth = 0
+}
+
+/// `t` with `impl Trait`s of `r`'s own result as variables that must meet their bounds.
+priv fn Q.rs_reveal(mut q: Q, t: u32, r: Ref, depth: u32) -> u32 {
+    let y = q.rs.tab.at(t)
+    if y.k == R_OPAQUE && y.r == r {
+        let v = q.rs.tab.fresh(R_VAR)
+        let f = q.rs_fn(r).to_u64()
+        if y.h.to_u64() < q.rs.fns[f].opaque.len() {
+            let ps = q.rs.fns[f].opaque[y.h.to_u64()].clone()
+            for p in ps {
+                if p.tr.file == NONE { return T_UNK }
+                let u = RsPred { ty: v, tr: p.tr, args: p.args.clone() }
+                for b in p.binds { u.binds.push((b.0, q.rs_reveal(b.1, r, depth + 1))) }
+                q.rs_need_pred(u, REnv {}, NONE, WHY_RET)
+            }
+        }
+        return v
+    }
+    if y.n == 0 || depth > 20 { return t }
+    let args: Vec<u32> = []
+    let changed = false
+    for k in 0..y.n { let a = q.rs.tab.arg(t, k); let b = q.rs_reveal(a, r, depth + 1); if a != b { changed = true }; args.push(b) }
+    if changed { q.rs.tab.mk(RTy { k: y.k, m: y.m, h: y.h, r: y.r }, args) } else { t }
+}
+
+/// The body of a function or closure: its value is what the function returns.
+priv fn Q.tc_body(mut q: Q, d: Doc, mut c: Tc, body: u32, ret: u32, ret_tok: u32) {
+    c.div = 0
+    let n = c.ast.at(body)
+    if n.k != E_BLOCK || n.aux & (B_ASYNC | B_TRY) != 0 { let _ = q.tc_to(d, mut c, body, ret); return }
+    q.tc_block_to(d, mut c, body, ret, ret_tok)
+}
+
+/// What remains when a body is done: integers and floats nobody typed, bounds still open, casts.
+priv fn Q.tc_finish(mut q: Q, d: Doc, mut c: Tc) {
+    q.tc_settle(d, mut c)
+    for n in 0..c.tys.len() {
+        let t = q.rs.tab.res(c.tys[n])
+        let k = q.rs.tab.kind(t)
+        if k == R_IVAR { let _ = q.rs.tab.unify(t, T_I32, 0) } else if k == R_FVAR { let _ = q.rs.tab.unify(t, RS_T_F64, 0) }
+    }
+    q.tc_settle(d, mut c)
+    for i in 0..c.casts.len() { let x = c.casts[i]; q.tc_cast(d, mut c, x.0, x.1, x.2) }
+}
+
+/// Works off what is owed, and reports what cannot be.
+priv fn Q.tc_settle(mut q: Q, d: Doc, mut c: Tc) {
+    if q.rs.tab.obls.len() == 0 { return }
+    let bad: Vec<RsObl> = []
+    q.rs_settle(mut bad)
+    for o in bad {
+        if o.tok == NONE || c.mute > 0 { continue }
+        let me = q.rs.tab.deep(o.args[0], 0)
+        if q.rs.tab.at(me).fl & F_UNK != 0 { continue }
+        let name = q.w.x.name(o.tr)
+        let s = q.rs_show(me)
+        let k = q.rs.tab.kind(me)
+        if o.h != 0 {
+            if k == R_CLOSURE { continue }
+            let got = q.rs_show(o.args[o.args.len() - 1])
+            let want = q.rs_show(o.out)
+            c.say(d, o.tok, "E0271", "type mismatch: expected `$want`, found `$got`")
+            continue
+        }
+        if (k == R_CLOSURE || k == R_FNDEF || k == R_FNPTR) && o.args.len() > 1 && has(RS_FNS, q.w.x.sym(o.tr).h) {
+            let want = q.rs.tab.res(o.args[1])
+            let n = (q.rs_sig_of(me).len() - 1).to_u32()
+            let wn = q.rs.tab.at(want).n
+            if n != wn { c.say(d, o.tok, "E0593", "this takes $n arguments but $wn are expected of it") } else { c.say(d, o.tok, "E0631", "type mismatch in the arguments of `$s`") }
+            continue
+        }
+        if o.why == WHY_TRY { c.say(d, o.tok, "E0277", "`?` cannot turn this error into the one the function returns, `$s`"); continue }
+        if o.why == WHY_FMT { c.say(d, o.tok, "E0277", "`$s` doesn't implement `$name`"); continue }
+        if o.why == WHY_FOR { c.say(d, o.tok, "E0277", "`$s` is not an iterator"); continue }
+        c.say(d, o.tok, "E0277", "the trait bound `$s: $name` is not satisfied")
+    }
+}
+
+// ---- Blocks and statements
+
+priv fn Q.tc_block_to(mut q: Q, d: Doc, mut c: Tc, e: u32, want: u32, at: u32) {
+    let n = c.ast.at(e)
+    if n.k != E_BLOCK { return }
+    let mark = c.scope.len()
+    let was = c.unsafe_
+    if n.aux & B_UNSAFE != 0 { c.unsafe_ = true }
+    let tail = q.tc_stmts(d, mut c, n)
+    if tail == NONE {
+        if c.div == 0 && !q.rs_coerce(T_UNIT, want) { let w = q.rs_show(want); c.say(d, at, "E0308", "mismatched types: expected `$w`, found `()`") }
+        let _ = c.set(e, if c.div == 1 { T_NEVER } else if c.div == 2 { T_UNK } else { T_UNIT })
+    } else { let t = q.tc_to(d, mut c, tail, want); let _ = c.set(e, t) }
+    c.unsafe_ = was
+    c.scope.truncate(mark)
+}
+
+/// Checks the statements of a block and gives its tail expression, not yet looked at.
+priv fn Q.tc_stmts(mut q: Q, d: Doc, mut c: Tc, n: RsNode) -> u32 {
+    let tail = NONE
+    for i in 0..n.n {
+        let y = c.ast.at(c.ast.kid(n, i))
+        if y.k == S_LET { q.tc_let(d, mut c, y); continue }
+        if y.k != S_EXPR { continue }
+        let off = y.aux & 2 != 0
+        if off {
+            // Under a `cfg`: it may not be there, and nor may what it needs.
+            c.mute += 1
+            let was = c.div
+            let _ = q.tc_expr(d, mut c, y.a, T_UNK)
+            c.mute -= 1
+            if y.aux & 1 == 0 || c.div != was { c.div = 2 }
+            continue
+        }
+        if i + 1 == n.n && y.aux == 0 { tail = y.a; break }
+        let x = c.ast.at(y.a)
+        // A block-like statement without a semicolon gives nothing.
+        if y.aux == 0 && (x.k == E_IF || x.k == E_MATCH || x.k == E_BLOCK && x.aux & (B_ASYNC | B_TRY) == 0 && x.c == 0) { let _ = q.tc_to(d, mut c, y.a, T_UNIT) }
+        else {
+            let t = q.tc_expr(d, mut c, y.a, T_UNK)
+            if q.rs.tab.kind(q.rs.tab.res(t)) == R_NEVER && c.div == 0 { c.div = 1 }
+        }
+    }
+    tail
+}
+
+priv fn Q.tc_let(mut q: Q, d: Doc, mut c: Tc, y: RsNode) {
+    let t = NONE
+    if y.aux != 0 { c.mute += 1 }
+    if y.n == 2 {
+        let a = c.ast.kid(y, 0).to_u64()
+        let b = c.ast.kid(y, 1).to_u64()
+        t = q.tc_ty(d, c, a, b)
+    }
+    if y.b != NONE {
+        if t != NONE { let _ = q.tc_to(d, mut c, y.b, t) }
+        else {
+            t = q.tc_expr(d, mut c, y.b, T_UNK)
+            if q.rs.tab.kind(q.rs.tab.res(t)) == R_NEVER { t = q.rs.tab.fresh(R_VAR); if c.div == 0 { c.div = 1 } }
+        }
+    } else if t == NONE { t = q.rs.tab.fresh(R_VAR) }
+    if y.c != NONE {
+        // The `else` block must leave.
+        let was = c.div
+        c.div = 0
+        let at = c.ast.at(y.c).t0
+        q.tc_block_to(d, mut c, y.c, T_NEVER, at)
+        c.div = was
+    }
+    if y.aux != 0 { t = T_UNK; c.mute -= 1 }
+    let from = c.locals.len()
+    c.pat_from = c.scope.len()
+    q.tc_pat(d, mut c, y.a, t, 0)
+    if y.b == NONE { for i in from..c.locals.len() { c.locals[i].late = true } }
+}
+
+/// The type written in tokens `[a, b)` of the body, with `_` left to inference.
+priv fn Q.tc_ty(mut q: Q, d: Doc, c: Tc, a: u64, b: u64) -> u32 {
+    q.rs.holes = true
+    let t = q.rs_low(RsCx { toks: d.toks.view_of(), src: d.src.view_of(), file: c.file, owner: c.owner }, a, b)
+    q.rs.holes = false
+    q.rs_norm(t)
+}
+
+// ---- Expressions
+
+/// Checks `e` where `want` is needed, reporting where it does not fit: at the end of each branch
+/// for expressions that have some.
+priv fn Q.tc_to(mut q: Q, d: Doc, mut c: Tc, e: u32, want: u32) -> u32 { q.tc_to_with(d, mut c, e, want, want) }
+
+priv fn Q.tc_to_with(mut q: Q, d: Doc, mut c: Tc, e: u32, want: u32, hint: u32) -> u32 {
+    let n = c.ast.at(e)
+    if n.k == E_PAREN { let t = q.tc_to_with(d, mut c, n.a, want, hint); return c.set(e, t) }
+    if n.k == E_BLOCK && n.aux & (B_ASYNC | B_TRY) == 0 && n.c == 0 {
+        q.tc_block_to(d, mut c, e, want, n.t0)
+        return c.tys[e.to_u64()]
+    }
+    if n.k == E_IF && n.c != NONE {
+        let mark = c.scope.len()
+        q.tc_cond(d, mut c, n.a)
+        let before = c.div
+        let _ = q.tc_to_with(d, mut c, n.b, want, hint)
+        let one = c.div
+        c.scope.truncate(mark)
+        c.div = before
+        let _ = q.tc_to_with(d, mut c, n.c, want, hint)
+        c.div = rs_join(one, c.div)
+        return c.set(e, if c.div == 1 && before != 1 { T_NEVER } else { want })
+    }
+    if n.k == E_MATCH && n.n > 0 && want != T_UNK {
+        let _ = q.tc_match(d, mut c, e, n, want)
+        return c.tys[e.to_u64()]
+    }
+    let t = q.tc_expr(d, mut c, e, hint)
+    q.rs.here_tok = n.t0
+    let m = q.rs.tab.mark()
+    if !q.rs_coerce(t, want) {
+        q.rs.tab.undo(m)
+        // What is owed may say more about both sides.
+        q.tc_settle(d, mut c)
+        let m2 = q.rs.tab.mark()
+        if !q.rs_coerce(t, want) { q.rs.tab.undo(m2); q.tc_mismatch(d, mut c, n, want, t) }
+    }
+    t
+}
+
+fn rs_join(a: u8, b: u8) -> u8 { if a == 1 && b == 1 { 1 } else if a == 0 || b == 0 { 0 } else { 2 } }
+
+priv fn Q.tc_mismatch(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32, got: u32) {
+    if c.mute > 0 { return }
+    let w = q.rs_show(want)
+    let g = q.rs_show(got)
+    c.say(d, n.t0, "E0308", "mismatched types: expected `$w`, found `$g`")
+}
+
+/// A condition: `bool`, or `let`s joined by `&&`, whose names stay in scope for the caller.
+priv fn Q.tc_cond(mut q: Q, d: Doc, mut c: Tc, e: u32) {
+    let n = c.ast.at(e)
+    if n.k == E_LET || n.k == E_BIN && n.op == pk("&&") { let _ = q.tc_expr(d, mut c, e, RS_T_BOOL); return }
+    let _ = q.tc_to(d, mut c, e, RS_T_BOOL)
+}
+
+/// The type of `e`. `want` only hints.
+pub fn Q.tc_expr(mut q: Q, d: Doc, mut c: Tc, e: u32, want: u32) -> u32 {
+    let t = q.tc_now(d, mut c, e, want)
+    c.set(e, t)
+}
+
+priv fn Q.tc_now(mut q: Q, d: Doc, mut c: Tc, e: u32, want: u32) -> u32 {
+    let n = c.ast.at(e)
+    match n.k {
+        E_LIT => q.tc_lit(d, n, want)
+        E_PATH => q.tc_path(d, mut c, e, n)
+        E_PAREN => q.tc_expr(d, mut c, n.a, want)
+        E_CALL => q.tc_call(d, mut c, e, n, want)
+        E_MCALL => q.tc_mcall(d, mut c, e, n, want)
+        E_FIELD => q.tc_field(d, mut c, e, n)
+        E_INDEX => q.tc_index(d, mut c, n)
+        E_UN => q.tc_unary(d, mut c, n, want)
+        E_BIN => q.tc_binary(d, mut c, n, want)
+        E_ASSIGN => {
+            let l = q.tc_expr(d, mut c, n.a, T_UNK)
+            let _ = q.tc_to(d, mut c, n.b, l)
+            if !rs_place(c.ast, n.a, true, 0) { c.say(d, n.t0, "E0070", "invalid left-hand side of assignment") }
+            T_UNIT
+        }
+        E_OPASSIGN => { q.tc_opassign(d, mut c, n); T_UNIT }
+        E_REF => {
+            let w = q.rs.tab.res(want)
+            let wk = q.rs.tab.kind(w)
+            let hint = if wk == R_REF || wk == R_PTR { q.rs.tab.arg(w, 0) } else { T_UNK }
+            // Taking the address of a static is safe.
+            let was = c.unsafe_
+            if n.aux >= 2 && c.ast.at(rs_unparen(c.ast, n.a)).k == E_PATH { c.unsafe_ = true }
+            let t = q.tc_expr(d, mut c, n.a, hint)
+            c.unsafe_ = was
+            if n.aux >= 2 { q.rs.tab.one(R_PTR, n.aux - 2, t) } else { q.rs.tab.ref_to(t, n.aux) }
+        }
+        E_CAST => q.tc_as(d, mut c, e, n)
+        E_RANGE => q.tc_range(d, mut c, n, want)
+        E_TRY => q.tc_try(d, mut c, n)
+        E_AWAIT => q.tc_await(d, mut c, n)
+        E_BLOCK => q.tc_block(d, mut c, n, want)
+        E_IF => q.tc_if(d, mut c, n, want)
+        E_LET => {
+            let t = q.tc_expr(d, mut c, n.b, T_UNK)
+            c.pat_from = c.scope.len()
+            q.tc_pat(d, mut c, n.a, t, 0)
+            RS_T_BOOL
+        }
+        E_MATCH => q.tc_match(d, mut c, e, n, T_UNK)
+        E_LOOP => {
+            c.loops.push(RsLoop { label: rs_label(d, n.op), ty: T_UNK, kind: LOOP_LOOP })
+            let was = c.div
+            let at = c.ast.at(n.a).t0
+            q.tc_block_to(d, mut c, n.a, T_UNIT, at)
+            let l = c.loops[c.loops.len() - 1].broke
+            let t = c.loops[c.loops.len() - 1].ty
+            c.loops.truncate(c.loops.len() - 1)
+            c.div = if was == 1 || !l { 1 } else { was }
+            if l { t } else { T_NEVER }
+        }
+        E_WHILE => {
+            let mark = c.scope.len()
+            let was = c.div
+            c.loops.push(RsLoop { label: rs_label(d, n.op), ty: T_UNIT, kind: LOOP_WHILE })
+            q.tc_cond(d, mut c, n.a)
+            c.loops.truncate(c.loops.len() - 1)
+            q.tc_loop_body(d, mut c, n, n.b)
+            c.div = was
+            c.scope.truncate(mark)
+            T_UNIT
+        }
+        E_FOR => {
+            let mark = c.scope.len()
+            let t = q.tc_expr(d, mut c, n.b, T_UNK)
+            let was = c.div
+            let tr = q.rs_lang("IntoIterator")
+            let item = T_UNK
+            if tr.file != NONE {
+                q.tc_settle(d, mut c)
+                let at = c.ast.at(n.b).t0
+                q.rs.tab.obls.push(RsObl { tr, args: [t], tok: at, why: WHY_FOR })
+                let p = q.rs.tab.mk(RTy { k: R_PROJ, h: RS_ITEM, r: tr }, [t])
+                item = q.rs_norm(p)
+                q.tc_settle(d, mut c)
+            }
+            c.pat_from = c.scope.len()
+            q.tc_pat(d, mut c, n.a, item, 0)
+            q.tc_loop_body(d, mut c, n, n.c)
+            c.div = was
+            c.scope.truncate(mark)
+            T_UNIT
+        }
+        E_CLOSURE => q.tc_closure(d, mut c, n, want)
+        E_STRUCT => q.tc_struct(d, mut c, e, n, want)
+        E_TUPLE => {
+            let w = q.rs.tab.res(want)
+            let tup = q.rs.tab.kind(w) == R_TUPLE && q.rs.tab.at(w).n == n.n
+            let v: Vec<u32> = []
+            for i in 0..n.n {
+                let h = if tup { q.rs.tab.arg(w, i) } else { T_UNK }
+                let k = c.ast.kid(n, i)
+                let t = q.tc_expr(d, mut c, k, h)
+                // Each part of a wanted tuple is a place where values are adjusted.
+                if tup { t = q.tc_eager(t, h) }
+                v.push(t)
+            }
+            q.rs.tab.tuple(v)
+        }
+        E_ARRAY => {
+            let h = q.rs_elem_hint(want)
+            let el = q.tc_elems(d, mut c, n, h)
+            let len = q.rs_const_of(n.n.to_u64())
+            q.rs.tab.mk(RTy { k: R_ARRAY }, [el, len])
+        }
+        E_REPEAT => {
+            let h = q.rs_elem_hint(want)
+            let el0 = q.tc_expr(d, mut c, n.a, h)
+            let el = q.tc_eager(el0, h)
+            let _ = q.tc_to(d, mut c, n.b, T_USIZE)
+            let cn = c.ast.at(n.b)
+            q.rs.holes = true
+            let len = q.rs_const(RsCx { toks: d.toks.view_of(), src: d.src.view_of(), file: c.file, owner: c.owner }, cn.t0.to_u64(), cn.t1.to_u64())
+            q.rs.holes = false
+            q.rs.tab.mk(RTy { k: R_ARRAY }, [el, len])
+        }
+        E_RETURN => {
+            let r = c.ret
+            if r == NONE { if n.a != NONE { let _ = q.tc_expr(d, mut c, n.a, T_UNK) }; c.say(d, n.t0, "E0572", "return statement outside of function body") }
+            else if n.a != NONE { let _ = q.tc_to(d, mut c, n.a, r) }
+            else if !q.rs_coerce(T_UNIT, r) { let w = q.rs_show(r); c.say(d, n.t0, "E0069", "`return;` in a function whose return type is `$w`") }
+            c.div = 1
+            T_NEVER
+        }
+        E_BREAK => { q.tc_break(d, mut c, n); c.div = 1; T_NEVER }
+        E_CONTINUE => {
+            if n.b != 0 { let _ = q.tc_loop_of(d, mut c, n.b) } else if c.loops.len() == 0 && !c.ast.odd { c.say(d, n.t0, if c.closure { "E0267" } else { "E0268" }, "`continue` outside of a loop") }
+            c.div = 1
+            T_NEVER
+        }
+        E_MACRO => q.tc_macro(d, mut c, n, want)
+        E_HOLE => q.rs.tab.fresh(R_VAR)
+        _ => T_UNK
+    }
+}
+
+/// `h` when `t` adjusts to it, else `t` itself.
+priv fn Q.tc_eager(mut q: Q, t: u32, h: u32) -> u32 {
+    if h == T_UNK { return t }
+    let m = q.rs.tab.mark()
+    if q.rs_coerce(t, h) { return h }
+    q.rs.tab.undo(m)
+    t
+}
+
+priv fn Q.tc_loop_body(mut q: Q, d: Doc, mut c: Tc, n: RsNode, b: u32) {
+    c.loops.push(RsLoop { label: rs_label(d, n.op), ty: T_UNIT, kind: LOOP_WHILE })
+    let at = c.ast.at(b).t0
+    q.tc_block_to(d, mut c, b, T_UNIT, at)
+    c.loops.truncate(c.loops.len() - 1)
+}
+
+priv fn Q.tc_as(mut q: Q, d: Doc, mut c: Tc, e: u32, n: RsNode) -> u32 {
+    let t = q.tc_ty(d, c, n.b.to_u64(), n.c.to_u64())
+    let k = q.rs.tab.kind(q.rs.tab.res(t))
+    let lit = c.ast.at(n.a).k == E_LIT
+    let hint = if k == R_REF || k == R_PTR || k == R_FNPTR || lit && (k == R_INT || k == R_FLOAT) { t } else { T_UNK }
+    let f = q.tc_expr(d, mut c, n.a, hint)
+    let fk = q.rs.tab.kind(q.rs.tab.res(f))
+    let open = q.rs.tab.at(q.rs.tab.deep(t, 0)).fl & F_VAR != 0
+    // `x as _` and `&x as &dyn T` infer.
+    if fk == R_VAR || open || fk == R_IVAR && k == R_INT { let m = q.rs.tab.mark(); if !q.rs_coerce(f, t) { q.rs.tab.undo(m) } }
+    c.casts.push((e, f, t))
+    t
+}
+
+priv fn Q.tc_range(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32) -> u32 {
+    let w = q.rs.tab.res(want)
+    let hint = if q.rs.tab.kind(w) == R_ADT { q.rs.tab.arg(w, 0) } else { T_UNK }
+    let t = NONE
+    if n.a != NONE { t = q.tc_expr(d, mut c, n.a, hint) }
+    if n.b != NONE {
+        let first = t == NONE
+        let u = q.tc_expr(d, mut c, n.b, if first { hint } else { t })
+        if first { t = u } else { t = q.tc_join(d, mut c, n.b, t, u) }
+    }
+    let inc = n.aux == 1
+    if n.a != NONE && n.b != NONE { q.rs_libty(if inc { "RangeInclusive" } else { "Range" }, [t]) }
+    else if n.a != NONE { q.rs_libty("RangeFrom", [t]) }
+    else if n.b != NONE { q.rs_libty(if inc { "RangeToInclusive" } else { "RangeTo" }, [t]) }
+    else { q.rs_libty("RangeFull", []) }
+}
+
+priv fn Q.tc_await(mut q: Q, d: Doc, mut c: Tc, n: RsNode) -> u32 {
+    let t = q.tc_expr(d, mut c, n.a, T_UNK)
+    q.tc_settle(d, mut c)
+    if !c.async_ && !c.ast.odd { c.say(d, n.b, "E0728", "`await` is only allowed inside `async` functions and blocks") }
+    let u = q.rs.tab.res(t)
+    if q.rs.tab.kind(u) == R_ASYNC { return q.rs.tab.arg(u, 0) }
+    let tr = q.rs_lang("IntoFuture")
+    let s = q.rs_select(tr, u, [], 0)
+    if s.k == 0 && !q.rs_type_doubt(u) { let g = q.rs_show(u); c.say(d, n.b, "E0277", "`$g` is not a future") }
+    if s.k != 1 { return T_UNK }
+    let p = q.rs.tab.mk(RTy { k: R_PROJ, h: RS_OUTPUT, r: tr }, [u])
+    q.rs_norm(p)
+}
+
+/// Whether node `e` can be assigned to, or with `apart` taken apart by an assignment.
+fn rs_place(a: RsAst, e: u32, apart: bool, depth: u32) -> bool {
+    let n = a.at(e)
+    if depth > 30 { return true }
+    if n.k == E_PATH || n.k == E_FIELD || n.k == E_INDEX || n.k == E_HOLE || n.k == E_ERR || n.k == E_MACRO { return true }
+    if n.k == E_PAREN { return rs_place(a, n.a, apart, depth + 1) }
+    if n.k == E_UN { return n.op == STAR }
+    apart && (n.k == E_TUPLE || n.k == E_ARRAY || n.k == E_STRUCT || n.k == E_CALL && a.at(n.a).k == E_PATH || n.k == E_RANGE)
+}
+
+priv fn Q.rs_elem_hint(q: Q, want: u32) -> u32 {
+    let w = q.rs.tab.res(want)
+    let k = q.rs.tab.kind(w)
+    if k == R_ARRAY || k == R_SLICE { q.rs.tab.arg(w, 0) } else { T_UNK }
+}
+
+/// The common type of several values, `hint` when it takes them all.
+priv fn Q.tc_elems(mut q: Q, d: Doc, mut c: Tc, n: RsNode, hint: u32) -> u32 {
+    let el = NONE
+    if hint != T_UNK && q.rs.tab.kind(q.rs.tab.res(hint)) != R_VAR { el = hint }
+    for i in 0..n.n {
+        let k = c.ast.kid(n, i)
+        if el == NONE { el = q.tc_expr(d, mut c, k, hint); if q.rs.tab.kind(q.rs.tab.res(el)) == R_NEVER { el = NONE }; continue }
+        let t = q.tc_expr(d, mut c, k, el)
+        el = q.tc_join(d, mut c, k, el, t)
+    }
+    if el == NONE { if hint != T_UNK { hint } else { q.rs.tab.fresh(R_VAR) } } else { el }
+}
+
+/// The type that both `a`, seen before, and `t` of node `e` fit, reporting when there is none.
+priv fn Q.tc_join(mut q: Q, d: Doc, mut c: Tc, e: u32, a: u32, t: u32) -> u32 {
+    let m = q.rs.tab.mark()
+    let x = q.rs.tab.res(a)
+    let y = q.rs.tab.res(t)
+    let xk = q.rs.tab.kind(x)
+    let yk = q.rs.tab.kind(y)
+    if xk == R_NEVER { return t }
+    if yk == R_NEVER { return a }
+    // Two functions, or closures: a pointer to either.
+    if x != y && (xk == R_FNDEF || xk == R_CLOSURE) && (yk == R_FNDEF || yk == R_CLOSURE) {
+        let s1 = q.rs_sig_of(x)
+        let s2 = q.rs_sig_of(y)
+        let f1 = q.rs.tab.mk(RTy { k: R_FNPTR }, s1)
+        let f2 = q.rs.tab.mk(RTy { k: R_FNPTR }, s2)
+        if q.rs.tab.unify(f1, f2, 0) { return f1 }
+        q.rs.tab.undo(m)
+    }
+    if q.rs_coerce(t, a) { return a }
+    q.rs.tab.undo(m)
+    if q.rs_coerce(a, t) { return t }
+    q.rs.tab.undo(m)
+    let n = c.ast.at(rs_tail(c.ast, e))
+    q.tc_mismatch(d, mut c, n, a, t)
+    a
+}
+
+/// The node whose value `e` ends in, for naming the right place.
+fn rs_tail(a: RsAst, e: u32) -> u32 {
+    let i = e
+    for _k in 0..20 {
+        let n = a.at(i)
+        if n.k == E_PAREN { i = n.a; continue }
+        if n.k == E_BLOCK && n.n > 0 { let s = a.at(a.kid(n, n.n - 1)); if s.k == S_EXPR && s.aux == 0 { i = s.a; continue } }
+        break
+    }
+    i
+}
+
+priv fn Q.tc_block(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32) -> u32 {
+    let mark = c.scope.len()
+    let was = c.unsafe_
+    if n.aux & B_UNSAFE != 0 { c.unsafe_ = true }
+    if n.aux & B_TRY != 0 {
+        c.mute += 1
+        let ret = c.ret
+        c.ret = T_UNK
+        let tail = q.tc_stmts(d, mut c, n)
+        if tail != NONE { let _ = q.tc_expr(d, mut c, tail, T_UNK) }
+        c.ret = ret
+        c.mute -= 1
+        c.scope.truncate(mark)
+        return T_UNK
+    }
+    if n.aux & B_ASYNC != 0 {
+        let v = q.rs.tab.fresh(R_VAR)
+        let ret = c.ret
+        let as_ = c.async_
+        let div = c.div
+        let loops: Vec<RsLoop> = []
+        std.mem.swap(mut loops, mut c.loops)
+        c.ret = v
+        c.async_ = true
+        c.div = 0
+        let tail = q.tc_stmts(d, mut c, n)
+        if tail != NONE { let _ = q.tc_to(d, mut c, tail, v) }
+        else if c.div == 0 && !q.rs_coerce(T_UNIT, v) { let w = q.rs_show(v); c.say(d, n.t0, "E0308", "mismatched types: expected `$w`, found `()`") }
+        c.ret = ret
+        c.async_ = as_
+        c.div = div
+        std.mem.swap(mut loops, mut c.loops)
+        c.scope.truncate(mark)
+        return q.rs.tab.one(R_ASYNC, 0, v)
+    }
+    let before = c.div
+    if n.c != 0 { c.loops.push(RsLoop { label: rs_label(d, n.c), ty: T_UNK, kind: LOOP_BLOCK }) }
+    let tail = q.tc_stmts(d, mut c, n)
+    let t = T_UNIT
+    if tail != NONE { t = q.tc_expr(d, mut c, tail, want) } else if c.div == 1 { t = T_NEVER } else if c.div == 2 { t = T_UNK }
+    if n.c != 0 {
+        let l = c.loops[c.loops.len() - 1].ty
+        let broke = c.loops[c.loops.len() - 1].broke
+        c.loops.truncate(c.loops.len() - 1)
+        if broke { c.div = before; t = if tail == NONE || q.rs.tab.kind(q.rs.tab.res(t)) == R_NEVER { l } else { q.tc_join(d, mut c, tail, l, t) } }
+    }
+    c.unsafe_ = was
+    c.scope.truncate(mark)
+    t
+}
+
+priv fn Q.tc_if(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32) -> u32 {
+    let mark = c.scope.len()
+    q.tc_cond(d, mut c, n.a)
+    let before = c.div
+    let w = q.rs.tab.res(want)
+    if n.c == NONE {
+        if !q.rs.tab.open(w) && w != T_UNIT {
+            let t = q.tc_expr(d, mut c, n.b, want)
+            if q.rs.tab.kind(q.rs.tab.res(t)) != R_NEVER && !q.rs.tab.could(t, T_UNIT) { c.say(d, n.t0, "E0317", "`if` may be missing an `else` clause") }
+        } else { let _ = q.tc_to(d, mut c, n.b, T_UNIT) }
+        c.div = before
+        c.scope.truncate(mark)
+        return T_UNIT
+    }
+    let a = q.tc_expr(d, mut c, n.b, want)
+    let one = c.div
+    c.scope.truncate(mark)
+    c.div = before
+    let b = q.tc_expr(d, mut c, n.c, if q.rs.tab.open(w) { a } else { want })
+    c.div = if before == 1 { 1 } else { rs_join(one, c.div) }
+    if !q.rs.tab.open(w) {
+        // The caller adjusts both to what it wants.
+        let m = q.rs.tab.mark()
+        if q.rs_coerce(a, want) && q.rs_coerce(b, want) { return if c.div == 1 { T_NEVER } else { want } }
+        q.rs.tab.undo(m)
+    }
+    q.tc_join(d, mut c, n.c, a, b)
+}
+
+/// With `to` known, each arm must fit it; otherwise they must agree.
+priv fn Q.tc_match(mut q: Q, d: Doc, mut c: Tc, e: u32, n: RsNode, to: u32) -> u32 {
+    let on = q.tc_expr(d, mut c, n.a, T_UNK)
+    q.tc_settle(d, mut c)
+    let before = c.div
+    let all: u8 = 1
+    let t = NONE
+    for i in 0..n.n {
+        let a = c.ast.at(c.ast.kid(n, i))
+        let mark = c.scope.len()
+        c.pat_from = mark
+        q.tc_pat(d, mut c, a.a, on, 0)
+        if a.b != NONE { q.tc_cond(d, mut c, a.b) }
+        c.div = before
+        if a.c != NONE {
+            if to != T_UNK { let _ = q.tc_to(d, mut c, a.c, to) }
+            else if t == NONE { let x = q.tc_expr(d, mut c, a.c, T_UNK); if q.rs.tab.kind(q.rs.tab.res(x)) != R_NEVER { t = x } }
+            else { let x = q.tc_expr(d, mut c, a.c, t); t = q.tc_join(d, mut c, a.c, t, x) }
+        }
+        all = if i == 0 { c.div } else { rs_join(all, c.div) }
+        c.scope.truncate(mark)
+    }
+    c.div = if before == 1 { 1 } else { all }
+    if n.n == 0 { return c.set(e, T_NEVER) }
+    c.set(e, if to != T_UNK { if all == 1 { T_NEVER } else { to } } else if t == NONE { if all == 1 { T_NEVER } else { T_UNK } } else { t })
+}
+
+fn rs_label(d: Doc, tok: u32) -> u32 { if tok == 0 { return 0 }; let t = d.toks[(tok - 1).to_u64()]; hash(d.src[t.at.to_u64()..t.end.to_u64()]) }
+
+/// The place of the loop or block labelled at `tok`; past the end when there is none.
+priv fn Q.tc_loop_of(q: Q, d: Doc, mut c: Tc, tok: u32) -> u64 {
+    let _ = q.depth
+    let h = rs_label(d, tok)
+    let i = c.loops.len()
+    while i > 0 { i -= 1; if c.loops[i].label == h { return i } }
+    if !c.ast.odd { let nm = d.tok_text((tok - 1).to_u64()); c.say(d, tok - 1, "E0426", "use of undeclared label `$nm`") }
+    c.loops.len()
+}
+
+priv fn Q.tc_break(mut q: Q, d: Doc, mut c: Tc, n: RsNode) {
+    let i = c.loops.len()
+    if n.b != 0 { i = q.tc_loop_of(d, mut c, n.b) }
+    else {
+        // Plain blocks are left only by name.
+        while i > 0 && c.loops[i - 1].kind == LOOP_BLOCK { i -= 1 }
+        if i == 0 { i = c.loops.len(); if !c.ast.odd { c.say(d, n.t0, if c.closure { "E0267" } else { "E0268" }, "`break` outside of a loop") } } else { i -= 1 }
+    }
+    if i >= c.loops.len() { if n.a != NONE { let _ = q.tc_expr(d, mut c, n.a, T_UNK) }; return }
+    let was = c.loops[i].ty
+    let kind = c.loops[i].kind
+    let first = !c.loops[i].broke
+    if n.a == NONE {
+        c.loops[i].broke = true
+        if kind == LOOP_WHILE { return }
+        if first { c.loops[i].ty = T_UNIT; return }
+        if !q.rs_coerce(T_UNIT, was) { let w = q.rs_show(was); c.say(d, n.t0, "E0308", "mismatched types: expected `$w`, found `()`") }
+        return
+    }
+    if kind == LOOP_WHILE { let _ = q.tc_expr(d, mut c, n.a, T_UNK); c.say(d, n.t0, "E0571", "`break` with value from a `while` or `for` loop"); return }
+    let t = q.tc_expr(d, mut c, n.a, if first { T_UNK } else { was })
+    let u = if first { t } else { q.tc_join(d, mut c, n.a, was, t) }
+    c.loops[i].ty = u
+    c.loops[i].broke = true
+}
+
+// ---- Leaves
+
+priv fn Q.tc_lit(mut q: Q, d: Doc, n: RsNode, want: u32) -> u32 {
+    let t = d.toks[n.a.to_u64()]
+    let s = d.src[t.at.to_u64()..t.end.to_u64()]
+    if n.aux == LIT_INT || n.aux == LIT_FLOAT {
+        for k in 0..12 { if rs_ends(s, std.bytes.of_str(RS_INTS[k])) { return T_INT0 + k.to_u32() } }
+        if !(s.len() > 1 && s[1] == 'x') { if rs_ends(s, b"f32") { return RS_T_F32 }; if rs_ends(s, b"f64") { return RS_T_F64 } }
+        let w = q.rs.tab.res(want)
+        if n.aux == LIT_INT { return if q.rs.tab.kind(w) == R_INT { w } else { q.rs.tab.fresh(R_IVAR) } }
+        return if q.rs.tab.kind(w) == R_FLOAT { w } else { q.rs.tab.fresh(R_FVAR) }
+    }
+    match n.aux {
+        LIT_STR => q.rs_strref()
+        LIT_CHAR => T_CH
+        LIT_BOOL => RS_T_BOOL
+        LIT_BYTE => T_U8
+        LIT_BSTR => { let a = q.rs.tab.mk(RTy { k: R_ARRAY }, [T_U8, T_UNK]); q.rs.tab.ref_to(a, 0) }
+        LIT_CSTR => { let a = q.rs_libty("CStr", []); q.rs.tab.ref_to(a, 0) }
+        _ => T_UNK
+    }
+}
+
+fn rs_ends(s: [u8], e: [u8]) -> bool { s.len() > e.len() && std.bytes.eq(s[s.len() - e.len()..], e) }
+
+fn Tc.find(c: Tc, h: u32) -> u32 {
+    let i = c.scope.len()
+    while i > 0 { i -= 1; if c.scope[i].0 == h { return c.scope[i].1 } }
+    NONE
+}
+
+/// The names of a path, their tokens, where the arguments of each open (0 without), and the token
+/// after each.
+pub struct RsSegs { pub hs: Vec<u32> = [], pub at: Vec<u64> = [], pub gs: Vec<u64> = [], pub ends: Vec<u64> = [], pub rooted: bool = false }
+
+fn rs_segments(toks: [Tok], a: u64, b: u64) -> RsSegs {
+    let o = RsSegs {}
+    let i = a
+    if is_punct(toks[i], PATHSEP) { o.rooted = true; i += 1 }
+    while i < b && toks[i].kind == T_IDENT {
+        o.hs.push(toks[i].h)
+        o.at.push(i)
+        i += 1
+        let g: u64 = 0
+        if i + 1 < b && is_punct(toks[i], PATHSEP) && is_punct(toks[i + 1], LT) { g = i + 1 } else if i < b && is_punct(toks[i], LT) { g = i }
+        if g > 0 { i = past_angles(toks, g) }
+        if i > b { i = b }
+        o.gs.push(g)
+        o.ends.push(i)
+        if i < b && is_punct(toks[i], PATHSEP) { i += 1 } else { break }
+    }
+    o
+}
+
+/// What the path of node `e` names, as a value.
+priv fn Q.tc_path(mut q: Q, d: Doc, mut c: Tc, e: u32, n: RsNode) -> u32 {
+    if n.b == n.a + 1 {
+        let l = c.find(d.toks[n.a.to_u64()].h)
+        if l != NONE { c.how[e.to_u64()] = 1; c.uses[e.to_u64()] = Ref { file: NONE, sym: l }; return c.locals[l.to_u64()].ty }
+    }
+    let f = q.tc_resolve(d, mut c, n)
+    c.uses[e.to_u64()] = f.r
+    if f.r.file != NONE && !c.unsafe_ {
+        let y = q.w.x.sym(f.r)
+        if y.kind == K_VAR && y.flags & S_UNSAFE != 0 { c.say(d, n.t0, "E0133", "use of a mutable or foreign static is unsafe and needs an `unsafe` block") }
+    }
+    f.ty
+}
+
+/// The value a path names: a function with fresh arguments, a constant, a constructor.
+priv fn Q.tc_resolve(mut q: Q, d: Doc, mut c: Tc, n: RsNode) -> RsFound {
+    let a = n.a.to_u64()
+    let b = n.b.to_u64()
+    let cx = RsCx { toks: d.toks.view_of(), src: d.src.view_of(), file: c.file, owner: c.owner }
+    if is_punct(d.toks[a], LT) {
+        // `<T as Trait>::name`, `<T>::name`
+        let e = past_angles(d.toks, a)
+        if e + 1 >= b { return RsFound {} }
+        let s = a + 1
+        while s < e - 1 && !rs_kw(d.toks[s], RS_AS) { s = if is_punct(d.toks[s], LT) { past_angles(d.toks, s) } else if is_open(d.toks[s]) { past_group(d.toks, s) } else { s + 1 } }
+        let me = q.tc_ty(d, c, a + 1, s)
+        let p = rs_segments(d.toks, e + 1, b)
+        if p.hs.len() == 0 { return RsFound {} }
+        if s + 1 < e - 1 {
+            q.rs.holes = true
+            let tr = q.rs_trait_ref(cx, s + 1, e - 1, me)
+            q.rs.holes = false
+            if tr.tr.file == NONE { return RsFound {} }
+            if p.hs.len() > 1 { let t = q.rs_proj_via(tr.tr, p.hs[0], me, tr.args); let u = q.rs_norm(t); return q.tc_assoc(d, mut c, u, p.hs[1], p.gs[1], p.at[1]) }
+            let v: Vec<u32> = [me]
+            for x in tr.args { v.push(x) }
+            return q.tc_trait_item(d, mut c, tr.tr, v, p.hs[0], p.gs[0], p.at[0])
+        }
+        return q.tc_assoc(d, mut c, me, p.hs[0], p.gs[0], p.at[0])
+    }
+    let p = rs_segments(d.toks, a, b)
+    let k = p.hs.len()
+    if k == 0 { return RsFound {} }
+    // Through `Self` or a type parameter.
+    if !p.rooted {
+        let own = p.hs[0] == RS_BIGSELF
+        let t = if own { q.rs_self(c.file, c.owner) } else { q.rs_param(c.file, c.owner, p.hs[0]) }
+        if t != NONE && k > 1 {
+            if k > 2 { q.rs.holes = true; t = q.rs_low_path(cx, a, p.ends[k - 2]).0; q.rs.holes = false }
+            let w = q.rs_norm(t)
+            return q.tc_assoc(d, mut c, w, p.hs[k - 1], p.gs[k - 1], p.at[k - 1])
+        }
+        if t != NONE && own {
+            let y = q.rs.tab.at(t)
+            if y.k != R_ADT { return RsFound {} }
+            let args = q.rs.tab.list(t)
+            return q.tc_ctor(y.r, y.r, args)
+        }
+        if t != NONE { return RsFound { ty: q.rs_const_ty(c.file, c.owner, p.hs[0]), k: 1 } }
+    }
+    let h = q.rs_hit(c.file, c.owner, p.hs, NS_VAL, p.rooted)
+    if h.used == 0 { return RsFound {} }
+    let used = h.used.to_u64()
+    if h.def == DEF_BUILTIN { return if h.r.sym != NONE && used + 1 == k { q.tc_assoc(d, mut c, h.r.sym, p.hs[k - 1], p.gs[k - 1], p.at[k - 1]) } else { RsFound {} } }
+    if h.def != DEF_SYM { return RsFound {} }
+    let y = q.w.x.sym(h.r)
+    let at = used - 1
+    if used == k {
+        if y.kind == K_CONST || y.kind == K_VAR { let t0 = q.rs_alias(h.r); return RsFound { r: h.r, k: 1, ty: q.rs_norm(t0) } }
+        if y.kind == K_FUNC || y.kind == K_METHOD { let v: Vec<u32> = []; return q.tc_inst(d, mut c, h.r, move v, p.gs[k - 1], p.at[k - 1]) }
+        if y.kind == K_STRUCT || y.kind == K_VARIANT {
+            let own = if y.kind == K_STRUCT { h.r } else { Ref { file: h.r.file, sym: y.parent } }
+            let g = p.gs[k - 1]
+            if g == 0 && y.kind == K_VARIANT && k > 1 { g = p.gs[k - 2] }
+            let args = q.tc_targs(d, c, own, g)
+            return q.tc_ctor(h.r, own, args)
+        }
+        return RsFound {}
+    }
+    if !is_type_kind(y.kind) { return RsFound {} }
+    // `Trait::f`
+    if y.kind == K_INTERFACE {
+        if at + 2 != k { return RsFound {} }
+        let v = q.rs_fresh(h.r)
+        if p.gs[at] > 0 { let xs = q.tc_list(d, c, p.gs[at]); for i in 0..xs.len() { if i + 1 < v.len() { v[i + 1] = xs[i] } } }
+        return q.tc_trait_item(d, mut c, h.r, v, p.hs[k - 1], p.gs[k - 1], p.at[k - 1])
+    }
+    q.rs.holes = true
+    let t0 = q.rs_named(cx, h.r, p.gs[at])
+    q.rs.holes = false
+    let t = q.rs_norm(t0)
+    if at + 2 < k { for i in at + 1..k - 1 { let x = q.rs_assoc_ty(cx, t, p.hs[i]); t = q.rs_norm(x) } }
+    q.tc_assoc(d, mut c, t, p.hs[k - 1], p.gs[k - 1], p.at[k - 1])
+}
+
+/// The type a constant parameter is declared with.
+priv fn Q.rs_const_ty(mut q: Q, file: u32, owner: u32, h: u32) -> u32 {
+    let s = owner
+    while s != NONE {
+        let y = q.w.x.sym(Ref { file, sym: s })
+        if y.tparams.len > 0 {
+            let src: Vec<u8> = q.w.x.files[file.to_u64()].file.bytes(y.tparams).to_vec()
+            let toks: Vec<Tok> = []
+            lex(.Rust, src, mut toks)
+            let n = toks.len() - 1
+            let i: u64 = 0
+            while i < n {
+                let e = rs_part_end(toks, i, n)
+                if i + 3 < e && rs_kw(toks[i], RS_CONST) && toks[i + 1].h == h { let z = rs_find(toks, i + 3, e, EQ); return q.rs_low(RsCx { toks: toks.view_of(), src: src.view_of(), file, owner: s }, i + 3, z) }
+                i = e + 1
+            }
+        }
+        s = y.parent
+    }
+    T_UNK
+}
+
+/// The types between the angle brackets that open at token `g`.
+priv fn Q.tc_list(mut q: Q, d: Doc, c: Tc, g: u64) -> Vec<u32> {
+    let e = past_angles(d.toks, g)
+    q.rs.holes = true
+    let v = q.rs_low_list(RsCx { toks: d.toks.view_of(), src: d.src.view_of(), file: c.file, owner: c.owner }, g + 1, e - 1)
+    q.rs.holes = false
+    for i in 0..v.len() { let x = q.rs_norm(v[i]); v[i] = x }
+    v
+}
+
+/// Arguments for the parameters of `r`: those written at `g`, variables for the rest.
+priv fn Q.tc_targs(mut q: Q, d: Doc, c: Tc, r: Ref, g: u64) -> Vec<u32> {
+    let v = q.rs_fresh(r)
+    if g > 0 { let xs = q.tc_list(d, c, g); for i in 0..xs.len() { if i < v.len() { v[i] = xs[i] } } }
+    v
+}
+
+/// Function `r` as a value: `around` are the arguments of the impl or trait it is in.
+priv fn Q.tc_inst(mut q: Q, d: Doc, mut c: Tc, r: Ref, move around: Vec<u32>, g: u64, at: u64) -> RsFound {
+    let f = q.rs_fn(r).to_u64()
+    let own = q.tc_targs(d, c, r, g)
+    if g > 0 {
+        let got = q.tc_list(d, c, g).len()
+        let max = own.len() - q.rs.fns[f].anon.to_u64()
+        if got > max { c.say(d, at.to_u32(), "E0107", "this function takes $max generic arguments but $got were supplied") }
+    }
+    for x in own { around.push(x) }
+    let ty = q.rs.tab.mk(RTy { k: R_FNDEF, r }, around)
+    q.tc_owe(ty, at.to_u32())
+    RsFound { r, k: 1, ty }
+}
+
+/// Queues the bounds of a function's type.
+priv fn Q.tc_owe(mut q: Q, t: u32, tok: u32) {
+    let y = q.rs.tab.at(t)
+    if y.k != R_FNDEF { return }
+    let args = q.rs.tab.list(t)
+    let e = q.rs_fn_env(y.r, args)
+    if e.o1.file != NONE {
+        if q.w.x.sym(e.o1).kind == K_INTERFACE && e.a1.len() > 0 { q.rs.tab.obls.push(RsObl { tr: e.o1, args: e.a1.clone(), tok }) }
+        q.rs_need(e.o1, e, tok, WHY_CALL)
+    }
+    q.rs_need(y.r, e, tok, WHY_CALL)
+}
+
+/// The constructor or unit value `r` of type `own<args>`.
+priv fn Q.tc_ctor(mut q: Q, r: Ref, own: Ref, args: Vec<u32>) -> RsFound {
+    let (a, i) = q.rs_variant_at(own, r)
+    if i == NOPOS { return RsFound {} }
+    let shape = q.rs.adts[a].vars[i].shape
+    if shape == V_UNIT { return RsFound { r, k: 1, ty: q.rs.tab.adt(own, args) } }
+    if shape == V_TUPLE { return RsFound { r, k: 1, ty: q.rs.tab.mk(RTy { k: R_FNDEF, r }, args) } }
+    RsFound { r }
+}
+
+/// `T::h` as a value: a variant, or an associated function or constant.
+priv fn Q.tc_assoc(mut q: Q, d: Doc, mut c: Tc, t: u32, h: u32, g: u64, at: u64) -> RsFound {
+    let me = q.rs.tab.res(t)
+    let y = q.rs.tab.at(me)
+    if y.k == R_UNK { return RsFound {} }
+    if y.k == R_ADT && q.w.x.sym(y.r).kind == K_ENUM {
+        let v = q.rs_child(y.r, h, 2)
+        if v.file != NONE { let args = q.rs.tab.list(me); return q.tc_ctor(v, y.r, args) }
+    }
+    let f = q.rs_assoc_fn(me, h, c.file)
+    if f.k == 0 || f.k == 4 {
+        if !q.rs_name_doubt(me, h) && q.rust_closed(c.file, 0) { let s = q.rs_show(me); let nm = d.tok_text(at); c.say(d, at.to_u32(), "E0599", "no function or associated item named `$nm` found for type `$s`") }
+        return RsFound {}
+    }
+    if f.k == 2 { return RsFound {} }
+    if q.rs.tab.kind(f.ty) == R_FNDEF {
+        q.tc_turbo(d, mut c, f, g, at)
+        q.tc_owe(f.ty, at.to_u32())
+    }
+    f
+}
+
+/// Takes the type arguments written at token `g` for the function that was found.
+priv fn Q.tc_turbo(mut q: Q, d: Doc, mut c: Tc, f: RsFound, g: u64, at: u64) {
+    if g == 0 { return }
+    let args = q.rs.tab.list(f.ty)
+    let xs = q.tc_list(d, c, g)
+    let own = q.rs_own_n(f.r)
+    let fi = q.rs_fn(f.r).to_u64()
+    let max = own - q.rs.fns[fi].anon.to_u64()
+    for i in 0..xs.len() { if i < max && args.len() >= own { let _ = q.rs.tab.unify(args[args.len() - own + i], xs[i], 0) } }
+    let got = xs.len()
+    if got > max { c.say(d, at.to_u32(), "E0107", "this takes $max generic arguments but $got were supplied") }
+}
+
+/// How many arguments of function `r`'s type are its own.
+priv fn Q.rs_own_n(mut q: Q, r: Ref) -> u64 { let _ = q.rs_fn(r); let g = q.rs_gen(r).to_u64(); q.rs.gens[g].hs.len() }
+
+/// Item `h` of trait `tr` with arguments `v`, the implementing type first.
+priv fn Q.tc_trait_item(mut q: Q, d: Doc, mut c: Tc, tr: Ref, v: Vec<u32>, h: u32, g: u64, at: u64) -> RsFound {
+    let r = q.rs_child(tr, h, 2)
+    if r.file == NONE {
+        let ps: Vec<RsPred> = [RsPred { ty: v[0], tr, args: v[1..].to_vec() }]
+        q.rs_supers(mut ps)
+        for p in ps { if q.rs_child(p.tr, h, 2).file != NONE { let w: Vec<u32> = [p.ty]; for x in p.args { w.push(x) }; return q.tc_trait_item(d, mut c, p.tr, w, h, g, at) } }
+        let gi = q.rs_gen(tr).to_u64()
+        if q.rs.gens[gi].odd || tr.file == q.rust_std() || q.rust_generates(tr.file) { return RsFound {} }
+        let nm = d.tok_text(at)
+        let tn = q.w.x.name(tr)
+        c.say(d, at.to_u32(), "E0576", "cannot find method or associated constant `$nm` in trait `$tn`")
+        return RsFound {}
+    }
+    if q.w.x.sym(r).kind == K_CONST { let t = q.rs_alias(r); let u = q.rs.tab.sub(t, REnv { o1: tr, a1: v.clone() }); return RsFound { r, k: 1, ty: q.rs_norm(u) } }
+    q.tc_inst(d, mut c, r, v.clone(), g, at)
+}
+
+/// Whether a missing member `h` of `t` might be there after all, out of sight.
+priv fn Q.rs_name_doubt(mut q: Q, t: u32, h: u32) -> bool {
+    for f in q.w.x.mentioning(h, true) { if q.rust_generates(f) { return true } }
+    q.rs_type_doubt(t)
+}
+
+/// Whether type `t` may have members or impls that were not read.
+fn Q.rs_type_doubt(mut q: Q, t: u32) -> bool {
+    let u = q.rs.tab.res(t)
+    for _i in 0..6 { if q.rs.tab.kind(u) == R_REF { u = q.rs.tab.res(q.rs.tab.arg(u, 0)) } }
+    let y = q.rs.tab.at(u)
+    if y.k == R_ADT {
+        if y.r.file == q.rust_std() { return true }
+        let a = q.rs_adt(y.r).to_u64()
+        if q.rs.adts[a].open || q.w.x.files[y.r.file.to_u64()].external { return true }
+        for f in q.w.x.mentioning(q.w.x.sym(y.r).h, true) { if q.rust_generates(f) { return true } }
+        return false
+    }
+    if y.k == R_PARAM { return q.rs.penv_odd }
+    if y.k == R_DYN { let g = q.rs_gen(y.r).to_u64(); return q.rs.gens[g].odd }
+    y.k == R_UNK || y.k == R_VAR || y.k == R_PROJ || y.k == R_OPAQUE || y.k == R_NEVER
+}
+
+// ---- Calls
+
+priv fn Q.tc_call(mut q: Q, d: Doc, mut c: Tc, e: u32, n: RsNode, want: u32) -> u32 {
+    let from = q.rs.tab.obls.len()
+    let f0 = q.tc_expr(d, mut c, n.a, T_UNK)
+    let f = q.rs.tab.res(f0)
+    if q.rs.tab.kind(f) == R_VAR { q.tc_settle(d, mut c); from = q.rs.tab.obls.len(); f = q.rs.tab.res(f0) }
+    c.uses[e.to_u64()] = c.uses[n.a.to_u64()]
+    // What a reference or pointer to a callable calls.
+    for _i in 0..6 {
+        let k = q.rs.tab.kind(f)
+        if k != R_REF && k != R_ADT { break }
+        let t = q.rs_deref(f, false)
+        if t == NONE { break }
+        f = t
+    }
+    let y = q.rs.tab.at(f)
+    if y.k == R_FNDEF || y.k == R_FNPTR || y.k == R_CLOSURE {
+        let sig = q.rs_sig_of(f)
+        let many = false
+        if y.k == R_FNDEF && is_callable(q.w.x.sym(y.r).kind) {
+            let fi = q.rs_fn(y.r).to_u64()
+            many = q.rs.fns[fi].many
+            if q.w.x.sym(y.r).flags & S_UNSAFE != 0 && !c.unsafe_ { let nm = q.w.x.name(y.r); c.say(d, n.t0, "E0133", "call to unsafe function `$nm` is unsafe and needs an `unsafe` block") }
+        }
+        return q.tc_args(d, mut c, n, sig, want, from, many, n.t0, if y.k == R_CLOSURE { "E0057" } else { "E0061" })
+    }
+    // Something else that implements a callable trait.
+    if y.k == R_PARAM || y.k == R_DYN || y.k == R_OPAQUE {
+        let ps = if y.k == R_PARAM { q.rs.penv.clone() } else { q.rs_own_bounds(f) }
+        for p in ps {
+            if p.ty != f || p.tr.file != q.rust_std() || !has(RS_FNS, q.w.x.sym(p.tr).h) || p.args.len() == 0 { continue }
+            let tup = q.rs.tab.res(p.args[0])
+            if q.rs.tab.kind(tup) != R_TUPLE { break }
+            let sig = q.rs.tab.list(tup)
+            let r = T_UNK
+            for b in p.binds { if b.0 == RS_OUTPUT { r = q.rs_norm(b.1) } }
+            if q.w.x.name(p.tr).starts_with("Async") { r = q.rs.tab.one(R_ASYNC, 0, r) }
+            sig.push(r)
+            return q.tc_args(d, mut c, n, sig, want, from, false, n.t0, "E0057")
+        }
+    }
+    q.tc_skip_args(d, mut c, n)
+    let bad = rs_scalar(y.k) || y.k == R_STR || y.k == R_TUPLE || y.k == R_ARRAY || y.k == R_SLICE || y.k == R_ADT && y.r.file != q.rust_std() && q.rs_adt_plain(y.r)
+    if bad { let s = q.rs_show(f); c.say(d, n.t0, "E0618", "expected function, found `$s`") }
+    T_UNK
+}
+
+priv fn Q.tc_skip_args(mut q: Q, d: Doc, mut c: Tc, n: RsNode) { for i in 0..n.n { let k = c.ast.kid(n, i); let _ = q.tc_expr(d, mut c, k, T_UNK) } }
+
+priv fn Q.rs_adt_plain(mut q: Q, r: Ref) -> bool { let a = q.rs_adt(r).to_u64(); !q.rs.adts[a].open }
+
+/// Checks the arguments of a call against `sig`, whose last entry is the result.
+priv fn Q.tc_args(mut q: Q, d: Doc, mut c: Tc, n: RsNode, sig: Vec<u32>, want: u32, from: u64, many: bool, at: u32, code: str) -> u32 {
+    let ret = sig[sig.len() - 1]
+    let np = sig.len() - 1
+    let got = n.n.to_u64()
+    if got != np && !(many && got > np) {
+        q.tc_skip_args(d, mut c, n)
+        // Arguments that could not be read are not counted.
+        for i in 0..n.n { if c.ast.at(c.ast.kid(n, i)).k == E_ERR { return ret } }
+        c.say(d, at, code, "this takes $np arguments but $got were supplied")
+        return ret
+    }
+    // Bounds that speak of one parameter are owed by its argument.
+    for k in from..q.rs.tab.obls.len() {
+        let me = q.rs.tab.obls[k].args[0]
+        for i in 0..np { if sig[i] == me || q.rs.tab.kind(sig[i]) == R_REF && q.rs.tab.arg(sig[i], 0) == me { q.rs.tab.obls[k].tok = c.ast.at(c.ast.kid(n, i.to_u32())).t0 } }
+    }
+    // What the result should be hints at the arguments.
+    let hints: Vec<u32> = []
+    let w = q.rs.tab.res(want)
+    if !q.rs.tab.open(w) && q.rs.tab.kind(q.rs.tab.res(ret)) != R_VAR && q.rs.tab.at(q.rs.tab.deep(ret, 0)).fl & F_VAR != 0 {
+        let m = q.rs.tab.mark()
+        if q.rs.tab.unify(ret, w, 0) { for i in 0..np { hints.push(q.rs.tab.deep(sig[i], 0)) } }
+        q.rs.tab.undo(m)
+    }
+    let later = false
+    for i in 0..n.n {
+        let k = c.ast.kid(n, i)
+        if c.ast.at(rs_unparen(c.ast, k)).k == E_CLOSURE { later = true; continue }
+        let j = i.to_u64()
+        if j >= np { let _ = q.tc_expr(d, mut c, k, T_UNK); continue }
+        q.tc_arg(d, mut c, k, sig[j], if j < hints.len() { hints[j] } else { NONE })
+    }
+    if later {
+        q.tc_settle(d, mut c)
+        for i in 0..n.n {
+            let k = c.ast.kid(n, i)
+            if c.ast.at(rs_unparen(c.ast, k)).k != E_CLOSURE { continue }
+            let j = i.to_u64()
+            if j >= np { let _ = q.tc_expr(d, mut c, k, T_UNK) } else { q.tc_arg(d, mut c, k, sig[j], if j < hints.len() { hints[j] } else { NONE }); q.tc_settle(d, mut c) }
+        }
+    }
+    if q.rs.tab.obls.len() > 0 && q.rs.tab.kind(q.rs.tab.res(ret)) == R_VAR { q.tc_settle(d, mut c) }
+    ret
+}
+
+/// An argument for parameter `want`, which the wanted result says should be `hint`.
+priv fn Q.tc_arg(mut q: Q, d: Doc, mut c: Tc, k: u32, want: u32, hint: u32) {
+    if hint == NONE || hint == want { let _ = q.tc_to(d, mut c, k, want); return }
+    let h = q.rs.tab.res(hint)
+    let hk = q.rs.tab.kind(h)
+    if q.rs.tab.open(h) || hk == R_STR || hk == R_SLICE || hk == R_DYN || hk == R_OPAQUE { let _ = q.tc_to_with(d, mut c, k, want, hint); return }
+    // The value is adjusted to the hint, which then settles the parameter.
+    let m = q.rs.tab.mark()
+    if !q.rs.tab.unify(h, want, 0) { q.rs.tab.undo(m); let _ = q.tc_to_with(d, mut c, k, want, hint); return }
+    let _ = q.tc_to(d, mut c, k, h)
+}
+
+fn rs_unparen(a: RsAst, e: u32) -> u32 { let i = e; for _k in 0..20 { if a.at(i).k == E_PAREN { i = a.at(i).a } else { break } }; i }
+
+priv fn Q.tc_mcall(mut q: Q, d: Doc, mut c: Tc, e: u32, n: RsNode, want: u32) -> u32 {
+    let t0 = q.tc_expr(d, mut c, n.a, T_UNK)
+    let t = q.rs.tab.res(t0)
+    if q.rs.tab.obls.len() > 0 && q.rs.tab.at(q.rs.tab.deep(t, 0)).fl & F_VAR != 0 { q.tc_settle(d, mut c); t = q.rs.tab.res(t0) }
+    let h = d.toks[n.b.to_u64()].h
+    let k = q.rs.tab.kind(t)
+    if k == R_NEVER || k == R_UNK || k == R_VAR { q.tc_skip_args(d, mut c, n); return T_UNK }
+    let from = q.rs.tab.obls.len()
+    let f = q.rs_method(t, h, c.file)
+    if f.k != 1 || f.ty == T_UNK {
+        q.tc_skip_args(d, mut c, n)
+        if (f.k == 0 || f.k == 4) && !q.rs_name_doubt(t, h) && (f.k == 4 || q.rust_closed(c.file, 0)) {
+            let s = q.rs_show(t)
+            let nm = d.tok_text(n.b.to_u64())
+            if f.k == 4 { let tr = q.w.x.name(Ref { file: f.r.file, sym: q.w.x.sym(f.r).parent }); c.say(d, n.b, "E0599", "no method named `$nm` found for `$s`: trait `$tr`, which provides it, is not in scope") }
+            else { c.say(d, n.b, "E0599", "no method named `$nm` found for `$s`") }
+        }
+        return T_UNK
+    }
+    c.uses[e.to_u64()] = f.r
+    c.how[e.to_u64()] = f.by + 1
+    q.tc_turbo(d, mut c, f, n.c.to_u64(), n.b.to_u64())
+    q.tc_owe(f.ty, n.b)
+    if q.w.x.sym(f.r).flags & S_UNSAFE != 0 && !c.unsafe_ { let nm = q.w.x.name(f.r); c.say(d, n.t0, "E0133", "call to unsafe method `$nm` is unsafe and needs an `unsafe` block") }
+    let sig = q.rs_sig_of(f.ty)
+    // The receiver again, now that all the parameters are named.
+    let recv = if f.by == 0 { f.at } else { q.rs.tab.ref_to(f.at, f.by - 1) }
+    let _ = q.rs.tab.unify(sig[0], recv, 0)
+    let rest = sig[1..].to_vec()
+    q.tc_args(d, mut c, n, rest, want, from, false, n.b, "E0061")
+}
+
+priv fn Q.tc_closure(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32) -> u32 {
+    // The parameters and result the surroundings ask for.
+    let ps: Vec<u32> = []
+    let known = false
+    let out = T_UNK
+    let w = q.rs.tab.res(want)
+    let wk = q.rs.tab.kind(w)
+    if wk == R_FNPTR { ps = q.rs.tab.list(w); out = ps[ps.len() - 1]; ps.truncate(ps.len() - 1); known = true }
+    else if wk == R_VAR {
+        for i in 0..q.rs.tab.obls.len() {
+            let o = q.rs.tab.obls[i].clone()
+            if o.done || o.args.len() < 2 || q.rs.tab.res(o.args[0]) != w || o.tr.file != q.rust_std() || !has(RS_FNS, q.w.x.sym(o.tr).h) { continue }
+            if o.h == RS_OUTPUT { out = o.out }
+            let tup = q.rs.tab.res(o.args[1])
+            if q.rs.tab.kind(tup) == R_TUPLE { ps = q.rs.tab.list(tup); known = true }
+        }
+    } else if wk == R_DYN || wk == R_OPAQUE || wk == R_PARAM {
+        let bs = if wk == R_PARAM { q.rs.penv.clone() } else { q.rs_own_bounds(w) }
+        for p in bs {
+            if p.ty != w || p.tr.file == NONE || !has(RS_FNS, q.w.x.sym(p.tr).h) || p.args.len() == 0 { continue }
+            let tup = q.rs.tab.res(p.args[0])
+            if q.rs.tab.kind(tup) == R_TUPLE { ps = q.rs.tab.list(tup); known = true }
+            for b in p.binds { if b.0 == RS_OUTPUT { out = b.1 } }
+        }
+    }
+    let mark = c.scope.len()
+    let v: Vec<u32> = []
+    for i in 0..n.n {
+        let p = c.ast.at(c.ast.kid(n, i))
+        let t = if p.b != 0 { q.tc_ty(d, c, p.b.to_u64(), p.c.to_u64()) } else { NONE }
+        if known && i.to_u64() < ps.len() { if t == NONE { t = ps[i.to_u64()] } else { let m = q.rs.tab.mark(); if !q.rs.tab.unify(t, ps[i.to_u64()], 0) { q.rs.tab.undo(m) } } }
+        if t == NONE { t = q.rs.tab.fresh(R_VAR) }
+        v.push(t)
+    }
+    let inner = T_UNK
+    if n.b != 0 { inner = q.tc_ty(d, c, n.b.to_u64(), n.c.to_u64()) } else if out != T_UNK && n.aux & 2 == 0 { inner = out } else { inner = q.rs.tab.fresh(R_VAR) }
+    v.push(if n.aux & 2 != 0 { q.rs.tab.one(R_ASYNC, 0, inner) } else { inner })
+    q.rs.closures += 1
+    let me = q.rs.tab.mk(RTy { k: R_CLOSURE, h: q.rs.closures }, v)
+    for i in 0..n.n { let p = c.ast.at(c.ast.kid(n, i)); c.pat_from = c.scope.len(); q.tc_pat(d, mut c, p.a, v[i.to_u64()], 0) }
+    let ret = c.ret
+    let div = c.div
+    let as_ = c.async_
+    let in_ = c.closure
+    let loops: Vec<RsLoop> = []
+    std.mem.swap(mut loops, mut c.loops)
+    c.ret = inner
+    c.async_ = n.aux & 2 != 0
+    c.closure = true
+    let at = c.ast.at(n.a).t0
+    q.tc_body(d, mut c, n.a, inner, at)
+    c.ret = ret
+    c.div = div
+    c.async_ = as_
+    c.closure = in_
+    std.mem.swap(mut loops, mut c.loops)
+    c.scope.truncate(mark)
+    me
+}
+
+// ---- Fields and indexes
+
+/// Whether code in `owner` of `file` sits in the module that declares `r`, or below it.
+priv fn Q.rs_sees(mut q: Q, file: u32, owner: u32, r: Ref) -> bool {
+    let target = Ref { file: r.file, sym: q.rust_scope(r.file, r.sym) }
+    let cur = Ref { file, sym: q.rust_scope(file, owner) }
+    for _i in 0..30 {
+        if cur == target { return true }
+        if cur.sym != NONE { cur = Ref { file: cur.file, sym: q.rust_scope(cur.file, q.w.x.sym(cur).parent) }; continue }
+        cur = q.rust_parent(cur.file)
+        if cur.file == NONE { return false }
+    }
+    true
+}
+
+priv fn Q.tc_field(mut q: Q, d: Doc, mut c: Tc, e: u32, n: RsNode) -> u32 {
+    let t0 = q.tc_expr(d, mut c, n.a, T_UNK)
+    let t = q.rs.tab.res(t0)
+    if q.rs.tab.kind(t) == R_VAR { q.tc_settle(d, mut c); t = q.rs.tab.res(t0) }
+    let tok = d.toks[n.b.to_u64()]
+    let h = tok.h
+    if tok.kind == T_NUM {
+        // `x.0.1` lexed as one number: `aux` 1 is its first part, 2 its second.
+        let s = d.src[tok.at.to_u64()..tok.end.to_u64()]
+        let dot = s.len()
+        for i in 0..s.len() { if s[i] == '.' && dot == s.len() { dot = i } }
+        h = hash(if n.aux == 1 { s[0..dot] } else if n.aux == 2 { s[dot + 1..] } else { s })
+    }
+    let (steps, sure) = q.rs_steps(t)
+    for i in 0..steps.len() {
+        let u = steps[i]
+        let y = q.rs.tab.at(u)
+        if y.k == R_TUPLE && tok.kind == T_NUM { for k in 0..y.n { let nm = "$k"; if hash(std.bytes.of_str(nm)) == h { return q.rs.tab.arg(u, k) } } }
+        if y.k != R_ADT || q.w.x.sym(y.r).kind != K_STRUCT { continue }
+        let a = q.rs_adt(y.r).to_u64()
+        for k in 0..q.rs.adts[a].vars[0].fields.len() {
+            let f = q.rs.adts[a].vars[0].fields[k]
+            if f.h != h { continue }
+            if y.r.file == q.rust_std() && q.rs.tab.kind(f.ty) == R_UNK { return T_UNK }
+            c.uses[e.to_u64()] = f.r
+            if !f.open && !q.rs_sees(c.file, c.owner, y.r) { let nm = d.tok_text(n.b.to_u64()); let s = q.rs_show(u); c.say(d, n.b, "E0616", "field `$nm` of `$s` is private") }
+            let x = q.rs.tab.sub(f.ty, REnv { o1: y.r, a1: q.rs.tab.list(u) })
+            return q.rs_norm(x)
+        }
+    }
+    if !sure { return T_UNK }
+    let k = q.rs.tab.kind(t)
+    if k == R_UNK || k == R_VAR || k == R_NEVER || k == R_PROJ { return T_UNK }
+    let s = q.rs_show(t)
+    let nm = d.tok_text(n.b.to_u64())
+    for u in steps { if q.rs.tab.kind(u) == R_ADT { let r = q.rs.tab.at(u).r; if r.file == q.rust_std() && i_boxless(q.w.x.name(r)) || !q.rs_adt_plain(r) { return T_UNK } } }
+    if rs_scalar(q.rs.tab.kind(steps[steps.len() - 1])) { c.say(d, n.b, "E0610", "`$s` is a primitive type and has no fields"); return T_UNK }
+    if tok.kind == T_IDENT && q.rs_method(t, h, c.file).k == 1 { c.say(d, n.b, "E0615", "attempted to take value of method `$nm` on type `$s`"); return T_UNK }
+    c.say(d, n.b, "E0609", "no field `$nm` on type `$s`")
+    T_UNK
+}
+
+/// Library types whose private fields the embedded library leaves out.
+priv fn i_boxless(name: str) -> bool { for p in RS_POINTERS { if p == name { return false } }; true }
+
+priv fn Q.tc_index(mut q: Q, d: Doc, mut c: Tc, n: RsNode) -> u32 {
+    let t0 = q.tc_expr(d, mut c, n.a, T_UNK)
+    let i = if n.b == NONE { T_UNK } else { q.tc_expr(d, mut c, n.b, T_UNK) }
+    q.tc_settle(d, mut c)
+    let t = q.rs.tab.res(t0)
+    let (steps, sure) = q.rs_steps(t)
+    let ir = q.rs.tab.res(i)
+    let ik = q.rs.tab.at(ir)
+    let tr = q.rs_lang("Index")
+    for u in steps {
+        let y = q.rs.tab.at(u)
+        if y.k == R_UNK || y.k == R_VAR { return T_UNK }
+        if y.k == R_ARRAY || y.k == R_SLICE || y.k == R_STR {
+            let el = if y.k == R_STR { T_UNK } else { q.rs.tab.arg(u, 0) }
+            if y.k != R_STR && (ik.k == R_IVAR || ir == T_USIZE) { let _ = q.rs.tab.unify(ir, T_USIZE, 0); return el }
+            if ik.k == R_ADT && ik.r.file == q.rust_std() && q.w.x.name(ik.r).starts_with("Range") {
+                if ik.n > 0 { let m = q.rs.tab.mark(); let b = q.rs.tab.arg(ir, 0); if !q.rs.tab.unify(b, T_USIZE, 0) { q.rs.tab.undo(m); q.tc_bad_index(d, mut c, n, u, ir); return T_UNK } }
+                return if y.k == R_STR { T_STRT } else { q.rs.tab.one(R_SLICE, 0, el) }
+            }
+            if q.rs.tab.open(ir) || ik.k == R_PARAM || ik.k == R_ADT || ik.k == R_NEVER || ik.k == R_OPAQUE || ik.k == R_TUPLE { return T_UNK }
+            q.tc_bad_index(d, mut c, n, u, ir)
+            return el
+        }
+        if y.k != R_ADT && y.k != R_PARAM && y.k != R_OPAQUE && y.k != R_DYN { continue }
+        let v = q.rs.tab.fresh(R_VAR)
+        let s = q.rs_select(tr, u, [v], 0)
+        if s.k == 0 { continue }
+        // A plain number indexes by `usize` where it can.
+        if ik.k == R_IVAR && q.rs_select(tr, u, [T_USIZE], 0).k == 1 { let _ = q.rs.tab.unify(ir, T_USIZE, 0) }
+        let s3 = q.rs_select(tr, u, [ir], 0)
+        if s3.k == 0 { if !q.rs_type_doubt(u) || y.r.file == q.rust_std() { q.tc_bad_index(d, mut c, n, u, ir) }; return T_UNK }
+        let p = q.rs.tab.mk(RTy { k: R_PROJ, h: RS_OUTPUT, r: tr }, [u, ir])
+        return q.rs_norm(p)
+    }
+    if sure && !q.rs_type_doubt(t) { let s = q.rs_show(t); c.say(d, n.t0, "E0608", "cannot index into a value of type `$s`") }
+    T_UNK
+}
+
+priv fn Q.tc_bad_index(mut q: Q, d: Doc, mut c: Tc, n: RsNode, t: u32, i: u32) {
+    if q.rs.tab.at(q.rs.tab.deep(i, 0)).fl & (F_UNK | F_VAR | F_PROJ) != 0 { return }
+    let s = q.rs_show(t)
+    let k = q.rs_show(i)
+    let at = c.ast.at(n.b).t0
+    c.say(d, at, "E0277", "the type `$s` cannot be indexed by `$k`")
+}
+
+// ---- Operators
+
+priv fn Q.tc_unary(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32) -> u32 {
+    let t0 = q.tc_expr(d, mut c, n.a, if n.op == STAR { T_UNK } else { want })
+    let t = q.rs.tab.res(t0)
+    if q.rs.tab.kind(t) == R_VAR { q.tc_settle(d, mut c); t = q.rs.tab.res(t0) }
+    let y = q.rs.tab.at(t)
+    if q.rs.tab.open(t) || y.k == R_NEVER { return T_UNK }
+    if n.op == STAR {
+        let u = q.rs_deref(t, true)
+        if u == NONE {
+            if y.k == R_ADT && (y.r.file == q.rust_std() || q.rs_type_doubt(t)) { return T_UNK }
+            let s = q.rs_show(t)
+            c.say(d, n.t0, "E0614", "type `$s` cannot be dereferenced")
+            return T_UNK
+        }
+        if y.k == R_PTR && !c.unsafe_ { c.say(d, n.t0, "E0133", "dereference of raw pointer is unsafe and needs an `unsafe` block") }
+        return u
+    }
+    let u = if y.k == R_REF { q.rs.tab.res(q.rs.tab.arg(t, 0)) } else { t }
+    let uy = q.rs.tab.at(u)
+    let not = n.op == BANG
+    if not && (uy.k == R_BOOL || q.rs.tab.is_int(u)) { return u }
+    if !not && (q.rs.tab.is_float(u) || uy.k == R_IVAR || uy.k == R_INT && uy.m >= 6) { return u }
+    if q.rs.tab.open(u) { return T_UNK }
+    if uy.k == R_ADT || uy.k == R_PARAM || uy.k == R_OPAQUE || uy.k == R_DYN {
+        let tr = q.rs_lang(if not { "Not" } else { "Neg" })
+        let s = q.rs_select(tr, t, [], 0)
+        if s.k == 1 { let p = q.rs.tab.mk(RTy { k: R_PROJ, h: RS_OUTPUT, r: tr }, [t]); return q.rs_norm(p) }
+        if s.k == 2 { return T_UNK }
+    }
+    let s = q.rs_show(t)
+    let op = if not { "!" } else { "-" }
+    c.say(d, n.t0, "E0600", "cannot apply unary operator `$op` to type `$s`")
+    T_UNK
+}
+
+fn rs_op_trait(op: u32) -> str {
+    if op == PLUS { "Add" } else if op == MINUS { "Sub" } else if op == STAR { "Mul" } else if op == pk("/") { "Div" } else if op == pk("%") { "Rem" }
+    else if op == AMP { "BitAnd" } else if op == PIPE { "BitOr" } else if op == pk("^") { "BitXor" } else if op == pk("<<") { "Shl" } else if op == pk(">>") { "Shr" }
+    else if op == pk("==") || op == pk("!=") { "PartialEq" } else { "PartialOrd" }
+}
+
+fn rs_op_text(op: u32) -> str {
+    let b: Vec<u8> = []
+    let v = op
+    while v > 0 { b.push((v & 255).to_u8()); v = v >> 8 }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Whether the language itself defines operators on `k`.
+fn rs_scalar(k: u8) -> bool { k == R_INT || k == R_IVAR || k == R_FLOAT || k == R_FVAR || k == R_BOOL || k == R_CHAR }
+
+priv fn Q.tc_binary(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32) -> u32 {
+    if n.op == pk("&&") || n.op == pk("||") {
+        // Names a `let` binds on the left hold on the right.
+        q.tc_cond(d, mut c, n.a)
+        let was = c.div
+        q.tc_cond(d, mut c, n.b)
+        c.div = was
+        return RS_T_BOOL
+    }
+    let cmp = n.op == pk("==") || n.op == pk("!=") || n.op == LT || n.op == GT || n.op == pk("<=") || n.op == pk(">=")
+    let shift = n.op == pk("<<") || n.op == pk(">>")
+    let wk = q.rs.tab.kind(q.rs.tab.res(want))
+    let a0 = q.tc_expr(d, mut c, n.a, if !cmp && (wk == R_INT || wk == R_FLOAT) { want } else { T_UNK })
+    let a = q.rs.tab.res(a0)
+    if q.rs.tab.kind(a) == R_VAR { q.tc_settle(d, mut c); a = q.rs.tab.res(a0) }
+    let ak = q.rs.tab.kind(a)
+    let b0 = q.tc_expr(d, mut c, n.b, if ak == R_INT && !shift || ak == R_FLOAT { a } else { T_UNK })
+    let b = q.rs.tab.res(b0)
+    if q.rs.tab.kind(b) == R_VAR && q.rs.tab.obls.len() > 0 { q.tc_settle(d, mut c); b = q.rs.tab.res(b0) }
+    a = q.rs.tab.res(a)
+    let r = q.tc_op(d, mut c, n, a, b, cmp, shift, false)
+    if cmp { RS_T_BOOL } else { r }
+}
+
+/// The result of an operator on types `a` and `b`; `assign` for `+=` and its kind.
+priv fn Q.tc_op(mut q: Q, d: Doc, mut c: Tc, n: RsNode, a: u32, b: u32, cmp: bool, shift: bool, assign: bool) -> u32 {
+    let ay = q.rs.tab.at(a)
+    let by = q.rs.tab.at(b)
+    if ay.k == R_NEVER || by.k == R_NEVER { return T_UNK }
+    // The language's own operators, also through one reference on either side.
+    let ua = if ay.k == R_REF && !assign && !cmp { q.rs.tab.res(q.rs.tab.arg(a, 0)) } else { a }
+    let ub = if by.k == R_REF && !cmp { q.rs.tab.res(q.rs.tab.arg(b, 0)) } else { b }
+    let ak = q.rs.tab.kind(ua)
+    let bk = q.rs.tab.kind(ub)
+    let op = rs_op_text(n.op)
+    if ak == R_UNK || ak == R_VAR && !cmp || ak == R_PROJ || bk == R_PROJ { return T_UNK }
+    if rs_scalar(ak) && (rs_scalar(bk) || bk == R_VAR || bk == R_UNK) {
+        if bk == R_UNK { return if shift { ua } else { T_UNK } }
+        let int = q.rs.tab.is_int(ua)
+        let num = int || q.rs.tab.is_float(ua)
+        let bits = n.op == AMP || n.op == PIPE || n.op == pk("^")
+        let has_op = cmp || bits && (ak == R_BOOL || int) || shift && int || !bits && !shift && num
+        if !has_op {
+            let s = q.rs_show(a)
+            let w = q.rs_show(b)
+            if assign { c.say(d, n.t0, "E0368", "binary assignment operation `$op=` cannot be applied to type `$s`") } else { c.say(d, n.t0, "E0369", "no implementation for `$s $op $w`") }
+            return T_UNK
+        }
+        if shift && (bk == R_VAR || q.rs.tab.is_int(ub)) { return ua }
+        if bk == R_VAR {
+            if cmp { let _ = q.rs.tab.unify(ua, ub, 0); return RS_T_BOOL }
+            if assign { return T_UNIT }
+            let p = q.rs.tab.mk(RTy { k: R_PROJ, h: RS_OUTPUT, r: q.rs_lang(rs_op_trait(n.op)) }, [a, b])
+            return q.rs_norm(p)
+        }
+        if q.rs.tab.unify(ua, ub, 0) { return q.rs.tab.res(ua) }
+        let x = q.rs_show(ua)
+        let w = q.rs_show(ub)
+        // A bare literal of another kind fails the bound; two settled types do not match.
+        let mixed = ak == R_IVAR || bk == R_IVAR || ak == R_FVAR || bk == R_FVAR
+        if !mixed || cmp { let at = c.ast.at(n.b).t0; c.say(d, at, "E0308", "mismatched types: expected `$x`, found `$w`") }
+        if !cmp { let at = rs_op_tok(d, c.ast, n); c.say(d, at, "E0277", "no implementation for `$x $op $w`") }
+        return if cmp { RS_T_BOOL } else { ua }
+    }
+    if cmp {
+        if ak == R_VAR || bk == R_VAR || bk == R_UNK { let m = q.rs.tab.mark(); if !q.rs.tab.unify(a, b, 0) { q.rs.tab.undo(m) }; return RS_T_BOOL }
+        let tr = q.rs_lang(rs_op_trait(n.op))
+        return q.tc_compare(d, mut c, n, a, b, tr, op)
+    }
+    let name = rs_op_trait(n.op)
+    let long = "${name}Assign"
+    let tr = q.rs_lang(if assign { long } else { name })
+    if tr.file == NONE { return T_UNK }
+    // With one impl for the left side, the right one is adjusted to it.
+    let v = q.rs.tab.fresh(R_VAR)
+    let s = q.rs_select(tr, a, [v], 0)
+    if s.k == 0 {
+        if ay.k == R_ADT && q.rs_impl_doubt(tr, a) { return T_UNK }
+        let x = q.rs_show(a)
+        let w = q.rs_show(b)
+        if assign { c.say(d, n.t0, "E0368", "binary assignment operation `$op=` cannot be applied to type `$x`") } else { c.say(d, n.t0, "E0369", "cannot apply `$op` to types `$x` and `$w`") }
+        return T_UNK
+    }
+    let rhs = b
+    if s.k == 1 {
+        q.rs.tab.obls.push(RsObl { tr, args: [a, v], tok: n.t0, why: WHY_OP })
+        q.tc_settle(d, mut c)
+        if q.rs.tab.kind(q.rs.tab.res(v)) != R_VAR {
+            let m = q.rs.tab.mark()
+            if !q.rs_coerce(b, v) { q.rs.tab.undo(m); let bn = c.ast.at(n.b); q.tc_mismatch(d, mut c, bn, v, b); return T_UNK }
+            rhs = v
+        }
+    } else {
+        let s2 = q.rs_select(tr, a, [b], 0)
+        if s2.k == 0 && q.rs.tab.at(q.rs.tab.deep(b, 0)).fl & (F_VAR | F_UNK | F_PROJ) == 0 && !(ay.k == R_ADT && q.rs_impl_doubt(tr, a)) { let x = q.rs_show(a); let w = q.rs_show(b); let at = rs_op_tok(d, c.ast, n); c.say(d, at, "E0277", "no implementation for `$x $op $w`") }
+        if s2.k != 1 { return T_UNK }
+    }
+    if assign { return T_UNIT }
+    let p = q.rs.tab.mk(RTy { k: R_PROJ, h: RS_OUTPUT, r: tr }, [a, rhs])
+    q.rs_norm(p)
+}
+
+/// The operator's token of a binary expression.
+fn rs_op_tok(d: Doc, a: RsAst, n: RsNode) -> u32 {
+    if n.k == E_MACRO { return n.t0 }
+    let i = a.at(n.a).t1
+    while i < n.t1 && is_punct(d.toks[i.to_u64()], RP) { i += 1 }
+    i
+}
+
+priv fn Q.tc_compare(mut q: Q, d: Doc, mut c: Tc, n: RsNode, a: u32, b: u32, tr: Ref, op: str) -> u32 {
+    let x = a
+    let y = b
+    // References compare as what they refer to.
+    for _i in 0..8 { if q.rs.tab.kind(x) == R_REF && q.rs.tab.kind(y) == R_REF { x = q.rs.tab.res(q.rs.tab.arg(x, 0)); y = q.rs.tab.res(q.rs.tab.arg(y, 0)) } else { break } }
+    let m = q.rs.tab.mark()
+    if q.rs.tab.unify(x, y, 0) { if rs_scalar(q.rs.tab.kind(x)) || x == T_STRT { return RS_T_BOOL } } else { q.rs.tab.undo(m) }
+    let s = q.rs_select(tr, x, [y], 0)
+    if s.k != 0 { return RS_T_BOOL }
+    let xs = q.rs.tab.at(q.rs.tab.deep(x, 0))
+    let ys = q.rs.tab.at(q.rs.tab.deep(y, 0))
+    if (xs.fl | ys.fl) & (F_UNK | F_VAR | F_PROJ) != 0 { return RS_T_BOOL }
+    if q.rs_impl_doubt(tr, x) || q.rs_impl_doubt(tr, y) { return RS_T_BOOL }
+    let p = q.rs_show(a)
+    let w = q.rs_show(b)
+    let v = q.rs.tab.fresh(R_VAR)
+    let any = q.rs_select(tr, x, [v], 0)
+    if any.k == 0 || x == y { c.say(d, n.t0, "E0369", "binary operation `$op` cannot be applied to type `$p`"); return RS_T_BOOL }
+    if any.k == 1 && (q.rs.tab.kind(a) == R_REF) == (q.rs.tab.kind(b) == R_REF) { let at = c.ast.at(n.b).t0; c.say(d, at, "E0308", "mismatched types: expected `$p`, found `$w`"); return RS_T_BOOL }
+    let ot = rs_op_tok(d, c.ast, n)
+    c.say(d, ot, "E0277", "can't compare `$p` with `$w`")
+    RS_T_BOOL
+}
+
+priv fn Q.tc_opassign(mut q: Q, d: Doc, mut c: Tc, n: RsNode) {
+    let a0 = q.tc_expr(d, mut c, n.a, T_UNK)
+    let a = q.rs.tab.res(a0)
+    if q.rs.tab.kind(a) == R_VAR { q.tc_settle(d, mut c); a = q.rs.tab.res(a0) }
+    let shift = n.op == pk("<<") || n.op == pk(">>")
+    let ak = q.rs.tab.kind(a)
+    let b0 = q.tc_expr(d, mut c, n.b, if ak == R_INT && !shift || ak == R_FLOAT { a } else { T_UNK })
+    let b = q.rs.tab.res(b0)
+    if !rs_place(c.ast, n.a, false, 0) { c.say(d, n.t0, "E0067", "invalid left-hand side of assignment"); return }
+    let _ = q.tc_op(d, mut c, n, a, b, false, shift, true)
+}
+
+priv fn Q.tc_try(mut q: Q, d: Doc, mut c: Tc, n: RsNode) -> u32 {
+    let t0 = q.tc_expr(d, mut c, n.a, T_UNK)
+    let t = q.rs.tab.res(t0)
+    if q.rs.tab.obls.len() > 0 && q.rs.tab.at(q.rs.tab.deep(t, 0)).fl & F_VAR != 0 { q.tc_settle(d, mut c); t = q.rs.tab.res(t0) }
+    let y = q.rs.tab.at(t)
+    if q.rs.tab.open(t) || y.k == R_NEVER { return T_UNK }
+    let at = n.t1 - 1
+    let res = q.rs_lang("Result")
+    let opt = q.rs_lang("Option")
+    let try_ = q.rs_lang("Try")
+    if y.k != R_ADT || y.r != res && y.r != opt {
+        if q.rs_select(try_, t, [], 0).k == 0 { let s = q.rs_show(t); c.say(d, at, "E0277", "the `?` operator can only be applied to values that implement `Try`, not to `$s`") }
+        return T_UNK
+    }
+    if c.ret == NONE { return q.rs.tab.arg(t, 0) }
+    let r = q.rs.tab.res(c.ret)
+    let ry = q.rs.tab.at(r)
+    if ry.k == R_ADT && ry.r == y.r {
+        if y.r == res { let from = q.rs_lang("From"); q.rs.tab.obls.push(RsObl { tr: from, args: [q.rs.tab.arg(r, 1), q.rs.tab.arg(t, 1)], tok: at, why: WHY_TRY }) }
+    } else if ry.k == R_VAR {
+        let v = q.rs.tab.fresh(R_VAR)
+        let e = q.rs.tab.fresh(R_VAR)
+        let o = if y.r == opt { q.rs.tab.adt(opt, [v]) } else { q.rs.tab.adt(res, [v, e]) }
+        let _ = q.rs.tab.unify(r, o, 0)
+    } else if ry.k != R_UNK && ry.k != R_PROJ && ry.k != R_OPAQUE && ry.k != R_PARAM {
+        let own = ry.k != R_ADT || ry.r == res || ry.r == opt
+        if own || q.rs_select(try_, r, [], 0).k == 0 { let s = q.rs_show(t); let w = q.rs_show(r); c.say(d, at, "E0277", "the `?` operator on `$s` cannot be used in a function that returns `$w`") }
+    }
+    q.rs.tab.arg(t, 0)
+}
+
+/// Whether `from as to` is allowed.
+priv fn Q.tc_cast(mut q: Q, d: Doc, mut c: Tc, e: u32, from: u32, to: u32) {
+    let n = c.ast.at(e)
+    let a = q.rs.tab.res(from)
+    let b = q.rs.tab.res(to)
+    let x = q.rs.tab.at(a)
+    let y = q.rs.tab.at(b)
+    if q.rs.tab.open(a) || q.rs.tab.open(b) || x.k == R_NEVER { return }
+    if (q.rs.tab.at(q.rs.tab.deep(a, 0)).fl | q.rs.tab.at(q.rs.tab.deep(b, 0)).fl) & (F_UNK | F_PROJ) != 0 { return }
+    let m = q.rs.tab.mark()
+    if q.rs_coerce(a, b) { return }
+    q.rs.tab.undo(m)
+    let ni = q.rs.tab.is_int(a)
+    let num = ni || q.rs.tab.is_float(a)
+    if num && (y.k == R_INT || y.k == R_FLOAT) || (x.k == R_BOOL || x.k == R_CHAR) && y.k == R_INT || a == T_U8 && y.k == R_CHAR { return }
+    let s = q.rs_show(a)
+    let w = q.rs_show(b)
+    if y.k == R_CHAR && num { c.say(d, n.t0, "E0604", "only `u8` can be cast as `char`, not `$s`"); return }
+    if y.k == R_BOOL && num { c.say(d, n.t0, "E0054", "cannot cast `$s` as `bool`"); return }
+    if y.k == R_STR || y.k == R_SLICE || y.k == R_DYN { c.say(d, n.t0, "E0620", "cast to unsized type: `$s` as `$w`"); return }
+    if x.k == R_ADT && y.k == R_INT && q.w.x.sym(x.r).kind == K_ENUM {
+        let i = q.rs_adt(x.r).to_u64()
+        let plain = true
+        for v in q.rs.adts[i].vars { if v.fields.len() > 0 { plain = false } }
+        if plain || q.rs.adts[i].open { return }
+    }
+    let fun = x.k == R_FNDEF || x.k == R_FNPTR
+    if x.k == R_PTR && (y.k == R_PTR || y.k == R_INT) || ni && y.k == R_PTR || fun && (y.k == R_PTR || y.k == R_INT) { return }
+    if x.k == R_REF && y.k == R_PTR && q.rs.tab.kind(q.rs.tab.res(q.rs.tab.arg(a, 0))) == R_ARRAY && x.m >= y.m { return }
+    let prim = y.k == R_INT || y.k == R_FLOAT || y.k == R_PTR
+    if prim && (x.k == R_REF || rs_scalar(x.k) || x.k == R_PTR || fun) { c.say(d, n.t0, "E0606", "casting `$s` as `$w` is invalid"); return }
+    c.say(d, n.t0, "E0605", "non-primitive cast: `$s` as `$w`")
+}
+
+// ---- Struct literals and macros
+
+/// The type and variant a struct literal or pattern's path names.
+priv fn Q.tc_shape(mut q: Q, d: Doc, c: Tc, n: RsNode) -> (u32, Ref) {
+    let a = n.a.to_u64()
+    let b = n.b.to_u64()
+    let cx = RsCx { toks: d.toks.view_of(), src: d.src.view_of(), file: c.file, owner: c.owner }
+    if !is_punct(d.toks[a], LT) {
+        let p = rs_segments(d.toks, a, b)
+        let k = p.hs.len()
+        if k == 0 { return (T_UNK, NOREF) }
+        let t = T_UNK
+        if p.hs[0] == RS_BIGSELF { if k == 2 { t = q.rs_self(c.file, c.owner) } }
+        else {
+            let h = q.rs_hit(c.file, c.owner, p.hs, NS_ANY, p.rooted)
+            if h.def == DEF_SYM {
+                let y = q.w.x.sym(h.r)
+                if y.kind == K_VARIANT && h.used.to_u64() == k { let own = Ref { file: h.r.file, sym: y.parent }; let v = q.tc_targs(d, c, own, if k > 1 { p.gs[k - 2] } else { 0 }); return (q.rs.tab.adt(own, v), h.r) }
+                if is_type_kind(y.kind) && y.kind != K_INTERFACE && h.used.to_u64() + 1 == k {
+                    q.rs.holes = true
+                    let t0 = q.rs_named(cx, h.r, p.gs[k - 2])
+                    q.rs.holes = false
+                    t = q.rs_norm(t0)
+                }
+            }
+        }
+        t = q.rs.tab.res(t)
+        let z = q.rs.tab.at(t)
+        if z.k == R_ADT && q.w.x.sym(z.r).kind == K_ENUM { let v = q.rs_child(z.r, p.hs[k - 1], 2); return if v.file == NONE { (T_UNK, NOREF) } else { (t, v) } }
+    }
+    let t0 = q.tc_ty(d, c, a, b)
+    let t = q.rs.tab.res(t0)
+    let y = q.rs.tab.at(t)
+    if y.k == R_ADT && q.w.x.sym(y.r).kind == K_STRUCT { (t, y.r) } else { (T_UNK, NOREF) }
+}
+
+const NOPOS: u64 = 4294967295
+
+/// Where variant `v` is in the list of type `own`'s.
+priv fn Q.rs_variant_at(mut q: Q, own: Ref, v: Ref) -> (u64, u64) {
+    if own.file == NONE || own.sym == NONE { return (0, NOPOS) }
+    let a = q.rs_adt(own).to_u64()
+    for i in 0..q.rs.adts[a].vars.len() { if q.rs.adts[a].vars[i].r == v { return (a, i) } }
+    (a, NOPOS)
+}
+
+/// The names of the fields of a variant that are not in `given`, those under a `cfg` left out.
+priv fn Q.rs_missing(q: Q, a: u64, i: u64, given: Vec<u32>) -> str {
+    let miss: Vec<str> = []
+    let named = q.rs.adts[a].vars[i].shape == V_NAMED
+    for j in 0..q.rs.adts[a].vars[i].fields.len() {
+        let f = q.rs.adts[a].vars[i].fields[j]
+        if given.contains(f.h) || named && q.w.x.sym(f.r).flags & (S_CFG | S_OFF) != 0 { continue }
+        miss.push(if named { q.w.x.name(f.r) } else { "$j" })
+    }
+    std.text.join(miss, "`, `")
+}
+
+priv fn Q.tc_struct(mut q: Q, d: Doc, mut c: Tc, e: u32, n: RsNode, want: u32) -> u32 {
+    let (t, v) = q.tc_shape(d, c, n)
+    c.uses[e.to_u64()] = v
+    let own = if t == T_UNK || v.file == NONE { NOREF } else { q.rs.tab.at(t).r }
+    let (a, i) = q.rs_variant_at(own, v)
+    if i == NOPOS {
+        for k in 0..n.n { let f = c.ast.at(c.ast.kid(n, k)); let _ = q.tc_expr(d, mut c, f.b, T_UNK) }
+        if n.c != NONE { let _ = q.tc_expr(d, mut c, n.c, T_UNK) }
+        return T_UNK
+    }
+    let e1 = REnv { o1: own, a1: q.rs.tab.list(t) }
+    let wr = q.rs.tab.res(want)
+    if q.rs.tab.kind(wr) == R_ADT && q.rs.tab.at(wr).r == own { let m = q.rs.tab.mark(); if !q.rs.tab.unify(t, wr, 0) { q.rs.tab.undo(m) } }
+    let given: Vec<u32> = []
+    let odd = q.rs.adts[a].open
+    let vis = q.rs_sees(c.file, c.owner, own)
+    let name = q.w.x.name(v)
+    for k in 0..n.n {
+        let f = c.ast.at(c.ast.kid(n, k))
+        let tok = d.toks[f.a.to_u64()]
+        let h = if tok.kind == T_NUM { hash(d.src[tok.at.to_u64()..tok.end.to_u64()]) } else { tok.h }
+        let at = NOPOS
+        for j in 0..q.rs.adts[a].vars[i].fields.len() { if q.rs.adts[a].vars[i].fields[j].h == h { at = j } }
+        let nm = d.tok_text(f.a.to_u64())
+        if at == NOPOS {
+            let _ = q.tc_expr(d, mut c, f.b, T_UNK)
+            if odd { continue }
+            if q.w.x.sym(v).kind == K_VARIANT { c.say(d, f.a, "E0559", "variant `$name` has no field named `$nm`") } else { c.say(d, f.a, "E0560", "struct `$name` has no field named `$nm`") }
+            continue
+        }
+        if given.contains(h) { c.say(d, f.a, "E0062", "field `$nm` specified more than once") }
+        given.push(h)
+        let fl = q.rs.adts[a].vars[i].fields[at]
+        if !fl.open && !vis { c.say(d, f.a, "E0451", "field `$nm` of `$name` is private") }
+        let ft0 = q.rs.tab.sub(fl.ty, e1)
+        let ft = q.rs_norm(ft0)
+        let _ = q.tc_to(d, mut c, f.b, ft)
+    }
+    if n.c != NONE { if c.ast.at(n.c).k != E_HOLE { let _ = q.tc_to(d, mut c, n.c, t) } }
+    else if !odd && !c.ast.odd && !q.rs.adts[a].union_ {
+        let l = q.rs_missing(a, i, given)
+        if l.len() > 0 { c.say(d, n.t0, "E0063", "missing fields `$l` in initializer of `$name`") }
+    }
+    q.rs_need(own, e1, n.t0, WHY_CALL)
+    t
+}
+
+const RS_VALUE_MACROS: [u32; 11] = [hash(b"concat"), hash(b"stringify"), hash(b"include_str"), hash(b"env"), hash(b"file"), hash(b"module_path"), hash(b"line"), hash(b"column"), hash(b"cfg"), hash(b"option_env"), hash(b"include_bytes")]
+
+priv fn Q.tc_macro(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32) -> u32 {
+    let h = d.toks[(n.b - 1).to_u64()].h
+    let ours = !has(RS_EXPR_MACROS, h) && !has(RS_VALUE_MACROS, h)
+    if !ours { for r in q.w.x.named(h) { if q.w.x.sym(r).kind == K_MACRO && !q.w.x.files[r.file.to_u64()].external { ours = true } } }
+    let name = d.tok_text((n.b - 1).to_u64())
+    if ours { if c.div == 0 { c.div = 2 }; return T_UNK }
+    if name == "vec" {
+        let v = q.rs_lang("Vec")
+        if n.n == 0 || v.file == NONE { return T_UNK }
+        let w = q.rs.tab.res(want)
+        let hint = if q.rs.tab.kind(w) == R_ADT && q.rs.tab.at(w).r == v { q.rs.tab.arg(w, 0) } else { T_UNK }
+        let k = c.ast.at(c.ast.kid(n, 0))
+        let el = T_UNK
+        if k.k == E_ARRAY { el = q.tc_elems(d, mut c, k, hint) }
+        else if k.k == E_REPEAT {
+            el = q.tc_expr(d, mut c, k.a, hint)
+            let _ = q.tc_to(d, mut c, k.b, T_USIZE)
+            let cl = q.rs_lang("Clone")
+            q.rs.tab.obls.push(RsObl { tr: cl, args: [el], tok: c.ast.at(k.a).t0 })
+        }
+        return q.rs.tab.adt(v, [el])
+    }
+    if name == "matches" {
+        if n.n < 2 { return RS_T_BOOL }
+        let on = c.ast.kid(n, 0)
+        let t = q.tc_expr(d, mut c, on, T_UNK)
+        let mark = c.scope.len()
+        c.pat_from = mark
+        let pat = c.ast.kid(n, 1)
+        q.tc_pat(d, mut c, pat, t, 0)
+        if n.n > 2 { let g = c.ast.kid(n, 2); let _ = q.tc_to(d, mut c, g, RS_T_BOOL) }
+        c.scope.truncate(mark)
+        return RS_T_BOOL
+    }
+    let ts: Vec<u32> = []
+    for i in 0..n.n {
+        let k = c.ast.kid(n, i)
+        let x = c.ast.at(k)
+        // `name = value`
+        if x.k == E_ASSIGN { ts.push(q.tc_expr(d, mut c, x.b, T_UNK)); continue }
+        if i == 0 && (name == "assert" || name == "debug_assert") { let _ = q.tc_to(d, mut c, k, RS_T_BOOL); ts.push(RS_T_BOOL); continue }
+        ts.push(q.tc_expr(d, mut c, k, T_UNK))
+    }
+    match name {
+        "format" => { q.tc_format(d, c, n, ts, 0); q.rs_libty("String", []) }
+        "println" | "print" | "eprintln" | "eprint" => { q.tc_format(d, c, n, ts, 0); T_UNIT }
+        "assert" | "debug_assert" => { q.tc_format(d, c, n, ts, 1); T_UNIT }
+        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
+            if ts.len() >= 2 {
+                let bin = RsNode { k: E_MACRO, op: pk("=="), a: c.ast.kid(n, 0), b: c.ast.kid(n, 1), t0: n.t0, t1: n.t1 }
+                let a = q.rs.tab.res(ts[0])
+                let b = q.rs.tab.res(ts[1])
+                if q.rs.tab.kind(b) != R_UNK { let _ = q.tc_op(d, mut c, bin, a, b, true, false, false) }
+                q.tc_format(d, c, n, ts, 2)
+            }
+            T_UNIT
+        }
+        "panic" | "todo" | "unreachable" | "unimplemented" => { q.tc_format(d, c, n, ts, 0); c.div = 1; T_NEVER }
+        "bail" => { c.div = 1; T_NEVER }
+        "write" | "writeln" => {
+            q.tc_format(d, c, n, ts, 1)
+            if ts.len() == 0 { return T_UNK }
+            let f = q.rs_method(ts[0], hash(b"write_fmt"), c.file)
+            if f.k != 1 || f.ty == T_UNK { return T_UNK }
+            let s = q.rs_sig_of(f.ty)
+            s[s.len() - 1]
+        }
+        "dbg" => if ts.len() == 1 { ts[0] } else { q.rs.tab.tuple(ts) }
+        "concat" | "stringify" | "include_str" | "env" | "file" | "module_path" => q.rs_strref()
+        "line" | "column" => T_U32
+        "cfg" => RS_T_BOOL
+        "option_env" => { let s = q.rs_strref(); q.rs_libty("Option", [s]) }
+        "format_args" => q.rs_libty("Arguments", [])
+        "ensure" => T_UNIT
+        _ => T_UNK
+    }
+}
+
+/// Each `{}` of a format string asks its argument for the trait it prints with.
+priv fn Q.tc_format(mut q: Q, d: Doc, c: Tc, n: RsNode, ts: Vec<u32>, first: u32) {
+    if first >= n.n { return }
+    let f = c.ast.at(c.ast.kid(n, first))
+    if f.k != E_LIT || f.aux != LIT_STR { return }
+    let t = d.toks[f.a.to_u64()]
+    let s = d.src[t.at.to_u64()..t.end.to_u64()].to_vec()
+    let next: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '{' { i += 1; continue }
+        if i + 1 < s.len() && s[i + 1] == '{' { i += 2; continue }
+        let e = i + 1
+        while e < s.len() && s[e] != '}' { e += 1 }
+        let colon = i + 1
+        while colon < e && s[colon] != ':' { colon += 1 }
+        let name = s[i + 1..colon].to_vec()
+        let last: u8 = 0
+        // Widths taken from arguments shift the count.
+        for k in colon..e { if s[k] == '*' || s[k] == '$' { return }; if k > colon { last = s[k] } }
+        i = e + 1
+        let arg = T_UNK
+        let at = NONE
+        let nth = NOPOS
+        if name.len() == 0 { nth = next; next += 1 }
+        else if name[0] >= '0' && name[0] <= '9' { nth = rs_int_value(name) ?? return }
+        else {
+            let h = hash(name)
+            for k in first + 1..n.n { let x = c.ast.at(c.ast.kid(n, k)); if x.k == E_ASSIGN { let p = c.ast.at(x.a); if p.k == E_PATH && d.toks[p.a.to_u64()].h == h { arg = ts[k.to_u64()]; at = x.t0 } } }
+            if at == NONE { let l = c.find(h); if l != NONE { arg = c.locals[l.to_u64()].ty; at = f.a } }
+        }
+        if nth != NOPOS { let k = first.to_u64() + 1 + nth; if k < ts.len() { arg = ts[k]; at = c.ast.at(c.ast.kid(n, k.to_u32())).t0 } }
+        if at == NONE { continue }
+        let by = if last == '?' { "Debug" } else if last == 'x' { "LowerHex" } else if last == 'X' { "UpperHex" } else if last == 'b' { "Binary" } else if last == 'o' { "Octal" } else if last == 'e' { "LowerExp" } else if last == 'E' { "UpperExp" } else if last == 'p' { "Pointer" } else { "Display" }
+        let tr = q.rs_lang(by)
+        if tr.file != NONE { q.rs.tab.obls.push(RsObl { tr, args: [arg], tok: at, why: WHY_FMT }) }
+    }
+}
+
+// ---- Patterns
+
+/// Binds the names of pattern `p` against a value of type `ty`. `by`: 0 moved, 1 through `&`, 2
+/// through `&mut`.
+priv fn Q.tc_pat(mut q: Q, d: Doc, mut c: Tc, p: u32, ty: u32, by: u8) {
+    if p == NONE { return }
+    let n = c.ast.at(p)
+    let t = q.rs.tab.res(ty)
+    let bm = by
+    let as_path = false
+    if n.k == P_BIND && n.aux == 0 && n.b == NONE {
+        let h = d.toks[n.a.to_u64()].h
+        if h != RS_SELF {
+            let g = q.rs_hit(c.file, c.owner, [h], NS_VAL, false)
+            if g.def == DEF_SYM { let y = q.w.x.sym(g.r); as_path = y.kind == K_CONST || y.kind == K_VARIANT || y.kind == K_STRUCT && y.ty.len == 0 }
+        }
+    }
+    let path = as_path || n.k == P_PATH
+    // Patterns that name a shape look through references.
+    if path || n.k == P_CALL || n.k == P_STRUCT || n.k == P_TUPLE || n.k == P_SLICE || n.k == P_LIT || n.k == P_RANGE {
+        for _i in 0..12 {
+            let y = q.rs.tab.at(t)
+            if y.k != R_REF { break }
+            let inner = q.rs.tab.res(q.rs.tab.arg(t, 0))
+            let ik = q.rs.tab.kind(inner)
+            // `"a"` is a `&str` itself.
+            if n.k == P_LIT && (ik == R_STR || ik == R_VAR || ik == R_SLICE || ik == R_ARRAY) { break }
+            if path && ik != R_REF && ik != R_ADT && !rs_scalar(ik) { break }
+            bm = if y.m == 0 || bm == 1 { 1 } else { 2 }
+            t = inner
+        }
+    }
+    let _ = c.set(p, t)
+    c.how[p.to_u64()] = bm
+    if as_path { q.tc_pat_path(d, mut c, p, RsNode { k: P_PATH, a: n.a, b: n.a + 1, t0: n.t0, t1: n.t1 }, t); return }
+    match n.k {
+        P_BIND => q.tc_bind(d, mut c, p, n, t, bm)
+        P_OR => { for i in 0..n.n { let k = c.ast.kid(n, i); q.tc_pat(d, mut c, k, ty, by) } }
+        P_REF => {
+            let y = q.rs.tab.at(t)
+            if y.k == R_REF { if y.m != n.aux { q.tc_pat_bad(d, mut c, n, t) }; q.tc_pat(d, mut c, n.a, q.rs.tab.arg(t, 0), 0); return }
+            if y.k == R_VAR { let v = q.rs.tab.fresh(R_VAR); let r = q.rs.tab.ref_to(v, n.aux); let _ = q.rs.tab.unify(t, r, 0); q.tc_pat(d, mut c, n.a, v, 0); return }
+            if !q.rs.tab.open(t) && bm == 0 { q.tc_pat_bad(d, mut c, n, t) }
+            q.tc_pat(d, mut c, n.a, T_UNK, 0)
+        }
+        P_BOX => q.tc_pat(d, mut c, n.a, if q.rs.tab.kind(t) == R_ADT { q.rs.tab.arg(t, 0) } else { T_UNK }, bm)
+        P_TUPLE => {
+            let rest = rs_rest(c.ast, n)
+            if q.rs.tab.kind(t) == R_VAR && rest == NONE { let v: Vec<u32> = []; for _i in 0..n.n { v.push(q.rs.tab.fresh(R_VAR)) }; let u = q.rs.tab.tuple(v); let _ = q.rs.tab.unify(t, u, 0); t = u }
+            let y = q.rs.tab.at(t)
+            if y.k != R_TUPLE || rest == NONE && y.n != n.n || rest != NONE && y.n + 1 < n.n {
+                if !q.rs.tab.open(t) && y.k != R_NEVER { let s = q.rs_show(t); let k = n.n; c.say(d, n.t0, "E0308", "mismatched types: expected `$s`, found a tuple of $k") }
+                q.tc_pat_skip(d, mut c, n, bm)
+                return
+            }
+            for i in 0..n.n { if i != rest { let j = if rest != NONE && i > rest { y.n + i - n.n } else { i }; let k = c.ast.kid(n, i); q.tc_pat(d, mut c, k, q.rs.tab.arg(t, j), bm) } }
+        }
+        P_SLICE => q.tc_pat_slice(d, mut c, n, t, bm)
+        P_PATH => q.tc_pat_path(d, mut c, p, n, t)
+        P_LIT => {
+            let x = q.tc_expr(d, mut c, n.a, t)
+            let lit = c.ast.at(n.a)
+            if lit.k == E_LIT && (lit.aux == LIT_BSTR || lit.aux == LIT_STR && t == T_STRT) { return }
+            let m = q.rs.tab.mark()
+            if !q.rs.tab.unify(x, t, 0) { q.rs.tab.undo(m); q.tc_mismatch(d, mut c, n, t, x) }
+        }
+        P_RANGE => {
+            for k in [n.a, n.b] {
+                if k == NONE { continue }
+                let x = q.tc_expr(d, mut c, k, t)
+                let xr = q.rs.tab.res(x)
+                if q.rs.tab.open(xr) { continue }
+                let xk = q.rs.tab.kind(xr)
+                if !rs_scalar(xk) || xk == R_BOOL { let s = q.rs_show(x); let at = c.ast.at(k).t0; c.say(d, at, "E0029", "only `char` and numeric types are allowed in range patterns, not `$s`"); continue }
+                let m = q.rs.tab.mark()
+                if !q.rs.tab.unify(x, t, 0) { q.rs.tab.undo(m); q.tc_mismatch(d, mut c, n, t, x) }
+            }
+        }
+        P_CALL => {
+            let f = q.tc_resolve(d, mut c, n)
+            c.uses[p.to_u64()] = f.r
+            let y = q.rs.tab.at(f.ty)
+            let kind = if f.r.file == NONE { 0 } else { q.w.x.sym(f.r).kind }
+            if y.k != R_FNDEF || f.r.file == NONE || is_callable(kind) {
+                q.tc_pat_skip(d, mut c, n, bm)
+                if f.k == 1 && f.r.file != NONE && (is_callable(kind) || y.k == R_ADT) { let nm = q.w.x.name(f.r); c.say(d, n.t0, if kind == K_METHOD { "E0164" } else { "E0532" }, "expected tuple struct or tuple variant, found `$nm`") }
+                return
+            }
+            let sig = q.rs_sig_of(f.ty)
+            let m = q.rs.tab.mark()
+            if !q.rs.tab.unify(sig[sig.len() - 1], t, 0) { q.rs.tab.undo(m); q.tc_mismatch(d, mut c, n, t, sig[sig.len() - 1]) }
+            q.tc_pat_list(d, mut c, n, sig, bm, f.r)
+        }
+        P_STRUCT => q.tc_pat_struct(d, mut c, p, n, t, bm)
+        _ => {}
+    }
+}
+
+/// Which of a pattern's children is `..`, or `NONE`.
+fn rs_rest(a: RsAst, n: RsNode) -> u32 { for i in 0..n.n { if a.at(a.kid(n, i)).k == P_REST { return i } }; NONE }
+
+priv fn Q.tc_pat_skip(mut q: Q, d: Doc, mut c: Tc, n: RsNode, bm: u8) { for i in 0..n.n { let k = c.ast.kid(n, i); q.tc_pat(d, mut c, k, T_UNK, bm) } }
+
+priv fn Q.tc_bind(mut q: Q, d: Doc, mut c: Tc, p: u32, n: RsNode, t: u32, bm: u8) {
+    let h = d.toks[n.a.to_u64()].h
+    if n.b != NONE && c.ast.at(n.b).k != P_REST { q.tc_pat(d, mut c, n.b, t, bm) }
+    let lt = t
+    if n.aux & 1 != 0 { lt = q.rs.tab.ref_to(t, if n.aux & 4 != 0 { 1 } else { 0 }) } else if bm != 0 { lt = q.rs.tab.ref_to(t, bm - 1) }
+    c.tys[p.to_u64()] = lt
+    // The other side of an `|` binds the same names again.
+    for i in c.pat_from..c.scope.len() {
+        if c.scope[i].0 != h { continue }
+        let l = c.scope[i].1
+        let o = c.locals[l.to_u64()].ty
+        c.uses[p.to_u64()] = Ref { file: NONE, sym: l }
+        let m = q.rs.tab.mark()
+        if !q.rs.tab.unify(o, lt, 0) { q.rs.tab.undo(m); q.tc_mismatch(d, mut c, n, o, lt) }
+        return
+    }
+    let l = c.locals.len().to_u32()
+    c.uses[p.to_u64()] = Ref { file: NONE, sym: l }
+    c.scope.push((h, l))
+    c.locals.push(RsLocal { h, tok: n.a, ty: lt, mut_: n.aux & 2 != 0 })
+}
+
+priv fn Q.tc_pat_slice(mut q: Q, d: Doc, mut c: Tc, n: RsNode, t: u32, bm: u8) {
+    let y = q.rs.tab.at(t)
+    let seq = y.k == R_ARRAY || y.k == R_SLICE
+    let el = if seq { q.rs.tab.arg(t, 0) } else { T_UNK }
+    if !seq && !q.rs.tab.open(t) && y.k != R_NEVER { let s = q.rs_show(t); c.say(d, n.t0, "E0529", "expected an array or slice, found `$s`") }
+    let rest = false
+    for i in 0..n.n {
+        let k = c.ast.kid(n, i)
+        let x = c.ast.at(k)
+        if x.k == P_REST { rest = true; continue }
+        if x.k == P_BIND && x.b != NONE && c.ast.at(x.b).k == P_REST {
+            rest = true
+            let sl = T_UNK
+            if y.k == R_ARRAY { sl = q.rs.tab.mk(RTy { k: R_ARRAY }, [el, T_UNK]) } else if seq { sl = q.rs.tab.one(R_SLICE, 0, el) }
+            q.tc_pat(d, mut c, k, sl, bm)
+            continue
+        }
+        q.tc_pat(d, mut c, k, el, bm)
+    }
+    if y.k == R_ARRAY && !rest { let l = q.rs.tab.at(q.rs.tab.res(q.rs.tab.arg(t, 1))); if l.k == R_CONST && l.h < 2147483648 && l.h != n.n { let w = l.h; let g = n.n; c.say(d, n.t0, "E0527", "pattern requires $g elements but array has $w") } }
+}
+
+priv fn Q.tc_pat_struct(mut q: Q, d: Doc, mut c: Tc, p: u32, n: RsNode, t: u32, bm: u8) {
+    let (u, v) = q.tc_shape(d, c, n)
+    c.uses[p.to_u64()] = v
+    let own = if u == T_UNK || v.file == NONE { NOREF } else { q.rs.tab.at(u).r }
+    let (a, i) = q.rs_variant_at(own, v)
+    if i == NOPOS { for k in 0..n.n { let f = c.ast.at(c.ast.kid(n, k)); q.tc_pat(d, mut c, f.b, T_UNK, bm) }; return }
+    let m = q.rs.tab.mark()
+    if !q.rs.tab.unify(u, t, 0) { q.rs.tab.undo(m); q.tc_mismatch(d, mut c, n, t, u) }
+    let en = REnv { o1: own, a1: q.rs.tab.list(u) }
+    let given: Vec<u32> = []
+    let name = q.w.x.name(v)
+    let odd = q.rs.adts[a].open
+    for k in 0..n.n {
+        let f = c.ast.at(c.ast.kid(n, k))
+        let tok = d.toks[f.a.to_u64()]
+        let h = if tok.kind == T_NUM { hash(d.src[tok.at.to_u64()..tok.end.to_u64()]) } else { tok.h }
+        let ft = NONE
+        for j in 0..q.rs.adts[a].vars[i].fields.len() { if q.rs.adts[a].vars[i].fields[j].h == h { ft = q.rs.adts[a].vars[i].fields[j].ty } }
+        let nm = d.tok_text(f.a.to_u64())
+        if ft == NONE { if !odd { c.say(d, f.a, "E0026", "`$name` does not have a field named `$nm`") }; q.tc_pat(d, mut c, f.b, T_UNK, bm); continue }
+        if given.contains(h) { c.say(d, f.a, "E0025", "field `$nm` bound multiple times in the pattern") }
+        given.push(h)
+        let x0 = q.rs.tab.sub(ft, en)
+        let x = q.rs_norm(x0)
+        q.tc_pat(d, mut c, f.b, x, bm)
+    }
+    if n.aux == 0 && !odd && !c.ast.odd && !q.rs.adts[a].union_ {
+        let l = q.rs_missing(a, i, given)
+        if l.len() > 0 { c.say(d, n.t0, "E0027", "pattern does not mention fields `$l`") }
+    }
+}
+
+/// The patterns inside `Name(..)` against the constructor's parameters.
+priv fn Q.tc_pat_list(mut q: Q, d: Doc, mut c: Tc, n: RsNode, sig: Vec<u32>, bm: u8, r: Ref) {
+    let np = (sig.len() - 1).to_u32()
+    let rest = rs_rest(c.ast, n)
+    if rest == NONE && n.n != np || rest != NONE && n.n > np + 1 {
+        let nm = q.w.x.name(r)
+        let g = if rest == NONE { n.n } else { n.n - 1 }
+        let own = if q.w.x.sym(r).kind == K_VARIANT { Ref { file: r.file, sym: q.w.x.sym(r).parent } } else { r }
+        if q.rs_adt_plain(own) { let at = if n.n > 0 { c.ast.at(c.ast.kid(n, 0)).t0 } else { n.t0 }; c.say(d, at, "E0023", "this pattern has $g fields, but `$nm` has $np") }
+        q.tc_pat_skip(d, mut c, n, bm)
+        return
+    }
+    for i in 0..n.n { if i != rest { let j = if rest != NONE && i > rest { np + i - n.n } else { i }; let k = c.ast.kid(n, i); q.tc_pat(d, mut c, k, sig[j.to_u64()], bm) } }
+}
+
+priv fn Q.tc_pat_path(mut q: Q, d: Doc, mut c: Tc, p: u32, n: RsNode, t: u32) {
+    let f = q.tc_resolve(d, mut c, n)
+    c.uses[p.to_u64()] = f.r
+    if f.k == 0 || f.ty == T_UNK { return }
+    let y = q.rs.tab.at(f.ty)
+    if y.k == R_FNDEF { let nm = q.w.x.name(f.r); let k = q.w.x.sym(f.r).kind; c.say(d, n.t0, if is_callable(k) { "E0533" } else { "E0532" }, "expected unit struct, unit variant or constant, found `$nm`"); return }
+    let m = q.rs.tab.mark()
+    if q.rs.tab.unify(f.ty, t, 0) { return }
+    q.rs.tab.undo(m)
+    // A constant that is itself a reference.
+    if y.k == R_REF { let u = q.rs.tab.arg(f.ty, 0); if q.rs.tab.unify(u, t, 0) { return }; q.rs.tab.undo(m) }
+    q.tc_mismatch(d, mut c, n, t, f.ty)
+}
+
+priv fn Q.tc_pat_bad(mut q: Q, d: Doc, mut c: Tc, n: RsNode, t: u32) { if c.mute > 0 { return }; let s = q.rs_show(t); c.say(d, n.t0, "E0308", "mismatched types: expected `$s`, found reference") }

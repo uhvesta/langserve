@@ -1,0 +1,656 @@
+/// Statements: assignments, control flow, labels and what a function has to end with.
+namespace langserve
+
+/// What may appear in a statement here.
+const S_BREAK: u8 = 1
+const S_CONTINUE: u8 = 2
+const S_FALL: u8 = 4
+/// The last clause of a switch, and a clause of a type switch.
+const S_LAST: u8 = 8
+const S_TYPES: u8 = 16
+
+/// Checks block `b` as the body of a function of type `sig`, whose parameters are in scope.
+pub fn Gc.body(mut c: Gc, b: u32, sig: u32) {
+    if b == 0 { return }
+    let r = c.t.at(sig)
+    let results: Vec<u32> = []
+    for i in c.t.nparams(sig)..r.n { results.push(c.t.w(sig, i)) }
+    let some = results.len() > 0
+    c.fun.results = results
+    c.fun.sig = sig
+    let first = c.objs.len()
+    c.nested += 1
+    c.stmts(b, 0)
+    c.nested -= 1
+    c.branches(b)
+    if some && !c.ends(b) { c.err_tok(c.nd(b).t, "missing-return", "missing return") }
+    if c.nested > 0 { return }
+    for i in first..c.objs.len() {
+        let o = c.objs[i]
+        if o.k == OB_VAR && o.at != NONE && o.fl & (OF_USED | OF_FREE) == 0 && o.h != UNDERSCORE { c.err_tok(o.at, "unused-variable", "declared and not used: ${c.text(o.at)}") }
+    }
+}
+
+/// Opens a block; `c.shut` closes it.
+fn Gc.open(mut c: Gc) -> (u64, u64) { let r = (c.scope.len(), c.block); c.block = c.scope.len(); r }
+fn Gc.shut(mut c: Gc, m: (u64, u64)) { c.scope.truncate(m.0); c.block = m.1 }
+
+priv fn Gc.stmts(mut c: Gc, b: u32, ctx: u8) {
+    let ks = c.kids(b)
+    let last = ks.len()
+    while last > 0 && c.nd(ks[last - 1]).k == N_EMPTY { last -= 1 }
+    for i in 0..ks.len() { c.stmt(ks[i], if i + 1 == last { ctx } else { ctx & (S_BREAK | S_CONTINUE) }) }
+}
+
+priv fn Gc.stmt(mut c: Gc, n: u32, ctx: u8) {
+    if n == 0 { return }
+    let x = c.nd(n)
+    let inner = ctx & (S_BREAK | S_CONTINUE)
+    match x.k {
+        N_EXPR => c.alone(x.a)
+        N_SEND => {
+            let ch = c.expr(x.a)
+            let v = c.raw(x.b, 0)
+            c.single(mut v)
+            if ch.m == M_NONE || ch.ty == 0 || v.m == M_NONE { return }
+            let u = if ch.m == M_NIL { NONE } else { c.core(ch.ty) }
+            if u == 0 { return }
+            if u == NONE || c.t.k(u) != G_CHAN { c.err(n, "send", "invalid operation: cannot send to non-channel ${c.show_op(ch)}"); return }
+            if c.t.at(u).b == 2 { c.err(n, "send", "invalid operation: cannot send to receive-only channel ${c.show_op(ch)}"); return }
+            let _ = c.assign(mut v, c.t.elem(u), "send")
+        }
+        N_INCDEC => {
+            let v = c.expr(x.a)
+            if v.m == M_NONE || v.ty == 0 { return }
+            if !c.is(v.ty, P_NUM) { c.err(x.a, "operator", "invalid operation: ${c.src(n)} (non-numeric type ${c.show(v.ty)})"); return }
+            let _ = c.target(x.a)
+        }
+        N_ASSIGN => c.assignment(n, x)
+        N_GO | N_DEFER => {
+            let what = if x.k == N_GO { "go" } else { "defer" }
+            let y = c.nd(c.unparen(x.a))
+            if y.k != N_CALL { let _ = c.raw(x.a, 0); c.err(x.a, "statement", "expression in $what must be function call"); return }
+            if c.nd(x.a).k == N_PAREN { c.err(x.a, "statement", "expression in $what must not be parenthesized") }
+            let f = c.builtin_of(y.a)
+            let conv = c.type_name(y.a)
+            let _ = c.raw(x.a, 0)
+            if conv { c.err(x.a, "statement", "$what requires function call, not conversion") }
+            else if f != 0 && !stands_alone(f) { c.err(x.a, "statement", "$what discards result of ${c.src(x.a)}") }
+        }
+        N_RETURN => c.returns(n, x)
+        N_BRANCH => {
+            if x.a != 0 { return }
+            let h = c.tok(x.t).h
+            if h == K_BREAK && ctx & S_BREAK == 0 { c.err(n, "branch", "break is not in a loop, switch, or select") }
+            if h == K_CONTINUE && ctx & S_CONTINUE == 0 { c.err(n, "branch", "continue is not in a loop") }
+            if h == K_FALL && ctx & S_FALL == 0 { c.err(n, "branch", if ctx & S_LAST != 0 { "cannot fallthrough final case in switch" } else if ctx & S_TYPES != 0 { "cannot fallthrough in type switch" } else { "fallthrough statement out of place" }) }
+        }
+        N_BLOCK => { let m = c.open(); c.stmts(n, inner); c.shut(m) }
+        N_IF => c.if_stmt(n, inner)
+        N_SWITCH => c.switches(n, x, inner)
+        N_TYPESWITCH => c.type_switch(n, x, inner)
+        N_SELECT => {
+            let seen = false
+            for k in c.kids(n) {
+                let y = c.nd(k)
+                if y.op == 1 { if seen { c.err_tok(y.t, "duplicate-case", "multiple defaults in select") }; seen = true }
+                let m = c.open()
+                if y.a != 0 {
+                    let s = c.nd(y.a)
+                    let ok = s.k == N_SEND
+                    let e: u32 = if s.k == N_EXPR { s.a } else if s.k == N_ASSIGN && (s.op == 0 || s.op == DEFINE) && c.nd(s.b).kn == 1 { c.kid(c.nd(s.b), 0) } else { 0 }
+                    if e != 0 { let z = c.nd(c.unparen(e)); ok = z.k == N_UNARY && z.op == O_RECV }
+                    if !ok { c.err(y.a, "statement", "select case must be receive, send or assign recv") }
+                    c.stmt(y.a, 0)
+                }
+                c.stmts(y.b, inner | S_BREAK)
+                c.shut(m)
+            }
+        }
+        N_FOR => {
+            let m = c.open()
+            c.stmt(x.a, 0)
+            if x.b != 0 { c.condition(x.b, "for") }
+            if x.kn > 0 {
+                let p = c.kid(x, 0)
+                if c.nd(p).k == N_ASSIGN && c.nd(p).op == DEFINE { c.err(p, "statement", "cannot declare in post statement of for loop") }
+                c.stmt(p, 0)
+            }
+            c.stmt(x.c, S_BREAK | S_CONTINUE)
+            c.shut(m)
+        }
+        N_RANGE => c.ranging(n, x)
+        N_LABELED => c.stmt(x.a, ctx)
+        N_DECL => c.local_decl(n)
+        _ => {}
+    }
+}
+
+/// The built-in `f` names, or 0.
+fn Gc.builtin_of(mut c: Gc, f: u32) -> u32 {
+    let y = c.nd(c.unparen(f))
+    if y.k != N_IDENT { return 0 }
+    let h = c.tok(y.t).h
+    let o = c.look(h)
+    if c.obj(o).k == OB_BUILTIN { h } else { 0 }
+}
+
+/// An expression as a statement has to do something.
+priv fn Gc.alone(mut c: Gc, n: u32) {
+    let x = c.raw(n, 0)
+    if x.m == M_NONE || x.m == M_NOVAL { return }
+    let y = c.nd(c.unparen(n))
+    if x.m == M_BUILTIN { c.err(n, "not-an-expression", "${c.src(n)} (built-in) must be called"); return }
+    if x.m == M_TYPE { c.err(n, "not-an-expression", "${c.src(n)} (type) is not an expression"); return }
+    if y.k == N_UNARY && y.op == O_RECV { return }
+    if y.k == N_CALL {
+        let f = c.builtin_of(y.a)
+        if f != 0 && stands_alone(f) { return }
+        if f == 0 && !c.type_name(y.a) { let k = c.nd(c.unparen(y.a)).k; if k != N_ARRAY && k != N_MAP && k != N_FUNCTYPE && k != N_CHAN && k != N_INTERFACE && k != N_STAR { return } }
+        if f == 0 && c.nd(c.unparen(y.a)).k == N_STAR && !c.type_name(c.nd(c.unparen(y.a)).a) { return }
+    }
+    c.err(n, "unused-result", "${c.show_op(x)} is not used")
+}
+
+fn Gc.condition(mut c: Gc, n: u32, what: str) {
+    let x = c.expr(n)
+    if x.m != M_NONE && x.ty != 0 && (x.m == M_NIL || !c.is(x.ty, P_BOOL)) { c.err(n, "condition", "non-boolean condition in $what statement") }
+}
+
+priv fn Gc.if_stmt(mut c: Gc, n: u32, ctx: u8) {
+    let depth: Vec<(u64, u64)> = []
+    let at = n
+    while at != 0 {
+        let x = c.nd(at)
+        depth.push(c.open())
+        c.stmt(x.a, 0)
+        if x.b != 0 { c.condition(x.b, "if") }
+        c.stmt(x.c, ctx)
+        at = 0
+        if x.kn > 0 { let e = c.kid(x, 0); if c.nd(e).k == N_IF { at = e } else { c.stmt(e, ctx) } }
+    }
+    c.shut(depth[0])
+}
+
+// ---- Assigning
+
+/// The type of what is assigned to; `NONE` for `_`, 0 when unknown or an error was reported.
+priv fn Gc.target(mut c: Gc, n: u32) -> u32 {
+    let k = c.unparen(n)
+    let x = c.nd(k)
+    if x.k == N_IDENT {
+        let h = c.tok(x.t).h
+        if h == UNDERSCORE { return NONE }
+        let o = c.look(h)
+        let b = c.obj(o)
+        if b.k == OB_VAR {
+            // Assigning is not using.
+            c.resolve(o)
+            let t = c.obj(o).ty
+            if c.note && c.quiet == 0 && n.to_u64() < c.facts.len() { c.facts[n.to_u64()] = t; c.facts[k.to_u64()] = t }
+            return t
+        }
+    }
+    let v = c.expr(n)
+    if v.m == M_NONE || v.ty == 0 { return 0 }
+    if v.m == M_VAR || v.m == M_MAPIDX { return v.ty }
+    if x.k == N_SEL {
+        let y = c.raw(x.a, 0)
+        if y.m == M_MAPIDX { c.err(n, "assign", "cannot assign to struct field ${c.src(n)} in map"); return 0 }
+    }
+    c.err(n, "assign", "cannot assign to ${c.show_op(v)} (neither addressable nor a map index expression)")
+    0
+}
+
+/// The values on the right for `want` places: checks the count. An empty answer means trouble.
+fn Gc.values(mut c: Gc, rs: [u32], want: u64, hints: [u32]) -> Vec<Op> {
+    let out: Vec<Op> = []
+    if rs.len() == want {
+        for i in 0..rs.len() { let x = c.raw(rs[i], 0); if rs.len() > 1 || c.t.k(x.ty) != G_TUPLE { c.single(mut x) }; out.push(x) }
+        if want == 1 && c.t.k(out[0].ty) == G_TUPLE { return c.spread(out[0]) }
+        let _ = hints
+        return out
+    }
+    if rs.len() == 1 {
+        let x = c.raw(rs[0], 0)
+        if want == 2 && (x.m == M_COMMAOK || x.m == M_MAPIDX) { x.m = M_VALUE; return [x, Op { m: M_VALUE, ty: U_BOOL, n: rs[0] }] }
+        if c.t.k(x.ty) == G_TUPLE { return c.spread(x) }
+        c.single(mut x)
+        return [x]
+    }
+    for r in rs { let x = c.raw(r, 0); c.single(mut x); out.push(x) }
+    out
+}
+priv fn Gc.spread(mut c: Gc, x: Op) -> Vec<Op> {
+    let out: Vec<Op> = []
+    for t in c.t.ws(x.ty) { out.push(Op { m: if t == 0 { M_NONE } else { M_VALUE }, ty: t, n: x.n }) }
+    out
+}
+fn Gc.mismatch(mut c: Gc, at: u32, want: u64, rs: [u32], got: [Op]) {
+    // What went wrong already explains it.
+    if got.len() == 1 && got[0].m == M_NONE { return }
+    let vars = if want == 1 { "1 variable" } else { "$want variables" }
+    if rs.len() == 1 && c.nd(c.unparen(rs[0])).k == N_CALL { let y = c.nd(c.unparen(rs[0])); c.err(at, "assignment-count", "assignment mismatch: $vars but ${c.src(y.a)}() returns ${got.len()} value${if got.len() == 1 { "" } else { "s" }}") }
+    else { c.err(at, "assignment-count", "assignment mismatch: $vars but ${rs.len()} value${if rs.len() == 1 { "" } else { "s" }}") }
+}
+
+priv fn Gc.assignment(mut c: Gc, n: u32, x: Nd) {
+    let ls = c.kids(x.a)
+    let rs = c.kids(x.b)
+    if x.op == DEFINE { c.define(n, x, ls, rs); return }
+    if x.op != 0 {
+        if ls.len() != 1 || rs.len() != 1 { c.err_tok(x.t, "assignment-count", "assignment operation ${op_text(x.op)}= requires single-valued expressions"); return }
+        let a = c.expr(ls[0])
+        let b = c.expr(rs[0])
+        let r = if x.op == O_SHL || x.op == O_SHR { c.shift(n, x.op, a, b) } else { c.arith(n, x.op, a, b) }
+        let t = c.target(ls[0])
+        if r.m == M_NONE || t == 0 || t == NONE { return }
+        r.n = rs[0]
+        let _ = c.assign(mut r, t, "assignment operation")
+        return
+    }
+    let ts: Vec<u32> = []
+    for l in ls { ts.push(c.target(l)) }
+    let vs = c.values(rs, ls.len(), [])
+    if vs.len() != ls.len() { c.mismatch(ls[0], ls.len(), rs, vs); return }
+    for i in 0..vs.len() { let v = vs[i]; if ts[i] == 0 { continue }; let _ = c.assign(mut v, if ts[i] == NONE { 0 } else { ts[i] }, "assignment") }
+}
+
+priv fn Gc.define(mut c: Gc, n: u32, x: Nd, ls: [u32], rs: [u32]) {
+    let vs = c.values(rs, ls.len(), [])
+    let fresh = false
+    let odd = false
+    let made: Vec<(u32, Obj)> = []
+    let ok = vs.len() == ls.len()
+    for i in 0..ls.len() {
+        let y = c.nd(ls[i])
+        let t: u32 = 0
+        let v = if ok { vs[i] } else { Op {} }
+        if y.k != N_IDENT { let _ = c.expr(ls[i]); c.err(ls[i], "assign", "non-name ${c.src(ls[i])} on left side of :="); odd = true; continue }
+        let h = c.tok(y.t).h
+        let twice = false
+        for j in 0..i { let z = c.nd(ls[j]); if h != UNDERSCORE && z.k == N_IDENT && c.tok(z.t).h == h { twice = true } }
+        if twice { c.err(ls[i], "redeclared", "${c.src(ls[i])} repeated on left side of :="); continue }
+        let old: u32 = NONE
+        if h != UNDERSCORE { let k = c.scope.len(); while k > c.block { k -= 1; if c.scope[k].0 == h { old = c.scope[k].1; break } } }
+        if old != NONE {
+            let b = c.obj(old)
+            if b.k != OB_VAR { c.err(ls[i], "assign", "cannot assign to ${c.src(ls[i])}"); odd = true; continue }
+            c.mark(y.t, b.ty)
+            if b.ty != 0 { let _ = c.assign(mut v, b.ty, "assignment") }
+            continue
+        }
+        if h != UNDERSCORE { fresh = true }
+        if c.assign(mut v, 0, "assignment") { t = v.ty }
+        made.push((h, Obj { k: OB_VAR, ty: t, h, at: y.t }))
+    }
+    if !ok { c.mismatch(ls[0], ls.len(), rs, vs) }
+    if !fresh && !odd { c.err_tok(x.t, "no-new-variables", "no new variables on left side of :=") }
+    let _ = n
+    for m in made { let _ = c.declare(m.0, m.1) }
+}
+
+priv fn Gc.returns(mut c: Gc, n: u32, x: Nd) {
+    let rs = c.kids(n)
+    let want = c.fun.results.clone()
+    if rs.len() == 0 {
+        if want.len() == 0 { return }
+        if c.fun.named.len() == 0 { c.err(n, "return-count", "not enough return values: have (), want ${c.show_all(want)}"); return }
+        for o in c.fun.named.clone() {
+            let h = c.obj(o).h
+            if h == UNDERSCORE { continue }
+            let i = c.look(h)
+            if i != o { c.err(n, "shadowed-result", "result parameter ${c.text(c.obj(o).at)} not in scope at return"); return }
+        }
+        return
+    }
+    if want.len() == 0 { for r in rs { let _ = c.raw(r, 0) }; c.err(rs[0], "return-count", "too many return values: have ${rs.len()}, want ()"); return }
+    let vs = c.values(rs, want.len(), [])
+    if vs.len() != want.len() {
+        if vs.len() == 1 && vs[0].m == M_NONE { return }
+        for v in vs { if v.m == M_NONE { return } }
+        if vs.len() > want.len() { c.err(if rs.len() > want.len() { rs[want.len()] } else { rs[0] }, "return-count", "too many return values: have ${vs.len()}, want ${c.show_all(want)}") }
+        else { c.err(rs[rs.len() - 1], "return-count", "not enough return values: have ${vs.len()}, want ${c.show_all(want)}") }
+        return
+    }
+    for i in 0..vs.len() { let v = vs[i]; if want[i] != 0 { let _ = c.assign(mut v, want[i], "return statement") } }
+}
+priv fn Gc.show_all(c: Gc, ts: [u32]) -> str { let v: Vec<str> = []; for t in ts { v.push(c.show(t)) }; let s = std.text.join(v, ", "); "($s)" }
+
+// ---- Switches and ranges
+
+priv fn Gc.switches(mut c: Gc, n: u32, x: Nd, ctx: u8) {
+    let m = c.open()
+    c.stmt(x.a, 0)
+    let tag = Op {}
+    if x.b != 0 {
+        tag = c.expr(x.b)
+        if tag.m == M_NIL { c.err(x.b, "nil", "use of untyped nil in switch expression"); tag = Op {} }
+        c.defaulted(mut tag)
+        if tag.m != M_NONE && c.comparable(tag.ty, true, 0) == DIFFER && !c.has_nil(tag.ty) { c.err(x.b, "comparison", "cannot switch on ${c.show_op(tag)}"); tag = Op {} }
+    } else { tag = Op { m: M_CONST, ty: T_BOOL, v: c.val(.Truth(true)), n } }
+    let ks = c.kids(n)
+    let seen: Set<str> = Set.new()
+    let default = false
+    for i in 0..ks.len() {
+        let y = c.nd(ks[i])
+        if y.op == 1 { if default { c.err_tok(y.t, "duplicate-case", "multiple defaults in switch") }; default = true }
+        for v in c.kids(ks[i]) {
+            let e = c.expr(v)
+            if tag.m == M_NONE || e.m == M_NONE { continue }
+            let quiet = c.diags.len()
+            let t = tag
+            t.n = v
+            let r = c.arith(v, O_EQ, e, t)
+            if r.m == M_NONE || c.diags.len() > quiet { continue }
+            if e.m != M_CONST || e.v == 0 { continue }
+            c.convert(mut e, tag.ty)
+            if e.m != M_CONST || e.v == 0 || c.vals[e.v.to_u64()] is .Truth(_) { continue }
+            let k = "${c.vals[e.v.to_u64()].key()}:${e.ty}"
+            if seen.contains(k) { c.err(v, "duplicate-case", "duplicate case ${c.src(v)} in expression switch") } else { seen.insert(k) }
+        }
+        let b = c.open()
+        c.stmts(y.b, ctx | S_BREAK | if i + 1 < ks.len() { S_FALL } else { S_LAST })
+        c.shut(b)
+    }
+    c.shut(m)
+}
+
+priv fn Gc.type_switch(mut c: Gc, n: u32, x: Nd, ctx: u8) {
+    let m = c.open()
+    c.stmt(x.a, 0)
+    let g = c.nd(x.b)
+    let name: u32 = NONE
+    let e = g.a
+    if g.k == N_ASSIGN {
+        name = c.nd(c.kid(c.nd(g.a), 0)).t
+        e = c.kid(c.nd(g.b), 0)
+        if c.tok(name).h == UNDERSCORE { c.err_tok(name, "no-new-variables", "no new variable on left side of :="); name = NONE }
+    }
+    let v = c.expr(c.nd(c.unparen(e)).a)
+    let known = v.m != M_NONE && v.ty != 0
+    if known {
+        let u = c.under(v.ty)
+        if u == 0 { known = false } else if c.t.k(u) != G_IFACE || v.m == M_NIL { c.err(v.n, "type-switch", "${c.show_op(v)} is not an interface"); known = false }
+    }
+    let seen: Vec<u32> = []
+    let default = false
+    let used = false
+    let ks = c.kids(n)
+    for k in ks {
+        let y = c.nd(k)
+        if y.op == 1 { if default { c.err_tok(y.t, "duplicate-case", "multiple defaults in switch") }; default = true }
+        let ts = c.kids(k)
+        let t: u32 = 0
+        for z in ts {
+            t = 0
+            let q = c.nd(c.unparen(z))
+            if q.k == N_IDENT { let o = c.look(c.tok(q.t).h); if c.obj(o).k == OB_NIL { t = U_NIL } }
+            if t == 0 { t = c.typ(z) }
+            if t == 0 { continue }
+            if seen.contains(t) { c.err(z, "duplicate-case", "duplicate case ${c.src(z)} in type switch"); continue }
+            seen.push(t)
+            if known && t != U_NIL {
+                let u = c.under(t)
+                if u != 0 {
+                    let iu = c.under(v.ty)
+                    let r = if c.t.k(u) == G_IFACE || c.is_tp(t) { (L_OK, 0u32) } else { c.lacks(t, iu) }
+                    if r.0 != L_OK && r.0 != L_UNKNOWN { c.err(z, "assertion", "impossible type switch case: ${c.src(z)} cannot have dynamic type ${c.show(t)} (${c.lack_text(r)})") }
+                }
+            }
+        }
+        let b = c.open()
+        let o: u32 = 0
+        if name != NONE {
+            let vt = if ts.len() == 1 && t != U_NIL { t } else { v.ty }
+            // Whether it is used is a question about all clauses together.
+            o = c.declare(c.tok(name).h, Obj { k: OB_VAR, ty: vt, h: c.tok(name).h, at: name, fl: OF_FREE })
+        }
+        c.stmts(y.b, ctx | S_BREAK | S_TYPES)
+        if o != 0 && c.obj(o).fl & OF_USED != 0 { used = true }
+        c.shut(b)
+    }
+    if name != NONE && !used { c.err_tok(name, "unused-variable", "declared and not used: ${c.text(name)}") }
+    c.shut(m)
+}
+
+/// Key and value types of ranging over `t`: `NONE` where there is none. The third says why not.
+priv fn Gc.range_types(mut c: Gc, x: Op) -> (u32, u32, str) {
+    let u = c.core(x.ty)
+    if u == 0 { return (0, 0, "") }
+    if u == NONE { return (NONE, NONE, "no core type") }
+    let r = c.t.at(u)
+    if b_string(u) { return (T_INT, c.t.rune_ty, "") }
+    if b_integer(u) { return (x.ty, NONE, "") }
+    match r.k {
+        G_SLICE | G_ARRAY => (T_INT, r.a, "")
+        G_PTR => { let v = c.under(r.a); if v == 0 { (0, 0, "") } else if c.t.k(v) == G_ARRAY { (T_INT, c.t.elem(v), "") } else { (NONE, NONE, "-") } }
+        G_MAP => (r.a, r.b, "")
+        G_CHAN => if r.b == 1 { (NONE, NONE, "receive from send-only channel") } else { (r.a, NONE, "") }
+        G_FUNC => {
+            if r.n != 1 || c.t.nparams(u) != 1 || c.t.variadic(u) { return (NONE, NONE, "func must be func(yield func(...) bool): wrong argument count") }
+            let y = c.under(c.t.w(u, 0))
+            if y == 0 { return (0, 0, "") }
+            if c.t.k(y) != G_FUNC { return (NONE, NONE, "func must be func(yield func(...) bool): argument is not func") }
+            let p = c.t.nparams(y)
+            if p > 2 { return (NONE, NONE, "func must be func(yield func(...) bool): yield func has too many parameters") }
+            if c.t.variadic(y) { return (NONE, NONE, "func must be func(yield func(...) bool): yield func is variadic") }
+            if c.t.at(y).n != p + 1 || c.t.w(y, p) != T_BOOL && c.t.w(y, p) != 0 { return (NONE, NONE, "func must be func(yield func(...) bool): yield func does not return bool") }
+            (if p > 0 { c.t.w(y, 0) } else { NONE }, if p > 1 { c.t.w(y, 1) } else { NONE }, "*")
+        }
+        _ => (NONE, NONE, "-")
+    }
+}
+
+priv fn Gc.ranging(mut c: Gc, n: u32, x: Nd) {
+    let m = c.open()
+    let e = c.kid(x, 0)
+    let v = c.expr(e)
+    let ts = (0u32, 0u32, "")
+    let known = v.m != M_NONE && v.ty != 0
+    if known {
+        if v.m == M_NIL { c.err(e, "range", "cannot range over ${c.show_op(v)}"); known = false }
+        else {
+            ts = c.range_types(v)
+            if ts.0 == 0 && ts.2 == "" { known = false }
+            else if ts.2 != "" && ts.2 != "*" { let w = if ts.2 == "-" { "" } else { ": ${ts.2}" }; c.err(e, "range", "cannot range over ${c.show_op(v)}$w"); known = false; ts = (0, 0, "") }
+            else if x.a != 0 && ts.0 == NONE { c.err(x.a, "range", "range over ${c.show_op(v)} permits no iteration variables"); ts = (0, 0, "") }
+            else if x.b != 0 && ts.1 == NONE { c.err(x.b, "range", "range over ${c.show_op(v)} permits only one iteration variable"); ts = (ts.0, 0, "") }
+        }
+    }
+    let ls: Vec<(u32, u32)> = [(x.a, ts.0), (x.b, ts.1)]
+    let made: Vec<(u32, Obj)> = []
+    let count = is_untyped(ts.0) && known
+    let fresh = false
+    for l in ls {
+        if l.0 == 0 { continue }
+        let y = c.nd(l.0)
+        let t = if known && l.1 != NONE { l.1 } else { 0 }
+        if x.op == 1 {
+            if y.k != N_IDENT { c.err(l.0, "assign", "non-name ${c.src(l.0)} on left side of :="); continue }
+            let h = c.tok(y.t).h
+            if h != UNDERSCORE { fresh = true }
+            if count { let w = v; c.defaulted(mut w); t = w.ty }
+            made.push((h, Obj { k: OB_VAR, ty: t, h, at: y.t }))
+            continue
+        }
+        let to = c.target(l.0)
+        if to == 0 || to == NONE || t == 0 { continue }
+        if count { let w = v; let _ = c.assign(mut w, to, "range clause"); if w.m != M_NONE && !c.is(to, P_INT) { c.err(l.0, "range", "cannot use iteration variable of type ${c.show(to)}") }; continue }
+        let w = Op { m: M_VALUE, ty: t, n: l.0 }
+        let _ = c.assign(mut w, to, "range clause")
+    }
+    if x.op == 1 && !fresh && made.len() > 0 { c.err_tok(x.t, "no-new-variables", "no new variables on left side of :=") }
+    if x.a == 0 && count { c.defaulted(mut v) }
+    for d in made { let _ = c.declare(d.0, d.1) }
+    let _ = n
+    c.stmt(x.c, S_BREAK | S_CONTINUE)
+    c.shut(m)
+}
+
+// ---- Ending
+
+/// Whether control cannot run past statement `n`.
+fn Gc.ends(mut c: Gc, n: u32) -> bool { c.ends_at(n, 0) }
+priv fn Gc.ends_at(mut c: Gc, n: u32, label: u32) -> bool {
+    if n == 0 { return false }
+    let x = c.nd(n)
+    match x.k {
+        N_RETURN => true
+        N_BRANCH => { let h = c.tok(x.t).h; h == K_GOTO || h == K_FALL }
+        N_EXPR => { let y = c.nd(c.unparen(x.a)); y.k == N_CALL && c.panics.contains(c.nd(c.unparen(y.a)).t) }
+        N_BLOCK => { let ks = c.kids(n); let i = ks.len(); while i > 0 && c.nd(ks[i - 1]).k == N_EMPTY { i -= 1 }; i > 0 && c.ends_at(ks[i - 1], 0) }
+        N_IF => x.kn > 0 && c.ends_at(x.c, 0) && c.ends_at(c.kid(x, 0), 0)
+        N_FOR => x.b == 0 && !c.leaves(x.c, label, true)
+        N_LABELED => c.ends_at(x.a, c.tok(x.t).h)
+        N_SWITCH | N_TYPESWITCH | N_SELECT => {
+            let all = x.k == N_SELECT
+            for k in c.kids(n) {
+                let y = c.nd(k)
+                if y.op == 1 { all = true }
+                if !c.ends_at(y.b, 0) || c.leaves(y.b, label, true) { return false }
+            }
+            all
+        }
+        _ => false
+    }
+}
+/// Whether something in `n` breaks out of the statement around it, labelled `label`.
+priv fn Gc.leaves(mut c: Gc, n: u32, label: u32, bare: bool) -> bool {
+    if n == 0 { return false }
+    let x = c.nd(n)
+    match x.k {
+        N_BRANCH => c.tok(x.t).h == K_BREAK && if x.a == 0 { bare } else { label != 0 && c.tok(c.nd(x.a).t).h == label }
+        N_BLOCK => { for k in c.kids(n) { if c.leaves(k, label, bare) { return true } }; false }
+        N_IF => c.leaves(x.c, label, bare) || x.kn > 0 && c.leaves(c.kid(x, 0), label, bare)
+        N_LABELED => c.leaves(x.a, label, bare)
+        N_SWITCH | N_TYPESWITCH | N_SELECT => { if label != 0 { for k in c.kids(n) { if c.leaves(c.nd(k).b, label, false) { return true } } }; false }
+        N_FOR | N_RANGE => label != 0 && c.leaves(x.c, label, false)
+        _ => false
+    }
+}
+
+// ---- Labels
+
+/// One block of a body while its jumps are followed.
+struct Jumps { labels: Vec<(u32, u32)>, up: Vec<Vec<(u32, u32)>>, around: Vec<(u32, u32)>, all: Vec<(u32, u32, bool)> }
+
+priv fn Gc.branches(mut c: Gc, b: u32) {
+    let all: Vec<(u32, u32, bool)> = []
+    c.find_labels(b, mut all)
+    let any = all.len() > 0
+    if !any && !c.jumps(b) { return }
+    let j = Jumps { labels: [], up: [], around: [], all }
+    let left = c.follow(mut j, c.kids(b))
+    for n in left {
+        let l = c.nd(n).a
+        let h = c.tok(c.nd(l).t).h
+        let known = false
+        for i in 0..j.all.len() { if j.all[i].0 == h { known = true; j.all[i].2 = true } }
+        c.err(l, "label", if known { "goto ${c.src(l)} jumps into block" } else { "label ${c.src(l)} not defined" })
+    }
+    for a in j.all { if !a.2 { c.err_tok(a.1, "label", "label ${c.text(a.1)} defined and not used") } }
+}
+/// Statements directly inside `n`, function literals aside.
+priv fn Gc.inside(c: Gc, n: u32) -> Vec<u32> {
+    let x = c.nd(n)
+    match x.k {
+        N_BLOCK | N_SWITCH | N_TYPESWITCH | N_SELECT => c.kids(n)
+        N_IF => { let v: Vec<u32> = [x.c]; if x.kn > 0 { v.push(c.kid(x, 0)) }; v }
+        N_FOR | N_RANGE => just(x.c)
+        N_CASE | N_COMM => just(x.b)
+        N_LABELED => if x.a == 0 { [] } else { just(x.a) }
+        _ => []
+    }
+}
+priv fn Gc.find_labels(mut c: Gc, n: u32, mut all: Vec<(u32, u32, bool)>) {
+    let x = c.nd(n)
+    if x.k == N_LABELED {
+        let h = c.tok(x.t).h
+        let twice = false
+        for a in all { if a.0 == h { twice = true } }
+        if twice { c.err_tok(x.t, "label", "label ${c.text(x.t)} already defined") } else if h != UNDERSCORE { all.push((h, x.t, false)) }
+    }
+    for k in c.inside(n) { c.find_labels(k, mut all) }
+}
+priv fn Gc.jumps(c: Gc, n: u32) -> bool {
+    let x = c.nd(n)
+    if x.k == N_BRANCH { return x.a != 0 }
+    for k in c.inside(n) { if c.jumps(k) { return true } }
+    false
+}
+/// Follows the statements of one block; the `goto`s whose label was not met yet.
+priv fn Gc.follow(mut c: Gc, mut j: Jumps, list: Vec<u32>) -> Vec<u32> {
+    let fwd: Vec<u32> = []
+    let bad: Vec<u32> = []
+    let line: u32 = 0
+    let mine: Vec<(u32, u32)> = []
+    j.up.push(mine)
+    let work = list.clone()
+    let i: u64 = 0
+    while i < work.len() {
+        let n = work[i]
+        i += 1
+        let x = c.nd(n)
+        let inner = 0u64
+        while x.k == N_LABELED {
+            let h = c.tok(x.t).h
+            if h != UNDERSCORE {
+                let top = j.up.len() - 1
+                j.up[top].push((h, n))
+                let rest: Vec<u32> = []
+                for f in fwd {
+                    let l = c.nd(f).a
+                    if c.tok(c.nd(l).t).h != h { rest.push(f); continue }
+                    for a in 0..j.all.len() { if j.all[a].0 == h { j.all[a].2 = true } }
+                    if bad.contains(f) { c.err(l, "label", "goto ${c.src(l)} jumps over variable declaration") }
+                }
+                fwd = rest
+            }
+            if x.a == 0 { break }
+            j.around.push((h, x.a))
+            inner += 1
+            n = x.a
+            x = c.nd(n)
+        }
+        if x.k != N_LABELED { let _ = c.follow_one(mut j, n, mut fwd, mut line, mut bad) }
+        for _k in 0..inner { let _ = j.around.try_pop() }
+    }
+    let _ = j.up.try_pop()
+    fwd
+}
+priv fn Gc.follow_one(mut c: Gc, mut j: Jumps, n: u32, mut fwd: Vec<u32>, mut line: u32, mut bad: Vec<u32>) -> bool {
+    let x = c.nd(n)
+    if x.k == N_LABELED { for f in c.follow(mut j, just(n)) { fwd.push(f) }; return true }
+    if x.k == N_DECL && c.tok(x.t).h == GO_VAR || x.k == N_ASSIGN && x.op == DEFINE { line = x.s; bad = fwd.clone(); return true }
+    if x.k == N_BRANCH {
+        if x.a == 0 { return true }
+        let l = c.nd(x.a).t
+        let h = c.tok(l).h
+        let w = c.tok(x.t).h
+        if w == K_GOTO {
+            for u in j.up { for e in u { if e.0 == h { for a in 0..j.all.len() { if j.all[a].0 == h { j.all[a].2 = true } }; return true } } }
+            fwd.push(n)
+            return true
+        }
+        let known = false
+        for a in 0..j.all.len() { if j.all[a].0 == h { j.all[a].2 = true; known = true } }
+        for e in j.around {
+            if e.0 != h { continue }
+            let k = c.nd(e.1).k
+            let loops = k == N_FOR || k == N_RANGE
+            if w == K_CONTINUE && loops || w == K_BREAK && (loops || k == N_SWITCH || k == N_TYPESWITCH || k == N_SELECT) { return true }
+            known = true
+        }
+        c.err(x.a, "label", if !known { "${c.text(x.t)} label not defined: ${c.src(x.a)}" } else { "invalid ${c.text(x.t)} label ${c.src(x.a)}" })
+        return true
+    }
+    // Each nested block is one of its own.
+    if x.k == N_BLOCK { for f in c.follow(mut j, c.kids(n)) { fwd.push(f) }; return true }
+    for k in c.inside(n) {
+        let y = c.nd(k)
+        let list = if y.k == N_BLOCK { c.kids(k) } else if y.k == N_CASE || y.k == N_COMM { c.kids(y.b) } else { just(k) }
+        for f in c.follow(mut j, list) { fwd.push(f) }
+    }
+    true
+}
