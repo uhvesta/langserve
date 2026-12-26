@@ -14,6 +14,7 @@ work = tempfile.mkdtemp(prefix="langserve-edits-")
 root = os.path.join(work, "p")
 shutil.copytree(src, root, symlinks=True, ignore=shutil.ignore_patterns(".git"))
 files = [os.path.join(b, f) for b, _, fs in os.walk(root) for f in fs if f.endswith((".go", ".py", ".rs", ".java", ".bzl"))]
+if not files: files = [os.path.join(b, f) for b, _, fs in os.walk(root) for f in fs if f.endswith((".yaml", ".yml", ".tpl", ".json", ".jsonc", ".toml"))]
 WORD = re.compile(r"[A-Za-z_]\w{2,}")
 
 
