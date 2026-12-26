@@ -15,5 +15,6 @@ A lost note[^gone]. <!-- ERROR no such note -->
 [collapsed]: https://example.com/b
 [Shortcut]: https://example.com/c
 [//]: # (a comment)
+[//]: # (another)
 
 [^1]: The note.
