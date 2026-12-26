@@ -61,7 +61,9 @@ pub struct SVal { pub t: u32 = 0, pub c: u32 = 0, pub frozen: bool = false }
 
 const C_TRUE: u32 = 1
 const C_FALSE: u32 = 2
-struct SConst { int: bool = false, n: i64 = 0, s: str = "" }
+/// The variable has no value yet.
+const C_UNSET: u32 = 4294967295
+struct SConst { int: bool = false, n: i64 = 0, s: str = "", node: u32 = NONE, fi: u64 = 0 }
 
 /// A parameter of a built-in function.
 struct SPar { name: str, spec: str, opt: bool, by_name: bool, by_place: bool }
@@ -87,13 +89,23 @@ pub struct StarMemo {
     slot: Map<u32, u32> = Map.new()
     globals: Map<u64, SVal> = Map.new()
     busy: Set<u64> = Set.new()
-    rets: Map<u64, u32> = Map.new()
+    rets: Map<u64, SVal> = Map.new()
     members: Vec<SMember> = []
     found: Map<str, u32> = Map.new()
     locals: Map<u64, Vec<u32>> = Map.new()
     out: Vec<Diag> = []
     steps: u32 = 0
     depth: u32 = 0
+    /// Whether `visibility()` was called in the file being checked.
+    seen_vis: bool = false
+    /// For finding circles of loads: 1 while a file is looked at, 2 when it is fine, 3 when not.
+    state: Map<u32, u8> = Map.new()
+    /// Results of functions for arguments of these types.
+    with: Map<str, SVal> = Map.new()
+    /// The token whose type is asked for, and the answer.
+    ask: u32 = NONE
+    ask_fi: u64 = 0
+    got: Option<u32> = .None
 }
 
 const STEPS: u32 = 400000
@@ -110,11 +122,13 @@ struct SRun {
     env: Vec<SBind> = []
     dead: bool = false
     /// What was returned so far.
-    ret: u32 = Y_NEVER
+    ret: SVal = SVal { t: Y_NEVER }
     /// Every binding made since a loop began.
     seen: Vec<SBind> = []
     /// Variables being iterated over.
     iters: Vec<u32> = []
+    /// Inside a branch or loop that may never be entered.
+    maybe: bool = false
 }
 
 fn sv(t: u32) -> SVal { SVal { t } }
@@ -183,13 +197,24 @@ fn StarMemo.join(mut m: StarMemo, a: u32, b: u32) -> u32 {
     m.mk(STy { k: G_UNION, kids: ids })
 }
 
-fn StarMemo.join_v(mut m: StarMemo, a: SVal, b: SVal) -> SVal { SVal { t: m.join(a.t, b.t), c: if a.c == b.c { a.c } else { 0 }, frozen: a.frozen && b.frozen } }
+fn StarMemo.join_v(mut m: StarMemo, a: SVal, b: SVal) -> SVal {
+    if a.t == Y_NEVER { return b }
+    if b.t == Y_NEVER { return a }
+    SVal { t: m.join(a.t, b.t), c: if a.c == b.c { a.c } else { 0 }, frozen: a.frozen && b.frozen } }
 
 fn StarMemo.int(mut m: StarMemo, n: i64) -> SVal { m.consts.push(SConst { int: true, n }); SVal { t: Y_INT, c: (m.consts.len() - 1).to_u32() } }
 fn StarMemo.str_of(mut m: StarMemo, s: str) -> SVal { m.consts.push(SConst { s: s.clone() }); SVal { t: Y_STR, c: (m.consts.len() - 1).to_u32() } }
+/// A list, tuple or dictionary written out at node `e`, which nothing changes.
+fn StarMemo.lit(mut m: StarMemo, t: u32, fi: u64, e: u32) -> SVal { m.consts.push(SConst { node: e, fi }); SVal { t, c: (m.consts.len() - 1).to_u32() } }
+/// The literal a value comes from.
+fn Q.literal(q: Q, v: SVal) -> Option<(u64, SNode)> {
+    if v.c <= 2 || v.c == C_UNSET { return .None }
+    let c = q.star.consts[v.c.to_u64()]
+    if c.node == NONE { .None } else { .Some((c.fi, q.sn(c.fi, c.node))) }
+}
 fn boolean(b: bool) -> SVal { SVal { t: Y_BOOL, c: if b { C_TRUE } else { C_FALSE } } }
-fn StarMemo.as_str(m: StarMemo, v: SVal) -> Option<str> { if v.c > 2 && v.t == Y_STR { .Some(m.consts[v.c.to_u64()].s.clone()) } else { .None } }
-fn StarMemo.as_int(m: StarMemo, v: SVal) -> Option<i64> { if v.c > 2 && v.t == Y_INT { .Some(m.consts[v.c.to_u64()].n) } else { .None } }
+fn StarMemo.as_str(m: StarMemo, v: SVal) -> Option<str> { if v.c > 2 && v.c != C_UNSET && v.t == Y_STR { .Some(m.consts[v.c.to_u64()].s.clone()) } else { .None } }
+fn StarMemo.as_int(m: StarMemo, v: SVal) -> Option<i64> { if v.c > 2 && v.c != C_UNSET && v.t == Y_INT { .Some(m.consts[v.c.to_u64()].n) } else { .None } }
 
 /// A type as `type()` and Bazel's messages write it.
 fn StarMemo.show(m: StarMemo, t: u32) -> str {
@@ -246,7 +271,7 @@ fn StarMemo.parse(mut m: StarMemo, s: str) -> u32 {
         let head = w[0..std.text.find(w, "[") ?? w.len()].clone()
         let arg = if head.len() < w.len() { w[head.len() + 1..w.len() - 1].clone() } else { "" }
         let t = match head {
-            "None" => Y_NONE, "bool" => Y_BOOL, "int" => Y_INT, "float" => Y_FLOAT, "string" => Y_STR, "function" => Y_FUNC, "tuple" => Y_TUPLE,
+            "None" => Y_NONE, "bool" => Y_BOOL, "int" => Y_INT, "float" => Y_FLOAT, "string" => Y_STR, "function" => Y_FUNC, "range" => Y_RANGE, "tuple" => Y_TUPLE,
             "list" | "seq" => if arg == "" { Y_LIST } else { let a = m.parse(arg); m.of(G_LIST, a) },
             "set" => Y_SET, "depset" => if arg == "" { Y_DEPSET } else { let a = m.parse(arg); m.of(G_DEPSET, a) },
             "dict" => if arg == "" { Y_DICT } else { let c = type_end(arg, 0); let k = m.parse(arg[0..c]); let v = if c < arg.len() { m.parse(arg[c + 1..]) } else { Y_ANY }; m.mk(STy { k: G_DICT, a: k, b: v }) },
@@ -337,7 +362,9 @@ fn StarMemo.fits_one(m: StarMemo, t: u32, w: str) -> bool {
         return head == "iter" && (k == G_DICT || k == G_SET)
     }
     let mine = m.show(t)
+    if head == "Label" && t == Y_STR { return true }
     if head == "None" { return t == Y_NONE }
+    if head == "rule" || head == "macro" { return k == G_RULE || t == Y_FUNC || k == G_DEF }
     if head == "function" { return k == G_DEF || k == G_FN || k == G_RULE || k == G_PROV || t == Y_FUNC }
     if head == "struct" { return k == G_STRUCT || k == G_INST || k == G_CTX || t == Y_OBJ || k == G_API }
     if head == "dict" || head == "set" || head == "tuple" || head == "depset" || head == "int" || head == "bool" || head == "string" || head == "float" { return mine == head || head == "dict" && k == G_API || head == "tuple" && k == G_TUPLES }
@@ -373,11 +400,11 @@ fn StarMemo.add_file(mut m: StarMemo, file: u32, move ast: SAst) -> u64 {
         let n = f.ast.nodes[i]
         if n.k == SX_NAME { let h = f.ast.toks[n.t.to_u64()].h; f.uses.insert(h, (f.uses.lookup(h) ?? 0) + 1) }
         let see: Vec<u32> = []
+        if n.k == SX_DOT && MUTATORS.contains(" ${f.ast.text(n.t)} ") { see.push(n.a) }
         if n.k == SX_CALL {
             let c = f.ast.node(n.a)
             let safe = false
             if c.k == SX_NAME { safe = SAFE_CALLS.contains(" ${f.ast.text(c.t)} ") }
-            if c.k == SX_DOT && MUTATORS.contains(" ${f.ast.text(c.t)} ") { see.push(c.a) }
             if c.k == SX_DOT && f.ast.text(c.t) == "join" { safe = true }
             for j in 0..n.n.to_u64() {
                 let a = f.ast.node(f.ast.kid(n, j))
@@ -527,6 +554,7 @@ fn Q.truth(q: Q, v: SVal) -> Option<bool> {
     if v.t == Y_BOOL && v.c == C_FALSE { return .Some(false) }
     if q.star.as_int(v) is .Some(n) { return .Some(n != 0) }
     if q.star.as_str(v) is .Some(s) { return .Some(s != "") }
+    if q.literal(v) is .Some(l) { return .Some(l.1.n > 0) }
     .None
 }
 
@@ -553,8 +581,20 @@ fn Q.iterate(mut q: Q, r: SRun, e: u32, v: SVal) -> u32 {
 fn Q.ex(mut q: Q, mut r: SRun, e: u32) -> SVal {
     if e == NONE || q.star.steps == 0 { return sv(Y_ANY) }
     q.star.steps -= 1
+    let n = q.sn(r.fi, e)
+    let v = q.ex_kind(mut r, e, n)
+    if r.say && (n.k == SX_NAME || n.k == SX_DOT) { q.note(r, n.t, v.t) }
+    v
+}
+
+/// Remembers the type of the token someone asked about.
+fn Q.note(mut q: Q, r: SRun, t: u32, ty: u32) {
+    if q.star.ask != t || q.star.ask_fi != r.fi || r.dead { return }
+    q.star.got = .Some(if q.star.got is .Some(o) { q.star.join(o, ty) } else { ty })
+}
+
+fn Q.ex_kind(mut q: Q, mut r: SRun, e: u32, n: SNode) -> SVal {
     let fi = r.fi
-    let n = q.sn(fi, e)
     if n.k == SX_NAME { return q.ex_name(mut r, n) }
     if n.k == SX_STR { let s = q.star.files[fi].ast.string(n.t); return q.star.str_of(s) }
     if n.k == SX_INT { let w = q.st(fi, n.t); return if parse_int(w) is .Some(i) { q.star.int(i) } else { sv(Y_INT) } }
@@ -563,14 +603,14 @@ fn Q.ex(mut q: Q, mut r: SRun, e: u32) -> SVal {
         let u = Y_NEVER
         for i in 0..n.n.to_u64() { let v = q.ex(mut r, q.kid(fi, n, i)); let l = q.star.loosen(v.t); u = q.star.join(u, l) }
         // An empty list is one of anything.
-        return sv(if u == Y_NEVER { q.star.of(G_LIST, Y_NEVER) } else { q.star.of(G_LIST, u) })
+        return q.star.lit(q.star.of(G_LIST, u), fi, e)
     }
     if n.k == SX_TUPLE {
         let ks: Vec<u32> = []
         for i in 0..n.n.to_u64() { let v = q.ex(mut r, q.kid(fi, n, i)); ks.push(q.star.loosen(v.t)) }
         return sv(if ks.len() > 16 { Y_TUPLE } else { q.star.mk(STy { k: G_TUPLE, kids: ks }) })
     }
-    if n.k == SX_DICT { return q.ex_dict(mut r, n) }
+    if n.k == SX_DICT { let v = q.ex_dict(mut r, n); return q.star.lit(v.t, fi, e) }
     if n.k == SX_COMP { return q.ex_comp(mut r, n) }
     if n.k == SX_LAMBDA { q.nested(r, e); return sv(q.star.mk(STy { k: G_DEF, a: fi.to_u32(), b: e })) }
     if n.k == SX_COND {
@@ -578,6 +618,8 @@ fn Q.ex(mut q: Q, mut r: SRun, e: u32) -> SVal {
         let now = q.truth(c)
         let was = r.env.clone()
         let dead = r.dead
+        let maybe = r.maybe
+        r.maybe = true
         q.assume(mut r, n.b, true)
         if now is .Some(false) { r.dead = true }
         let d1 = r.dead
@@ -592,6 +634,7 @@ fn Q.ex(mut q: Q, mut r: SRun, e: u32) -> SVal {
         let ended2 = r.dead
         r.env = was
         r.dead = dead || ended && ended2
+        r.maybe = maybe
         if d1 { return b }
         if d2 { return a }
         return q.star.join_v(a, b)
@@ -646,11 +689,12 @@ const S_OBJECTS: str = " attr cc_common config config_common coverage_common jso
 fn Q.ex_name(mut q: Q, mut r: SRun, n: SNode) -> SVal {
     let fi = r.fi
     let h = q.sh(fi, n.t)
-    if r.get(h) is .Some(v) { return v }
-    if r.def != NONE {
-        let ls = q.locals_of(fi, r.def)
-        if ls.contains(h) {
-            q.wrong_t(r, n.t, "unassigned", "local variable '${q.st(fi, n.t)}' is referenced before assignment")
+    let known = r.get(h)
+    if known is .Some(v) && v.c != C_UNSET { return v }
+    if r.def != NONE || known is .Some(_) {
+        let ls = if r.def == NONE { [] } else { q.locals_of(fi, r.def) }
+        if known is .Some(_) || ls.contains(h) {
+            if !r.maybe { q.wrong_t(r, n.t, "unassigned", "local variable '${q.st(fi, n.t)}' is referenced before assignment") }
             return sv(Y_ANY)
         }
     }
@@ -658,7 +702,7 @@ fn Q.ex_name(mut q: Q, mut r: SRun, n: SNode) -> SVal {
     if q.star_global(fi, h) is .Some(v) {
         // A file runs from its top.
         let s = q.star.files[fi].tops.lookup(h) ?? NONE
-        if at_top && r.say && s != NONE && q.sn(fi, s).k != ST_LOAD && q.star.files[fi].ast.dialect == DIA_BZL { q.wrong_t(r, n.t, "unassigned", "global variable '${q.st(fi, n.t)}' is referenced before assignment") }
+        if at_top && !r.maybe && r.say && s != NONE && q.sn(fi, s).k != ST_LOAD && q.star.files[fi].ast.dialect == DIA_BZL { q.wrong_t(r, n.t, "unassigned", "global variable '${q.st(fi, n.t)}' is referenced before assignment") }
         return v
     }
     let w = q.st(fi, n.t)
@@ -687,7 +731,12 @@ fn Q.locals_of(mut q: Q, fi: u64, def: u32) -> Vec<u32> {
 }
 
 fn Q.hashable(q: Q, t: u32) -> bool {
-    for x in q.star.each(t) { let k = q.star.k(x); if k != G_LIST && k != G_DICT && k != G_SET { return true } }
+    for x in q.star.each(t) {
+        let k = q.star.k(x)
+        let bad = k == G_LIST || k == G_DICT || k == G_SET
+        if k == G_TUPLE { for y in q.star.tys[x.to_u64()].kids { if !q.hashable(y) { bad = true } } }
+        if !bad { return true }
+    }
     t == Y_NEVER
 }
 
@@ -703,7 +752,7 @@ fn Q.ex_dict(mut q: Q, mut r: SRun, n: SNode) -> SVal {
         i += 2
         let m = q.sn(r.fi, kn)
         if !q.hashable(k.t) { q.wrong(r, m.at, m.end, "unhashable", "unhashable type: '${q.star.show(k.t)}'") }
-        let c = if q.star.as_str(k) is .Some(s) { "s$s" } else if q.star.as_int(k) is .Some(z) { "i$z" } else { "" }
+        let c = if q.star.as_str(k) is .Some(s) { if m.k == SX_STR && q.st(r.fi, m.t).contains("\\") { "s${q.st(r.fi, m.t)}" } else { "s$s" } } else if q.star.as_int(k) is .Some(z) { "i$z" } else { "" }
         if c != "" { if had.contains_str(c) { q.wrong(r, m.at, m.end, "duplicate-key", "dictionary expression has duplicate key: ${if c.byte(0) == 's' { "\"${c[1..]}\"" } else { c[1..].clone() }}") } else { had.insert(c) } }
         kt = q.star.join(kt, k.t)
         let l = q.star.loosen(v.t)
@@ -719,7 +768,8 @@ fn Q.bind(mut q: Q, mut r: SRun, target: u32, v: SVal) {
     if n.k == SX_NAME {
         let h = q.sh(fi, n.t)
         let x = v
-        if q.star.files[fi].loose.contains(h) && !v.frozen { x = SVal { t: q.star.loosen(v.t), c: v.c } }
+        if q.star.files[fi].loose.contains(h) && !v.frozen { x = SVal { t: q.star.loosen(v.t), c: if q.literal(v) is .Some(_) { 0 } else { v.c } } }
+        if r.say { q.note(r, n.t, x.t) }
         r.set(h, x)
         return
     }
@@ -745,6 +795,7 @@ fn Q.bind(mut q: Q, mut r: SRun, target: u32, v: SVal) {
         let keyed = false
         for x in q.star.each(b.t) { let k = q.star.k(x); if k == G_DICT { ok = true; keyed = true } else if x == Y_ANY || k == G_API || k == G_CTX || k == G_INST { ok = true; keyed = true } else if k == G_LIST { ok = true } }
         if !ok { q.wrong(r, n.at, n.end, "operator", "can only assign an element in a dictionary or a list, not in a '${q.star.show(b.t)}'") }
+        else if q.sn(fi, n.a).k == SX_NAME && r.iters.contains(q.sh(fi, q.sn(fi, n.a).t)) { q.wrong(r, n.at, n.end, "frozen", "${q.star.show(b.t)} value is temporarily immutable due to active for-loop iteration") }
         else if b.frozen { q.wrong(r, n.at, n.end, "frozen", "trying to mutate a frozen ${q.star.show(b.t)} value") }
         else if !keyed && !q.star.fits(i.t, "int") { let m = q.sn(fi, n.b); q.wrong(r, m.at, m.end, "type", "got ${q.star.show(i.t)} for list index, want int") }
         else if !q.hashable(i.t) && q.star.k(b.t) == G_DICT { let m = q.sn(fi, n.b); q.wrong(r, m.at, m.end, "unhashable", "unhashable type: '${q.star.show(i.t)}'") }
@@ -759,16 +810,31 @@ fn Q.bind(mut q: Q, mut r: SRun, target: u32, v: SVal) {
 fn Q.ex_comp(mut q: Q, mut r: SRun, n: SNode) -> SVal {
     let was = r.env.clone()
     let dead = r.dead
+    let maybe = r.maybe
+    let iters = r.iters.len()
     for i in 0..n.n.to_u64() {
         let c = q.sn(r.fi, q.kid(r.fi, n, i))
         if c.k == SX_FOR {
             let v = q.ex(mut r, c.b)
             let t = q.iterate(r, c.b, v)
+            let it = q.sn(r.fi, c.b)
+            if it.k == SX_NAME { r.iters.push(q.sh(r.fi, it.t)) }
+            if i == 0 {
+                // From here on the names of every clause are the comprehension's own.
+                for j in 1..n.n.to_u64() {
+                    let o = q.sn(r.fi, q.kid(r.fi, n, j))
+                    if o.k != SX_FOR { continue }
+                    let hs: Vec<u32> = []
+                    q.star.files[r.fi].ast.names_in(o.a, mut hs)
+                    for h in hs { r.env.push(SBind { h, v: SVal { t: Y_ANY, c: C_UNSET } }) }
+                }
+            }
             // Its variables are its own: nothing outside sees them.
             let hs: Vec<u32> = []
             q.star.files[r.fi].ast.names_in(c.a, mut hs)
             for h in hs { r.env.push(SBind { h, v: sv(Y_ANY) }) }
             q.bind(mut r, c.a, sv(t))
+            if i > 0 { r.maybe = true }
         } else {
             let v = q.ex(mut r, c.a)
             q.assume(mut r, c.a, true)
@@ -785,6 +851,8 @@ fn Q.ex_comp(mut q: Q, mut r: SRun, n: SNode) -> SVal {
     } else { let l = q.star.loosen(k.t); out = q.star.of(G_LIST, l) }
     r.env = was
     r.dead = dead
+    r.maybe = maybe
+    r.iters.truncate(iters)
     sv(out)
 }
 
@@ -815,6 +883,7 @@ fn Q.ex_index(mut q: Q, mut r: SRun, n: SNode) -> SVal {
         }
         o = q.star.join(o, e)
     }
+    if o != Y_NEVER && q.literal(b) is .Some(l) { q.lookup_in(r, n, l.0, l.1, i) }
     if o == Y_NEVER {
         if ints { let m = q.sn(r.fi, n.b); q.wrong(r, m.at, m.end, "type", "got ${q.star.show(i.t)} for sequence index, want int") }
         else if q.star.k(b.t) == G_DICT { let m = q.sn(r.fi, n.b); q.wrong(r, m.at, m.end, "unhashable", "unhashable type: '${q.star.show(i.t)}'") }
@@ -822,7 +891,29 @@ fn Q.ex_index(mut q: Q, mut r: SRun, n: SNode) -> SVal {
         return sv(Y_ANY)
     }
     if q.star.as_str(b) is .Some(s) && q.star.as_int(i) is .Some(z) { let len = s.len().to_i64(); if z >= len || z < 0 - len { q.wrong_t(r, n.t, "index", "index out of range (index is $z, but sequence has $len elements)") } }
-    sv(o)
+    // Whatever is inside a frozen value is frozen too.
+    SVal { t: o, frozen: b.frozen }
+}
+
+/// `[1, 2][5]`, `{"a": 1}["b"]`
+fn Q.lookup_in(mut q: Q, r: SRun, n: SNode, fi: u64, l: SNode, i: SVal) {
+    if l.k == SX_LIST {
+        let z = q.star.as_int(i) ?? return
+        let len = l.n.to_i64()
+        if z >= len || z < 0 - len { q.wrong_t(r, n.t, "index", "index out of range (index is $z, but sequence has $len elements)") }
+        return
+    }
+    if l.k != SX_DICT { return }
+    let word = q.star.as_str(i)
+    let num = q.star.as_int(i)
+    if word is .None && num is .None { return }
+    for j in 0..l.n.to_u64() / 2 {
+        let k = q.sn(fi, q.kid(fi, l, j * 2))
+        if k.k == SX_STR { if word is .Some(w) && w == q.star.files[fi].ast.string(k.t) || q.st(fi, k.t).contains("\\") { return } }
+        else if k.k == SX_INT { if num is .Some(z) && parse_int(q.st(fi, k.t)) == .Some(z) { return } }
+        else { return }
+    }
+    q.wrong_t(r, n.t, "missing-key", "key ${if word is .Some(w) { "\"$w\"" } else { "${num ?? 0}" }} not found in dictionary")
 }
 
 /// The result of `x op y` for two plain types, `NEVER` when there is none.
@@ -835,7 +926,7 @@ fn Q.op_type(mut q: Q, op: u8, x: u32, y: u32) -> u32 {
     let num = (x == Y_INT || x == Y_FLOAT) && (y == Y_INT || y == Y_FLOAT)
     if op == OP_IN || op == OP_NOT_IN {
         if y == Y_STR { return if x == Y_STR { Y_BOOL } else { Y_NEVER } }
-        return if b == G_LIST || b == G_TUPLE || b == G_TUPLES || b == G_SET || y == Y_RANGE { Y_BOOL } else if b == G_DICT { if q.hashable(x) { Y_BOOL } else { Y_NEVER } } else { Y_NEVER }
+        return if b == G_LIST || b == G_TUPLE || b == G_TUPLES || b == G_SET || y == Y_RANGE && (x == Y_INT || x == Y_FLOAT) { Y_BOOL } else if b == G_DICT { if q.hashable(x) { Y_BOOL } else { Y_NEVER } } else { Y_NEVER }
     }
     if op >= OP_LT && op <= OP_GE {
         let seq = (a == G_TUPLE || a == G_TUPLES) && (b == G_TUPLE || b == G_TUPLES)
@@ -881,6 +972,8 @@ fn Q.ex_binary(mut q: Q, mut r: SRun, n: SNode) -> SVal {
     if n.op == OP_AND || n.op == OP_OR {
         let was = r.env.clone()
         let dead = r.dead
+        let maybe = r.maybe
+        r.maybe = true
         let t = q.truth(x)
         q.assume(mut r, n.a, n.op == OP_AND)
         // The right side runs only when the left does not decide.
@@ -888,13 +981,14 @@ fn Q.ex_binary(mut q: Q, mut r: SRun, n: SNode) -> SVal {
         let y = q.ex(mut r, n.b)
         r.env = was
         r.dead = dead
+        r.maybe = maybe
         if t is .Some(b) { return if b == (n.op == OP_AND) { y } else { x } }
         return q.star.join_v(x, y)
     }
     let y = q.ex(mut r, n.b)
     if x.t == Y_NEVER || y.t == Y_NEVER { return sv(Y_NEVER) }
     if n.op == OP_EQ || n.op == OP_NE {
-        if x.c != 0 && y.c != 0 && x.t == y.t {
+        if x.c != 0 && y.c != 0 && x.t == y.t && (x.t == Y_BOOL || x.t == Y_INT || x.t == Y_STR) {
             let same = if x.t == Y_BOOL { x.c == y.c } else if x.t == Y_INT { q.star.as_int(x) == q.star.as_int(y) } else { q.star.as_str(x) == q.star.as_str(y) }
             return boolean(same == (n.op == OP_EQ))
         }
@@ -916,11 +1010,15 @@ fn Q.ex_binary(mut q: Q, mut r: SRun, n: SNode) -> SVal {
         if n.op == OP_SUB && small { return q.star.int(a - b) }
         if n.op == OP_MUL && small { return q.star.int(a * b) }
     }
-    if q.star.as_int(y) is .Some(z) && z == 0 && (x.t == Y_INT || x.t == Y_FLOAT) && (n.op == OP_FLOOR || n.op == OP_DIV || n.op == OP_MOD) { q.wrong_t(r, n.t, "value", if n.op == OP_FLOOR { "integer division by zero" } else if n.op == OP_MOD { "integer modulo by zero" } else { "floating-point division by zero" }) }
+    let den = q.sn(r.fi, n.b)
+    if q.star.as_int(y) is .Some(z) && z < 0 && x.t == Y_INT && (n.op == OP_SHL || n.op == OP_SHR) { q.wrong_t(r, n.t, "value", "negative shift count: $z") }
+    if (q.star.as_int(y) == .Some(0) || den.k == SX_FLOAT && is_zero(q.star.files[r.fi].ast.src[den.at.to_u64()..den.end.to_u64()])) && (x.t == Y_INT || x.t == Y_FLOAT) && (n.op == OP_FLOOR || n.op == OP_DIV || n.op == OP_MOD) { q.wrong_t(r, n.t, "value", if y.t == Y_FLOAT || x.t == Y_FLOAT { "floating-point division by zero" } else if n.op == OP_FLOOR { "integer division by zero" } else if n.op == OP_MOD { "integer modulo by zero" } else { "floating-point division by zero" }) }
     if n.op == OP_ADD && q.star.as_str(x) is .Some(a) && q.star.as_str(y) is .Some(b) { return q.star.str_of("$a$b") }
     if n.op == OP_MOD && x.t == Y_STR { if q.star.as_str(x) is .Some(f) { q.percent(r, n, f, y) } }
     sv(o)
 }
+
+fn is_zero(w: [u8]) -> bool { for i in 0..w.len { if w[i] != '0' && w[i] != '.' { return false } }; true }
 
 /// `"..." % args`
 fn Q.percent(mut q: Q, r: SRun, n: SNode, f: str, y: SVal) {
