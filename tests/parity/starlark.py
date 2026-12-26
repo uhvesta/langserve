@@ -7,6 +7,10 @@
     starlark.py compare BINARY [-v | -m] [--oss DIR] [--jobs N] [SNAPSHOT...]
         makes each mistake again and compares. No Bazel needed. -v shows samples, -m all of it.
 
+    starlark.py collect DIR             keeps the scripts with which Bazel tests its own interpreter
+    starlark.py scripts BINARY [-m]     runs them: `### text` marks a line that fails, and everything else
+        has to work, what `assert_eq` compares included
+
 Every mistake is alone, as Bazel stops at the first thing it cannot load. It counts as
   found      reported on a line that Bazel names, also as a caller, or on the line of the mistake itself
   elsewhere  Bazel refuses it, and it is reported, but on another line
@@ -185,7 +189,7 @@ def record(repo, opt):
 
 
 def compare(tool, names, oss, jobs, loud, everything):
-    names = names or sorted(n for n in os.listdir(os.path.join(HERE, "snapshots")) if n.startswith("starlark-"))
+    names = names or sorted(n for n in os.listdir(os.path.join(HERE, "snapshots")) if n.startswith("starlark-") and n.endswith(".json.gz"))
     print("%-34s%8s%11s%8s%22s" % ("", "found", "elsewhere", "missed", "silent, reported"))
     for name in names:
         snap = json.loads(gzip.open(name if os.path.exists(name) else os.path.join(HERE, "snapshots", name)).read())
@@ -237,6 +241,94 @@ def compare(tool, names, oss, jobs, loud, everything):
                 for k in o[:3]: print("      ours  %s:%d %s" % (k[0], k[1], k[2][:200]))
 
 
+SCRIPTS = os.path.join(HERE, "snapshots", "starlark-scripts.gz")
+
+# What the scripts are given by the test that runs them. The rest is not known here.
+PRELUDE = """def assert_eq(x, y):
+    if x != y:
+        fail("not equal")
+def assert_(c, msg = "wrong"):
+    if not c:
+        fail(msg)
+def assert_fails(f, msg):
+    pass
+"""
+
+
+def collect(top):
+    """`url`, `commit` and the text of every script under `top`."""
+    git = lambda *c: subprocess.run(["git", "-C", top, *c], capture_output=True, text=True).stdout.strip()
+    d = {"url": git("remote", "get-url", "origin"), "commit": git("rev-parse", "HEAD"), "files": {}}
+    for f in sorted(os.listdir(top)):
+        if f.endswith(".star") and not f.startswith("bench"): d["files"][f] = open(os.path.join(top, f), encoding="utf-8", errors="surrogateescape").read()
+    with open(SCRIPTS, "wb") as f, gzip.GzipFile(fileobj=f, mode="wb", mtime=0) as z: z.write(json.dumps(d).encode())
+    print(len(d["files"]), "scripts,", os.path.getsize(SCRIPTS), "bytes")
+
+
+def scripts(tool, everything):
+    d = json.loads(gzip.open(SCRIPTS).read())
+    top = os.path.realpath(tempfile.mkdtemp(prefix="starlark-"))
+    away = ["freeze", "int_mul_slow", "mutablestruct", "hasfields", "parse_star", "exec", "assert_true", "bytes", "_utf8_byte_strings"]
+    want, lines, fails = {}, {}, {}
+
+    def put(name, src, now=None):
+        """One part as a file whose code runs when it is loaded; the first line of `src` in it."""
+        name = os.path.join(name, name + ".bzl")
+        text = "\n".join(src)
+        head = PRELUDE + "".join('%s = getattr(native, "%s", None)\n' % (w, w) for w in away if re.search(r"(?<![\w.])%s\b" % w, text))
+        if now: head = head.replace("(f, msg):\n    pass", "(f, msg, *args, **kwargs):\n    f(*args, **kwargs)")
+        head += "def _t():\n"
+        os.makedirs(os.path.dirname(os.path.join(top, name)))
+        open(os.path.join(top, name), "w", encoding="utf-8", errors="surrogateescape").write(head + "\n".join("    " + l if l.strip() else l for l in src) + "\n    pass\n_t()\n")
+        for j, l in enumerate(src): lines[name, head.count("\n") + 1 + j] = l.strip()
+        return name, head.count("\n") + 1
+
+    def end(src, j):
+        """The line after a call that begins at `j`."""
+        deep = 0
+        while j < len(src):
+            x = re.sub(r"\"(\\.|[^\"\\])*\"|'(\\.|[^'\\])*'", "", src[j])
+            deep += len(re.findall(r"[(\[{]", x)) - len(re.findall(r"[)\]}]", x))
+            j += 1
+            if deep <= 0: break
+        return j
+
+    try:
+        open(os.path.join(top, "MODULE.bazel"), "w").write('module(name = "x")\n')
+        for f, text in d["files"].items():
+            for i, part in enumerate(re.split(r"(?m)^---$\n?", text)):
+                src, plain, at = part.split("\n"), [], []
+                j = 0
+                while j < len(src):
+                    if src[j].startswith("assert_fails("):
+                        k = end(src, j)
+                        at.append((j, k))
+                        plain += ["pass"] * (k - j)
+                        j = k
+                    else: plain.append(src[j]); j += 1
+                name, n = put("%s_%d" % (f[:-5], i), plain)
+                for j, l in enumerate(src):
+                    m = re.search(r"###\s*(.*)", l)
+                    if m:
+                        # On a line of its own it is about the next.
+                        while src[j].strip().startswith("#") and j + 1 < len(src): j += 1
+                        want[name, n + j] = m[1]
+                # What has to fail stops the run, so each has a file for itself.
+                for j, k in at: fails[put("%s_%d_%d" % (f[:-5], i, j), plain[:j] + src[j:k], True)[0]] = " ".join(x.strip() for x in src[j:k])
+        r = subprocess.run([tool, "check", "--root", top, "--mode", "source"], capture_output=True, text=True, errors="replace", env={**os.environ, "LANGSERVE_NO_CACHE": "1"})
+        got = {(m[1], int(m[2])): m[3] for m in re.finditer(r"^(\S+?):(\d+):\d+: (?:error|warning): (.*)", r.stdout, re.M)}
+    finally: shutil.rmtree(top, ignore_errors=True)
+    found = [k for k in want if k in got]
+    # Bazel stops at the first error; what else is wrong in a part that fails is not known.
+    bad, hit = {k[0] for k in want}, {k[0] for k in got}
+    false = [k for k in got if k not in want and k[0] not in bad and k[0] not in fails]
+    print("scripts: %d of %d errors found, %d of %d calls that fail, %d false reports, exit %d" % (len(found), len(want), len(fails.keys() & hit), len(fails), len(false), r.returncode))
+    if everything:
+        for k in sorted(false): print("  FALSE %s:%d %s | %s" % (*k, got[k], lines.get(k, "")))
+        for k in sorted(want.keys() - got.keys()): print("  MISSED %s:%d %s | %s" % (*k, want[k], lines.get(k, "")[:120]))
+        for k in sorted(fails.keys() - hit): print("  MISSED %s %s" % (k, fails[k][:200]))
+
+
 def main(args):
     flags, rest, opt = {a for a in args if a in ("-v", "-m")}, [], {}
     it = iter(a for a in args if a not in ("-v", "-m"))
@@ -245,6 +337,8 @@ def main(args):
         else: rest.append(a)
     if len(rest) < 2: sys.exit(__doc__)
     if rest[0] == "record": return record(rest[1], opt)
+    if rest[0] == "collect": return collect(rest[1])
+    if rest[0] == "scripts": return scripts(os.path.abspath(rest[1]), bool(flags))
     compare(os.path.abspath(rest[1]), rest[2:], opt.get("oss", "/home/user/oss"), int(opt.get("jobs", 3)), bool(flags), "-m" in flags)
 
 
