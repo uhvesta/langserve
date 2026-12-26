@@ -59,3 +59,20 @@ func use(b []byte, r rune, s fmt.Stringer, t Text, more ...int) {
 	_ = g
 	//  ^ type: func(p *Pair[int, int], f func(int) int) (key int, ok bool)
 }
+
+var none = [...]string{}
+
+func count() {
+	const most = 1e3
+	for i := range int(most) {
+		//             ^ type: int
+		_ = i
+		//  ^ type: int
+	}
+	_ = int(most)
+	//      ^ type: int
+	_ = make([]int, most)
+	//              ^ type: int
+	_ = none
+	//  ^ type: [0]string
+}
