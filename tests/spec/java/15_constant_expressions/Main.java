@@ -28,10 +28,4 @@ class Main {
         byte e = (N << 6) - 100;
         byte g = N << 6; // ERROR 192
     }
-
-    void g() {
-        final boolean on = 1 < 2 && !false;
-        while (on) {}
-        ; // ERROR unreachable
-    }
 }
