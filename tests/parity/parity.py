@@ -361,8 +361,17 @@ def plain(lang, t):
     return re.sub(r"\s+", "", t)
 
 
+def heads(t):
+    """The parts of a union without what they hold: `dict[string, list[int] | None] | int` is dict and int."""
+    while "[" in t:
+        u = re.sub(r"\[[^][]*\]", "", t)
+        if u == t: break
+        t = u
+    return t.split(" | ")
+
+
 def compare_names(tool, name, snap, oss, loud, everything):
-    repo = os.path.realpath(os.path.join(oss, os.path.basename(snap["url"]).removesuffix(".git")))
+    repo = os.path.realpath(os.path.join(oss, snap.get("dir") or os.path.basename(snap["url"]).removesuffix(".git")))
     if run(["git", "rev-parse", "HEAD"], repo)[0].strip() != snap["commit"]: print("%s needs %s at %s" % (name, repo, snap["commit"][:10])); return
     with tempfile.NamedTemporaryFile("w") as f:
         f.write("\n".join(repo + "/" + p for p in snap["names"])); f.flush()
@@ -381,18 +390,20 @@ def compare_names(tool, name, snap, oss, loud, everything):
         for at, word, d, n, t in rows:
             want, c = snap["types"][t], ours.get((f, at))
             path = c[3] if c else ""
-            if d == "": k = "same" if "/" not in path or "langserve:" in path else "different"
+            # Bazel tells where functions come from, and nothing about other names.
+            if d == "" and snap["lang"] == "starlark": k = ""
+            elif d == "": k = "same" if "/" not in path or "langserve:" in path else "different"
             elif d.startswith("package "): k = "unknown" if not path else "same" if d[8:].rsplit("/", 1)[-1].split(".")[0] in path or d[8:] in path else "different"
             elif not path: k = "unknown"
             else:
                 p = path if path[0] == "/" else os.path.join(repo, path)
                 k = "same" if place(p, repo) == d and (n == 0 or line(p, int(c[4])) == n) else "different"
-            defs[k] += 1
+            if k: defs[k] += 1
             at_ = "%s:%d %s" % (f, line(repo + "/" + f, at), word)
-            if k != "same": show["definition " + k].append("%s  want %s:%d  got %s" % (at_, d, n, path and "%s:%d" % (path.replace(repo + "/", ""), line(path if path[0] == "/" else os.path.join(repo, path), int(c[4])))))
+            if k not in ("", "same"): show["definition " + k].append("%s  want %s:%d  got %s" % (at_, d, n, path and "%s:%d" % (path.replace(repo + "/", ""), line(path if path[0] == "/" else os.path.join(repo, path), int(c[4])))))
             if want in ("", "invalid type"): continue
             have = c[5] if c else ""
-            k = "unknown" if have in ("", "?") else "same" if plain(snap["lang"], have) == plain(snap["lang"], want) else "different"
+            k = "unknown" if have in ("", "?") else "same" if snap["lang"] == "starlark" and set(want.split("|")) <= set(heads(have)) or plain(snap["lang"], have) == plain(snap["lang"], want) else "different"
             tys[k] += 1
             if k != "same": show["type " + k].append("%s  want %s  got %s" % (at_, want[:110], have[:110]))
     share = lambda c: "same %6.2f%%  unknown %6.2f%%  different %6.2f%%" % tuple(100 * c[k] / max(1, sum(c.values())) for k in ("same", "unknown", "different"))
