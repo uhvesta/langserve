@@ -1,10 +1,655 @@
-/// Shell scripts.
+/// Shell scripts: hover, definitions, uses, completion and checks.
 namespace langserve
 
-fn shell_parse(_src: [u8], _deep: bool) -> File { File.new(.Shell) }
-fn Q.shell_hover(q: Q, _file: u32, _src: [u8], _pos: u32) -> Option<Hover> { .None }
-fn Q.shell_definition(q: Q, _file: u32, _src: [u8], _pos: u32) -> Vec<Loc> { [] }
-fn Q.shell_references(q: Q, _file: u32, _src: [u8], _pos: u32) -> Vec<Use> { [] }
-fn Q.shell_complete(q: Q, _file: u32, _src: [u8], _pos: u32) -> Vec<Item> { [] }
-fn Q.shell_semantic(q: Q, _file: u32, _src: [u8], _from: u32, _to: u32) -> Vec<SemTok> { [] }
-fn Q.shell_check(q: Q, _file: u32, _src: [u8]) -> Vec<Diag> { [] }
+/// Which declarations of one variable a set of uses may mean: those of functions, by number, and
+/// the one outside of any. Functions see the variables of whoever calls them.
+struct ShBind { funs: Vec<u32>, global: bool }
+fn ShBind.has(b: ShBind, f: u32) -> bool { if f == NONE { b.global } else { b.funs.contains(f) } }
+fn ShBind.add(mut b: ShBind, f: u32) { if f == NONE { b.global = true } else if !b.funs.contains(f) { b.funs.push(f) } }
+
+fn Sh.fun_h(p: Sh, i: u64) -> u32 { hash(p.s[p.funs[i].at.to_u64()..p.funs[i].nend.to_u64()]) }
+
+/// The declarations of `h` that code in function `f` sees when it has none of its own.
+fn Sh.seen_from(p: Sh, f: u32, h: u32, own: Vec<u32>) -> ShBind {
+    let out = ShBind { funs: [], global: false }
+    if f == NONE || own.is_empty() { out.global = true; return out }
+    let seen: Vec<u32> = [f]
+    let i: u64 = 0
+    while i < seen.len() {
+        let name = p.fun_h(seen[i].to_u64())
+        i += 1
+        let called = false
+        for x in p.names {
+            if x.h != name || x.k != SH_CALL && !(x.k == SH_ARG && x.fl & SN_SURE != 0) { continue }
+            called = true
+            if x.fun == NONE || own.contains(x.fun) { out.add(x.fun) } else if !seen.contains(x.fun) { seen.push(x.fun) }
+        }
+        // Someone else calls it.
+        if !called { out.global = true }
+    }
+    if out.funs.is_empty() { out.global = true }
+    out
+}
+
+/// All declarations that the use of `h` in function `f` is tied to, through uses they share.
+fn Sh.bound(p: Sh, f: u32, h: u32) -> ShBind {
+    let own: Vec<u32> = []
+    let users: Vec<u32> = []
+    for x in p.names {
+        if x.h != h { continue }
+        if x.k == SH_LOCAL && !own.contains(x.fun) { own.push(x.fun) }
+        if (x.k == SH_GET || x.k == SH_SET) && !users.contains(x.fun) { users.push(x.fun) }
+    }
+    let out = if f != NONE && own.contains(f) { ShBind { funs: [f], global: false } } else { p.seen_from(f, h, own) }
+    if own.is_empty() { return out }
+    let sets: Vec<ShBind> = []
+    for u in users { if !own.contains(u) { sets.push(p.seen_from(u, h, own)) } }
+    loop {
+        let before = out.funs.len()
+        let g = out.global
+        for s in sets {
+            let meets = s.global && out.global
+            for x in s.funs { if out.funs.contains(x) { meets = true } }
+            if meets { for x in s.funs { out.add(x) }; if s.global { out.global = true } }
+        }
+        if out.funs.len() == before && out.global == g { break }
+    }
+    out
+}
+
+/// The places of `h` in this script that mean one of `b`.
+fn Sh.places(p: Sh, h: u32, b: ShBind) -> Vec<ShName> {
+    let own: Vec<u32> = []
+    for x in p.names { if x.k == SH_LOCAL && x.h == h && !own.contains(x.fun) { own.push(x.fun) } }
+    let out: Vec<ShName> = []
+    // One answer for each function that has no declaration of its own.
+    let known: Vec<(u32, bool)> = []
+    for x in p.names {
+        if x.h != h || x.k != SH_GET && x.k != SH_SET && x.k != SH_LOCAL { continue }
+        if own.contains(x.fun) { if b.has(x.fun) { out.push(x) }; continue }
+        let yes: Option<bool> = .None
+        for k in known { if k.0 == x.fun { yes = .Some(k.1) } }
+        if yes is .None {
+            let s = p.seen_from(x.fun, h, own)
+            let hit = s.global && b.global
+            for f in s.funs { if b.funs.contains(f) { hit = true } }
+            known.push((x.fun, hit))
+            yes = .Some(hit)
+        }
+        if yes ?? false { out.push(x) }
+    }
+    out
+}
+
+/// Names in order of place, each place once.
+fn Sh.tidy(mut p: Sh) {
+    p.names.sort_unstable_by { a, b => if a.at != b.at { a.at.cmp(b.at) } else { a.k.cmp(b.k) } }
+    let out: Vec<ShName> = []
+    for x in p.names { if out.len() == 0 || out[out.len() - 1].at != x.at { out.push(x) } }
+    p.names = out
+}
+
+fn sh_deep(s: [u8]) -> Sh { let p = sh_read(s, true); p.tidy(); p }
+
+fn Sh.at_name(p: Sh, pos: u32) -> Option<ShName> {
+    let lo: u64 = 0
+    let hi = p.names.len()
+    while lo < hi { let m = (lo + hi) / 2; if p.names[m].at <= pos { lo = m + 1 } else { hi = m } }
+    for k in 0..2u64 { if lo > k { let x = p.names[lo - 1 - k]; if x.at <= pos && pos <= x.end { return .Some(x) } } }
+    .None
+}
+
+fn sh_is_fun(k: u8) -> bool { k == SH_CALL || k == SH_FUN || k == SH_ARG }
+
+// ---- Definitions ----
+
+/// Functions named `h` that a script can call: its own, those of files read together with it,
+/// else any of that name in the workspace when there are few.
+fn Q.sh_functions(mut q: Q, file: u32, h: u32) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    for f in q.sh_family(file, h) {
+        for r in q.w.x.within(f, h) { if q.w.x.sym(r).kind == K_FUNC && q.w.x.sym(r).flags & S_TEST == 0 { out.push(r) } }
+        if f == file && !out.is_empty() { return out }
+    }
+    if !out.is_empty() { return out }
+    for r in q.w.x.named(h) { if q.w.x.files[r.file.to_u64()].file.lang is .Shell && q.w.x.sym(r).kind == K_FUNC && q.w.x.sym(r).flags & S_TEST == 0 { out.push(r) } }
+    // A common name in scripts that have nothing to do with each other.
+    if out.len() > 4 { out.clear() }
+    out
+}
+
+fn Q.shell_definition(mut q: Q, file: u32, src: [u8], pos: u32) -> Vec<Loc> {
+    let path = q.w.x.path(file)
+    let out: Vec<Loc> = []
+    for k in 0..q.w.x.files[file.to_u64()].file.imports.len() {
+        let m = q.w.x.files[file.to_u64()].file.imports[k]
+        if pos < m.at || pos > m.end { continue }
+        if q.sh_target(file, m, true) is .Some(t) { out.push(Loc { path: q.w.x.path(t), at: 0, end: 0 }); return out }
+        let ps = sh_places(path, q.w.x.files[file.to_u64()].file.bytes(m.path), m.flags & I_FUNC != 0)
+        for p in ps { if q.w.here.contains(p) { out.push(Loc { path: p.clone(), at: 0, end: 0 }); return out } }
+    }
+    let p = sh_deep(src)
+    let x = p.at_name(pos) ?? return out
+    if sh_is_fun(x.k) {
+        for r in q.sh_functions(file, x.h) { out.push(q.w.x.loc(r)) }
+        return out
+    }
+    let b = p.bound(x.fun, x.h)
+    if x.fun != NONE && p.owns(x.fun, x.h) { b = ShBind { funs: [x.fun], global: false } }
+    for f in b.funs { for y in p.names { if y.k == SH_LOCAL && y.h == x.h && y.fun == f { out.push(Loc { path: path.clone(), at: y.at, end: y.end }); break } } }
+    if b.global { for f in q.sh_family(file, x.h) {
+        for r in q.w.x.within(f, x.h) { let k = q.w.x.sym(r).kind; if k == K_VAR || k == K_CONST { out.push(q.w.x.loc(r)) } }
+        if !out.is_empty() { break }
+    } }
+    out
+}
+
+// ---- Uses ----
+
+fn Q.shell_references(mut q: Q, file: u32, src: [u8], pos: u32) -> Vec<Use> {
+    let out: Vec<Use> = []
+    let path = q.w.x.path(file)
+    let p = sh_deep(src)
+    let x = p.at_name(pos) ?? return out
+    if !sh_is_fun(x.k) {
+        let b = p.bound(x.fun, x.h)
+        for y in p.places(x.h, b) { out.push(Use { loc: Loc { path: path.clone(), at: y.at, end: y.end }, sure: y.fl & SN_FAR == 0 }) }
+        if !b.global { return out }
+        for f in q.sh_family(file, x.h) {
+            if f == file { continue }
+            let t = q.text(f) ?? continue
+            let o = sh_deep(t)
+            for y in o.places(x.h, ShBind { funs: [], global: true }) { out.push(Use { loc: Loc { path: q.w.x.path(f), at: y.at, end: y.end }, sure: y.fl & SN_FAR == 0 }) }
+        }
+        return out
+    }
+    let defs = q.sh_functions(file, x.h)
+    if defs.is_empty() { return out }
+    let near: Set<u32> = Set.new()
+    let from: Vec<u32> = []
+    for d in defs { if !from.contains(d.file) { from.push(d.file) } }
+    for d in from { for f in q.sh_family(d, x.h) { near.insert(f) } }
+    near.insert(file)
+    for f in q.w.x.mentioning(x.h, false) {
+        let e = q.w.x.files[f.to_u64()]
+        if !(e.file.lang is .Shell) { continue }
+        let tied = near.contains(f)
+        // Another script with its own function of that name.
+        if !tied { let own = false; for r in q.w.x.within(f, x.h) { if q.w.x.sym(r).kind == K_FUNC { own = true } }; if own { continue } }
+        let t = q.text(f) ?? continue
+        let o = sh_deep(t)
+        for y in o.names {
+            if y.h != x.h || !sh_is_fun(y.k) { continue }
+            let sure = tied && y.fl & SN_FAR == 0
+            if y.k == SH_ARG && y.fl & SN_SURE == 0 { if !q.sh_takes_function(o, y.at) { continue }; sure = false }
+            out.push(Use { loc: Loc { path: q.w.x.path(f), at: y.at, end: y.end }, sure })
+        }
+    }
+    out
+}
+
+/// Whether the word at `at` may well name a function: it is in a list, or given to a function.
+fn Q.sh_takes_function(q: Q, p: Sh, at: u32) -> bool {
+    let best: Option<ShCmd> = .None
+    for c in p.cmds { if c.at <= at && at < c.end { if best is .Some(b) && b.end - b.at <= c.end - c.at { continue }; best = .Some(c) } }
+    let c = best ?? return true
+    for i in 0..p.funs.len() { if p.fun_h(i) == c.h { return true } }
+    for r in q.w.x.named(c.h) { if q.w.x.files[r.file.to_u64()].file.lang is .Shell && q.w.x.sym(r).kind == K_FUNC { return true } }
+    false
+}
+
+// ---- Hover ----
+
+/// The comment right above `at`.
+fn sh_comment(s: [u8], at: u64) -> str {
+    let e = at
+    while e > 0 && s[e - 1] != '\n' { e -= 1 }
+    let lines: Vec<str> = []
+    while e > 0 && lines.len() < 60 {
+        let z = e - 1
+        let a = z
+        while a > 0 && s[a - 1] != '\n' { a -= 1 }
+        let k = a
+        while k < z && (s[k] == ' ' || s[k] == '\t') { k += 1 }
+        if k >= z || s[k] != '#' || k + 1 < z && s[k + 1] == '!' && a == 0 { break }
+        while k < z && s[k] == '#' { k += 1 }
+        let l = std.text.from_utf8_lossy(s[k..z])
+        e = a
+        if l.trim().starts_with("shellcheck ") { continue }
+        lines.push(if l.starts_with(" ") { l[1..].clone() } else { l })
+    }
+    // Rulers around it are no text.
+    while lines.len() > 0 && sh_ruler(lines[lines.len() - 1]) { lines.truncate(lines.len() - 1) }
+    lines.reverse()
+    while lines.len() > 0 && sh_ruler(lines[lines.len() - 1]) { lines.truncate(lines.len() - 1) }
+    std.text.join(lines, "\n")
+}
+
+fn sh_ruler(l: str) -> bool { for c in std.bytes.of_str(l) { if c != '#' && c != '-' && c != '=' && c != '*' && c > ' ' { return false } }; true }
+
+/// The first line of `[a, b)`, cut when long.
+fn sh_line(s: [u8], a: u32, b: u32) -> str {
+    let e = std.bytes.find_byte(s, a.to_u64(), b.to_u64(), '\n')
+    let cut = e < b.to_u64()
+    if e > a.to_u64() + 160 { e = a.to_u64() + 160; cut = true }
+    let t = std.text.from_utf8_lossy(s[a.to_u64()..e])
+    if cut { "$t ..." } else { t }
+}
+
+/// What a function's arguments are called inside it: `local name=$1`.
+fn Sh.arguments(p: Sh, f: u32) -> str {
+    let names: Vec<str> = []
+    for x in p.names {
+        if x.fun != f || x.vb <= x.va || x.k != SH_LOCAL && x.k != SH_SET { continue }
+        let v = p.s[x.va.to_u64()..x.vb.to_u64()]
+        let i: u64 = 0
+        while i < v.len && (v[i] == '"' || v[i] == '$' || v[i] == '{') { i += 1 }
+        if i == 0 || i >= v.len || v[i] < '1' || v[i] > '9' || i + 1 < v.len && v[i + 1] != '"' && v[i + 1] != '}' && v[i + 1] != ':' && v[i + 1] != '-' { continue }
+        let n = (v[i] - '0').to_u64()
+        while names.len() < n { names.push("") }
+        if names[n - 1] != "" { continue }
+        let name = p.txt(x.at.to_u64(), x.end.to_u64())
+        names[n - 1] = if i + 1 < v.len && (v[i + 1] == ':' && i + 2 < v.len && v[i + 2] == '-' || v[i + 1] == '-') { "[$name]" } else { name }
+    }
+    for i in 0..names.len() { if names[i] == "" { names[i] = "$SH_D${i + 1}" } }
+    std.text.join(names, " ")
+}
+
+/// Statuses a function can end with, and how it can end the script. Text, with what it came through.
+struct ShEnds { rets: Vec<str>, exits: Vec<str> }
+fn sh_put(mut v: Vec<str>, move s: str) { if !v.contains(s) && v.len() < 12 { v.push(s) } }
+
+/// The values a word given to `return` or `exit` can have.
+fn Sh.status_of(p: Sh, c: ShCmd, before: str, mut out: Vec<str>) {
+    if c.n < 2 { sh_put(mut out, before.clone()); return }
+    let w = p.kept[c.w.to_u64() + 1]
+    let r = p.raw(w)
+    if p.plain_text(w) is .Some(t) { sh_put(mut out, t); return }
+    if std.bytes.eq(r, b"$?") || std.bytes.eq(r, b"\"$?\"") { sh_put(mut out, before.clone()); return }
+    // A variable that only gets numbers.
+    let i: u64 = 0
+    while i < r.len && (r[i] == '"' || r[i] == '$' || r[i] == '{') { i += 1 }
+    let e = i
+    while e < r.len && sh_part(r[e]) { e += 1 }
+    let vs: Vec<str> = []
+    let all = e > i && r.len - e <= 2
+    if all {
+        let h = hash(r[i..e])
+        for x in p.names {
+            if x.h != h || x.fun != c.fun || x.k != SH_SET && x.k != SH_LOCAL || x.k == SH_LOCAL && x.vb <= x.va { continue }
+            let v = p.txt(x.va.to_u64(), x.vb.to_u64())
+            let num: Option<u64> = try std.text.parse_u64(v)
+            if num is .Some(_) { vs.push(v) } else { all = false }
+        }
+    }
+    if all && !vs.is_empty() { vs.sort(); for v in vs { sh_put(mut out, v.clone()) } } else { sh_put(mut out, "'${std.text.from_utf8_lossy(r)}'") }
+}
+
+fn Q.sh_ends(mut q: Q, file: u32, p: Sh, f: u32, mut seen: Vec<(u32, u32)>) -> ShEnds {
+    let out = ShEnds { rets: [], exits: [] }
+    let fun = p.funs[f.to_u64()]
+    let h = p.fun_h(f.to_u64())
+    if seen.contains((file, h)) || seen.len() > 24 { return out }
+    seen.push((file, h))
+    let sub = fun.head.to_u64() < p.s.len && { let k = fun.head.to_u64(); while k < p.s.len && p.s[k] <= ' ' { k += 1 }; k < p.s.len && p.s[k] == '(' }
+    let done: Vec<u32> = []
+    // Whether the last command is a function whose statuses are known.
+    let told = false
+    let before = "the status of the command before"
+    for i in 0..p.cmds.len() {
+        let c = p.cmds[i]
+        if c.at < fun.start || c.end > fun.end || c.fun != f || c.fl & (SX_FAR | SX_TEXT) != 0 { continue }
+        if c.fl & SX_SUB != 0 && !sub { continue }
+        if c.h == SH_H_RETURN { p.status_of(c, before, mut out.rets); continue }
+        if c.h == H_EXIT { if sub { p.status_of(c, before, mut out.rets) } else { p.status_of(c, before, mut out.exits) }; continue }
+        if c.h == 0 || done.contains(c.h) && fun.last != i.to_u32() { continue }
+        done.push(c.h)
+        let name = p.txt(p.kept[c.w.to_u64()].at.to_u64(), p.kept[c.w.to_u64()].end.to_u64())
+        let g = q.sh_ends_of(file, p, c.h, mut seen)
+        for e in g.exits { sh_put(mut out.exits, if e.contains(" (") { e.clone() } else { "$e ($name)" }) }
+        if fun.last == i.to_u32() { for r in g.rets { sh_put(mut out.rets, if r.contains("last") || r.contains("before") { "the status of '$name'" } else { r.clone() }); told = true } }
+    }
+    // Its end.
+    if fun.last != NONE {
+        let c = p.cmds[fun.last.to_u64()]
+        let name = p.txt(p.kept[c.w.to_u64()].at.to_u64(), p.kept[c.w.to_u64()].end.to_u64())
+        if c.h == SH_H_RETURN || c.h == H_EXIT || told { }
+        else if name == "echo" || name == "true" || name == ":" || name == "unset" || name == "shift" || name == "local" || name == "printf" { sh_put(mut out.rets, "0") }
+        else if name == "false" { sh_put(mut out.rets, "1") }
+        else if !(c.h == H_EXEC && c.n > 1) { sh_put(mut out.rets, "the status of '$name'") }
+    } else if fun.end > fun.head { sh_put(mut out.rets, "the status of its last command") }
+    out
+}
+
+/// The same for whatever function `h` names, seen from a script.
+fn Q.sh_ends_of(mut q: Q, file: u32, p: Sh, h: u32, mut seen: Vec<(u32, u32)>) -> ShEnds {
+    for i in 0..p.funs.len() { if p.fun_h(i) == h { return q.sh_ends(file, p, i.to_u32(), mut seen) } }
+    let none = ShEnds { rets: [], exits: [] }
+    if seen.len() > 24 || q.w.x.files[file.to_u64()].file.imports.is_empty() && q.w.x.named(h).is_empty() { return none }
+    for r in q.sh_functions(file, h) {
+        if r.file == file { continue }
+        let t = q.text(r.file) ?? continue
+        let o = sh_deep(t)
+        for i in 0..o.funs.len() { if o.fun_h(i) == h { return q.sh_ends(r.file, o, i.to_u32(), mut seen) } }
+    }
+    none
+}
+
+fn sh_or(v: Vec<str>) -> str {
+    // Numbers first.
+    let a: Vec<str> = []
+    for s in v { if s.len() > 0 && s.byte(0) >= '0' && s.byte(0) <= '9' { a.push(s.clone()) } }
+    a.sort()
+    for s in v { if !(s.len() > 0 && s.byte(0) >= '0' && s.byte(0) <= '9') { a.push(s.clone()) } }
+    let n = a.len()
+    if n < 2 { return std.text.join(a, "") }
+    let l = a[n - 1].clone()
+    a.truncate(n - 1)
+    "${std.text.join(a, ", ")} or $l"
+}
+
+/// `1 (a)` and `1 (b)` as `1 (a, b)`.
+fn sh_through(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in v {
+        let k = std.text.find(e, " (") ?? { out.push(e.clone()); continue }
+        let head = e[0..k + 2].clone()
+        let i: u64 = 0
+        while i < out.len() && !out[i].starts_with(head) { i += 1 }
+        if i == out.len() { out.push(e.clone()) } else { out[i] = "${out[i][0..out[i].len() - 1]}, ${e[k + 2..]}" }
+    }
+    out
+}
+
+fn ShEnds.show(e: ShEnds) -> str {
+    let o = ""
+    if e.rets.len() > 0 { o.push("returns ${sh_or(e.rets)}") }
+    if e.exits.len() > 0 { if o != "" { o.push("\n") }; o.push("exits the script with ${sh_or(sh_through(e.exits))}") }
+    o
+}
+
+fn sh_hover(x: ShName, move code: str, move doc: str) -> Option<Hover> { .Some(Hover { at: x.at, end: x.end, lang: .Shell, code, doc, fails: "", ty: "" }) }
+
+fn sh_attributes(fl: u16) -> str {
+    let v: Vec<str> = []
+    if fl & SN_CONST != 0 { v.push("read-only") }
+    if fl & SN_EXPORT != 0 { v.push("exported") }
+    if fl & SN_INT != 0 { v.push("integer") }
+    if fl & SN_REF != 0 { v.push("reference") }
+    if fl & SN_MAP != 0 { v.push("associative array") } else if fl & SN_ARRAY != 0 { v.push("array") }
+    std.text.join(v, " ")
+}
+
+fn Q.shell_hover(mut q: Q, file: u32, src: [u8], pos: u32) -> Option<Hover> {
+    let p = sh_deep(src)
+    let x = p.at_name(pos) ?? return p.hover_special(pos)
+    let name = p.txt(x.at.to_u64(), x.end.to_u64())
+    if sh_is_fun(x.k) {
+        for r in q.sh_functions(file, x.h) {
+            let t = if r.file == file { src.to_vec() } else { q.text(r.file) ?? return .None }
+            let o = sh_deep(t)
+            // The definition above the use, when there are several.
+            let best = NONE
+            for i in 0..o.funs.len() { if o.fun_h(i) == x.h && (best == NONE || r.file == file && o.funs[i].start <= x.at) { best = i.to_u32() } }
+            if best == NONE { continue }
+            let args = o.arguments(best)
+            let seen: Vec<(u32, u32)> = []
+            let ends = q.sh_ends(r.file, o, best, mut seen)
+            let h = Hover { at: x.at, end: x.end, lang: .Shell, code: "$name() { ... }", doc: sh_comment(t, o.funs[best.to_u64()].start.to_u64()), fails: ends.show(), ty: "" }
+            if args != "" { h.code = "$name() { ... }  # $name $args" }
+            return .Some(h)
+        }
+        if x.k == SH_FUN { return sh_hover(x, name, sh_comment(src, x.at.to_u64())) }
+        if x.k == SH_CALL && sh_builtin(name) is .Some(b) {
+            let doc = b.about.clone()
+            for o in std.text.split(b.options, ";") { if o != "" { let k = std.text.find(o, " ") ?? continue; doc.push("\n- `${o[0..k]}` ${o[k + 1..]}") } }
+            return sh_hover(x, b.usage, doc)
+        }
+        return .None
+    }
+    let b = p.bound(x.fun, x.h)
+    let own = x.fun != NONE && p.owns(x.fun, x.h)
+    let fl: u16 = 0
+    let all = p.places(x.h, b)
+    for y in all { if y.k != SH_GET || y.fl & SN_EXPORT != 0 { fl |= y.fl } }
+    let at: Option<ShName> = .None
+    for y in all { if y.k == SH_LOCAL && own && y.fun == x.fun { at = .Some(y); break } }
+    if at is .None { for y in all { if y.k != SH_GET && y.fl & SN_COND == 0 { at = .Some(y); break } } }
+    if at is .None { for y in all { if y.k != SH_GET { at = .Some(y); break } } }
+    if at is .Some(y) {
+        let (c, d) = p.statement(y)
+        let h = Hover { at: x.at, end: x.end, lang: .Shell, code: sh_line(src, c, d), doc: sh_comment(src, c.to_u64()), fails: "", ty: sh_attributes(fl) }
+        if h.doc == "" && sh_special(name) is .Some(s) { h.doc = s }
+        return .Some(h)
+    }
+    if sh_special(name) is .Some(s) { return sh_hover(x, name, s) }
+    for f in q.sh_family(file, x.h) {
+        if f == file { continue }
+        for r in q.w.x.within(f, x.h) {
+            let y = q.w.x.sym(r)
+            if y.kind != K_VAR && y.kind != K_CONST { continue }
+            let t = q.text(f) ?? return .None
+            let o = sh_deep(t)
+            for z in o.names { if z.at == y.at {
+                let (c, d) = o.statement(z)
+                return .Some(Hover { at: x.at, end: x.end, lang: .Shell, code: sh_line(t, c, d), doc: sh_comment(t, c.to_u64()), fails: "", ty: sh_attributes(z.fl) })
+            } }
+        }
+    }
+    sh_hover(x, name, "Set nowhere in the scripts at hand: it comes from the environment, or is empty.")
+}
+
+/// The assignment or command that gives a variable its value.
+fn Sh.statement(p: Sh, x: ShName) -> (u32, u32) {
+    let r = (x.at, if x.vb > x.end { x.vb } else { x.end })
+    let len: u32 = NONE
+    for c in p.cmds { if c.at <= x.at && x.end <= c.end && c.end - c.at < len && c.h != 0 { let (_, _) = r; if x.vb <= x.va || c.h == H_LOCAL || c.h == H_DECLARE || c.h == H_TYPESET || c.h == H_EXPORT || c.h == H_READONLY { r = (c.at, c.end); len = c.end - c.at } } }
+    r
+}
+
+/// `$?`, `$1` and the like, which are no names.
+fn Sh.hover_special(p: Sh, pos: u32) -> Option<Hover> {
+    let i = pos.to_u64()
+    let n = p.s.len
+    if i >= n { return .None }
+    if p.s[i] != '$' { if i > 0 && p.s[i - 1] == '$' { i -= 1 } else if i > 1 && p.s[i - 1] == '{' && p.s[i - 2] == '$' { i -= 2 } else { return .None } }
+    let k = i + 1
+    if k < n && p.s[k] == '{' { k += 1 }
+    if k >= n || p.s[k] >= 128 || p.s[k] <= ' ' { return .None }
+    let c = p.txt(k, k + 1)
+    let at = Hover { at: i.to_u32(), end: (k + 1).to_u32(), lang: .Shell, code: "$SH_D$c", doc: "", fails: "", ty: "" }
+    if p.s[k] >= '1' && p.s[k] <= '9' {
+        at.doc = "Argument $c"
+        for f in 0..p.funs.len() { if p.funs[f].start <= pos && pos < p.funs[f].end { at.doc = "Argument $c of ${p.txt(p.funs[f].at.to_u64(), p.funs[f].nend.to_u64())}" } }
+        return .Some(at)
+    }
+    at.doc = sh_special(c) ?? return .None
+    .Some(at)
+}
+
+// ---- Completion ----
+
+const SH_WORDS: [str; 16] = ["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function", "in", "time"]
+
+fn Q.shell_complete(mut q: Q, file: u32, src: [u8], pos: u32) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let b = pos.to_u64()
+    if b > src.len { return out }
+    let a = b
+    while a > 0 && (sh_part(src[a - 1]) || src[a - 1] == ':' || src[a - 1] == '-' || src[a - 1] == '.') { a -= 1 }
+    let v = b
+    while v > 0 && sh_part(src[v - 1]) { v -= 1 }
+    let all = sh_deep(src)
+    let fun = NONE
+    for i in 0..all.funs.len() { if all.funs[i].start.to_u64() <= b && b <= all.funs[i].end.to_u64() { fun = i.to_u32() } }
+    let had: Set<str> = Set.new()
+    let family = q.sh_family(file, 0)
+    // Everything read together with this script, whichever names it mentions.
+    let near: Vec<u32> = [file]
+    { let i: u64 = 0; while i < near.len() && near.len() < 200 { for t in q.sh_out(near[i], true) { if !near.contains(t) { near.push(t) } }; if i == 0 { for t in q.sh_in(file) { if !near.contains(t) { near.push(t) } } }; i += 1 } }
+    let _ = family
+    let braced = v > 1 && (src[v - 1] == '{' || (src[v - 1] == '!' || src[v - 1] == '#') && src[v - 2] == '{')
+    if v > 0 && src[v - 1] == '$' || braced {
+        for x in all.names {
+            if x.k != SH_SET && x.k != SH_LOCAL || x.at.to_u64() <= b && b <= x.end.to_u64() || x.k == SH_LOCAL && x.fun != fun { continue }
+            let n = all.txt(x.at.to_u64(), x.end.to_u64())
+            if had.insert(n.clone()) { out.push(Item { name: n, kind: K_VAR, detail: if x.vb > x.va { sh_line(src, x.va, if x.vb > x.va + 60 { x.va + 60 } else { x.vb }) } else { "" } }) }
+        }
+        for f in near { if f != file { for y in q.w.x.files[f.to_u64()].file.syms { if y.kind == K_VAR || y.kind == K_CONST { let n = q.w.x.files[f.to_u64()].file.str_of(y.name); if had.insert(n.clone()) { out.push(Item { name: n, kind: y.kind, detail: base_of(q.w.x.path(f)) }) } } } } }
+        for l in std.text.split(SH_VARS, "\n") { let k = std.text.find(l, "|") ?? continue; let n = l[0..k].clone(); if n.len() > 1 && had.insert(n.clone()) { out.push(Item { name: n, kind: K_CONST, detail: l[k + 1..].clone() }) } }
+        return out
+    }
+    // How the text up to here reads.
+    let p = sh_read(src[0..b], true)
+    let c = p.cut
+    if c is .Some(x) && (x.n > 1 || x.w0.end.to_u64() < b) {
+        let name = p.txt(x.w0.at.to_u64(), x.w0.end.to_u64())
+        if a < b && src[a] == '-' && sh_builtin(name) is .Some(u) {
+            for o in std.text.split(u.options, ";") { let k = std.text.find(o, " ") ?? continue; out.push(Item { name: o[0..k].clone(), kind: K_FIELD, detail: o[k + 1..].clone() }) }
+            return out
+        }
+        if name == "source" || name == "." {
+            let e = b
+            while e > 0 && src[e - 1] > ' ' && src[e - 1] != '"' && src[e - 1] != '\'' { e -= 1 }
+            let typed = p.txt(e, b)
+            let dir = dir_of(q.w.x.path(file))
+            let rest = typed.clone()
+            let k0: Option<u64> = try std.text.find(typed, "}/")
+            if k0 is .Some(k) { rest = typed[k + 2..].clone() } else if typed.starts_with(SH_D) { let k = std.text.find(typed, "/") ?? return out; rest = typed[k + 1..].clone() }
+            let d = std.path.normalize("$dir/${dir_of("$rest.")}")
+            for f in q.w.x.dir_files(d) { if f != file && q.w.x.files[f.to_u64()].file.lang is .Shell { out.push(Item { name: base_of(q.w.x.path(f)), kind: K_MODULE, detail: "" }) } }
+            return out
+        }
+        let vars = name == "local" || name == "export" || name == "unset" || name == "readonly" || name == "declare" || name == "read"
+        if vars { for x in all.names { if x.k == SH_SET && (x.at.to_u64() > b || x.end.to_u64() < b) { let n = all.txt(x.at.to_u64(), x.end.to_u64()); if had.insert(n.clone()) { out.push(Item { name: n, kind: K_VAR, detail: "" }) } } }; return out }
+        if !(name == "trap" || name == "command" || name == "type" || name == "run" || name == "unset") { return out }
+    }
+    for f in near {
+        let e = q.w.x.files[f.to_u64()].file
+        for y in e.syms { if y.kind == K_FUNC && y.flags & S_TEST == 0 { let n = e.str_of(y.name); if had.insert(n.clone()) { out.push(Item { name: n, kind: K_FUNC, detail: if f == file { "" } else { base_of(q.w.x.path(f)) } }) } } }
+    }
+    for l in std.text.split(SH_BUILTINS, "\n") { if sh_row(l) is .Some(r) && r.name.len() > 1 { out.push(Item { name: r.name.clone(), kind: K_FUNC, detail: r.usage.clone() }) } }
+    for w in SH_WORDS { out.push(Item { name: w.clone(), kind: K_CONST, detail: "" }) }
+    // Editors get so many at most.
+    let typed = p.txt(a, b)
+    if out.len() > 400 && typed != "" { out.retain({ i => i.name.starts_with(typed) }) }
+    out
+}
+
+/// Functions that function `r` calls, in order.
+fn Q.shell_calls(mut q: Q, r: Ref) -> Vec<Call> {
+    let out: Vec<Call> = []
+    let y = q.w.x.sym(r)
+    let src = q.text(r.file) ?? return out
+    let p = sh_deep(src)
+    for x in p.names {
+        if x.at < y.head || x.at >= y.end || x.k != SH_CALL && !(x.k == SH_ARG && x.fl & SN_SURE != 0) || q.w.x.named(x.h).is_empty() { continue }
+        let to = q.sh_functions(r.file, x.h)
+        if to.len() > 0 { out.push(Call { to: to[0], at: x.at, end: x.end }) }
+    }
+    out
+}
+
+// ---- Colours ----
+
+fn Q.shell_semantic(mut q: Q, file: u32, src: [u8], from: u32, to: u32) -> Vec<SemTok> {
+    let out: Vec<SemTok> = []
+    let p = sh_deep(src)
+    let known: Map<u32, u8> = Map.new()
+    for i in 0..p.funs.len() { known.insert(p.fun_h(i), 1) }
+    for x in p.names {
+        if x.end <= from || x.at >= to { continue }
+        let len = x.end - x.at
+        if x.k == SH_FUN { out.push(SemTok { at: x.at, len, kind: SEM_FUNCTION, mods: SEM_DECL }); continue }
+        if x.k == SH_SET || x.k == SH_LOCAL || x.k == SH_GET { out.push(SemTok { at: x.at, len, kind: SEM_VAR, mods: if x.k == SH_LOCAL { SEM_DECL } else { 0 } }); continue }
+        let k = known.lookup(x.h) ?? 0
+        if k == 0 {
+            k = 2
+            if x.k == SH_CALL { if sh_builtin(p.txt(x.at.to_u64(), x.end.to_u64())) is .Some(_) { k = 3 } }
+            if k == 2 && !q.w.x.named(x.h).is_empty() && !q.sh_functions(file, x.h).is_empty() { k = 1 }
+            known.insert(x.h, k)
+        }
+        if x.k == SH_ARG && x.fl & SN_SURE == 0 { continue }
+        if k == 1 { out.push(SemTok { at: x.at, len, kind: SEM_FUNCTION, mods: 0 }) } else if k == 3 && x.k == SH_CALL { out.push(SemTok { at: x.at, len, kind: SEM_FUNCTION, mods: SEM_LIBRARY }) }
+    }
+    out
+}
+
+// ---- Checks ----
+
+/// Codes of shellcheck that say the same, for comments that turn them off.
+fn sh_codes(code: str) -> str {
+    match code {
+        "missing-file" => "1090 1091", "local" => "2168", "unreachable" => "2317 2221 2222", "positional" => "1037", "bad-substitution" => "2296 2297 2298 2299 2300 2301"
+        "assignment" => "1066 1068 1086 2270 2276 2281 2282 2283 2290", "option-as-command" => "2215", "status" => "2151 2152 2241 2242", "no-loop" => "2104 2105"
+        "lost-input" => "2259", "defined-later" => "2218", "regex" => "2076", "test" => "1019 1020 1035 2070 2071 2072 2073 2074 2077 2081 2107 2144 2170", _ => "",
+    }
+}
+
+/// Whether the comment above the line of `at` turns `code` off.
+fn sh_off(s: [u8], at: u64, code: str) -> bool {
+    let e = at
+    for _k in 0..4 {
+        while e > 0 && s[e - 1] != '\n' { e -= 1 }
+        if e == 0 { return false }
+        let a = e - 1
+        while a > 0 && s[a - 1] != '\n' { a -= 1 }
+        let l = std.text.from_utf8_lossy(s[a..e - 1])
+        if !l.trim().starts_with("#") { return false }
+        if l.contains("shellcheck") && l.contains("disable=") { for c in std.text.split(sh_codes(code), " ") { if c != "" && l.contains(c) || l.contains("disable=all") { return true } } }
+        e = a
+    }
+    false
+}
+
+fn Q.shell_check(mut q: Q, file: u32, src: [u8]) -> Vec<Diag> {
+    let out: Vec<Diag> = []
+    let p = sh_deep(src)
+    if p.dia == DIA_KSH || p.dia == DIA_ZSH { return out }
+    // A script without `#!` is read by others, maybe inside a function or a loop.
+    let alone: Option<bool> = if p.dia == DIA_NONE { .Some(false) } else { .None }
+    for d in p.diags {
+        if d.code == "local" || d.code == "no-loop" && d.msg.contains("script") {
+            if alone is .None { alone = .Some(q.sh_in(file).is_empty()) }
+            if !(alone ?? false) { continue }
+        }
+        if d.code == "assignment" && d.msg.starts_with("this runs") {
+            let e = d.at.to_u64()
+            while e < src.len && sh_part(src[e]) { e += 1 }
+            if !q.w.x.named(hash(src[d.at.to_u64()..e])).is_empty() && !q.sh_functions(file, hash(src[d.at.to_u64()..e])).is_empty() { continue }
+        }
+        if d.sev != D_ERROR || d.code != "syntax" { if sh_off(src, d.at.to_u64(), d.code) { continue } }
+        out.push(Diag { at: d.at, end: d.end, sev: d.sev, code: d.code.clone(), msg: d.msg.clone() })
+    }
+    if p.failed { return out }
+    // Files that are not there.
+    let path = q.w.x.path(file)
+    for k in 0..q.w.x.files[file.to_u64()].file.imports.len() {
+        let m = q.w.x.files[file.to_u64()].file.imports[k]
+        if m.level != 1 || m.flags & (I_SOFT | I_FUNC) != 0 { continue }
+        // What is installed on a machine says nothing about another.
+        if m.path.len < 3 || q.w.x.files[file.to_u64()].file.bytes(m.path)[0] != PATH_SELF { continue }
+        let at = sh_places(path, q.w.x.files[file.to_u64()].file.bytes(m.path), false)[0].clone()
+        if q.sh_target(file, m, true) is .Some(_) || q.w.here.contains(at) || !q.tried(.File(at.clone())) || sh_off(src, m.at.to_u64(), "missing-file") { continue }
+        out.push(Diag { at: m.at, end: m.end, sev: D_WARN, code: "missing-file", msg: "there is no $at" })
+    }
+    p.late(mut out, src)
+    out
+}
+
+/// Functions called by the script itself above all of their definitions.
+fn Sh.late(p: Sh, mut out: Vec<Diag>, src: [u8]) {
+    for x in p.names {
+        if x.k != SH_CALL || x.fl & SN_COND != 0 || x.fun != NONE { continue }
+        let first = NONE
+        for i in 0..p.funs.len() { if p.fun_h(i) == x.h && p.funs[i].start < first { first = p.funs[i].start } }
+        if first == NONE || first < x.at { continue }
+        // Something read before may define it, and a command may have the same name.
+        let plain = true
+        for i in x.at.to_u64()..x.end.to_u64() { let c = src[i]; if c == '_' || c == ':' || c >= 'A' && c <= 'Z' { plain = false } }
+        for r in p.srcs { if r.kind != SRC_CD && r.at < x.at { plain = true } }
+        for c in p.cmds { if c.h == H_EVAL && c.at < x.at { plain = true } }
+        if plain || p.cmds.len() == 0 || sh_off(src, x.at.to_u64(), "defined-later") { continue }
+        out.push(Diag { at: x.at, end: x.end, sev: D_ERROR, code: "defined-later", msg: "'${p.txt(x.at.to_u64(), x.end.to_u64())}' is only defined further down" })
+    }
+}
