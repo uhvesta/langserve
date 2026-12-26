@@ -1,0 +1,831 @@
+/// Expressions: every one gets a type, or 0 when it is not known or an error was reported.
+namespace langserve
+
+const LAST_KEEP: u64 = 24
+/// Untyped integers are at most this long.
+const INT_BITS: u64 = 512
+
+pub fn Gc.show_op(c: Gc, x: Op) -> str {
+    let s = c.src(x.n)
+    if x.m == M_NIL { return "untyped nil" }
+    if x.m == M_CONST && is_untyped(x.ty) { return "$s (${c.show(x.ty)} constant)" }
+    let what = match x.m { 4 => "constant", 5 => "variable", 6 => "map index expression", _ => "value" }
+    "$s ($what of type ${c.show(x.ty)})"
+}
+
+/// `n` as one value.
+pub fn Gc.expr(mut c: Gc, n: u32) -> Op { let x = c.raw(n, 0); c.single(mut x); x }
+pub fn Gc.expr_hint(mut c: Gc, n: u32, hint: u32) -> Op { let x = c.raw(n, hint); c.single(mut x); x }
+
+fn Gc.single(mut c: Gc, mut x: Op) {
+    match x.m {
+        1 => { c.err(x.n, "no-value", "${c.src(x.n)} (no value) used as value"); x = Op { n: x.n } }
+        2 => { c.err(x.n, "not-an-expression", "${c.src(x.n)} (built-in) must be called"); x = Op { n: x.n } }
+        3 => { c.err(x.n, "not-an-expression", "${c.src(x.n)} (type) is not an expression"); x = Op { n: x.n } }
+        10 => { c.err(x.n, "not-an-expression", "use of package ${c.src(x.n)} without selector"); x = Op { n: x.n } }
+        _ => if c.t.k(x.ty) == G_TUPLE { c.err(x.n, "multi-value", "multiple-value ${c.src(x.n)} (value of type ${c.show(x.ty)}) in single-value context"); x = Op { n: x.n } }
+    }
+}
+
+/// `n` in whatever mode it has. `hint` is the type of an elided composite literal.
+pub fn Gc.raw(mut c: Gc, n: u32, hint: u32) -> Op {
+    if c.depth > 400 { return Op { n } }
+    c.depth += 1
+    let x = c.raw_in(n, hint)
+    c.depth -= 1
+    x.n = n
+    x
+}
+
+priv fn Gc.raw_in(mut c: Gc, n: u32, hint: u32) -> Op {
+    let x = c.nd(n)
+    match x.k {
+        N_IDENT => c.name(n, x)
+        N_PAREN => c.raw(x.a, 0)
+        N_LIT => c.literal(n, x)
+        N_FUNCLIT => c.func_lit(x)
+        N_COMPOSITE => c.composite(n, x, hint)
+        N_SEL => c.selector(n, x)
+        N_INDEX => c.index(n, x)
+        N_SLICE => c.slicing(n, x)
+        N_ASSERT => c.asserting(n, x)
+        N_CALL => c.call(n, x)
+        N_STAR => {
+            let a = c.raw(x.a, 0)
+            if a.m == M_NONE { return a }
+            if a.m == M_TYPE { return Op { m: M_TYPE, ty: c.t.ptr(a.ty) } }
+            if a.m == M_NIL { c.err(n, "indirect", "invalid operation: cannot indirect ${c.src(x.a)}"); return Op {} }
+            c.single(mut a)
+            if a.m == M_NONE || a.ty == 0 { return Op {} }
+            let e = NONE
+            for u in c.each(a.ty) {
+                if u == 0 { return Op {} }
+                if c.t.k(u) != G_PTR { c.err(n, "indirect", "invalid operation: cannot indirect ${c.show_op(a)}"); return Op {} }
+                e = c.t.elem(u)
+            }
+            if e == NONE { c.err(n, "indirect", "invalid operation: cannot indirect ${c.show_op(a)}"); return Op {} }
+            Op { m: M_VAR, ty: e }
+        }
+        N_UNARY => c.unary(n, x, hint)
+        N_BINARY => c.binary(n, x)
+        N_KV => { c.err(n, "syntax", "no key:value expected"); Op {} }
+        N_ARRAY | N_STRUCT | N_FUNCTYPE | N_INTERFACE | N_MAP | N_CHAN => Op { m: M_TYPE, ty: c.typ(n) }
+        N_ELLIPSIS => { c.err(n, "syntax", "invalid use of ..."); Op {} }
+        _ => Op {}
+    }
+}
+
+priv fn Gc.name(mut c: Gc, n: u32, x: Nd) -> Op {
+    let h = c.tok(x.t).h
+    if h == UNDERSCORE { c.err(n, "undefined", "cannot use _ as value"); return Op {} }
+    let o = c.look(h)
+    let b = c.obj(o)
+    if b.k == OB_UNKNOWN { return Op {} }
+    if b.state == 0 { c.resolve(o); b = c.obj(o) }
+    if b.k == OB_PKG { c.err(n, "not-an-expression", "use of package ${c.text(x.t)} without selector"); c.objs[o.to_u64()].fl |= OF_USED; return Op {} }
+    c.objs[o.to_u64()].fl |= OF_USED
+    if c.cur != NONE && c.quiet == 0 && b.r.file == c.main && (b.k == OB_VAR || b.k == OB_FUNC) { c.needs.push((c.cur, o)) }
+    c.of_obj(o, b, n)
+}
+
+fn Gc.of_obj(mut c: Gc, o: u32, b: Obj, n: u32) -> Op {
+    match b.k {
+        OB_ABSENT => { c.err(n, "undefined", "undefined: ${c.src(n)}"); Op {} }
+        OB_VAR => Op { m: if b.ty == 0 { M_NONE } else { M_VAR }, ty: b.ty }
+        OB_CONST => {
+            if b.fl & OF_IOTA != 0 {
+                if c.iota < 0 { c.err(n, "iota", "cannot use iota outside constant declaration"); return Op {} }
+                let i = c.iota
+                return Op { m: M_CONST, ty: U_INT, v: c.val(.Int(i)) }
+            }
+            if b.ty == 0 { return Op {} }
+            Op { m: M_CONST, ty: b.ty, v: b.v }
+        }
+        OB_TYPE => { let t = c.typ(n); Op { m: if t == 0 { M_NONE } else { M_TYPE }, ty: t } }
+        OB_FUNC => Op { m: if b.ty == 0 { M_NONE } else { M_VALUE }, ty: b.ty }
+        OB_BUILTIN => Op { m: M_BUILTIN, x: b.v }
+        OB_NIL => Op { m: M_NIL, ty: U_NIL }
+        _ => Op {}
+    }
+}
+
+priv fn Gc.literal(mut c: Gc, n: u32, x: Nd) -> Op {
+    let a = c.tok(x.s).at.to_u64()
+    let e = c.tok(x.e - 1).end.to_u64()
+    let ty = match x.op { 1 => U_INT, 2 => U_FLOAT, 3 => U_COMPLEX, 4 => U_RUNE, _ => U_STRING }
+    let v: Kv = if x.op == V_STR || x.op == V_CHAR { kv_quoted(c.u.src[a..e], x.op == V_CHAR) } else { kv_number(c.u.src[a..e]) }
+    if v is .Nil {
+        // Too large a number to follow is not malformed.
+        if e - a < 200 && !(x.op == V_FLOAT || x.op == V_IMAG) { c.err(n, "syntax", "malformed constant: ${c.src(n)}"); return Op {} }
+        return Op { m: M_CONST, ty }
+    }
+    if x.op == V_INT && v.bits() > INT_BITS { c.err(n, "overflow", "excessively long constant: ${c.src(n)}"); return Op {} }
+    Op { m: M_CONST, ty, v: c.val(v) }
+}
+
+// ---- Untyped values
+
+/// Makes untyped `x` a `t`, or reports that it cannot be one.
+pub fn Gc.convert(mut c: Gc, mut x: Op, t: u32) {
+    if x.m == M_NONE || t == 0 || !is_untyped(x.ty) || x.ty == t { return }
+    if is_untyped(t) {
+        if b_numeric(x.ty) && b_numeric(t) { if t > x.ty { x.ty = t }; return }
+        c.err(x.n, "mismatched-types", "mismatched types ${c.show(x.ty)} and ${c.show(t)}")
+        x.m = M_NONE
+        return
+    }
+    let why: u8 = 0
+    let r = c.implicit(x, t, mut why)
+    if r == DIFFER {
+        c.cannot(x, t, why, "")
+        x.m = M_NONE
+        x.ty = 0
+        return
+    }
+    c.become(mut x, t)
+}
+/// Finishes `convert` once it is known to work.
+fn Gc.become(mut c: Gc, mut x: Op, t: u32) {
+    let u = c.under(t)
+    let to = t
+    if c.t.k(u) == G_IFACE { if x.m == M_NIL { x.ty = t; return }; to = c.default_type(x.ty) }
+    if x.m == M_NIL { x.ty = t; return }
+    if x.m == M_CONST {
+        let b = c.under(to)
+        if c.t.k(b) == G_BASIC { let v = x.v; let _ = c.represent(mut v, b); x.v = v } else if c.t.k(b) == G_TPARAM { x.m = M_VALUE }
+    } else { c.settle(x.n, to) }
+    x.ty = to
+}
+fn Gc.cannot(mut c: Gc, x: Op, t: u32, why: u8, how: str) {
+    let ctx = if how.len() > 0 { " in $how" } else { "" }
+    if why == R_TRUNCATED { c.err(x.n, "truncated", "cannot use ${c.show_op(x)} as ${c.show(t)} value$ctx (truncated)") }
+    else if why == R_OVERFLOW { c.err(x.n, "overflow", "cannot use ${c.show_op(x)} as ${c.show(t)} value$ctx (overflows)") }
+    else { c.err(x.n, "assign", "cannot use ${c.show_op(x)} as ${c.show(t)} value$ctx") }
+}
+
+/// The type of an untyped expression that is not constant is known at last: shifted operands in it
+/// have to be integers.
+fn Gc.settle(mut c: Gc, from: u32, t: u32) {
+    let n = from
+    for _i in 0..400 {
+        let x = c.nd(n)
+        if x.k == N_PAREN { n = x.a; continue }
+        if x.k == N_UNARY && x.op != O_ADDR && x.op != O_RECV { n = x.a; continue }
+        if x.k != N_BINARY || x.op >= O_EQ && x.op <= O_GE { return }
+        if x.op == O_SHL || x.op == O_SHR {
+            if !c.is(t, P_INT) { c.err(x.a, "shift", "invalid operation: shifted operand ${c.src(x.a)} (type ${c.show(t)}) must be integer") }
+            return
+        }
+        c.settle(x.b, t)
+        n = x.a
+    }
+}
+
+/// An untyped operand gets its default type.
+pub fn Gc.defaulted(mut c: Gc, mut x: Op) { if is_untyped(x.ty) && x.m != M_NIL { let t = c.default_type(x.ty); c.convert(mut x, t) } }
+
+/// Checks that `x` can be a `t` in context `how`; `t` 0 lets it keep its own type.
+pub fn Gc.assign(mut c: Gc, mut x: Op, t: u32, how: str) -> bool {
+    c.single(mut x)
+    if x.m == M_NONE { return false }
+    if is_untyped(x.ty) {
+        if t == 0 {
+            if x.m == M_NIL { c.err(x.n, "nil", "use of untyped nil in $how"); x.m = M_NONE; return false }
+            c.defaulted(mut x)
+            return x.m != M_NONE
+        }
+        let why: u8 = 0
+        let r = c.implicit(x, t, mut why)
+        if r == DIFFER { c.cannot(x, t, why, how); x.m = M_NONE; return false }
+        c.become(mut x, t)
+        return true
+    }
+    if c.t.k(x.ty) == G_FUNC && c.t.at(x.ty).b != 0 {
+        // A generic function takes its type arguments from what it is assigned to.
+        let u = if t == 0 { 0 } else { c.under(t) }
+        if t == 0 || u != 0 && c.t.k(u) != G_FUNC { c.err(x.n, "generic", "cannot use generic function ${c.src(x.n)} without instantiation"); x.m = M_NONE; return false }
+        if u == 0 { return true }
+        let got = c.infer_from(x, u)
+        if got == NONE { c.err(x.n, "generic", "cannot use generic function ${c.src(x.n)} without instantiation"); x.m = M_NONE; return false }
+        x.ty = got
+        if got == 0 { return true }
+    }
+    if t == 0 { return true }
+    let why = ""
+    if c.assignable(x, t, mut why) == DIFFER {
+        let tail = if why.len() > 0 { ": $why" } else { "" }
+        c.err(x.n, "assign", "cannot use ${c.show_op(x)} as ${c.show(t)} value in $how$tail")
+        x.m = M_NONE
+        return false
+    }
+    true
+}
+
+// ---- Operators
+
+/// Constant results have to fit their type.
+priv fn Gc.fits(mut c: Gc, mut x: Op, n: u32) {
+    if x.m != M_CONST || x.v == 0 { return }
+    if !is_untyped(x.ty) {
+        let u = c.under(x.ty)
+        if c.t.k(u) != G_BASIC { return }
+        let v = x.v
+        let r = c.represent(mut v, u)
+        if r == R_OK { x.v = v; return }
+        let s = c.vals[x.v.to_u64()].show()
+        if b_numeric(u) { c.err(n, "overflow", "${c.src(n)} (constant $s of type ${c.show(x.ty)}) overflows ${c.show(x.ty)}") }
+        x.m = M_NONE
+        x.ty = 0
+        return
+    }
+    if c.vals[x.v.to_u64()].bits() > INT_BITS && b_integer(x.ty) { c.err(n, "overflow", "constant ${c.src(n)} overflow"); x.m = M_NONE; x.ty = 0 }
+}
+
+priv fn Gc.unary(mut c: Gc, n: u32, x: Nd, hint: u32) -> Op {
+    if x.op == O_ADDR {
+        let y = c.nd(c.unparen(x.a))
+        let h: u32 = 0
+        if y.k == N_COMPOSITE && hint != 0 { let u = c.under(hint); if c.t.k(u) == G_PTR { h = c.t.elem(u) } }
+        let a = c.raw(x.a, h)
+        c.single(mut a)
+        if a.m == M_NONE { return Op {} }
+        if a.m != M_VAR && y.k != N_COMPOSITE { c.err(n, "address", "invalid operation: cannot take address of ${c.show_op(a)}"); return Op {} }
+        return Op { m: M_VALUE, ty: c.t.ptr(a.ty) }
+    }
+    let a = c.expr(x.a)
+    if a.m == M_NONE || a.ty == 0 { return Op {} }
+    if x.op == O_RECV {
+        let e: u32 = NONE
+        for u in c.each(a.ty) {
+            if u == 0 { return Op {} }
+            if c.t.k(u) != G_CHAN { c.err(n, "receive", "invalid operation: cannot receive from non-channel ${c.show_op(a)}"); return Op {} }
+            if c.t.at(u).b == 1 { c.err(n, "receive", "invalid operation: cannot receive from send-only channel ${c.show_op(a)}"); return Op {} }
+            if e != NONE && e != c.t.elem(u) { return Op {} }
+            e = c.t.elem(u)
+        }
+        if e == NONE { c.err(n, "receive", "invalid operation: cannot receive from ${c.show_op(a)}"); return Op {} }
+        return Op { m: M_COMMAOK, ty: e }
+    }
+    if x.op == O_TILDE { c.err(n, "operator", "cannot use ~ outside of interface or type constraint"); return Op {} }
+    let p = if x.op == O_NOT { P_BOOL } else if x.op == O_XOR { P_INT } else { P_NUM }
+    if !c.is(a.ty, p) || a.m == M_NIL { c.err(n, "operator", "invalid operation: operator ${op_text(x.op)} not defined on ${c.show_op(a)}"); return Op {} }
+    if a.m == M_CONST {
+        if a.v == 0 { return a }
+        let u = c.under(a.ty)
+        let v = kv_unary(x.op, c.vals[a.v.to_u64()], if b_unsigned(u) { b_bits(u) } else { 0 })
+        let r = Op { m: M_CONST, ty: a.ty, v: c.val(v) }
+        c.fits(mut r, n)
+        return r
+    }
+    Op { m: M_VALUE, ty: a.ty }
+}
+
+/// A chain `a + b + c` is walked without nesting.
+priv fn Gc.binary(mut c: Gc, n: u32, x: Nd) -> Op {
+    let spine: Vec<u32> = [n]
+    let at = x.a
+    while c.nd(at).k == N_BINARY { spine.push(at); at = c.nd(at).a }
+    let l = c.expr(at)
+    l.n = at
+    let i = spine.len()
+    while i > 0 {
+        i -= 1
+        let m = spine[i]
+        let y = c.nd(m)
+        l = c.operate(m, y, l)
+        l.n = m
+        if i > 0 { c.single(mut l) }
+    }
+    l
+}
+
+priv fn Gc.operate(mut c: Gc, n: u32, b: Nd, move x: Op) -> Op {
+    let y = c.expr(b.b)
+    if b.op == O_SHL || b.op == O_SHR { return c.shift(n, b.op, x, y) }
+    c.arith(n, b.op, x, y)
+}
+
+/// Whether one untyped operand may take the other's type.
+priv fn Gc.may_match(mut c: Gc, x: Op, y: Op) -> bool {
+    if !is_untyped(x.ty) && !is_untyped(y.ty) { return false }
+    if c.t.k(x.ty) != G_TPARAM && c.is_iface(x.ty) || c.t.k(y.ty) != G_TPARAM && c.is_iface(y.ty) { return true }
+    if c.is(x.ty, P_BOOL) != c.is(y.ty, P_BOOL) { return false }
+    if c.is(x.ty, P_STR) != c.is(y.ty, P_STR) { return false }
+    if x.m == M_NIL { return c.has_nil(y.ty) }
+    if y.m == M_NIL { return c.has_nil(x.ty) }
+    let a = c.under(x.ty)
+    let b = c.under(y.ty)
+    c.t.k(a) != G_PTR && c.t.k(b) != G_PTR
+}
+
+/// `x op y` for anything but a shift.
+pub fn Gc.arith(mut c: Gc, n: u32, op: u8, x0: Op, y0: Op) -> Op {
+    let x = x0
+    let y = y0
+    if x.m == M_NONE || y.m == M_NONE || x.ty == 0 || y.ty == 0 { return Op {} }
+    let compares = op >= O_EQ && op <= O_GE
+    if c.under(x.ty) == 0 || c.under(y.ty) == 0 { return if compares { Op { m: M_VALUE, ty: U_BOOL } } else { Op {} } }
+    if c.may_match(x, y) {
+        let ok = true
+        let quiet = c.diags.len()
+        if is_untyped(x.ty) && is_untyped(y.ty) {
+            if x.m != M_NIL && y.m != M_NIL {
+                if b_numeric(x.ty) && b_numeric(y.ty) { let m = if x.ty > y.ty { x.ty } else { y.ty }; x.ty = m; y.ty = m } else if x.ty != y.ty { ok = false }
+            } else { ok = x.m == y.m }
+        } else {
+            let why: u8 = 0
+            if is_untyped(x.ty) {
+                let r = c.implicit(x, y.ty, mut why)
+                if r == DIFFER { ok = false; if why != R_NO { c.cannot(x, y.ty, why, ""); return Op {} } } else { c.become(mut x, y.ty) }
+            } else {
+                let r = c.implicit(y, x.ty, mut why)
+                if r == DIFFER { ok = false; if why != R_NO { c.cannot(y, x.ty, why, ""); return Op {} } } else { c.become(mut y, x.ty) }
+            }
+            if c.diags.len() > quiet { return Op {} }
+        }
+        if !ok { c.err(n, "mismatched-types", "invalid operation: ${c.src(n)} (mismatched types ${c.show(x.ty)} and ${c.show(y.ty)})"); return Op {} }
+    }
+    if compares { return c.compare(n, op, x, y) }
+    if c.t.same(x.ty, y.ty) == DIFFER {
+        c.err(n, "mismatched-types", "invalid operation: ${c.src(n)} (mismatched types ${c.show(x.ty)} and ${c.show(y.ty)})")
+        return Op {}
+    }
+    let p = if op == O_ADD { P_NUMSTR } else if op == O_SUB || op == O_MUL || op == O_DIV { P_NUM } else if op == O_ANDAND || op == O_OROR { P_BOOL } else { P_INT }
+    if !c.is(x.ty, p) || x.m == M_NIL { c.err(n, "operator", "invalid operation: operator ${op_text(op)} not defined on ${c.show_op(x)}"); return Op {} }
+    if (op == O_DIV || op == O_REM) && y.m == M_CONST && y.v != 0 && (x.m == M_CONST || c.is(x.ty, P_INT)) && c.vals[y.v.to_u64()].sign() == 0 {
+        c.err(y.n, "division-by-zero", "invalid operation: division by zero")
+        return Op {}
+    }
+    if x.m == M_CONST && y.m == M_CONST {
+        if x.v == 0 || y.v == 0 { return Op { m: M_CONST, ty: x.ty } }
+        let whole = c.is(x.ty, P_INT)
+        let v = kv_binary(op, c.vals[x.v.to_u64()], c.vals[y.v.to_u64()], whole)
+        let r = Op { m: M_CONST, ty: x.ty, v: c.val(v), n }
+        c.fits(mut r, n)
+        return r
+    }
+    Op { m: M_VALUE, ty: x.ty }
+}
+
+priv fn Gc.compare(mut c: Gc, n: u32, op: u8, x0: Op, y0: Op) -> Op {
+    let x = x0
+    let y = y0
+    let out = Op { m: M_VALUE, ty: U_BOOL }
+    let w = ""
+    let a = c.assignable(x, y.ty, mut w)
+    let b = if a == DIFFER { c.assignable(y, x.ty, mut w) } else { a }
+    if a == DIFFER && b == DIFFER {
+        c.err(n, "mismatched-types", "invalid operation: ${c.src(n)} (mismatched types ${c.show(x.ty)} and ${c.show(y.ty)})")
+        return Op {}
+    }
+    if op == O_EQ || op == O_NE {
+        if x.m == M_NIL || y.m == M_NIL {
+            let o = if x.m == M_NIL { y } else { x }
+            if o.m == M_NIL { c.err(n, "operator", "invalid operation: ${c.src(n)} (operator ${op_text(op)} not defined on nil)"); return Op {} }
+            if !c.has_nil(o.ty) { c.err(n, "mismatched-types", "invalid operation: ${c.src(n)} (mismatched types ${c.show(o.ty)} and untyped nil)"); return Op {} }
+            return out
+        }
+        for o in [x, y] {
+            if c.comparable(o.ty, true, 0) != DIFFER { continue }
+            let u = c.under(o.ty)
+            let k = c.t.k(u)
+            let why = if k == G_SLICE { "slice can only be compared to nil" } else if k == G_MAP { "map can only be compared to nil" } else if k == G_FUNC { "func can only be compared to nil" } else if k == G_TPARAM { "incomparable types in type set" } else { "type ${c.show(o.ty)} cannot be compared" }
+            c.err(n, "comparison", "invalid operation: ${c.src(n)} ($why)")
+            return Op {}
+        }
+    } else {
+        for o in [x, y] {
+            if o.m != M_NIL && c.is(o.ty, P_ORDERED) { continue }
+            c.err(n, "comparison", "invalid operation: ${c.src(n)} (operator ${op_text(op)} not defined on ${c.show_op(o)})")
+            return Op {}
+        }
+    }
+    if x.m == M_CONST && y.m == M_CONST {
+        if x.v == 0 || y.v == 0 { return Op { m: M_CONST, ty: U_BOOL } }
+        let v = kv_compare(op, c.vals[x.v.to_u64()], c.vals[y.v.to_u64()])
+        return Op { m: M_CONST, ty: U_BOOL, v: c.val(v) }
+    }
+    // Untyped operands are done being untyped.
+    c.defaulted(mut x)
+    c.defaulted(mut y)
+    out
+}
+
+pub fn Gc.shift(mut c: Gc, n: u32, op: u8, x0: Op, y0: Op) -> Op {
+    let x = x0
+    let y = y0
+    if x.m == M_NONE || x.ty == 0 { return Op {} }
+    let whole = Kv.Nil
+    if x.m == M_CONST && x.v != 0 { whole = c.vals[x.v.to_u64()].as_int() }
+    let u = c.under(x.ty)
+    if u == 0 { return Op {} }
+    if !(c.is(x.ty, P_INT) || is_untyped(x.ty) && x.m == M_CONST && (whole.known() || x.v == 0) || is_untyped(x.ty) && x.m == M_VALUE && b_numeric(x.ty)) {
+        c.err(x.n, "shift", "invalid operation: shifted operand ${c.show_op(x)} must be integer")
+        return Op {}
+    }
+    if y.m == M_NONE || y.ty == 0 { return Op {} }
+    let count: i64 = -1
+    if y.m == M_CONST {
+        if y.v != 0 {
+            let v = c.vals[y.v.to_u64()].as_int()
+            if v is .Nil { c.err(y.n, "shift", "invalid operation: shift count ${c.show_op(y)} must be integer"); return Op {} }
+            if v.sign() < 0 { c.err(y.n, "shift", "invalid operation: negative shift count ${c.show_op(y)}"); return Op {} }
+            count = if v is .Int(i) { i } else { 1 << 60 }
+            if is_untyped(y.ty) { if !v.fits(64, false) { c.err(y.n, "shift", "invalid operation: invalid shift count ${c.show_op(y)}"); return Op {} } }
+        }
+    } else {
+        if !(c.is(y.ty, P_INT) || is_untyped(y.ty) && b_numeric(y.ty)) || y.m == M_NIL { c.err(y.n, "shift", "invalid operation: shift count ${c.show_op(y)} must be integer"); return Op {} }
+        if is_untyped(y.ty) { c.convert(mut y, T_UINT); if y.m == M_NONE { return Op {} } }
+    }
+    if x.m == M_CONST {
+        if y.m == M_CONST {
+            if x.v == 0 || y.v == 0 { return Op { m: M_CONST, ty: x.ty } }
+            if count > 1074 { c.err(y.n, "shift", "invalid operation: invalid shift count ${c.show_op(y)}"); return Op {} }
+            let r = Op { m: M_CONST, ty: if is_untyped(x.ty) && !b_integer(x.ty) { U_INT } else { x.ty }, v: c.val(kv_shift(whole, count.to_u64(), op == O_SHL)) }
+            c.fits(mut r, n)
+            return r
+        }
+        // The operand takes its type from the context.
+        if is_untyped(x.ty) { return Op { m: M_VALUE, ty: x.ty } }
+    }
+    if !c.is(x.ty, P_INT) && !is_untyped(x.ty) { c.err(x.n, "shift", "invalid operation: shifted operand ${c.show_op(x)} must be integer"); return Op {} }
+    Op { m: M_VALUE, ty: x.ty }
+}
+
+// ---- Selecting and indexing
+
+priv fn Gc.selector(mut c: Gc, n: u32, x: Nd) -> Op {
+    let s = c.tok(x.t)
+    let a = c.nd(x.a)
+    if a.k == N_IDENT && c.tok(a.t).h != UNDERSCORE {
+        let p = c.look(c.tok(a.t).h)
+        if c.obj(p).k == OB_PKG {
+            c.objs[p.to_u64()].fl |= OF_USED
+            if s.kind != T_IDENT { return Op {} }
+            let o = c.member_of(c.obj(p).v, s.h)
+            let b = c.obj(o)
+            if b.k == OB_ABSENT { c.err_tok(x.t, "undefined", "undefined: ${c.src(n)}"); return Op {} }
+            if b.k == OB_UNKNOWN { return Op {} }
+            if !c.exported(x.t) && b.r.file != NONE && c.q.w.x.files[b.r.file.to_u64()].dir != c.dir { c.err_tok(x.t, "unexported", "name ${c.text(x.t)} not exported by package ${c.text(a.t)}"); return Op {} }
+            c.resolve(o)
+            return c.of_obj(o, c.obj(o), n)
+        }
+    }
+    let y = c.raw(x.a, 0)
+    if y.m == M_NONE { return Op {} }
+    if y.m != M_TYPE { c.single(mut y) }
+    if y.m == M_NONE || y.ty == 0 || s.kind != T_IDENT { return Op {} }
+    if s.h == UNDERSCORE { c.err_tok(x.t, "blank", "cannot refer to blank field or method"); return Op {} }
+    if y.m == M_NIL { c.err_tok(x.t, "unknown-member", "invalid use of untyped nil"); return Op {} }
+    c.defaulted(mut y)
+    let m = c.mem(y.ty, s.h)
+    if m.k == ME_UNKNOWN { return Op {} }
+    if m.k == ME_ABSENT {
+        let why = if c.t.k(y.ty) == G_PTR && c.is_iface(c.t.elem(y.ty)) && !c.is_tp(c.t.elem(y.ty)) { "type ${c.show(y.ty)} is pointer to interface, not interface" } else if c.t.k(y.ty) == G_PTR && c.is_tp(c.t.elem(y.ty)) { "type ${c.show(y.ty)} is pointer to type parameter, not type parameter" } else { "type ${c.show(y.ty)} has no field or method ${c.text(x.t)}" }
+        c.err_tok(x.t, "unknown-member", "${c.src(n)} undefined ($why)")
+        return Op {}
+    }
+    if m.k == ME_AMBIGUOUS { c.err_tok(x.t, "ambiguous", "ambiguous selector ${c.src(n)}"); return Op {} }
+    if y.m == M_TYPE {
+        // `T.Method` takes the receiver first.
+        if m.k != ME_METHOD { c.err_tok(x.t, "unknown-member", "${c.src(n)} undefined (type ${c.show(y.ty)} has no method ${c.text(x.t)})"); return Op {} }
+        if m.ptr && !m.ind && !m.iface { c.err_tok(x.t, "pointer-receiver", "invalid method expression ${c.src(n)} (needs pointer receiver (*${c.show(y.ty)}).${c.text(x.t)})"); return Op {} }
+        if m.ty == 0 { return Op {} }
+        let ws: Vec<u32> = [y.ty]
+        for w in c.t.ws(m.ty) { ws.push(w) }
+        let r = c.t.at(m.ty)
+        return Op { m: M_VALUE, ty: c.t.make(G_FUNC, r.a + 1, r.b, ws) }
+    }
+    if m.k == ME_FIELD { return Op { m: if m.ty == 0 { M_NONE } else if m.ind || y.m == M_VAR { M_VAR } else { M_VALUE }, ty: m.ty } }
+    if m.ptr && !m.ind && !m.iface && y.m != M_VAR { c.err_tok(x.t, "pointer-receiver", "cannot call pointer method ${c.text(x.t)} on ${c.show(y.ty)}"); return Op {} }
+    Op { m: if m.ty == 0 { M_NONE } else { M_VALUE }, ty: m.ty }
+}
+
+/// Checks an index against `len` (`NO_LEN` when it is not known) and returns its value, or -1.
+pub fn Gc.index_at(mut c: Gc, n: u32, len: u64, upto: bool) -> i64 {
+    let x = c.expr(n)
+    if x.m == M_NONE || x.ty == 0 { return -1 }
+    if x.m == M_CONST && x.v != 0 && is_untyped(x.ty) {
+        let k = c.vals[x.v.to_u64()].as_int()
+        if !b_numeric(x.ty) { c.err(n, "index", "invalid argument: index ${c.show_op(x)} must be integer"); return -1 }
+        if k is .Nil { c.err(n, "truncated", "invalid argument: index ${c.show_op(x)} truncated to int"); return -1 }
+        if k.sign() >= 0 && !k.fits(64, true) { c.err(n, "overflow", "invalid argument: index ${c.show_op(x)} overflows int"); return -1 }
+    } else if x.m != M_CONST && is_untyped(x.ty) { c.convert(mut x, T_INT); if x.m == M_NONE { return -1 } }
+    if !c.is(x.ty, P_INT) && !(is_untyped(x.ty) && b_numeric(x.ty)) || x.m == M_NIL { c.err(n, "index", "invalid argument: index ${c.show_op(x)} must be integer"); return -1 }
+    if x.m != M_CONST || x.v == 0 { return -1 }
+    let v = c.vals[x.v.to_u64()].as_int()
+    if v.sign() < 0 { c.err(n, "index", "invalid argument: index ${c.show_op(x)} must not be negative"); return -1 }
+    let i = v.small() ?? return -1
+    if len != NO_LEN && (i.to_u64() > len || i.to_u64() == len && !upto) { c.err(n, "out-of-bounds", "invalid argument: index ${c.src(n)} out of bounds [0:${if upto { len + 1 } else { len }}]"); return -1 }
+    i
+}
+
+/// The function `f` with its type parameters replaced; `args` may be fewer.
+priv fn Gc.instantiate(mut c: Gc, n: u32, f: u32, args: [u32]) -> u32 {
+    let l = c.t.at(f).b
+    let from = c.t.ws(l)
+    if args.len() > from.len() { c.err(n, "type-arguments", "got ${args.len()} type arguments but ${c.src(c.nd(n).a)} has ${from.len()} type parameters"); return 0 }
+    if args.len() < from.len() { return NONE }
+    let inst = c.t.list(args)
+    let _ = c.verify(n, l, inst, 0)
+    let r = c.t.at(f)
+    let g = c.t.make(G_FUNC, r.a, 0, c.t.ws(f))
+    c.t.subst(g, from, args)
+}
+
+priv fn Gc.index(mut c: Gc, n: u32, x: Nd) -> Op {
+    let a = c.nd(c.unparen(x.a))
+    // A generic type stands without arguments here.
+    if a.k == N_IDENT || a.k == N_SEL {
+        let o = c.type_name(x.a)
+        if o { return Op { m: M_TYPE, ty: c.typ(n) } }
+    }
+    let y = c.raw(x.a, 0)
+    if y.m == M_NONE { for k in c.kids(n) { let _ = c.raw(k, 0) }; return Op {} }
+    if y.m == M_TYPE { return Op { m: M_TYPE, ty: c.typ(n) } }
+    if y.m == M_VALUE && c.t.k(y.ty) == G_FUNC && c.t.at(y.ty).b != 0 {
+        let args: Vec<u32> = []
+        for k in c.kids(n) { args.push(c.typ(k)) }
+        let g = c.instantiate(n, y.ty, args)
+        if g == NONE { return c.partial(n, y.ty, args) }
+        return Op { m: if g == 0 { M_NONE } else { M_VALUE }, ty: g }
+    }
+    c.single(mut y)
+    if y.m == M_NONE || y.ty == 0 { for k in c.kids(n) { let _ = c.expr(k) }; return Op {} }
+    if x.kn != 1 { if x.kn > 1 { c.err(c.kid(x, 1), "index", "unexpected comma; expecting ]") }; return Op {} }
+    let i = c.kid(x, 0)
+    let l = c.each(y.ty)
+    if y.m == M_NIL { l = [U_NIL] }
+    if l.len() == 0 { let _ = c.expr(i); c.err(n, "index", "invalid operation: cannot index ${c.show_op(y)}"); return Op {} }
+    let elem = NONE
+    let mode = M_VAR
+    let len = NO_LEN
+    let key = NONE
+    for u in l {
+        if u == 0 { let _ = c.expr(i); return Op {} }
+        let r = c.t.at(u)
+        let e: u32 = 0
+        let bad = false
+        if b_string(u) {
+            e = T_UINT8
+            mode = M_VALUE
+            if y.m == M_CONST && y.v != 0 { if c.vals[y.v.to_u64()] is .Text(s) { len = s.len() } }
+        } else if r.k == G_SLICE { e = r.a }
+        else if r.k == G_ARRAY { e = r.a; let m = c.t.length(u); if len == NO_LEN || m < len { len = m }; if y.m != M_VAR { mode = M_VALUE } }
+        else if r.k == G_PTR {
+            let v = c.under(r.a)
+            if v == 0 { let _ = c.expr(i); return Op {} }
+            if c.t.k(v) == G_ARRAY { e = c.t.elem(v); let m = c.t.length(v); if len == NO_LEN || m < len { len = m } }
+            else if c.t.k(v) == G_TPARAM { let _ = c.expr(i); return Op {} }
+            else { bad = true }
+        }
+        else if r.k == G_MAP { e = r.b; mode = M_MAPIDX; if key != NONE && key != r.a { bad = true }; key = r.a }
+        else { bad = true }
+        if bad || elem != NONE && elem != e && c.t.same(e, elem) == DIFFER { let _ = c.expr(i); c.err(n, "index", "invalid operation: cannot index ${c.show_op(y)}"); return Op {} }
+        elem = e
+    }
+    if key != NONE {
+        if l.len() > 1 { for u in l { if c.t.k(u) != G_MAP { let _ = c.expr(i); c.err(n, "index", "invalid operation: cannot index ${c.show_op(y)}"); return Op {} } } }
+        let k = c.raw(i, 0)
+        let _ = c.assign(mut k, key, "map index")
+        return Op { m: if elem == 0 { M_NONE } else { M_MAPIDX }, ty: elem }
+    }
+    let _ = c.index_at(i, len, false)
+    Op { m: if elem == 0 { M_NONE } else { mode }, ty: elem }
+}
+
+/// Whether `n` names a type.
+fn Gc.type_name(mut c: Gc, n0: u32) -> bool {
+    let n = c.unparen(n0)
+    let x = c.nd(n)
+    if x.k == N_IDENT { let o = c.look(c.tok(x.t).h); return c.obj(o).k == OB_TYPE }
+    if x.k != N_SEL || c.nd(x.a).k != N_IDENT { return false }
+    let h = c.tok(c.nd(x.a).t).h
+    let o = c.look(h)
+    let p = c.obj(o)
+    if p.k != OB_PKG { return false }
+    let sh = c.tok(x.t).h
+    let m = c.member_of(p.v, sh)
+    c.obj(m).k == OB_TYPE
+}
+
+priv fn Gc.slicing(mut c: Gc, n: u32, x: Nd) -> Op {
+    let ks = c.kids(n)
+    let y = c.expr(x.a)
+    let len = NO_LEN
+    let out = Op {}
+    let cut = false
+    if y.m != M_NONE && y.ty != 0 {
+        let u = if y.m == M_NIL { U_NIL } else { c.core_bytes(y.ty) }
+        let r = c.t.at(if u == NONE { U_NIL } else { u })
+        if u == 0 {}
+        else if u == NONE || y.m == M_NIL { c.err(n, "slice", "cannot slice ${c.show_op(y)}"); cut = true }
+        else if b_string(u) {
+            if x.op == 1 { c.err(n, "slice", "invalid operation: 3-index slice of string"); cut = true }
+            else {
+                if y.m == M_CONST && y.v != 0 { if c.vals[y.v.to_u64()] is .Text(s) { len = s.len() } }
+                out = Op { m: M_VALUE, ty: if is_untyped(y.ty) { T_STRING } else { y.ty } }
+            }
+        }
+        else if r.k == G_ARRAY {
+            len = c.t.length(u)
+            if y.m != M_VAR { c.err(n, "slice", "invalid operation: ${c.show_op(y)} (slice of unaddressable value)"); cut = true } else { out = Op { m: M_VALUE, ty: c.t.slice(r.a) } }
+        }
+        else if r.k == G_PTR {
+            let v = c.under(r.a)
+            if c.t.k(v) == G_ARRAY { len = c.t.length(v); out = Op { m: M_VALUE, ty: c.t.slice(c.t.elem(v)) } } else if v != 0 { c.err(n, "slice", "cannot slice ${c.show_op(y)}"); cut = true }
+        }
+        else if r.k == G_SLICE { out = Op { m: M_VALUE, ty: y.ty } }
+        else { c.err(n, "slice", "cannot slice ${c.show_op(y)}"); cut = true }
+    }
+    let last: i64 = -1
+    for k in ks {
+        if k == 0 { continue }
+        let v = c.index_at(k, len, true)
+        if v >= 0 {
+            if v < last && !cut { c.err(k, "slice", "invalid slice indices: $v < $last"); cut = true }
+            if v > last { last = v }
+        }
+    }
+    if cut { Op {} } else { out }
+}
+
+priv fn Gc.asserting(mut c: Gc, n: u32, x: Nd) -> Op {
+    let y = c.expr(x.a)
+    if x.b == 0 { c.err(n, "type-switch", "invalid syntax tree: use of .(type) outside type switch"); return Op {} }
+    let ok = y.m != M_NONE && y.ty != 0
+    if ok {
+        let u = c.under(y.ty)
+        if u == 0 { ok = false }
+        else if c.t.k(u) != G_IFACE || y.m == M_NIL { c.err(x.a, "assertion", "invalid operation: ${c.show_op(y)} is not an interface"); let _ = c.typ(x.b); return Op {} }
+    }
+    let t = c.typ(x.b)
+    if t == 0 { return Op {} }
+    if ok { c.can_assert(n, y, t) }
+    Op { m: M_COMMAOK, ty: t }
+}
+/// Reports an assertion or case that no value can pass.
+fn Gc.can_assert(mut c: Gc, n: u32, x: Op, t: u32) -> bool {
+    let u = c.under(t)
+    let iu = c.under(x.ty)
+    if u == 0 || iu == 0 { return true }
+    let r = if c.t.k(u) == G_IFACE {
+        // Two interfaces: only methods of one name with different types rule it out.
+        let clash = (L_OK, 0u32)
+        let ws = c.t.ws(iu)
+        let i: u64 = 0
+        while i < ws.len() { let m = c.mem_in(t, ws[i], if ws[i + 1] == 0 { c.pkg } else { ws[i + 1] }); if m.k == ME_METHOD && c.t.same(m.ty, ws[i + 2]) == DIFFER { clash = (L_WRONG, ws[i]) }; i += 3 }
+        clash
+    } else { c.lacks(t, iu) }
+    if r.0 == L_OK || r.0 == L_UNKNOWN { return true }
+    c.err(n, "assertion", "impossible type assertion: ${c.src(n)}: ${c.show(t)} does not implement ${c.show(x.ty)} (${c.lack_text(r)})")
+    false
+}
+
+// ---- Literals
+
+priv fn Gc.func_lit(mut c: Gc, x: Nd) -> Op {
+    let mark = c.scope.len()
+    let block = c.block
+    let iota = c.iota
+    c.block = mark
+    c.iota = -1
+    let keep = std.mem.replace(mut c.fun, Fn { results: [], named: [], sig: 0 })
+    let t = c.sig(x.a, c.quiet == 0)
+    if c.quiet == 0 { c.body(x.b, t) }
+    c.fun = keep
+    c.scope.truncate(mark)
+    c.block = block
+    c.iota = iota
+    Op { m: M_VALUE, ty: t }
+}
+
+priv fn Gc.composite(mut c: Gc, n: u32, x: Nd, hint: u32) -> Op {
+    let ks = c.kids(n)
+    let ty = hint
+    let open = false
+    if x.a != 0 {
+        let a = c.nd(x.a)
+        if a.k == N_ARRAY && a.op == 1 { let e = c.typ(a.b); ty = c.t.array(e, NO_LEN); open = true } else { ty = c.typ(x.a) }
+    } else if hint == 0 { for k in ks { c.visit(k) }; return Op {} }
+    let base = ty
+    if x.a == 0 { let u = c.under(ty); if c.t.k(u) == G_PTR { base = c.t.elem(u) } }
+    let u = c.core(base)
+    if ty == 0 || u == 0 { for k in ks { c.visit(k) }; return if ty == 0 { Op {} } else { Op { m: M_VALUE, ty } } }
+    let r = c.t.at(if u == NONE { U_NIL } else { u })
+    if r.k == G_STRUCT { c.struct_lit(n, x, ks, u, base) }
+    else if r.k == G_ARRAY || r.k == G_SLICE {
+        let e = r.a
+        let len = if r.k == G_ARRAY && !open { c.t.length(u) } else { NO_LEN }
+        let most = c.elements(ks, e, len)
+        if open { ty = c.t.array(e, most) }
+    } else if r.k == G_MAP {
+        let seen: Set<str> = Set.new()
+        for k in ks {
+            let y = c.nd(k)
+            if y.k != N_KV { c.err(k, "composite", "missing key in map literal"); c.visit(k); continue }
+            let key = c.raw(y.a, r.a)
+            if c.assign(mut key, r.a, "map literal") && key.m == M_CONST && key.v != 0 {
+                let s = c.vals[key.v.to_u64()].key()
+                // Under an interface key, 1 and 1.0 differ by type.
+                if c.is_iface(r.a) { s = "$s:${key.ty}" }
+                if seen.contains(s) { c.err(y.a, "duplicate-key", "duplicate key ${c.src(y.a)} in map literal") } else { seen.insert(s) }
+            }
+            let v = c.raw(y.b, r.b)
+            let _ = c.assign(mut v, r.b, "map literal")
+        }
+    } else {
+        for k in ks { c.visit(k) }
+        c.err(if x.a != 0 { x.a } else { n }, "composite", "invalid composite literal type ${c.show(ty)}")
+        return Op {}
+    }
+    Op { m: M_VALUE, ty }
+}
+/// Looks at an element whose place is not known, for the names it uses.
+priv fn Gc.visit(mut c: Gc, k: u32) {
+    let y = c.nd(k)
+    if y.k == N_KV {
+        // The key may be a field's name.
+        if c.nd(y.a).k != N_IDENT { c.visit(y.a) } else { let o = c.look(c.tok(c.nd(y.a).t).h); c.objs[o.to_u64()].fl |= OF_USED }
+        c.visit(y.b)
+        return
+    }
+    if y.k == N_COMPOSITE && y.a == 0 { for z in c.kids(k) { c.visit(z) }; return }
+    let _ = c.raw(k, 0)
+}
+
+/// Elements of an array or slice; the length they need.
+priv fn Gc.elements(mut c: Gc, ks: [u32], e: u32, len: u64) -> u64 {
+    let at: u64 = 0
+    let most: u64 = 0
+    let seen: Set<u64> = Set.new()
+    let keyed = false
+    for k in ks {
+        let y = c.nd(k)
+        let v = k
+        let known = true
+        if y.k == N_KV {
+            v = y.b
+            keyed = true
+            let x = c.expr(y.a)
+            known = false
+            if x.m == M_CONST && x.v != 0 {
+                let i = c.vals[x.v.to_u64()].as_int()
+                if i is .Int(z) { if z >= 0 && b_numeric(c.under(x.ty)) {
+                    at = z.to_u64()
+                    known = true
+                    if len != NO_LEN && at >= len { c.err(y.a, "out-of-bounds", "index ${c.src(y.a)} out of bounds [0:$len]"); known = false }
+                } }
+                if !known && !(len != NO_LEN && at >= len) { c.err(y.a, "index", "index ${c.src(y.a)} must be integer constant") }
+            } else if x.m != M_NONE && x.m != M_CONST { c.err(y.a, "index", "index ${c.src(y.a)} must be integer constant") }
+        } else if len != NO_LEN && at >= len { c.err(k, "out-of-bounds", "index $at out of bounds [0:$len]"); known = false }
+        if known {
+            if keyed { if seen.contains(at) { c.err(if y.k == N_KV { y.a } else { k }, "duplicate-key", "duplicate index $at in array or slice literal") } }
+            // Only literals that use keys can repeat an index.
+            if ks.len() < 5000 { seen.insert(at) }
+            at += 1
+            if at > most { most = at }
+        }
+        let x = c.raw(v, e)
+        let _ = c.assign(mut x, e, "array or slice literal")
+    }
+    most
+}
+
+priv fn Gc.struct_lit(mut c: Gc, n: u32, x: Nd, ks: [u32], u: u32, ty: u32) {
+    let r = c.t.at(u)
+    if ks.len() == 0 { return }
+    let ws = c.t.ws(u)
+    let count = (r.n / 4).to_u64()
+    if c.nd(ks[0]).k == N_KV {
+        let seen: Vec<u64> = []
+        for k in ks {
+            let y = c.nd(k)
+            if y.k != N_KV { c.err(k, "composite", "mixture of field:value and value elements in struct literal"); c.visit(k); continue }
+            let a = c.nd(y.a)
+            if a.k != N_IDENT { c.err(y.a, "composite", "invalid field name ${c.src(y.a)} in struct literal"); c.visit(y.b); continue }
+            let h = c.tok(a.t).h
+            let i: u64 = 0
+            while i < count && !(ws[i * 4] == h && (ws[i * 4 + 3] == 0 || ws[i * 4 + 3] == c.pkg || c.quiet > 0)) { i += 1 }
+            if i >= count {
+                c.err(y.a, "unknown-member", "unknown field ${c.src(y.a)} in struct literal of type ${c.show(ty)}")
+                c.visit(y.b)
+                continue
+            }
+            if seen.contains(i) { c.err(y.a, "duplicate-key", "duplicate field name ${c.src(y.a)} in struct literal") }
+            seen.push(i)
+            let v = c.raw(y.b, 0)
+            let _ = c.assign(mut v, ws[i * 4 + 1], "struct literal")
+        }
+        return
+    }
+    for i in 0..ks.len() {
+        let y = c.nd(ks[i])
+        if y.k == N_KV { c.err(ks[i], "composite", "mixture of field:value and value elements in struct literal"); c.visit(y.b); continue }
+        let v = c.raw(ks[i], 0)
+        if i >= count { if i == count { c.err(ks[i], "composite", "too many values in struct literal of type ${c.show(ty)}") }; continue }
+        if ws[i * 4 + 3] != 0 && ws[i * 4 + 3] != c.pkg && c.quiet == 0 { c.err(ks[i], "unexported", "implicit assignment to unexported field ${c.t.name_of(ws[i * 4])} in struct literal of type ${c.show(ty)}"); continue }
+        let _ = c.assign(mut v, ws[i * 4 + 1], "struct literal")
+    }
+    if ks.len() < count { c.err_tok(if x.c > 0 { x.c } else { x.t }, "composite", "too few values in struct literal of type ${c.show(ty)}") }
+}
