@@ -398,8 +398,100 @@ def names_java(root, files, opt):
         if os.path.exists(pick_path): os.unlink(pick_path)
 
 
+class Broken(Exception):
+    """The language server failed inside; what it says afterwards is worth nothing."""
+
+
+class Lsp:
+    """A language server on stdin and stdout, asked one thing at a time."""
+    def __init__(self, cmd, root):
+        self.p, self.n = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL), 0
+        self.ask("initialize", {"processId": os.getpid(), "rootUri": "file://" + root, "workspaceFolders": [{"uri": "file://" + root, "name": "r"}],
+            "capabilities": {"workspace": {"configuration": True}, "textDocument": {"hover": {"contentFormat": ["plaintext"]}, "definition": {"linkSupport": False}}}})
+        self.send({"method": "initialized", "params": {}})
+
+    def send(self, m):
+        b = json.dumps({**m, "jsonrpc": "2.0"}).encode()
+        self.p.stdin.write(b"Content-Length: %d\r\n\r\n" % len(b) + b); self.p.stdin.flush()
+
+    def ask(self, method, params):
+        self.n += 1
+        self.send({"id": self.n, "method": method, "params": params})
+        while True:
+            size = 0
+            while l := self.p.stdout.readline().strip():
+                if l.lower().startswith(b"content-length"): size = int(l.split(b":")[1])
+            if not size: sys.exit("the language server ended")
+            m = json.loads(self.p.stdout.read(size))
+            if "method" in m and "id" in m:
+                own = {"analysis": {"diagnosticMode": "openFilesOnly", "autoSearchPaths": True}}
+                self.send({"id": m["id"], "result": [own for _ in m["params"]["items"]] if m["method"] == "workspace/configuration" else None})
+            elif m.get("id") == self.n:
+                if "error" in m: raise Broken(m["error"].get("message", ""))
+                return m.get("result")
+
+
+def aliases(paths):
+    """Names of type aliases: a hover shows the name where we show what it stands for."""
+    out = set()
+    for p in paths:
+        for m in re.finditer(r'^\s*(?:type (\w+)|(\w+): (?:\w+\.)?TypeAlias\b|(\w+) *= *(?:"?(?:\w+\.)?(?:Union|Callable|Literal|Optional)\[|[\w.\[\]]+ \| ))', read(p), re.M): out.add(m[1] or m[2] or m[3])
+    return out
+
+
+def names_python(root, files, opt):
+    import io, keyword, tokenize
+    exe = shutil.which("pyright-langserver") or os.path.expanduser("~/.local/bin/pyright-langserver")
+    start = lambda: Lsp([exe, "--stdio"], root)
+    asked, failed = 0, 0
+    lsp, stubs, alias = start(), None, aliases(os.path.join(root, f) for f in sources("python", root, opt.get("only", "")))
+    for f in files:
+        path = os.path.join(root, f)
+        try:
+            with open(path, encoding="utf-8", newline="") as h: text = h.read()
+            toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
+        except (SyntaxError, UnicodeDecodeError, tokenize.TokenError): continue
+        doc = {"uri": "file://" + path}
+        opened = {"method": "textDocument/didOpen", "params": {"textDocument": {**doc, "languageId": "python", "version": 1, "text": text}}}
+        lsp.send(opened)
+        lines = text.split("\n")
+        starts = [0]
+        for l in lines: starts.append(starts[-1] + len(l.encode()) + 1)
+        for t in toks:
+            if t.type != tokenize.NAME or keyword.iskeyword(t.string): continue
+            row, col = t.start
+            before = lines[row - 1][:col]
+            q = {"textDocument": doc, "position": {"line": row - 1, "character": len(before.encode("utf-16-le")) // 2}}
+            defs, hover, asked = [], None, asked + 1
+            for again in range(2):
+                try:
+                    defs, hover = lsp.ask("textDocument/definition", q) or [], lsp.ask("textDocument/hover", q)
+                    break
+                except Broken:
+                    # pyright 1.1.414 loses its way after some files and answers nothing from then on.
+                    lsp.p.kill(); lsp = start(); lsp.send(opened)
+            else: failed += 1
+            if isinstance(defs, dict): defs = [defs]
+            where = [(d["uri"][7:], d["range"]["start"]["line"] + 1) for d in defs]
+            if stubs is None:
+                home = next((p.split("/stdlib/")[0] for p, _ in where if "/typeshed-fallback/stdlib/" in p), None)
+                if home: stubs = True; alias |= aliases(os.path.join(b, n) for b, _, ns in os.walk(home + "/stdlib") for n in ns if n.endswith(".pyi"))
+            own = [w for w in where if w[0].startswith(root + "/")]
+            m = re.match(r"\((?:variable|parameter|constant|property)\) \w+: (.*)", hover["contents"]["value"] if hover else "", re.S)
+            ty = re.sub(r"\s+", " ", m[1].split("\n\n")[0]) if m else ""
+            # What it does not know itself, or tells by an alias, says nothing about us.
+            if plain("python", ty) in ("", "Unknown") or ty.startswith("Module(") or alias & set(re.findall(r"\w+", ty)): ty = ""
+            d, line = (own or where or [("?", 0)])[0]
+            out = {"file": f, "at": starts[row - 1] + len(before.encode()), "name": t.string, "def": d, "line": line if own else 0, "type": ty}
+            if len(own) > 1: out["of"] = sorted({n for p, n in own if p == d})
+            yield out
+        lsp.send({"method": "textDocument/didClose", "params": {"textDocument": doc}})
+    lsp.p.kill()
+    print("%d names asked, %d without an answer" % (asked, failed), file=sys.stderr)
+
+
 # Each yields {"file", "at" (byte offset), "name", "def" (path), "line", "type"}; no "def" for what is built in.
-NAMES = {"go": names_go, "rust": names_rust, "java": names_java}
+NAMES = {"go": names_go, "rust": names_rust, "java": names_java, "python": names_python}
 
 
 def place(p, root):
@@ -422,18 +514,20 @@ def record_names(lang, repo, opt):
         if f not in pick: continue
         d = r.get("def", "")
         t = r.get("type", "")
-        d_out = d if d.startswith(("package ", "class ")) else place(d, repo) if d else ""
+        d_out = d if d == "?" or d.startswith(("package ", "class ")) else place(d, repo) if d else ""
         out[f].append([r["at"], r["name"], d_out, r.get("line", 0), types.setdefault(t, len(types))] + ([r["of"]] if r.get("of") else []))
     git = lambda *c: run(["git", *c], repo)[0].strip()
     snap = {"lang": lang, "url": git("remote", "get-url", "origin"), "commit": git("rev-parse", "HEAD"), "edits": [], "types": list(types), "names": {f: sorted(v) for f, v in sorted(out.items())}}
     name = "names-%s-%s%s-%s.json.gz" % (lang, os.path.basename(repo), "-" + re.sub(r"\W+", "_", opt["only"].strip("/")) if opt.get("only") else "", opt.get("seed", 1))
     path = os.path.join(HERE, "snapshots", name)
     with open(path, "wb") as f, gzip.GzipFile(fileobj=f, mode="wb", mtime=0) as z: z.write(json.dumps(snap, separators=(",", ":")).encode())
-    print("%s: %d names in %d files, %d bytes" % (name, sum(map(len, out.values())), len(out), os.path.getsize(path)))
+    rows = [r for v in out.values() for r in v]
+    print("%s: %d names in %d files, %d with a definition, %d with a type, %d bytes" % (name, len(rows), len(out), sum(r[2] != "?" for r in rows), sum(r[4] != types.get("") for r in rows), os.path.getsize(path)))
 
 
 def plain(lang, t):
     """A type as both sides write it: no package paths, no spaces, one spelling for each thing."""
+    if lang == "python": return plain_python(t)
     if lang == "java":
         t = re.sub(r"@[\w.]+(?:\([^)]*\))?\s*", "", t)
         t = re.sub(r"capture#\d+ of ", "capture of ", t)
@@ -445,6 +539,39 @@ def plain(lang, t):
         t = re.sub(r"\s*\{[^{}]*\}$", "", re.sub(r"<[\s,]+", "<", t)).replace("<>", "")
     if lang == "go": t = re.sub(r"\binterface ?\{\}", "any", re.sub(r"^untyped ", "", t))
     return re.sub(r"\s+", "", t)
+
+
+def parts(t, sep):
+    """`t` cut at `sep` outside of brackets and quotes."""
+    out, depth, quote, cur = [], 0, "", ""
+    for ch in t:
+        if quote: quote = "" if ch == quote else quote
+        elif ch in "'\"": quote = ch
+        elif ch in "[(": depth += 1
+        elif ch in "])": depth -= 1
+        elif ch == sep and depth == 0: out.append(cur.strip()); cur = ""; continue
+        cur += ch
+    return out + [cur.strip()]
+
+
+def plain_python(t):
+    """Literals as their classes, no defaults, and the members of a union in one order."""
+    def literal(m):
+        kind = lambda a: "bytes" if re.match(r"b['\"]", a) else "str" if a[0] in "'\"" else "bool" if a in ("True", "False") else "int" if re.match(r"-?\d", a) else a.split(".")[0]
+        return " | ".join(sorted({kind(a) for a in parts(m[1], ",") if a}))
+    def ordered(t):
+        out = set()
+        for p in parts(t, "|"):
+            m = re.match(r"^([\w.]*)\[(.*)\]$", p, re.S)
+            if m: p = m[1] + "[" + ", ".join(ordered(a) for a in parts(m[2], ",")) + "]"
+            elif p.startswith("((") and p.endswith(")"): p = p[1:-1]
+            out.add(p)
+        # What else it may be is unknown: the rest is what there is to compare.
+        return " | ".join(sorted(out - {"Unknown", "Unbound"}) or ["Unknown"])
+    t = re.sub(r"Literal\[((?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^\]\[])*)\]", literal, t.strip())
+    t = re.sub(r" = (?:\"[^\"]*\"|'[^']*'|[^,()]|\([^)]*\))+", "", t)
+    for a, b in ((r"\bLiteralString\b", "str"), (r"\bAny\b", "Unknown"), (r"@[\w.]+", ""), (r"\*(?=\w)", ""), (r"\bCoroutineType\b", "Coroutine"), (r"\bNoReturn\b", "Never")): t = re.sub(a, b, t)
+    return re.sub(r"\s+", "", ordered(t))
 
 
 def heads(t):
@@ -498,6 +625,12 @@ def compare_names(tool, name, snap, oss, loud, everything):
             path = c[3] if c else ""
             # Bazel tells where functions come from, and nothing about other names.
             if d == "" and snap["lang"] == "starlark": k = ""
+            elif d == "?": k = ""
+            elif snap["lang"] == "python" and n == 0:
+                # They go to a stub and we to the source: the same module is as close as it gets,
+                # and another one may be where the stub's name really lives.
+                stem = lambda p: re.sub(r"(/__init__)?\.pyi?$", "", p).rsplit("/", 1)[-1]
+                k = "unknown" if not path else "same" if "langserve:" in path or stem(path) == stem(d) else ""
             elif d == "": k = "same" if "/" not in path or "langserve:" in path else "different"
             elif d.startswith("package "): d = re.sub(r"/v\d+$", "", d); k = "unknown" if not path else "same" if d[8:].rsplit("/", 1)[-1].split(".")[0] in path or d[8:] in path else "different"
             elif d.startswith("class "):
@@ -506,7 +639,7 @@ def compare_names(tool, name, snap, oss, loud, everything):
             elif not path: k = "unknown"
             else:
                 p = path if path[0] == "/" else os.path.join(repo, path)
-                k = "same" if place(p, repo) == d and (n == 0 or line(p, int(c[4])) == n) or of == ["mod"] and re.search(r"/%s(/mod)?\.rs$" % word, p) or of and line(p, 0) and in_impl(texts[p], int(c[4]), of[0]) else "different"
+                k = "same" if place(p, repo) == d and (n == 0 or line(p, int(c[4])) in (of[0] if of and snap["lang"] == "python" else [n])) or snap["lang"] != "python" and (of == ["mod"] and re.search(r"/%s(/mod)?\.rs$" % word, p) or of and line(p, 0) and in_impl(texts[p], int(c[4]), of[0])) else "different"
             if k: defs[k] += 1
             at_ = "%s:%d %s" % (f, line(repo + "/" + f, at), word)
             if k not in ("", "same"): show["definition " + k].append("%s  want %s:%d  got %s" % (at_, d, n, path and "%s:%d" % (path.replace(repo + "/", ""), line(path if path[0] == "/" else os.path.join(repo, path), int(c[4])))))
