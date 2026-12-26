@@ -1,0 +1,513 @@
+/// Bazel: missing registry files, and what an aspect says about every target.
+///
+/// The build runs on a server and output base of our own, so the user's server, its lock, its
+/// analysis cache and the `bazel-*` links are never touched. Set LANGSERVE_BAZEL_SHARED=1 to use
+/// the user's output base instead: nothing is built twice, but commands wait for each other.
+namespace adapters
+
+fn is_workspace(m: str) -> bool { let b = langserve.base_of(m); b == "MODULE.bazel" || b == "WORKSPACE" || b == "WORKSPACE.bazel" }
+
+/// The directories of the workspaces that no other one contains.
+pub fn outer_workspaces(ms: Vec<str>) -> Vec<str> {
+    let ds: Vec<str> = []
+    for m in ms { if is_workspace(m) { let d = langserve.dir_of(m); if !ds.contains(d) { ds.push(d) } } }
+    let out: Vec<str> = []
+    for d in ds {
+        let inner = false
+        for e in ds { if e != d && langserve.under(d, e) { inner = true } }
+        if !inner { out.push(d.clone()) }
+    }
+    out
+}
+
+/// Whether an address made from names in module files is a plain web address.
+fn plain_url(u: str) -> bool {
+    if !u.starts_with("https://") && !u.starts_with("http://") || u.contains("/../") { return false }
+    for i in 0..u.len() { let c = u.byte(i); if c <= ' ' || c == '"' || c == '\\' || c >= 127 { return false } }
+    true
+}
+
+/// Fetches registry files into the cache, all at once. A file the registry does not have is noted
+/// as `NAME.404`. Answers how many arrived or are known not to exist.
+pub fn fetch_registry(urls: Vec<str>, cwd: str, timeout_ns: u64) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let conf = ""
+    let files: Map<str, str> = Map.new()
+    let pid = std.os.current_pid()
+    for u in urls {
+        if !plain_url(u) { continue }
+        let to = langserve.registry_file(u)
+        let _ = try std.sys.Fs.make_dir_all(langserve.dir_of(to))
+        let part = "$to.$pid.part"
+        conf.push("url = \"$u\"\noutput = \"$part\"\n")
+        files.insert(part, to)
+    }
+    if files.len() == 0 { return 0 }
+    let list = "${langserve.cache_root()}/registry/fetch.$pid.conf"
+    if (try std.sys.Fs.write_atomic(list, std.bytes.of_str(conf))).is_err() { return 0 }
+    let r = tool(["curl", "-sSL", "--globoff", "--proto", "=http,https", "--parallel", "--parallel-max", "32", "--connect-timeout", "10", "--max-time", "60", "--max-filesize", "4000000", "-w", "%{http_code} %{filename_effective}\\n", "-K", list.clone()], cwd, timeout_ns)
+    let _ = try std.sys.Fs.remove(list)
+    let n: u64 = 0
+    for l in std.text.split(r.out, "\n") {
+        if l.len() < 5 { continue }
+        let part = l[4..].clone()
+        if files.lookup_str(part) is .Some(to) {
+            // 000 is no answer at all: nothing learned about the file.
+            if l.starts_with("200") { if (try std.sys.Fs.rename(part, to)).is_ok() { n += 1 } }
+            else if l.starts_with("404") || l.starts_with("410") { if (try std.sys.Fs.write_atomic("$to.404", [])).is_ok() { n += 1 } }
+        }
+    }
+    for (part, _) in files.entries() { let _ = try std.sys.Fs.remove(part) }
+    n
+}
+
+/// Resolves modules, fetching what is missing, and says what is still missing.
+fn complete_registry(dir: str, ask: Ask) -> (langserve.Project, Vec<str>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let cache = langserve.BzlCache.new()
+    let round: u64 = 0
+    loop {
+        let p = langserve.Project.new()
+        let (need, _) = langserve.resolve_bazel(dir, 1, ask.root, mut cache, mut p)
+        round += 1
+        // Each round reaches one step further into the graph.
+        if need.len() == 0 || ask.offline || round > 60 || fetch_registry(need, dir, 90000000000) == 0 { return (p, need) }
+    }
+}
+
+/// The Bazel to run and its version; major 0 when there is none.
+struct Tool { path: str, major: u64, minor: u64 }
+
+fn find_bazel(dir: str) -> Tool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let names: Vec<str> = []
+    if std.sys.Env.var_non_empty("LANGSERVE_BAZEL") is .Some(b) { names.push(b) }
+    for n in ["bazel", "bazelisk"] { let w = langserve.which(n); if w != "" { names.push(w) } }
+    for n in names {
+        let r = tool([n.clone(), "--version"], dir, 120000000000)
+        for l in std.text.split(r.out, "\n") {
+            // `bazel 8.4.2`
+            if !l.starts_with("bazel ") { continue }
+            let v = std.text.split(l[6..].trim(), ".")
+            let major = std.text.parse_u64(v[0]) ?? 0
+            let minor: u64 = if v.len() > 1 { std.text.parse_u64(v[1]) ?? 0 } else { 0 }
+            if major > 0 { return Tool { path: n.clone(), major, minor } }
+        }
+    }
+    Tool { path: "", major: 0, minor: 0 }
+}
+
+/// How to write the repository of rule set `name` in a label, or "" when the workspace has none.
+fn repo_label(p: langserve.Project, name: str, was: str, major: u64, mods: bool) -> str {
+    for m in p.mods {
+        if !(m.lang is .Starlark) || !m.external { continue }
+        if !mods { if m.name == name || m.name == was { return "@${m.name}" }; continue }
+        let plain = m.name.replace("~", "+")
+        if plain == "$name+" || plain.starts_with("$name+") && std.text.split(plain, "+").len() == 2 { return if major >= 8 { "@@$plain" } else { "@@${plain.replace("+", "~")}" } }
+    }
+    ""
+}
+
+fn no_facts(f: str) -> str { "def ${f}_facts(_target, _ctx):\n    return None\n" }
+
+/// Writes the aspect for the rule sets this workspace has. Answers its directory.
+fn write_aspect(p: langserve.Project, major: u64, mods: bool, all: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    let go = if all { repo_label(p, "rules_go", "io_bazel_rules_go", major, mods) } else { "" }
+    let py = if all { repo_label(p, "rules_python", "rules_python", major, mods) } else { "" }
+    let rs = if all { repo_label(p, "rules_rust", "rules_rust", major, mods) } else { "" }
+    let jv = if all { repo_label(p, "rules_java", "rules_java", major, mods) } else { "" }
+    let files: Vec<(str, str)> = [("aspects.bzl", ASPECT_MAIN.clone()), ("BUILD.bazel", ""), ("WORKSPACE", ""), ("MODULE.bazel", "module(name = \"langserve_aspects\")\n")]
+    files.push(("go.bzl", if go != "" { ASPECT_GO.replace("GO_LABEL", "$go//go:def.bzl") } else { no_facts("go") }))
+    files.push(("rust.bzl", if rs != "" { ASPECT_RUST.replace("RUST_LABEL", "$rs//rust:rust_common.bzl") } else { no_facts("rust") }))
+    // JavaInfo is built in until Bazel 8, PyInfo until 7.
+    files.push(("java.bzl", if major < 9 { ASPECT_JAVA.clone() } else if jv != "" { "load(\"$jv//java/common:java_info.bzl\", \"JavaInfo\")\n\n$ASPECT_JAVA" } else { no_facts("java") }))
+    files.push(("python.bzl", if py != "" { ASPECT_PYTHON.replace("PY_LABEL", "$py//python:py_info.bzl") } else if major < 8 { ASPECT_PYTHON.replace("load(\"PY_LABEL\", \"PyInfo\")\n", "") } else { no_facts("python") }))
+    let sum: Vec<u8> = []
+    for f in files { sum.push_bytes(std.bytes.of_str(f.0)); sum.push_bytes(std.bytes.of_str(f.1)) }
+    let dir = "${langserve.cache_root()}/bazel/aspects/${std.text.fmt_hex_u64(std.hash.wyhash(sum, 0), 16)}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    // Rewriting would make Bazel load the package again.
+    for f in files { if !(std.sys.Fs.exists("$dir/${f.0}") ?? false) { let _ = try std.sys.Fs.write_atomic("$dir/${f.0}", std.bytes.of_str(f.1)) } }
+    dir
+}
+
+/// One set of the event stream: its files and the sets it includes.
+pub struct FileSet { pub files: Vec<str>, pub sets: Vec<str> }
+
+/// What a build has reported so far, from its event stream.
+pub struct Bep {
+    pub sets: Map<str, FileSet>
+    /// Fact files and sets already handed out.
+    pub seen: Set<str>
+    pub exec_root: str = ""
+    pub done: u64 = 0
+    pub failed: Vec<str> = []
+    pub log: str = ""
+    pub waiting: Vec<str> = []
+}
+pub fn Bep.new() -> Bep { Bep { sets: Map.new(), seen: Set.new() } }
+
+fn child(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+
+/// Takes in one event. New files of our output group are added to `out`.
+pub fn Bep.event(mut b: Bep, line: str, mut out: Vec<str>) {
+    if line.trim() == "" { return }
+    let e = std.json.Value.parse(line) ?? return
+    let id = child(e, "id")
+    if id.get_view("progress") is .Some(_) {
+        // What Bazel printed, compiler output included.
+        b.log.push(js(child(e, "progress"), "stderr"))
+        b.log.push("\n")
+    } else if id.get_view("workspace") is .Some(_) { b.exec_root = js(child(e, "workspaceInfo"), "localExecRoot") }
+    else if id.get_view("namedSet") is .Some(_) {
+        let s = FileSet { files: [], sets: [] }
+        let n = child(e, "namedSetOfFiles")
+        for f in items(n, "files") { let u = js(f, "uri"); if u.starts_with("file://") { let w = u[7..].clone(); s.files.push(unescape(w)) } }
+        for t in items(n, "fileSets") { s.sets.push(js(t, "id")) }
+        b.sets.insert(js(child(id, "namedSet"), "id"), s)
+    } else if id.get_view("targetCompleted") is .Some(_) {
+        let t = child(id, "targetCompleted")
+        let c = child(e, "completed")
+        let label = js(t, "label")
+        if js(t, "aspect") == "" { b.done += 1 }
+        if !truth(c, "success") && !b.failed.contains(label) { b.failed.push(label) }
+        // A failed target may still have its facts.
+        for g in items(c, "outputGroup") { if js(g, "name") == "langserve_facts" { for s in items(g, "fileSets") { b.waiting.push(js(s, "id")) } } }
+    }
+    let todo = b.waiting.clone()
+    b.waiting = []
+    let i: u64 = 0
+    while i < todo.len() {
+        let s = todo[i].clone()
+        i += 1
+        if b.seen.contains_str("set $s") { continue }
+        if b.sets.lookup_str(s) is .Some(x) {
+            for f in x.files { if !b.seen.contains_str(f) { b.seen.insert(f.clone()); out.push(f.clone()) } }
+            for m in x.sets { todo.push(m.clone()) }
+            b.seen.insert("set $s")
+        } else { b.waiting.push(s) }
+    }
+}
+
+fn unescape(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let b = std.bytes.of_str(s)
+    let o: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && std.text.is_ascii_hexdigit(b[i + 1]) && std.text.is_ascii_hexdigit(b[i + 2]) { o.push(hex(b[i + 1]) * 16 + hex(b[i + 2])); i += 3 } else { o.push(b[i]); i += 1 }
+    }
+    std.text.from_utf8_lossy(o)
+}
+fn hex(c: u8) -> u8 { if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 } }
+
+struct Link { from: u64, name: str, root: str }
+
+/// Facts of targets, gathered into modules and class paths.
+pub struct Facts {
+    dir: str
+    exec_root: str = ""
+    mods: Vec<langserve.Module> = []
+    seen: Set<str>
+    pub targets: u64 = 0
+    /// Rust crates by root file.
+    crates: Map<str, u64>
+    links: Vec<Link> = []
+    /// Jars made from this workspace's own sources, which those sources describe better.
+    own: Set<str>
+    jars: Vec<str> = []
+}
+pub fn Facts.new(dir: str, exec_root: str) -> Facts { Facts { dir: dir.clone(), exec_root: exec_root.clone(), seen: Set.new(), crates: Map.new(), own: Set.new() } }
+
+/// A path of the execution root as one that stays valid between builds.
+pub fn Facts.path(f: Facts, p: str) -> str {
+    if p.starts_with("/") { return langserve.normal(p) }
+    // The links in the execution root change with every build; the output base stays.
+    let base = langserve.dir_of(langserve.dir_of(f.exec_root))
+    if p.starts_with("external/") { return "$base/$p" }
+    if p.starts_with("../") { return "$base/external/${p[3..]}" }
+    if p.starts_with("bazel-out/") { return "${f.exec_root}/$p" }
+    if p == "" || p == "." { f.dir.clone() } else { langserve.normal("${f.dir}/$p") }
+}
+
+fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let o: Vec<str> = []
+    for x in items(v, key) { if x.as_str() is .Some(s) { o.push(s) } }
+    o
+}
+
+fn Facts.add(mut f: Facts, move m: langserve.Module) {
+    let key = "${m.lang.id()} ${m.name} ${m.dir}"
+    if f.seen.contains_str(key) { return }
+    f.seen.insert(key)
+    f.mods.push(m)
+}
+
+/// Reads one target's file: a line of facts, then its transitive lists.
+pub fn Facts.read(mut f: Facts, text: str) {
+    for l in std.text.split(text, "\n") {
+        if l.trim() == "" { continue }
+        let v = std.json.Value.parse(l) ?? continue
+        for k in ["compile", "runtime"] { for p in texts(v, k) { let j = f.path(p); if !f.seen.contains_str(j) { f.seen.insert(j.clone()); f.jars.push(j) } } }
+        let label = js(v, "label")
+        if label == "" { continue }
+        f.targets += 1
+        let mine = label.starts_with("//") || label.starts_with("@@//") || label.starts_with("@//")
+        f.java(v, mine)
+        f.go(v)
+        f.python(v, label)
+        f.rust(v)
+    }
+}
+
+fn Facts.java(mut f: Facts, v: std.json.Value, mine: bool) {
+    let j = child(v, "java")
+    if !mine || !j.is_object() || texts(j, "generated").len() > 0 { return }
+    // Classes made from generated sources exist only in the jar.
+    for s in items(v, "srcs") { if truth(s, "gen") { return } }
+    for k in ["jars", "headers"] { for p in texts(j, k) { f.own.insert(f.path(p)) } }
+}
+
+fn Facts.go(mut f: Facts, v: std.json.Value) {
+    let g = child(v, "go")
+    let name = js(g, "importpath")
+    let at = ""
+    for s in texts(g, "srcs") {
+        if !s.ends_with(".go") { continue }
+        let d = langserve.dir_of(f.path(s))
+        // A package spread over directories has no single one to name.
+        if at == "" { at = d } else if at != d { return }
+    }
+    if at == "" || name == "" { return }
+    let external = !langserve.under(at, f.dir)
+    f.add(langserve.Module { lang: .Go, name, dir: at, external })
+}
+
+fn Facts.python(mut f: Facts, v: std.json.Value, label: str) {
+    for i in texts(child(v, "python"), "imports") {
+        // Import paths start with the repository, as runfiles do.
+        let e = std.text.find(i, "/") ?? i.len()
+        let repo = i[0..e].clone()
+        let rest = if e < i.len() { i[e + 1..].clone() } else { "" }
+        let main = repo == "_main" || repo == langserve.base_of(f.exec_root) || label.starts_with("//")
+        let at = if main { f.path(rest) } else if rest == "" { f.path("external/$repo") } else { f.path("external/$repo/$rest") }
+        let external = !langserve.under(at, f.dir)
+        f.add(langserve.Module { lang: .Python, name: "", dir: at, external })
+    }
+}
+
+fn Facts.rust(mut f: Facts, v: std.json.Value) {
+    let r = child(v, "rust")
+    if js(r, "root") == "" { return }
+    let root = f.path(js(r, "root"))
+    // A test crate shares its root with the library it tests.
+    if f.crates.contains_str(root) { return }
+    let n = f.mods.len()
+    f.crates.insert(root.clone(), n)
+    let external = !langserve.under(root, f.dir)
+    f.mods.push(langserve.Module { lang: .Rust, name: js(r, "name"), dir: langserve.dir_of(root), root: root.clone(), external })
+    for d in items(r, "deps") { f.links.push(Link { from: n, name: js(d, "name"), root: f.path(js(d, "root")) }) }
+}
+
+/// What the facts so far amount to. A full jar is preferred to the interface jar made from it.
+pub fn Facts.outcome(f: Facts, move status: langserve.Status) -> Outcome needs { std.sys.Fs } {
+    let o = Outcome { status }
+    for m in f.mods { o.mods.push(m.clone()) }
+    for l in f.links { if f.crates.lookup_str(l.root) is .Some(i) { o.mods[l.from].deps.push(langserve.Alias { name: l.name.clone(), to: f.mods[i].name.clone() }) } }
+    let have: Set<str> = Set.new()
+    for j in f.jars { if !f.own.contains_str(j) && !is_interface(j) && (std.sys.Fs.exists(j) ?? false) { have.insert(j.clone()); o.classpath.push(j.clone()) } }
+    for j in f.jars {
+        if f.own.contains_str(j) || !is_interface(j) || !(std.sys.Fs.exists(j) ?? false) { continue }
+        let b = langserve.base_of(j)
+        let d = langserve.dir_of(j)
+        let full = if b.starts_with("header_") { "$d/processed_${b[7..]}" } else { "$d/${b.replace("-hjar.jar", ".jar").replace("-ijar.jar", ".jar")}" }
+        if !have.contains_str(full) { o.classpath.push(j.clone()) }
+    }
+    o
+}
+fn is_interface(j: str) -> bool { j.ends_with("-hjar.jar") || j.ends_with("-ijar.jar") || langserve.base_of(j).starts_with("header_") }
+
+/// Reads digits at `i`; 0 when there are none.
+fn digits(l: str, mut i: u64) -> u64 {
+    let n: u64 = 0
+    while i < l.len() && l.byte(i) >= '0' && l.byte(i) <= '9' && n < 10000000 { n = n * 10 + (l.byte(i) - '0').to_u64(); i += 1 }
+    n
+}
+
+/// Errors in the output of Bazel and the compilers it ran: `path:line:col: message`, in the forms
+/// of Bazel itself, javac, go, rustc and gcc.
+pub fn read_errors(log: str, dir: str, exec_root: str) -> Vec<langserve.Problem> {
+    let out: Vec<langserve.Problem> = []
+    let seen: Set<str> = Set.new()
+    // rustc says the message first, then `--> path:line:col`.
+    let note = ""
+    for raw in std.text.split(log, "\n") {
+        let l = plain_text(raw).trim()
+        if l.starts_with("error[") || l.starts_with("error: ") || l.starts_with("warning: ") { note = l.clone(); continue }
+        let rust = l.starts_with("--> ")
+        if rust && note == "" { continue }
+        if rust { l = l[4..].clone() } else if l.starts_with("ERROR: ") { l = l[7..].clone() }
+        let i = std.text.find(l, ":") ?? continue
+        let path = l[0..i].clone()
+        if path == "" || path.contains(" ") || !path.contains(".") && !path.ends_with("/BUILD") && path != "BUILD" && !path.ends_with("WORKSPACE") { continue }
+        i += 1
+        let line = digits(l, mut i)
+        if line == 0 { continue }
+        let col: u64 = 0
+        if i + 1 < l.len() && l.byte(i) == ':' && l.byte(i + 1) >= '0' && l.byte(i + 1) <= '9' { i += 1; col = digits(l, mut i) }
+        let msg = if rust { note.clone() } else if i < l.len() && l.byte(i) == ':' { l[i + 1..].trim() } else { continue }
+        note = ""
+        let sev = langserve.D_ERROR
+        if msg.starts_with("warning:") { sev = langserve.D_WARN; msg = msg[8..].trim() } else if msg.starts_with("error:") { msg = msg[6..].trim() }
+        // Notes belong to another error, and Bazel's summary of a failed action repeats what the tool said.
+        if msg == "" || msg.starts_with("note:") || msg.contains(" failed: (Exit ") || msg.starts_with("in ") { continue }
+        let full = if exec_root != "" && path.starts_with("$exec_root/") { "$dir/${path[exec_root.len() + 1..]}" } else { join(dir, path) }
+        if !langserve.under(full, dir) || full.contains("/bazel-out/") { continue }
+        let key = "$full:$line:$msg"
+        if seen.contains_str(key) { continue }
+        seen.insert(key)
+        out.push(langserve.Problem { path: full, at: line.to_u32(), end: col.to_u32(), sev: sev | UNPLACED, msg })
+    }
+    out
+}
+
+/// Without terminal colours.
+fn plain_text(s: str) -> str {
+    if !s.contains("\x1b") { return s.clone() }
+    let b = std.bytes.of_str(s)
+    let o: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 27 && i + 1 < b.len() && b[i + 1] == '[' {
+            i += 2
+            while i < b.len() && !(b[i] >= '@' && b[i] <= '~') { i += 1 }
+        } else { o.push(b[i]) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(o)
+}
+
+fn bazel_status(dir: str, ok: bool, detail: str) -> langserve.Status { langserve.Status { adapter: "bazel", dir: dir.clone(), ok, detail: detail.clone() } }
+
+/// Runs Bazel in every outermost workspace under the root.
+pub fn run_bazel(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } { run_bazel_live(ask, { _o => }) }
+
+/// The same, handing what is known so far to `step` whenever more targets are done.
+pub fn run_bazel_live(ask: Ask, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let ds = outer_workspaces(ask.manifests)
+    let all = Outcome { status: bazel_status(if ds.len() == 1 { ds[0] } else { ask.root }, true, "") }
+    let said: Vec<str> = []
+    for d in ds {
+        let Outcome { status, mods, classpath, problems, .. } = one_workspace(d, ask, step)
+        if !status.ok { all.status.ok = false }
+        said.push(if ds.len() == 1 { status.detail } else { "${langserve.base_of(d)}: ${status.detail}" })
+        for m in move mods { all.mods.push(m) }
+        for c in move classpath { all.classpath.push(c) }
+        for q in move problems { all.problems.push(q) }
+    }
+    all.status.detail = std.text.join(said, "; ")
+    all
+}
+
+fn one_workspace(dir: str, ask: Ask, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let (p, need) = complete_registry(dir, ask)
+    // Workspaces nested in this one have module graphs of their own.
+    if !ask.offline { for m in ask.manifests { let d = langserve.dir_of(m); if langserve.base_of(m) == "MODULE.bazel" && d != dir && langserve.under(d, dir) { let _ = complete_registry(d, ask) } } }
+    let lack = if need.len() == 0 { "" } else if ask.offline { "; ${need.len()} registry files not fetched (offline)" } else { "; ${need.len()} registry files could not be fetched" }
+    let t = find_bazel(dir)
+    if t.major == 0 { return Outcome { status: bazel_status(dir, need.len() == 0, "no bazel on PATH, so targets were not analysed$lack") } }
+    let mods = (std.sys.Fs.exists("$dir/MODULE.bazel") ?? false) && t.major >= 7
+    let (o, bad) = aspect_build(dir, ask, p, t, mods, true, step)
+    // A rule set may lack what the aspect loads from it: go on with what Bazel has built in.
+    if bad { let (o2, _) = aspect_build(dir, ask, p, t, mods, false, step); o = o2 }
+    if lack != "" { o.status.ok = false; o.status.detail = "${o.status.detail}$lack" }
+    o
+}
+
+/// One build with the aspect. The flag says that the aspect itself could not be loaded.
+fn aspect_build(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, step: |Outcome|) -> (Outcome, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let home = "${langserve.cache_root()}/bazel"
+    let base = "$home/${std.text.fmt_hex_u64(std.hash.wyhash(std.bytes.of_str(dir), 1), 16)}"
+    let shared = std.sys.Env.var_non_empty("LANGSERVE_BAZEL_SHARED") is .Some(_)
+    let _ = try std.sys.Fs.make_dir_all(home)
+    let bep = "$base.${std.os.current_pid()}.json"
+    let _ = try std.sys.Fs.remove(bep)
+    let repo = write_aspect(p, t.major, mods, all)
+    let args: Vec<str> = if shared { [] } else { ["--output_base=$base", "--max_idle_secs=300"] }
+    // From Bazel 8 a repository can be added; before, one that nobody declared is seen only by its canonical name.
+    let (add, at) = if t.major >= 8 && mods { ("inject", "@") } else { ("override", if mods { "@@" } else { "@" }) }
+    for a in ["build", "--keep_going", "--color=no", "--curses=no", "--norun_validations", "--experimental_convenience_symlinks=ignore",
+        "--${add}_repository=langserve_aspects=$repo", "--aspects=${at}langserve_aspects//:aspects.bzl%langserve",
+        "--output_groups=${if ask.diagnose { "default," } else { "" }}langserve_facts,langserve_files", "--build_event_json_file=$bep"] { args.push(a.clone()) }
+    // Never write into a workspace that is only being looked at.
+    if mods { args.push("--lockfile_mode=off") }
+    if ask.offline { args.push("--repository_disable_download") }
+    args.push("--")
+    args.push("//...")
+    let c = std.sys.command(t.path)
+    c.args = args
+    c.cwd = dir.clone()
+    c.timeout_ns = ask.timeout_ns
+    let started: Option<std.sys.IoChild> = (try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })).ok()
+    let r = Reader { path: bep.clone(), bep: Bep.new(), facts: Facts.new(dir, "") }
+    let err = ""
+    let late = false
+    if move started is .Some(k) {
+        let told: u64 = 0
+        let quiet: u64 = 0
+        loop {
+            let over = false
+            let w: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.wait_within(mut k, 200000000)
+            match w { .Ok(.Some(_)) => { over = true }, .Ok(.None) => {}, .Err(_) => { over = true; late = true } }
+            r.more()
+            if over { break }
+            quiet += 1
+            // Finished targets are worth having before the slow ones are done.
+            if r.facts.targets > told && quiet >= 10 {
+                told = r.facts.targets
+                quiet = 0
+                step(r.facts.outcome(bazel_status(dir, true, "$told targets described so far")))
+            }
+        }
+        if late { std.sys.IoChild.abort(move k) } else { if (try std.sys.IoChild.close(move k)).ok() is .Some(x) { err = x.stderr } }
+    } else { return (Outcome { status: bazel_status(dir, false, "${t.path} could not be started") }, false) }
+    let _ = try std.sys.Fs.remove(bep)
+    let log = if r.bep.log.len() > err.len() { r.bep.log.clone() } else { err }
+    let n = r.facts.targets
+    let bad = all && n == 0 && !late && log.contains("langserve_aspects")
+    let said = "$n targets described${if shared { "" } else { ", on a server of its own" }}"
+    let fails = r.bep.failed.clone()
+    if fails.len() > 0 {
+        let some: Vec<str> = []
+        for x in fails { if some.len() < 3 { some.push(x.clone()) } }
+        said = "$said; ${fails.len()} failed: ${std.text.join(some, ", ")}${if fails.len() > 3 { ", ..." } else { "" }}"
+    }
+    if late { said = "$said; stopped after ${ask.timeout_ns / 1000000000} s" } else if n == 0 { said = "$said; ${last_lines(plain_text(log), 2)}" }
+    let o = r.facts.outcome(bazel_status(dir, fails.len() == 0 && !late && n > 0, said))
+    o.problems = read_errors(log, dir, r.bep.exec_root)
+    (o, bad)
+}
+
+/// Follows the event file while Bazel writes it.
+struct Reader { path: str, bep: Bep, facts: Facts, at: u64 = 0, tail: Vec<u8> = [] }
+
+fn Reader.more(mut r: Reader) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(r.path, .Read) ?? return
+    loop {
+        let b = std.bytes.Bytes.new()
+        let n: u64 = std.sys.Fs.read_at(fd, r.at, 1048576, mut b) ?? 0
+        if n == 0 { break }
+        r.at += n
+        r.tail.push_bytes(b)
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    let s: u64 = 0
+    let files: Vec<str> = []
+    for i in 0..r.tail.len() {
+        if r.tail[i] != '\n' { continue }
+        r.bep.event(std.text.from_utf8_lossy(r.tail[s..i]), mut files)
+        s = i + 1
+    }
+    let rest: Vec<u8> = []
+    rest.push_bytes(r.tail[s..])
+    r.tail = rest
+    r.facts.exec_root = r.bep.exec_root.clone()
+    for x in files { if (try std.sys.Fs.read(x)).ok() is .Some(t) { r.facts.read(std.text.from_utf8_lossy(t)) } }
+}

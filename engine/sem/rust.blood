@@ -1,26 +1,118 @@
-/// Rust name, member and type resolution.
+/// Rust names: modules, imports, crates, items and what a path means. Types are in
+/// `rust_ty.blood`, expressions in `rust_expr.blood`.
 namespace langserve
 
 const RS_BIGSELF: u32 = hash(b"Self")
 const RS_SUPER: u32 = hash(b"super")
-const RS_WRAPPERS: [u32; 10] = [hash(b"Box"), hash(b"Rc"), hash(b"Arc"), hash(b"Pin"), hash(b"Cow"), hash(b"Ref"), hash(b"RefMut"), hash(b"MutexGuard"), hash(b"ManuallyDrop"), hash(b"Weak")]
-const RS_PRIMS: [str; 20] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool", "char", "str", "String", "Vec", "Option"]
+const RS_PRIMS: [str; 17] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool", "char", "str"]
 
-/// The module a `mod` symbol names: itself when it has a body, else the file it loads.
+/// Which of the namespaces a name is looked up in.
+pub const NS_ANY: u8 = 0
+/// Types, traits and modules.
+pub const NS_TYPE: u8 = 1
+/// Functions, constants, statics, variants and constructors.
+pub const NS_VAL: u8 = 2
+pub const NS_MAC: u8 = 3
+
+@derive(Copy, Eq, Hash)
+pub struct RsKey { pub file: u32, pub sym: u32, pub h: u32, pub ns: u8 }
+
+/// What Rust resolution has worked out during one question.
+pub struct RsMemo {
+    /// The module that declares a file's module, and whether by `#[path]`.
+    pub parents: Map<u32, Ref> = Map.new()
+    pub by_path: Set<u32> = Set.new()
+    /// The inline module around each import of a file.
+    pub scopes: Map<u32, Vec<u32>> = Map.new()
+    pub names: Map<RsKey, Hit> = Map.new()
+    /// Lookups in progress; one that meets itself through globs adds nothing.
+    pub busy: Vec<RsKey> = []
+    /// What each impl block is for, and the trait it implements.
+    pub impls: Map<Ref, Ref> = Map.new()
+    pub traits: Map<Ref, Ref> = Map.new()
+    /// Types of locals, by file and byte.
+    pub locals: Map<Ref, Ty> = Map.new()
+    /// Traits that declare a name.
+    pub with: Map<u32, Vec<Ref>> = Map.new()
+    /// Whether all traits in scope in a file could be read.
+    pub closed: Map<u32, bool> = Map.new()
+}
+
+/// Whether items may be written in the body of a declaration.
+fn rs_body(k: u8) -> bool { is_callable(k) || k == K_CONST || k == K_VAR }
+
+fn ns_rank(y: Sym, ns: u8) -> u32 {
+    let k = y.kind
+    if k == K_IMPL { return 0 }
+    if ns == NS_MAC { return if k == K_MACRO { 5 } else { 0 } }
+    if ns == NS_TYPE { return if is_type_kind(k) { 5 } else if k == K_MODULE { 4 } else { 0 } }
+    if ns == NS_VAL { return if is_callable(k) || k == K_CONST || k == K_VAR || k == K_VARIANT || k == K_FIELD { 5 } else if k == K_STRUCT { 4 } else { 0 } }
+    if is_type_kind(k) { 5 } else if k == K_MODULE { 3 } else if k == K_MACRO { 2 } else { 4 }
+}
+
+// ---- Files and modules
+
+/// The file number of the embedded standard library.
+pub fn Q.rust_std(q: Q) -> u32 { q.w.x.find(RS_STUB) ?? NONE }
+
+/// Where files of modules declared directly in `file` live.
+priv fn Q.rust_mod_dir(mut q: Q, file: u32) -> str {
+    let root = q.rust_parent(file).file == NONE
+    let path = q.w.x.path(file)
+    let d = dir_of(path)
+    let b = base_of(path)
+    if b == "mod.rs" || b == "lib.rs" || b == "main.rs" || b.len() < 4 || root || q.rs.by_path.contains(file) { return d }
+    "$d/${b[0..b.len() - 3]}"
+}
+
+/// The module a `mod` symbol names: itself when it has a body, else the file it loads. Absent
+/// files leave an unknown type.
 pub fn Q.rust_mod_ty(mut q: Q, r: Ref) -> Ty {
     let y = q.w.x.sym(r)
     if y.ty.len > 0 { return Ty { k: TY_PKG, r } }
-    let path = q.w.x.path(r.file)
-    let d = dir_of(path)
-    let b = base_of(path)
-    if b != "mod.rs" && b != "lib.rs" && b != "main.rs" && !q.rust_is_root(path) { d = "$d/${b[0..b.len() - 3]}" }
-    let name = q.w.x.name(r)
-    for c in ["$d/$name.rs", "$d/$name/mod.rs"] {
-        if q.w.x.find(c) is .Some(f) { return Ty { k: TY_PKG, r: Ref { file: f, sym: NONE } } }
-    }
-    q.need(.File("$d/$name.rs"))
-    q.need(.File("$d/$name/mod.rs"))
+    for c in q.rust_mod_files(r) { if q.w.x.find(c) is .Some(f) && f != r.file { return Ty { k: TY_PKG, r: Ref { file: f, sym: NONE } } } }
+    for c in q.rust_mod_files(r) { q.need(.File(c.clone())) }
     Ty {}
+}
+
+/// The files `mod name;` may load, in order.
+pub fn Q.rust_mod_files(mut q: Q, r: Ref) -> Vec<str> {
+    let y = q.w.x.sym(r)
+    let name = q.w.x.name(r)
+    if name.starts_with("r#") { name = name[2..].clone() }
+    let _ = q.rust_parent(r.file)
+    let d = q.rust_mod_dir(r.file)
+    // Inline modules around the declaration add their own directories.
+    let around: Vec<str> = []
+    let s = y.parent
+    while s != NONE {
+        let z = q.w.x.sym(Ref { file: r.file, sym: s })
+        if z.kind == K_MODULE { around.push(q.w.x.name(Ref { file: r.file, sym: s })) }
+        s = z.parent
+    }
+    if y.tparams.len > 0 {
+        // `#[path]` is relative to the file's own directory, unless inline modules intervene.
+        let p = q.w.x.str_of(r.file, y.tparams)
+        if around.len() == 0 { d = dir_of(q.w.x.path(r.file)) }
+        while around.len() > 0 { d = "$d/${around[around.len() - 1]}"; around.truncate(around.len() - 1) }
+        return [if p.starts_with("/") { p } else { rust_normal("$d/$p") }]
+    }
+    while around.len() > 0 { d = "$d/${around[around.len() - 1]}"; around.truncate(around.len() - 1) }
+    if d.starts_with("/") || d == "" || !d.starts_with(".") { d = rust_normal(d) }
+    if d == "" { return ["$name.rs", "$name/mod.rs"] }
+    ["$d/$name.rs", "$d/$name/mod.rs"]
+}
+
+/// Resolves `.` and `..`, and drops the leading slash an empty directory leaves.
+fn rust_normal(p: str) -> str {
+    let out: Vec<str> = []
+    let first = true
+    for s in std.text.split(p, "/") {
+        if s == "." || (s == "" && !first) { first = false; continue }
+        first = false
+        if s == ".." && out.len() > 0 && out[out.len() - 1] != "" && out[out.len() - 1] != ".." { out.truncate(out.len() - 1) } else { out.push(s.clone()) }
+    }
+    std.text.join(out, "/")
 }
 
 priv fn Q.rust_is_root(q: Q, path: str) -> bool {
@@ -28,33 +120,90 @@ priv fn Q.rust_is_root(q: Q, path: str) -> bool {
     false
 }
 
-/// The crate root file for a file, by project, else by the usual layout.
-pub fn Q.rust_root(mut q: Q, file: u32) -> u32 {
+/// The module that declares `file` with `mod name;`: `file` is `NONE` for a crate root and for a
+/// file nothing declares.
+pub fn Q.rust_parent(mut q: Q, file: u32) -> Ref {
+    if q.rs.parents.lookup(file) is .Some(r) { return r }
+    let none = Ref { file: NONE, sym: NONE }
+    q.rs.parents.insert(file, none)
     let path = q.w.x.path(file)
-    if q.rust_is_root(path) { return file }
-    if q.w.proj.owner(.Rust, path) is .Some(i) {
-        let r = q.w.proj.mods[i].root.clone()
-        if r.len() > 0 && under(path, dir_of(r)) {
-            if q.w.x.find(r) is .Some(f) { return f }
-            q.need(.File(r))
-            return NONE
+    if q.rust_is_root(path) || path == RS_STUB { return none }
+    let d = dir_of(path)
+    let b = base_of(path)
+    if b.len() < 4 { return none }
+    let name = b[0..b.len() - 3].clone()
+    if b == "mod.rs" { name = base_of(d); d = dir_of(d) }
+    let h = hash(std.bytes.of_str(name))
+    let j = if d == "" { "" } else { "$d/" }
+    let got = none
+    for c in ["${j}mod.rs", "${j}lib.rs", "${j}main.rs", "$d.rs"] {
+        if got.file == NONE && q.w.x.find(c) is .Some(f) && f != file { got = q.rust_declares(f, h, "") }
+    }
+    // Roots with other names, such as `src/bin/tool.rs`.
+    if got.file == NONE { for m in q.w.proj.mods { if got.file == NONE && m.lang is .Rust && m.root != path && dir_of(m.root) == d && q.w.x.find(m.root) is .Some(f) { got = q.rust_declares(f, h, "") } } }
+    // Test, example and bench roots, which any file beside them may be.
+    if got.file == NONE { for f in q.w.x.dir_files(d) { if got.file == NONE && f != file && q.w.x.files[f.to_u64()].file.lang is .Rust { got = q.rust_declares(f, h, "") } } }
+    // `mod a { mod b; }` keeps `b` in `a/`.
+    if got.file == NONE && d.len() > 0 {
+        let u = dir_of(d)
+        for c in ["$u/mod.rs", "$u/lib.rs", "$u/main.rs", "$u.rs"] { if got.file == NONE && q.w.x.find(c) is .Some(f) && f != file { got = q.rust_declares(f, h, base_of(d)) } }
+    }
+    if got.file == NONE {
+        // `#[path]` declarations nearby.
+        let u = dir_of(path)
+        for _i in 0..4 {
+            if got.file != NONE || u.len() < 2 { break }
+            for f in q.w.x.dir_files(u) {
+                if f == file || !(q.w.x.files[f.to_u64()].file.lang is .Rust) { continue }
+                for s in 0..q.w.x.files[f.to_u64()].file.syms.len() {
+                    let y = q.w.x.files[f.to_u64()].file.syms[s]
+                    if y.kind != K_MODULE || y.tparams.len == 0 || y.ty.len > 0 || !q.w.x.str_of(f, y.tparams).ends_with(b) { continue }
+                    let at = Ref { file: f, sym: s.to_u32() }
+                    if q.rust_mod_files(at).contains(path) { got = Ref { file: f, sym: q.rust_scope(f, y.parent) }; q.rs.by_path.insert(file) }
+                }
+            }
+            u = dir_of(u)
         }
     }
-    let d = dir_of(path)
-    while d.len() > 1 {
-        for c in ["$d/lib.rs", "$d/main.rs"] { if q.w.x.find(c) is .Some(f) { return f } }
-        d = dir_of(d)
-    }
-    NONE
+    q.rs.parents.insert(file, got)
+    got
 }
 
-/// The file of the parent module.
-priv fn Q.rust_parent(mut q: Q, file: u32) -> u32 {
-    let path = q.w.x.path(file)
+/// The scope in `f` that holds a file module named `h`, itself inside inline module `inside`.
+priv fn Q.rust_declares(q: Q, f: u32, h: u32, inside: str) -> Ref {
+    for r in q.w.x.named(h) {
+        if r.file != f { continue }
+        let y = q.w.x.sym(r)
+        if y.kind != K_MODULE || y.ty.len > 0 { continue }
+        let s = q.rust_scope(f, y.parent)
+        if inside == "" && s == NONE || inside != "" && s != NONE && q.w.x.name(Ref { file: f, sym: s }) == inside { return Ref { file: f, sym: s } }
+    }
+    Ref { file: NONE, sym: NONE }
+}
+
+/// The crate root whose module tree holds a file; the file itself when nothing declares it.
+pub fn Q.rust_root(mut q: Q, file: u32) -> u32 {
+    let f = file
+    for _i in 0..32 {
+        let p = q.rust_parent(f)
+        if p.file == NONE { return f }
+        f = p.file
+    }
+    f
+}
+
+/// Whether the crate root of `file` is one cargo would build, so its module tree is complete.
+pub fn Q.rust_rooted(mut q: Q, file: u32) -> bool {
+    let r = q.rust_root(file)
+    let path = q.w.x.path(r)
+    if q.rust_is_root(path) { return true }
+    let b = base_of(path)
+    if b == "lib.rs" || b == "main.rs" { return true }
+    let owner = q.w.proj.owner(.Rust, path) ?? return false
+    let dir = q.w.proj.mods[owner].dir.clone()
+    if path == "$dir/build.rs" { return true }
     let d = dir_of(path)
-    if base_of(path) == "mod.rs" { d = dir_of(d) }
-    for c in ["$d/mod.rs", "$d/lib.rs", "$d/main.rs", "$d.rs"] { if q.w.x.find(c) is .Some(f) && f != file { return f } }
-    q.rust_root(file)
+    d == "$dir/tests" || d == "$dir/examples" || d == "$dir/benches" || d == "$dir/src/bin"
 }
 
 /// The inline module around a symbol, or `NONE`.
@@ -62,268 +211,423 @@ pub fn Q.rust_scope(q: Q, file: u32, owner: u32) -> u32 {
     let s = owner
     while s != NONE {
         let y = q.w.x.sym(Ref { file, sym: s })
-        if y.kind == K_MODULE { return s }
+        if y.kind == K_MODULE && y.ty.len > 0 { return s }
         s = y.parent
     }
     NONE
 }
 
-/// Resolves `a::b::c` as written in `file` inside inline module `scope`.
-pub fn Q.rust_path(mut q: Q, file: u32, scope: u32, path: str, depth: u32) -> Hit {
-    if depth > 12 || q.burn() { return Hit.none() }
-    let segs = std.text.split(path, "::")
-    let cur = Ty {}
-    let hit = Hit.none()
-    for i in 0..segs.len() {
-        let s = segs[i]
-        let h = hash(std.bytes.of_str(s))
-        if s == "crate" {
-            let r = q.rust_root(file)
-            if r == NONE { return Hit.none() }
-            hit = Hit { def: DEF_FILE, path: q.w.x.path(r), ty: Ty { k: TY_PKG, r: Ref { file: r, sym: NONE } } }
-        } else if s == "self" { hit = Hit { def: DEF_FILE, path: q.w.x.path(file), ty: Ty { k: TY_PKG, r: Ref { file, sym: scope } } } }
-        else if s == "super" {
-            let r = Ref { file, sym: NONE }
-            if cur.k == TY_PKG && cur.r.file != NONE { r = cur.r } else { r.sym = scope }
-            if r.sym != NONE { r.sym = q.rust_scope(r.file, q.w.x.sym(r).parent) } else {
-                r.file = q.rust_parent(r.file)
-                if r.file == NONE { return Hit.none() }
-            }
-            hit = Hit { def: DEF_FILE, path: q.w.x.path(r.file), ty: Ty { k: TY_PKG, r } }
-        } else if i == 0 { hit = q.rust_mod_name(file, scope, h, depth + 1) }
-        else { hit = if cur.k == TY_PKG && cur.r.file != NONE { q.rust_mod_member(cur.r, h, depth + 1) } else { q.member(cur, h, file) } }
-        if !hit.found() { return if i + 1 == segs.len() { hit } else { Hit.none() } }
-        cur = hit.ty.clone()
+/// For each import of `file`, the inline module it is written in.
+fn Q.rust_import_scopes(mut q: Q, file: u32) {
+    if q.rs.scopes.contains(file) { return }
+    let f = q.w.x.files[file.to_u64()].file
+    let v: Vec<u32> = Vec.filled<u32>(f.imports.len(), NONE)
+    for s in 0..f.syms.len() {
+        let y = f.syms[s]
+        if y.kind != K_MODULE || y.ty.len == 0 { continue }
+        for i in 0..f.imports.len() { if f.imports[i].at >= y.start && f.imports[i].at < y.end { v[i] = s.to_u32() } }
+    }
+    q.rs.scopes.insert(file, v)
+}
+
+// ---- Names in modules
+
+priv fn Q.rust_mod_hit(q: Q, r: Ref) -> Hit { Hit { def: DEF_FILE, path: q.w.x.path(r.file), r: if r.sym == NONE { Ref { file: NONE, sym: NONE } } else { r }, ty: Ty { k: TY_PKG, r } } }
+
+/// `h` inside module `m`: its items, then what it imports, then its globs. `DEF_ABSENT` when
+/// nothing could have declared it.
+pub fn Q.rust_in(mut q: Q, m: Ref, h: u32, ns: u8, depth: u32) -> Hit {
+    let key = RsKey { file: m.file, sym: m.sym, h, ns }
+    if q.rs.names.lookup(key) is .Some(hit) { return hit }
+    if depth > 24 || q.rs.busy.len() > 60 || q.burn() { return Hit.none() }
+    if q.rs.busy.contains(key) { return Hit.absent() }
+    q.rs.busy.push(key)
+    let hit = q.rust_in_now(m, h, ns, depth)
+    let n = q.rs.busy.len() - 1
+    q.rs.busy.truncate(n)
+    // Only a lookup no other was waiting on saw everything.
+    if (n == 0 || hit.def == DEF_SYM) && q.fuel > 0 { q.rs.names.insert(key, hit.clone()) }
+    hit
+}
+
+priv fn Q.rust_in_now(mut q: Q, m: Ref, h: u32, ns: u8, depth: u32) -> Hit {
+    let best = Ref { file: NONE, sym: NONE }
+    let rank: u32 = 0
+    let more: Vec<Ref> = []
+    // Modules written in a body are not in the name table.
+    let deep = m.sym != NONE && q.w.x.sym(m).flags & S_LOCAL != 0
+    for r in if deep { q.rust_children(m, h) } else { q.w.x.named(h) } {
+        if r.file != m.file { continue }
+        let y = q.w.x.sym(r)
+        if y.parent != m.sym { continue }
+        let k = ns_rank(y, ns)
+        if k == 0 { continue }
+        // `cfg` twins keep the first.
+        if k > rank { best = r; rank = k; more = [] } else if k == rank { more.push(r) }
+    }
+    if best.file != NONE {
+        let hit = q.sym_hit(best, [])
+        // Of several `mod x;` the one whose file is here wins.
+        if hit.ty.k != TY_PKG && q.w.x.sym(best).kind == K_MODULE {
+            for r in more { if hit.ty.k != TY_PKG { let u = q.rust_mod_ty(r); if u.known() { hit.ty = u; hit.r = r } } }
+        }
+        hit.more = more
+        return hit
+    }
+    q.rust_import_scopes(m.file)
+    let n = q.w.x.files[m.file.to_u64()].file.imports.len()
+    let sure = true
+    let globs: Vec<u64> = []
+    for i in 0..n {
+        let u = q.w.x.files[m.file.to_u64()].file.imports[i]
+        let named = u.flags & I_STAR == 0 && u.alias_h == h
+        if !named && u.flags & I_STAR == 0 || u.flags & I_LOCAL != 0 && !(deep && rust_enclosing(q.w.x.files[m.file.to_u64()].file, u.at) == m.sym) || q.rs.scopes.get_view(m.file) is .Some(v) && v[i] != m.sym { continue }
+        if !named { globs.push(i); continue }
+        let hit = q.rust_import(m.file, m.sym, u, ns, depth + 1)
+        if hit.found() { return hit }
+        // It may name something of another namespace; a broken import says nothing.
+        if hit.def == DEF_NONE || ns == NS_ANY || !q.rust_import(m.file, m.sym, u, NS_ANY, depth + 1).found() { sure = false }
+    }
+    for i in globs {
+        let u = q.w.x.files[m.file.to_u64()].file.imports[i]
+        if u.flags & I_MACRO != 0 { continue }
+        let s = q.rust_glob(m.file, m.sym, u, h, ns, depth + 1)
+        if s.found() { return s }
+        if s.def == DEF_NONE { sure = false }
+    }
+    if m.file == q.rust_std() {
+        // The embedded library is a selection; the real one, when installed, has the rest.
+        let real = q.rust_real_mod(m)
+        if real.file != NONE { return q.rust_in(real, h, ns, depth + 1) }
+        return Hit.none()
+    }
+    if ns == NS_MAC && m.sym == NONE {
+        // `#[macro_export]` puts a macro at the crate's root from wherever it is.
+        let home = q.w.proj.owner(.Rust, q.w.x.path(m.file))
+        for r in q.w.x.named(h) { if q.w.x.sym(r).kind == K_MACRO && r.file != q.rust_std() && q.w.proj.owner(.Rust, q.w.x.path(r.file)) == home { return q.sym_hit(r, []) } }
+        return Hit.none()
+    }
+    if sure { for i in globs {
+        let u = q.w.x.files[m.file.to_u64()].file.imports[i]
+        if u.flags & I_MACRO != 0 && !q.rust_harmless(m.file, u) { sure = false }
+    } }
+    if sure { Hit.absent() } else { Hit.none() }
+}
+
+/// Whether the macro a marker names is one of this workspace that only passes items through.
+pub fn Q.rust_harmless(mut q: Q, file: u32, u: Imp) -> bool {
+    let h = hash(q.w.x.files[file.to_u64()].file.bytes(u.path))
+    let any = false
+    for r in q.w.x.named(h) {
+        let y = q.w.x.sym(r)
+        if y.kind != K_MACRO { continue }
+        if y.flags & S_OPAQUE != 0 { return false }
+        any = true
+    }
+    any
+}
+
+/// What a glob import gives for `h`.
+fn Q.rust_glob(mut q: Q, file: u32, scope: u32, u: Imp, h: u32, ns: u8, depth: u32) -> Hit {
+    q.rust_from(q.rust_path(file, scope, q.w.x.str_of(file, u.path), NS_TYPE, depth), h, ns, depth)
+}
+
+/// `h` out of the module or enum that a glob names.
+priv fn Q.rust_from(mut q: Q, g: Hit, h: u32, ns: u8, depth: u32) -> Hit {
+    if g.ty.k == TY_PKG && g.ty.r.file != NONE {
+        let s = q.rust_step(g, h, ns, depth)
+        return s
+    }
+    if g.ty.k == TY_TYPE && q.w.x.sym(g.ty.r).kind == K_ENUM {
+        for r in q.rust_children(g.ty.r, h) { if q.w.x.sym(r).kind == K_VARIANT { return q.sym_hit(r, []) } }
+        return Hit.absent()
+    }
+    Hit.none()
+}
+
+/// The full path an import names.
+pub fn Q.rust_import_path(q: Q, file: u32, u: Imp) -> str {
+    let p = q.w.x.str_of(file, u.path)
+    let n = q.w.x.str_of(file, u.name)
+    if n.len() == 0 || n == "self" && p.len() > 0 { p } else if p.len() == 0 { n } else { "$p::$n" }
+}
+
+priv fn Q.rust_import(mut q: Q, file: u32, scope: u32, u: Imp, ns: u8, depth: u32) -> Hit {
+    let full = q.rust_import_path(file, u)
+    // `use foo;` and `extern crate foo;` name a crate, not themselves.
+    if !full.contains("::") {
+        if full == "self" || full == "crate" { return q.rust_path(file, scope, "crate", ns, depth) }
+        return q.rust_extern(file, hash(std.bytes.of_str(full)))
+    }
+    q.rust_path(file, scope, full, ns, depth)
+}
+
+/// Declarations named `h` directly inside symbol `t`: fields, variants, trait and impl items.
+pub fn Q.rust_children(q: Q, t: Ref, h: u32) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    let f = q.w.x.files[t.file.to_u64()].file
+    let end = f.syms[t.sym.to_u64()].end
+    let i = t.sym.to_u64() + 1
+    while i < f.syms.len() && f.syms[i].start < end {
+        if f.syms[i].h == h && f.syms[i].parent == t.sym { out.push(Ref { file: t.file, sym: i.to_u32() }) }
+        i += 1
+    }
+    out
+}
+
+/// `h` in the module a hit names, trying each `cfg` twin of it.
+pub fn Q.rust_step(mut q: Q, m: Hit, h: u32, ns: u8, depth: u32) -> Hit {
+    if m.ty.k != TY_PKG || m.ty.r.file == NONE { return Hit.none() }
+    let hit = q.rust_in(m.ty.r, h, ns, depth)
+    if hit.found() { return hit }
+    for r in m.more {
+        if q.w.x.sym(r).kind != K_MODULE { continue }
+        let u = q.rust_mod_ty(r)
+        if u.k != TY_PKG { hit = Hit.none(); continue }
+        let s = q.rust_in(u.r, h, ns, depth)
+        if s.found() { return s }
+        if s.def == DEF_NONE { hit = Hit.none() }
     }
     hit
 }
 
-/// An item, import or extern crate visible by name in a module.
-priv fn Q.rust_mod_name(mut q: Q, file: u32, scope: u32, h: u32, depth: u32) -> Hit {
-    let hit = q.rust_mod_member(Ref { file, sym: scope }, h, depth)
-    if hit.found() { return hit }
-    // Extern crates, by the owner's dependency names.
-    if q.w.proj.owner(.Rust, q.w.x.path(file)) is .Some(i) {
-        let to = ""
-        for d in q.w.proj.mods[i].deps { if hash(std.bytes.of_str(d.name)) == h { to = d.to.clone() } }
-        if to.len() > 0 { return q.rust_crate(to) }
-        let own = q.w.proj.mods[i].name.clone()
-        if hash(std.bytes.of_str(own.replace("-", "_"))) == h { return q.rust_crate(own) }
+/// Resolves `a::b::c` as written in `file` inside inline module `scope`; the last segment in
+/// namespace `ns`.
+pub fn Q.rust_path(mut q: Q, file: u32, scope: u32, path: str, ns: u8, depth: u32) -> Hit {
+    if depth > 24 || q.burn() { return Hit.none() }
+    let segs = std.text.split(path, "::")
+    let hit = Hit.none()
+    for i in 0..segs.len() {
+        let last = i + 1 == segs.len()
+        hit = q.rust_seg(file, scope, hit, i == 0, hash(std.bytes.of_str(segs[i])), if last { ns } else { NS_TYPE }, depth)
+        if !hit.found() { return if last { hit } else if hit.def == DEF_ABSENT && i > 0 { hit } else { Hit.none() } }
     }
-    for m in ["std", "core", "alloc"] { if hash(std.bytes.of_str(m)) == h {
-        if q.w.proj.module(.Rust, m) is .Some(_) { return q.rust_crate(m) }
-        return Hit.builtin(m, Ty {})
-    } }
     hit
+}
+
+/// One step of a path: segment `h` after `cur`, or at the start of it.
+pub fn Q.rust_seg(mut q: Q, file: u32, scope: u32, cur: Hit, first: bool, h: u32, ns: u8, depth: u32) -> Hit {
+    if h == RS_CRATE {
+        let r = q.rust_root(file)
+        return q.rust_mod_hit(Ref { file: r, sym: NONE })
+    }
+    if h == RS_SELF { return if first { q.rust_mod_hit(Ref { file, sym: scope }) } else { cur.clone() } }
+    if h == RS_SUPER {
+        let r = Ref { file, sym: scope }
+        if !first { if cur.ty.k != TY_PKG { return Hit.none() }; r = cur.ty.r }
+        if r.file == NONE { return Hit.none() }
+        if r.sym != NONE { r.sym = q.rust_scope(r.file, q.w.x.sym(r).parent) } else { r = q.rust_parent(r.file) }
+        return if r.file == NONE { Hit.none() } else { q.rust_mod_hit(r) }
+    }
+    if first { return q.rust_first(file, scope, h, ns, depth) }
+    if cur.ty.k == TY_PKG { return q.rust_step(cur, h, ns, depth) }
+    if !cur.ty.known() { return Hit.none() }
+    q.rust_assoc(cur.ty, h, ns)
+}
+
+/// A name with nothing before it: an item or import in scope, a crate, or the prelude.
+pub fn Q.rust_first(mut q: Q, file: u32, scope: u32, h: u32, ns: u8, depth: u32) -> Hit {
+    let hit = q.rust_in(Ref { file, sym: scope }, h, ns, depth)
+    if hit.found() { return hit }
+    if ns != NS_VAL && ns != NS_MAC {
+        let c = q.rust_extern(file, h)
+        if c.found() { return c }
+    }
+    let s = q.rust_std()
+    if s == NONE { return Hit.none() }
+    if file != s || scope != NONE {
+        for r in q.w.x.named(hash(b"prelude")) { if r.file == s && q.w.x.sym(r).parent == NONE {
+            let p = q.rust_in(r, h, ns, depth + 1)
+            if p.found() { return p }
+        } }
+    }
+    // `use foo::x` where nothing names `foo`: a crate we were not told about.
+    if q.w.proj.owner(.Rust, q.w.x.path(file)) is .None && ns != NS_VAL { return Hit.none() }
+    hit
+}
+
+/// A crate visible by name in `file`: a dependency, the standard library, or for tests and
+/// binaries the package's own library. One that is not on this machine is found without a type.
+pub fn Q.rust_extern(mut q: Q, file: u32, h: u32) -> Hit {
+    let s = q.rust_std()
+    if s != NONE { for m in ["std", "core", "alloc"] { if hash(std.bytes.of_str(m)) == h { return Hit { def: DEF_FILE, path: RS_STUB, ty: Ty { k: TY_PKG, r: Ref { file: s, sym: NONE } } } } } }
+    if h == hash(b"proc_macro") || h == hash(b"test") { return Hit { def: DEF_FILE } }
+    let i = q.w.proj.owner(.Rust, q.w.x.path(file)) ?? return Hit.none()
+    let to = ""
+    for d in q.w.proj.mods[i].deps { if hash(std.bytes.of_str(d.name)) == h { to = d.to.clone() } }
+    if to.len() > 0 {
+        let c = q.rust_crate(to)
+        if c.ty.k != TY_PKG && to == "anyhow" && s != NONE { for r in q.w.x.named(h) { if r.file == s && q.w.x.sym(r).kind == K_MODULE { return q.rust_mod_hit(r) } } }
+        return c
+    }
+    let own = q.w.proj.mods[i].name.clone()
+    if own.len() > 0 && hash(std.bytes.of_str(own.replace("-", "_"))) == h { return q.rust_crate(own) }
+    Hit.none()
 }
 
 priv fn Q.rust_crate(mut q: Q, name: str) -> Hit {
     if q.w.proj.module(.Rust, name) is .Some(i) {
         let root = q.w.proj.mods[i].root.clone()
         if q.w.x.find(root) is .Some(f) { return Hit { def: DEF_FILE, path: root, ty: Ty { k: TY_PKG, r: Ref { file: f, sym: NONE } } } }
-        q.need(.File(root))
+        if root.len() > 0 { q.need(.File(root)) }
     }
     Hit { def: DEF_FILE }
 }
 
-/// `h` inside module `m`: its items, then what it imports, then its globs.
-pub fn Q.rust_mod_member(mut q: Q, m: Ref, h: u32, depth: u32) -> Hit {
-    if depth > 12 || q.burn() { return Hit.none() }
-    let best = NOWHERE
-    for r in q.w.x.named(h) {
-        if r.file != m.file { continue }
-        let y = q.w.x.sym(r)
-        if y.parent != m.sym || y.kind == K_IMPL { continue }
-        // Types win over functions of the same name; `cfg` twins keep the first.
-        if best.file == NONE || (is_type_kind(y.kind) && !is_type_kind(q.w.x.sym(best).kind)) { best = r }
+/// A macro by name. Definitions are textual in scope and commonly far away, so the nearest wins.
+pub fn Q.rust_macro(mut q: Q, file: u32, scope: u32, h: u32) -> Hit {
+    let all = q.w.x.named(h)
+    let std_ = q.rust_std()
+    // The last one above would win; which file it is in matters more.
+    for i in 0..q.w.x.files[file.to_u64()].file.syms.len() { let y = q.w.x.files[file.to_u64()].file.syms[i]; if y.h == h && y.kind == K_MACRO { return q.sym_hit(Ref { file, sym: i.to_u32() }, []) } }
+    let hit = q.rust_in(Ref { file, sym: scope }, h, NS_MAC, 0)
+    if hit.found() { return hit }
+    let home = q.w.proj.owner(.Rust, q.w.x.path(file))
+    let far = Ref { file: NONE, sym: NONE }
+    for r in all {
+        if q.w.x.sym(r).kind != K_MACRO { continue }
+        if r.file == std_ { if far.file == NONE { far = r } }
+        else if q.w.proj.owner(.Rust, q.w.x.path(r.file)) == home { return q.sym_hit(r, []) }
     }
-    if best.file != NONE { return q.sym_hit(best, []) }
-    let y = q.w.x.files[m.file.to_u64()].file
-    let lo: u32 = 0
-    let hi: u32 = NONE
-    if m.sym != NONE {
-        lo = y.syms[m.sym.to_u64()].start
-        hi = y.syms[m.sym.to_u64()].end
-    }
-    let imports = y.imports.clone()
-    let sure = true
-    for i in imports {
-        if i.at < lo || i.at >= hi { continue }
-        if m.sym == NONE && depth > 0 && i.flags & I_STAR != 0 && false { continue }
-        if i.alias_h == h && i.flags & I_STAR == 0 {
-            let p = q.w.x.str_of(m.file, i.path)
-            let n = q.w.x.str_of(m.file, i.name)
-            let full = if n.len() == 0 || n == "self" { p } else if p.len() == 0 { n } else { "$p::$n" }
-            // `use foo;` naming itself is the extern crate.
-            if full.contains("::") || i.alias.len > 0 { return q.rust_path(m.file, m.sym, full, depth + 1) }
-        }
-    }
-    for i in imports {
-        if i.at < lo || i.at >= hi || i.flags & I_STAR == 0 { continue }
-        let g = q.rust_path(m.file, m.sym, q.w.x.str_of(m.file, i.path), depth + 1)
-        if g.ty.k == TY_PKG && g.ty.r.file != NONE {
-            if g.ty.r == m { continue }
-            let s = q.rust_mod_member(g.ty.r, h, depth + 1)
-            if s.found() { return s }
-            if s.def == DEF_NONE { sure = false }
-        } else if g.ty.k == TY_TYPE {
-            let s = q.rust_member(g.ty, h)
-            if s.found() { return s }
-        } else { sure = false }
-    }
-    // Any item macro may define names.
-    if sure { Hit.absent() } else { Hit.none() }
+    if far.file != NONE { return q.sym_hit(far, []) }
+    Hit.none()
 }
 
-pub fn Q.rust_name(mut q: Q, file: u32, owner: u32, h: u32) -> Hit {
-    if h == RS_BIGSELF { return Hit { def: DEF_BUILTIN, path: "Self", ty: q.self_ty(file, owner).as_type() } }
-    let scope = q.rust_scope(file, owner)
-    if h == RS_SELF || h == RS_CRATE || h == RS_SUPER {
-        return q.rust_path(file, scope, if h == RS_SELF { "self" } else if h == RS_CRATE { "crate" } else { "super" }, 0)
+// ---- The real standard library
+
+/// The installed source of a module of the embedded library.
+priv fn Q.rust_real_mod(mut q: Q, m: Ref) -> Ref {
+    let none = Ref { file: NONE, sym: NONE }
+    let i = q.w.proj.module(.Rust, "std") ?? return none
+    let lib = dir_of(q.w.proj.mods[i].dir)
+    let p = "std/src/lib.rs"
+    if m.sym != NONE {
+        let y = q.w.x.sym(m)
+        if y.tparams.len == 0 { return none }
+        p = q.w.x.str_of(m.file, y.tparams)
     }
+    if q.w.x.find("$lib/$p") is .Some(f) { return Ref { file: f, sym: NONE } }
+    q.need(.File("$lib/$p"))
+    none
+}
+
+/// The installed declaration that an embedded one stands for, or `r` itself.
+pub fn Q.rust_real(mut q: Q, r: Ref) -> Ref {
+    if r.file == NONE || r.sym == NONE || r.file != q.rust_std() { return r }
+    let y = q.w.x.sym(r)
+    let m = q.rust_scope(r.file, if y.kind == K_MODULE { r.sym } else { y.parent })
+    if m == NONE { return r }
+    let real = q.rust_real_mod(Ref { file: r.file, sym: m })
+    if real.file == NONE { return r }
+    if y.kind == K_MODULE { return r }
+    let ns = if is_type_kind(y.kind) { NS_TYPE } else if y.kind == K_MACRO { NS_MAC } else { NS_VAL }
+    if y.parent == m {
+        for c in q.w.x.within(real.file, y.h) { if ns_rank(q.w.x.sym(c), ns) > 0 && (y.kind == K_MACRO || q.w.x.sym(c).parent == NONE) { return c } }
+        let hit = q.rust_in(real, y.h, ns, 1)
+        return if hit.def == DEF_SYM { hit.r } else { r }
+    }
+    // A member: of the type its impl names, in the file or files that implement it.
+    let own = q.w.x.sym(Ref { file: r.file, sym: y.parent })
+    for c in q.w.x.within(real.file, y.h) { if q.w.x.sym(c).own == own.h { return c } }
+    let hit = q.rust_in(real, own.h, NS_TYPE, 1)
+    if hit.def == DEF_SYM && hit.r.file != r.file { for c in q.w.x.within(hit.r.file, y.h) { if q.w.x.sym(c).own == own.h { return c } } }
+    // Integer, slice and `str` methods sit in impls of other names, some written by macros.
+    for c in q.w.x.within(real.file, y.h) { if is_callable(q.w.x.sym(c).kind) { return c } }
+    r
+}
+
+// ---- What the shared code asks
+
+pub fn Q.rust_name(mut q: Q, file: u32, owner: u32, h: u32) -> Hit { q.rust_global(file, owner, h, NS_ANY) }
+
+/// A name that is no local: `Self`, a type parameter, or anything in the module.
+pub fn Q.rust_global(mut q: Q, file: u32, owner: u32, h: u32, ns: u8) -> Hit {
+    let scope = q.rust_scope(file, owner)
+    if h == RS_BIGSELF { return Hit { def: DEF_BUILTIN, path: "Self", ty: q.rust_self(file, owner).as_type() } }
+    if h == RS_SELF || h == RS_CRATE || h == RS_SUPER { return q.rust_seg(file, scope, Hit.none(), true, h, ns, 0) }
+    let sure = true
+    let generic = true
+    if ns != NS_MAC {
+        let s = owner
+        while s != NONE {
+            let y = q.w.x.sym(Ref { file, sym: s })
+            if rs_body(y.kind) {
+                let hit = q.rust_in_body(file, s, h, ns)
+                if hit.found() { return hit }
+                if hit.def == DEF_NONE { sure = false }
+            }
+            if generic && y.tparams.len > 0 && y.kind != K_VARIANT && y.kind != K_MODULE {
+                for p in rust_tparams_of(q.w.x.files[file.to_u64()].file, y.tparams) { if p == h { return Hit.builtin("type parameter", q.rust_param(Ref { file, sym: s }, h)) } }
+            }
+            s = y.parent
+            // An item written in a body sees nothing of the function around it but other items.
+            if s != NONE && rs_body(q.w.x.sym(Ref { file, sym: s }).kind) { generic = false }
+        }
+    }
+    let hit = if ns == NS_MAC { q.rust_macro(file, scope, h) } else { q.rust_first(file, scope, h, ns, 0) }
+    if hit.found() || ns == NS_VAL || ns == NS_MAC { return hit }
+    for n in RS_PRIMS { if hash(std.bytes.of_str(n)) == h { return Hit.builtin(n, Ty { k: TY_BUILTIN_TYPE, name: n.clone() }) } }
+    if sure { hit } else { Hit.none() }
+}
+
+/// `h` among the items and imports written in the body of function `s`.
+priv fn Q.rust_in_body(mut q: Q, file: u32, s: u32, h: u32, ns: u8) -> Hit {
+    for r in q.rust_children(Ref { file, sym: s }, h) { if q.w.x.sym(r).flags & S_LOCAL != 0 && ns_rank(q.w.x.sym(r), ns) > 0 { return q.sym_hit(r, []) } }
+    let y = q.w.x.sym(Ref { file, sym: s })
+    let out = Hit.absent()
+    for i in 0..q.w.x.files[file.to_u64()].file.imports.len() {
+        let u = q.w.x.files[file.to_u64()].file.imports[i]
+        if u.flags & I_LOCAL == 0 || u.at < y.start || u.at >= y.end { continue }
+        if u.flags & I_MACRO != 0 { out = Hit.none(); continue }
+        if u.flags & I_STAR == 0 && u.alias_h != h { continue }
+        // `use Local::*;` guards against looking for the enum through itself.
+        if q.rs.busy.len() > 40 { return Hit.none() }
+        let key = RsKey { file, sym: i.to_u32() | 2147483648, h, ns }
+        if q.rs.busy.contains(key) { continue }
+        q.rs.busy.push(key)
+        let hit = Hit.none()
+        if u.flags & I_STAR != 0 {
+            let g = q.rust_use_hit(file, s, q.w.x.str_of(file, u.path), NS_TYPE)
+            hit = q.rust_from(g, h, ns, 1)
+        } else { hit = q.rust_use_hit(file, s, q.rust_import_path(file, u), ns) }
+        q.rs.busy.truncate(q.rs.busy.len() - 1)
+        if hit.found() { return hit }
+        if hit.def == DEF_NONE { out = hit }
+    }
+    out
+}
+
+/// Resolves the path of a `use` written inside `owner`, which may start at an item of a body.
+pub fn Q.rust_use_hit(mut q: Q, file: u32, owner: u32, path: str, ns: u8) -> Hit {
+    let scope = q.rust_scope(file, owner)
+    let segs = std.text.split(path, "::")
     let s = owner
-    while s != NONE {
+    let h = hash(std.bytes.of_str(segs[0]))
+    while s != NONE && s != scope {
         let y = q.w.x.sym(Ref { file, sym: s })
-        for n in tparam_names(q.w.x.files[file.to_u64()].file, y.tparams) { if n == h { return Hit.builtin("type parameter", Ty {}) } }
+        if rs_body(y.kind) && h != RS_CRATE && h != RS_SELF && h != RS_SUPER {
+            let cur = Hit.none()
+            cur = q.rust_in_body(file, s, h, if segs.len() == 1 { ns } else { NS_TYPE })
+            if cur.found() {
+                for i in 1..segs.len() { if cur.found() { cur = q.rust_seg(file, scope, cur, false, hash(std.bytes.of_str(segs[i])), if i + 1 == segs.len() { ns } else { NS_TYPE }, 1) } }
+                return cur
+            }
+        }
         s = y.parent
     }
-    // Items declared inside function bodies.
-    for r in q.w.x.within(file, h) { if q.w.x.sym(r).parent != NONE && is_callable(q.w.x.sym(Ref { file, sym: q.w.x.sym(r).parent }).kind) { return q.sym_hit(r, []) } }
-    let hit = q.rust_mod_name(file, scope, h, 0)
-    if hit.found() { return hit }
-    for n in RS_PRIMS { if hash(std.bytes.of_str(n)) == h { return Hit.builtin(n, Ty { k: TY_BUILTIN_TYPE, name: n.clone() }) } }
-    if h == hash(b"Result") { return Hit.builtin("Result", Ty { k: TY_BUILTIN_TYPE, name: "Result" }) }
-    Hit.none()
+    if segs.len() == 1 && h != RS_CRATE && h != RS_SELF && h != RS_SUPER { let c = q.rust_extern(file, h); if c.found() { return c } }
+    if h != RS_CRATE && h != RS_SELF && h != RS_SUPER && q.rust_2015(file) {
+        // Paths of a `use` began at the crate's root then.
+        let c = q.rust_path(q.rust_root(file), NONE, path, ns, 0)
+        if c.found() { return c }
+    }
+    q.rust_path(file, scope, path, ns, 0)
 }
 
-/// The type an `impl` block is for.
-pub fn Q.rust_impl_type(mut q: Q, r: Ref) -> Ty {
-    let y = q.w.x.sym(r)
-    let hit = q.rust_mod_name(r.file, q.rust_scope(r.file, y.parent), y.h, 0)
-    if hit.ty.k == TY_TYPE { return hit.ty.instance() }
-    // Declared elsewhere in the crate and reached through a macro or a cfg we skipped.
-    for s in q.w.x.within(r.file, y.h) { if is_type_kind(q.w.x.sym(s).kind) { return Ty { k: TY_INST, r: s } } }
-    Ty {}
-}
-
-pub fn Q.rust_member(mut q: Q, t: Ty, h: u32) -> Hit {
-    if q.burn() { return Hit.none() }
-    let y = q.w.x.sym(t.r)
-    if y.kind == K_ALIAS && y.ty.len > 0 {
-        let env = q.type_env(t)
-        let u = q.eval_text(t.r.file, if y.parent == NONE { t.r.sym } else { y.parent }, move env, y.ty)
-        return if u.r == t.r { Hit.none() } else { q.member(u, h, 0) }
-    }
-    // Fields, variants, and a trait's own items.
-    let far: Vec<Ref> = []
-    for r in q.w.x.named(h) {
-        let z = q.w.x.sym(r)
-        if r.file == t.r.file && z.parent == t.r.sym {
-            if z.kind == K_FIELD {
-                let env = q.type_env(t)
-                return Hit { def: DEF_SYM, r, ty: q.eval_text(r.file, t.r.sym, move env, z.ty) }
-            }
-            return q.sym_hit(r, t.args)
-        }
-        if z.own == y.h && z.parent != NONE && q.w.x.sym(Ref { file: r.file, sym: z.parent }).kind == K_IMPL { far.push(r) }
-    }
-    // Impl items: this file, then this crate, then any.
-    let home = q.w.proj.owner(.Rust, q.w.x.path(t.r.file))
-    let best = NOWHERE
-    let score: u32 = 0
-    for r in far {
-        let s: u32 = if r.file == t.r.file { 3 } else if q.w.proj.owner(.Rust, q.w.x.path(r.file)) == home { 2 } else { 1 }
-        if s > score {
-            best = r
-            score = s
-        }
-    }
-    if best.file != NONE { return q.sym_hit(best, t.args) }
-    // Default methods of the traits it implements.
-    let bases: Vec<(Ref, Txt)> = []
-    if y.kind == K_INTERFACE { if y.ty.len > 0 { bases.push((t.r, y.ty)) } }
-    else { for r in q.w.x.named(y.h) { let z = q.w.x.sym(r); if z.kind == K_IMPL && z.ty.len > 0 && bases.len() < 40 { bases.push((r, z.ty)) } } }
-    for b in bases {
-        for part in std.text.split(q.w.x.str_of(b.0.file, b.1), "+") {
-            let p = part.trim()
-            let e: u64 = 0
-            while e < p.len() && (ident_byte(p.byte(e)) || p.byte(e) == ':') { e += 1 }
-            if e == 0 { continue }
-            let tr = q.rust_path(b.0.file, q.rust_scope(b.0.file, b.0.sym), p[0..e], 1)
-            if tr.def != DEF_SYM || q.w.x.sym(tr.r).kind != K_INTERFACE || tr.r == t.r { continue }
-            for r in q.w.x.within(tr.r.file, h) { if q.w.x.sym(r).parent == tr.r.sym { return q.sym_hit(r, []) } }
-        }
-    }
-    Hit.none()
+/// Whether `file` belongs to a package of the first edition.
+fn Q.rust_2015(q: Q, file: u32) -> bool {
+    let i = q.w.proj.owner(.Rust, q.w.x.path(file)) ?? return false
+    q.w.proj.mods[i].edition == 2015
 }
 
 fn ident_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
-
-pub fn Q.rust_type_at(mut q: Q, cx: Cx, a0: u64, b: u64) -> Ty {
-    let a = a0
-    while a < b {
-        let t = cx.toks[a]
-        if t.kind == T_LIFETIME || is_punct(t, AMP) || is_punct(t, STAR) || is_punct(t, pk("&&")) || (t.kind == T_IDENT && (t.h == RS_MUT || t.h == RS_CONST || t.h == hash(b"dyn") || t.h == RS_IMPL)) { a += 1 } else { break }
-    }
-    if a >= b || q.burn() { return Ty {} }
-    let t = cx.toks[a]
-    if is_punct(t, LP) {
-        let e = past_group(cx.toks, a)
-        let parts = rust_split(cx.toks, a + 1, e - 1)
-        let args: Vec<Ty> = []
-        for k in 0..parts.len() - 1 { if parts[k] < parts[k + 1] - 1 { args.push(q.rust_type_at(cx, parts[k], parts[k + 1] - 1)) } }
-        if args.len() == 1 && parts.len() == 2 { return args[0].clone() }
-        return Ty.of("tuple", move args)
-    }
-    if is_punct(t, LB) {
-        let e = past_group(cx.toks, a) - 1
-        let s = a + 1
-        while s < e && !is_punct(cx.toks[s], SEMI) { s = if is_open(cx.toks[s]) { past_group(cx.toks, s) } else { s + 1 } }
-        return Ty.of("slice", [q.rust_type_at(cx, a + 1, s)])
-    }
-    if t.kind != T_IDENT { return Ty {} }
-    let hit = q.global(cx, t.h, t.at)
-    let ty = hit.ty
-    let last = t
-    let i = a + 1
-    let args: Vec<Ty> = []
-    while i < b {
-        let k = cx.toks[i]
-        if is_punct(k, PATHSEP) && i + 1 < b {
-            if cx.toks[i + 1].kind == T_IDENT {
-                last = cx.toks[i + 1]
-                ty = q.member(ty, last.h, cx.file).ty
-                i += 2
-                continue
-            }
-            i += 1
-            continue
-        }
-        if is_punct(k, LT) {
-            let e = past_angles(cx.toks, i)
-            let parts = rust_split(cx.toks, i + 1, e - 1)
-            for j in 0..parts.len() - 1 {
-                let s = parts[j]
-                let z = parts[j + 1] - 1
-                if s >= z || cx.toks[s].kind == T_LIFETIME { continue }
-                args.push(q.rust_type_at(cx, s, z))
-            }
-            i = e
-            continue
-        }
-        break
-    }
-    if has(RS_WRAPPERS, last.h) && args.len() > 0 { return args[0].clone() }
-    // `io::Result<T>` and friends when their crate is not loaded.
-    if ty.k == TY_UNKNOWN && last.h == hash(b"Result") && args.len() > 0 { return Ty.of("Result", move args) }
-    ty = ty.instance()
-    if ty.k == TY_UNKNOWN { return ty }
-    if args.len() > 0 { ty.args = args }
-    if ty.k == TY_INST && q.w.x.sym(ty.r).kind == K_ALIAS {
-        let y = q.w.x.sym(ty.r)
-        let env = q.type_env(ty)
-        let u = q.eval_text(ty.r.file, if y.parent == NONE { ty.r.sym } else { y.parent }, move env, y.ty)
-        if u.known() { return u }
-    }
-    ty
-}

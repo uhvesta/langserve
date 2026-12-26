@@ -20,6 +20,7 @@ const JV_CASE: u32 = hash(b"case")
 const JV_SUPER: u32 = hash(b"super")
 const JV_NEW: u32 = hash(b"new")
 const JV_VAR: u32 = hash(b"var")
+const JV_VOID: u32 = hash(b"void")
 const JV_SEALED: u32 = hash(b"sealed")
 const JV_NON: u32 = hash(b"non")
 
@@ -134,6 +135,7 @@ priv fn java_mods(mut p: P) -> u16 {
         if has(JV_MODS, t.h) || (t.h == JV_DEFAULT && !is_punct(n, COLON) && !is_punct(n, ARROW)) || (t.h == JV_SEALED && n.kind == T_IDENT) {
             if t.h == JV_STATIC { fl |= S_STATIC }
             if t.h == JV_PRIVATE { fl |= S_PRIVATE }
+            if t.h == JV_DEFAULT { fl |= S_BODY }
             p.bump()
             continue
         }
@@ -166,13 +168,22 @@ priv fn java_type(mut p: P) -> bool {
             p.bump()
             continue
         }
+        if p.at_p(DOT) && is_punct(p.peek(1), AT) && p.peek(2).kind == T_IDENT {
+            // `Map.@Nullable Entry`
+            let k = p.i + 3
+            while is_punct(p.toks[k], DOT) && p.toks[k + 1].kind == T_IDENT { k += 2 }
+            if is_punct(p.toks[k], LP) { k = past_group(p.toks, k) }
+            if p.toks[k].kind != T_IDENT { break }
+            p.i = k
+            continue
+        }
         break
     }
     loop {
         // `Object @Nullable []`
         if p.at_p(AT) && p.peek(1).kind == T_IDENT {
             let k = p.i + 2
-            while is_punct(p.toks[k], DOT) { k += 2 }
+            while is_punct(p.toks[k], DOT) && p.toks[k + 1].kind == T_IDENT { k += 2 }
             if is_punct(p.toks[k], LP) { k = past_group(p.toks, k) }
             if !is_punct(p.toks[k], LB) && !is_punct(p.toks[k], ELLIPSIS) { break }
             p.i = k
@@ -189,7 +200,7 @@ priv fn java_member(mut p: P, parent: u32) {
     let fl = java_mods(mut p)
     let t = p.tok()
     if is_punct(t, LC) {
-        java_body(mut p)
+        java_body(mut p, parent)
         return
     }
     if is_punct(t, AT) && p.peek(1).h == JV_INTERFACE {
@@ -253,7 +264,7 @@ priv fn java_member(mut p: P, parent: u32) {
             p.bump()
             let a = p.i
             java_expr_end(mut p)
-            java_exprs(mut p, a, p.i)
+            java_exprs(mut p, a, p.i, s)
         }
         p.finish(s)
         p.f.syms[si].head = p.f.syms[si].end
@@ -327,6 +338,10 @@ priv fn java_callable(mut p: P, s: u32) {
         let n = java_params(mut p, a, p.i)
         p.f.syms[si].pmin = n.0
         p.f.syms[si].pmax = n.1
+        if p.i > a + 2 {
+            let t = p.span(a + 1, p.i - 1)
+            p.f.syms[si].params = t
+        }
     }
     while p.at_p(LB) { p.skip_group() }
     if p.at_kw(JV_THROWS) {
@@ -335,7 +350,8 @@ priv fn java_callable(mut p: P, s: u32) {
     }
     if p.at_kw(JV_DEFAULT) { while !p.eof() && !p.at_p(SEMI) { p.bump() } }
     p.f.syms[si].head = p.prev_end()
-    if p.at_p(LC) { java_body(mut p) } else { let _ = p.eat_p(SEMI) }
+    if p.at_p(LC) { p.f.syms[si].flags |= S_BODY }
+    if p.at_p(LC) { java_body(mut p, s) } else { let _ = p.eat_p(SEMI) }
     p.finish(s)
 }
 
@@ -384,6 +400,8 @@ priv fn java_params(mut p: P, a: u64, b: u64) -> (u8, u8) {
     if variadic { ((n - 1).to_u8(), 255) } else { (n.to_u8(), n.to_u8()) }
 }
 
+const JV_ANNOTATION: str = "java.lang.annotation.Annotation"
+
 priv fn java_type_decl(mut p: P, parent: u32, start: u32, fl: u16) {
     let kw = p.tok().h
     p.bump()
@@ -394,6 +412,11 @@ priv fn java_type_decl(mut p: P, parent: u32, start: u32, fl: u16) {
     let s = p.sym(name, kind, parent, start)
     let si = s.to_u64()
     p.f.syms[si].flags = fl
+    if kw == JV_INTERFACE && p.i > 2 && is_punct(p.toks[p.i - 3], AT) {
+        let at = p.f.text.len().to_u32()
+        p.f.text.push_str(JV_ANNOTATION)
+        p.f.syms[si].ty = Txt { at, len: JV_ANNOTATION.len().to_u32() }
+    }
     p.open_scope()
     if p.at_p(LT) {
         let a = p.i
@@ -428,15 +451,100 @@ priv fn java_type_decl(mut p: P, parent: u32, start: u32, fl: u16) {
     if p.at_p(LC) {
         p.bump()
         if kw == JV_ENUM { java_enum_constants(mut p, s) }
-        while !p.eof() && !p.at_p(RC) {
-            let before = p.i
-            java_member(mut p, s)
-            if p.i == before { p.bump() }
-        }
-        p.close_scope(p.pos())
-        p.bump()
+        java_members(mut p, s)
     } else { p.close_scope(p.pos()) }
     p.finish(s)
+}
+
+/// Members up to and past the `}` that ends the type; closes the scope it opened.
+priv fn java_members(mut p: P, s: u32) {
+    while !p.eof() && !p.at_p(RC) {
+        let before = p.i
+        java_member(mut p, s)
+        if p.i == before { p.bump() }
+    }
+    p.close_scope(p.pos())
+    p.bump()
+}
+
+/// The class body at the cursor that has no name: `new T() { ... }`, or an enum constant's. It is
+/// a class symbol with an empty name whose base is `ty`.
+priv fn java_anon(mut p: P, ty: Txt, parent: u32) {
+    let t = p.tok()
+    let own: u32 = if parent == NONE { 0 } else { p.f.syms[parent.to_u64()].h }
+    p.f.syms.push(Sym { h: 0, own, parent, name: Txt {}, ty, at: t.at, start: t.at, head: t.at, end: t.end, kind: K_CLASS, flags: S_LOCAL })
+    let s = (p.f.syms.len() - 1).to_u32()
+    p.open_scope()
+    p.bump()
+    java_members(mut p, s)
+    p.finish(s)
+    java_mark(mut p, s)
+}
+
+/// Everything from symbol `s` on belongs to a function body.
+priv fn java_mark(mut p: P, s: u32) { for j in s.to_u64()..p.f.syms.len() { p.f.syms[j].flags |= S_LOCAL } }
+
+/// The end of the type after the `new` at `i`.
+priv fn java_new_type(p: P, i: u64, b: u64) -> u64 {
+    let e = i + 1
+    while e < b {
+        let t = p.toks[e]
+        if is_punct(t, LT) { e = past_angles(p.toks, e); continue }
+        if is_punct(t, AT) && e + 2 < b {
+            e += 2
+            while e + 1 < b && is_punct(p.toks[e], DOT) { e += 2 }
+            if e < b && is_punct(p.toks[e], LP) { e = past_group(p.toks, e) }
+            continue
+        }
+        if t.kind != T_IDENT && !is_punct(t, DOT) { break }
+        e += 1
+    }
+    e
+}
+
+/// Whether token `i` starts a class declaration inside a body.
+priv fn java_local_type(p: P, i: u64) -> bool {
+    let t = p.toks[i]
+    if t.kind != T_IDENT || (t.h != JV_CLASS && t.h != JV_INTERFACE && t.h != JV_ENUM && t.h != JV_RECORD) { return false }
+    if i + 2 >= p.toks.len() || p.toks[i + 1].kind != T_IDENT || (i > 0 && is_punct(p.toks[i - 1], DOT)) { return false }
+    let n = p.toks[i + 2]
+    if t.h == JV_RECORD { is_punct(n, LP) || is_punct(n, LT) } else { is_punct(n, LC) || is_punct(n, LT) || n.kind == T_IDENT }
+}
+
+/// Finds the classes declared in `[a, b)` without looking at anything else there.
+priv fn java_scan(mut p: P, a: u64, b: u64, parent: u32) {
+    let save = p.i
+    let i = a
+    while i < b {
+        let t = p.toks[i]
+        if t.kind != T_IDENT { i += 1; continue }
+        if t.h == JV_NEW {
+            let e = java_new_type(p, i, b)
+            if e < b && is_punct(p.toks[e], LP) {
+                let g = past_group(p.toks, e)
+                if g < b && is_punct(p.toks[g], LC) {
+                    java_scan(mut p, e + 1, g - 1, parent)
+                    let ty = p.span(i + 1, e)
+                    p.i = g
+                    java_anon(mut p, ty, parent)
+                    i = if p.i > g { p.i } else { g + 1 }
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        if java_local_type(p, i) {
+            let s = p.f.syms.len()
+            p.i = i
+            java_type_decl(mut p, parent, t.at, 0)
+            java_mark(mut p, s.to_u32())
+            i = if p.i > i { p.i } else { i + 1 }
+            continue
+        }
+        i += 1
+    }
+    p.i = save
 }
 
 priv fn java_record_fields(mut p: P, s: u32, a: u64, b: u64) {
@@ -480,16 +588,21 @@ priv fn java_enum_constants(mut p: P, s: u32) {
         if p.at_p(LP) {
             let a = p.i
             p.skip_group()
-            java_exprs(mut p, a, p.i)
+            java_exprs(mut p, a, p.i, c)
         }
-        if p.at_p(LC) { java_body(mut p) }
+        if p.at_p(LC) { java_anon(mut p, ename, c) }
         p.finish(c)
         let _ = p.eat_p(COMMA)
     }
     let _ = p.eat_p(SEMI)
 }
 
-priv fn java_body(mut p: P) { if p.deep { java_block(mut p) } else { p.skip_group() } }
+priv fn java_body(mut p: P, parent: u32) {
+    if p.deep { java_block(mut p); return }
+    let a = p.i
+    p.skip_group()
+    java_scan(mut p, a, p.i, parent)
+}
 
 priv fn java_block(mut p: P) {
     p.bump()
@@ -545,7 +658,7 @@ priv fn java_decl(mut p: P, how: u8) -> bool {
             l.in_a = s.to_u32()
             l.in_b = p.i.to_u32()
             p.local(l)
-            java_exprs(mut p, s, p.i)
+            java_exprs(mut p, s, p.i, NONE)
         } else { p.local(l) }
         if p.at_p(COMMA) && p.peek(1).kind == T_IDENT && how == L_PLAIN {
             p.bump()
@@ -563,6 +676,9 @@ const JV_CATCH: u32 = hash(b"catch")
 const JV_IF: u32 = hash(b"if")
 const JV_WHILE: u32 = hash(b"while")
 const JV_SWITCH: u32 = hash(b"switch")
+const JV_ELSE: u32 = hash(b"else")
+const JV_DO: u32 = hash(b"do")
+const JV_FINALLY: u32 = hash(b"finally")
 const JV_SYNC: u32 = hash(b"synchronized")
 
 priv fn java_stmt(mut p: P) {
@@ -575,7 +691,19 @@ priv fn java_stmt(mut p: P) {
         p.bump()
         return
     }
-    if t.kind == T_IDENT {
+    // Words before a statement of their own, and labels.
+    if t.kind == T_IDENT && (t.h == JV_ELSE || t.h == JV_DO || t.h == JV_FINALLY || t.h == JV_DEFAULT) || t.kind == T_IDENT && t.h == JV_TRY && is_punct(p.peek(1), LC) {
+        p.bump()
+        if p.at_p(ARROW) || p.at_p(COLON) { p.bump() }
+        java_stmt(mut p)
+        return
+    }
+    if t.kind == T_IDENT && t.h != JV_CASE && is_punct(p.peek(1), COLON) {
+        p.bump()
+        p.bump()
+        return
+    }
+    if t.kind == T_IDENT || is_punct(t, AT) {
         if (t.h == JV_FOR || t.h == JV_TRY || t.h == JV_CATCH || t.h == JV_IF || t.h == JV_WHILE || t.h == JV_SWITCH || t.h == JV_SYNC) && is_punct(p.peek(1), LP) {
             let hdr = t.h
             p.bump()
@@ -593,7 +721,7 @@ priv fn java_stmt(mut p: P) {
                 else {
                     let s = p.i
                     while p.i + 1 < e && !p.at_p(SEMI) { if is_open(p.tok()) { p.skip_group() } else { p.bump() } }
-                    java_exprs(mut p, s, p.i)
+                    java_exprs(mut p, s, p.i, NONE)
                 }
                 let _ = p.eat_p(SEMI)
                 if p.i == before { p.bump() }
@@ -611,7 +739,7 @@ priv fn java_stmt(mut p: P) {
                 p.local(Local { h: n.h, at: n.at, nend: n.end, from: n.end, ty_a: s.to_u32(), ty_b: p.i.to_u32() })
             }
             while !p.eof() && !p.at_p(COLON) && !p.at_p(ARROW) && !p.at_p(RC) { p.bump() }
-            java_exprs(mut p, s, p.i)
+            java_exprs(mut p, s, p.i, NONE)
             if !p.at_p(RC) { p.bump() }
             return
         }
@@ -620,30 +748,9 @@ priv fn java_stmt(mut p: P) {
         let k = p.tok()
         if k.kind == T_IDENT && (k.h == JV_CLASS || k.h == JV_INTERFACE || k.h == JV_ENUM || k.h == JV_RECORD) && p.peek(1).kind == T_IDENT
             && !(k.h == JV_RECORD && !is_punct(p.peek(2), LP) && !is_punct(p.peek(2), LT)) {
-            let n = p.peek(1)
-            let before = p.f.syms.len()
-            p.local(Local { h: n.h, at: n.at, nend: n.end, from: n.at, how: L_OPAQUE })
             java_type_decl(mut p, NONE, k.at, fl)
-            for j in before..p.f.syms.len() { p.f.syms[j].flags |= S_LOCAL }
             return
         }
-        // A method of an anonymous class.
-        let a = p.i
-        if p.at_p(LT) { p.skip_angles() }
-        if java_type(mut p) && p.tok().kind == T_IDENT && is_punct(p.peek(1), LP) {
-            let g = past_group(p.toks, p.i + 1)
-            if is_punct(p.toks[g], LC) || (p.toks[g].kind == T_IDENT && p.toks[g].h == JV_THROWS) {
-                p.open_scope()
-                let ps = p.i + 1
-                p.i = g
-                let _ = java_params(mut p, ps, g)
-                while !p.eof() && !p.at_p(LC) && !p.at_p(SEMI) { p.bump() }
-                if p.at_p(LC) { java_block(mut p) }
-                p.close_scope(p.prev_end())
-                return
-            }
-        }
-        p.i = a
         if p.i > save && p.at_p(LC) {
             java_block(mut p)
             return
@@ -664,7 +771,7 @@ priv fn java_stmt(mut p: P) {
             if is_punct(pr, RP) || is_punct(pr, RB) || is_punct(pr, ARROW) || is_punct(pr, GT) { p.skip_group() } else { break }
         }
     }
-    java_exprs(mut p, s, p.i)
+    java_exprs(mut p, s, p.i, NONE)
     let _ = p.eat_p(SEMI)
 }
 
@@ -685,8 +792,8 @@ priv fn java_catch(mut p: P, e: u64) {
 }
 
 /// Lambdas, `instanceof` patterns and anonymous class bodies inside an expression.
-priv fn java_exprs(mut p: P, a: u64, b: u64) {
-    if !p.deep { return }
+priv fn java_exprs(mut p: P, a: u64, b: u64, parent: u32) {
+    if !p.deep { java_scan(mut p, a, b, parent); return }
     let i = a
     while i < b {
         let t = p.toks[i]
@@ -712,7 +819,7 @@ priv fn java_exprs(mut p: P, a: u64, b: u64) {
                 stop = if is_open(p.toks[stop]) { past_group(p.toks, stop) } else { stop + 1 }
             }
             p.open_scope()
-            if pr.kind == T_IDENT { p.local(Local { h: pr.h, at: pr.at, nend: pr.end, from: pr.at, how: L_OPAQUE, param: true }) }
+            if pr.kind == T_IDENT { p.local(Local { h: pr.h, at: pr.at, nend: pr.end, from: pr.at, in_a: (i - 1).to_u32(), how: L_LAMBDA, param: true }) }
             else if is_punct(pr, RP) {
                 let o = i - 1
                 let d: u64 = 0
@@ -731,7 +838,7 @@ priv fn java_exprs(mut p: P, a: u64, b: u64) {
                     if e <= s { continue }
                     let n = p.toks[e - 1]
                     if n.kind != T_IDENT { continue }
-                    let l = Local { h: n.h, at: n.at, nend: n.end, from: n.at, how: L_OPAQUE, param: true }
+                    let l = Local { h: n.h, at: n.at, nend: n.end, from: n.at, in_a: o.to_u32(), nth: if k < 255 { k.to_u8() } else { 255 }, how: L_LAMBDA, param: true }
                     if e > s + 1 && p.toks[e - 2].h != JV_VAR {
                         l.how = L_PLAIN
                         l.ty_a = s.to_u32()
@@ -743,10 +850,27 @@ priv fn java_exprs(mut p: P, a: u64, b: u64) {
             if i + 1 < b && is_punct(p.toks[i + 1], LC) {
                 p.i = i + 1
                 java_block(mut p)
-            } else { java_exprs(mut p, i + 1, stop) }
+            } else { java_exprs(mut p, i + 1, stop, NONE) }
             p.close_scope(p.toks[if stop < p.toks.len() { stop } else { p.toks.len() - 1 }].at)
             p.i = save
             i = if stop > i { stop } else { i + 1 }
+            continue
+        }
+        if t.kind == T_IDENT && t.h == JV_NEW {
+            let e = java_new_type(p, i, b)
+            if e < b && is_punct(p.toks[e], LP) {
+                let g = past_group(p.toks, e)
+                if g < b && is_punct(p.toks[g], LC) {
+                    java_exprs(mut p, e + 1, g - 1, NONE)
+                    let save = p.i
+                    p.i = g
+                    java_anon(mut p, Txt {}, NONE)
+                    i = if p.i > g { p.i } else { g + 1 }
+                    p.i = save
+                    continue
+                }
+            }
+            i += 1
             continue
         }
         if is_punct(t, LC) && i > a && (is_punct(p.toks[i - 1], RP) || is_punct(p.toks[i - 1], ARROW)) {

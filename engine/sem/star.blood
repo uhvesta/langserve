@@ -1,0 +1,883 @@
+/// Starlark and Bazel: loads, labels, targets, rule attributes, and what is wrong with them.
+namespace langserve
+
+/// Names of Starlark's own functions and rule-definition globals.
+const STAR_NAMES: str = " True False None abs all any bool bytes dict dir enumerate fail float getattr hasattr hash int len list max min print range repr reversed set sorted str tuple type zip depset select provider rule aspect attr native struct Label repository_rule module_extension tag_class configuration_field transition config analysis_test_transition cc_common proto_common_do_not_use PackageSpecificationInfo CcSharedLibraryInfo CcSharedLibraryHintInfo CcNativeLibraryInfo StaticallyLinkedMarkerInfo py_internal PyRuntimeInfo PyCcLinkParamsProvider PyWrapCcInfo JavaPluginInfo JavaToolchainInfo JavaRuntimeInfo JavaRuntimeClasspathInfo JavaCompilationInfo BootClassPathInfo ObjcInfo AppleDynamicFrameworkInfo AppleExecutableBinaryInfo AppleDebugOutputsInfo XcodeVersionInfo XcodeProperties ProguardSpecProvider BaselineProfileProvider FeatureFlagInfo ApkInfo AndroidIdeInfo AndroidSdkInfo AndroidManifestInfo AndroidResourcesInfo AndroidAssetsInfo AndroidNativeLibsInfo AndroidInstrumentationInfo AndroidFeatureFlagSet AndroidLibraryResourceClassJarProvider AndroidLibraryAarInfo android_common android_data config_feature_flag_transition StarlarkLibraryInfo ConstraintValueInfo config_common coverage_common platform_common testing json proto toolchain macro subrule exec_group exec_transition materializer_rule java_common apple_common CcInfo DefaultInfo OutputGroupInfo RunEnvironmentInfo InstrumentedFilesInfo AnalysisFailureInfo AnalysisTestResultInfo CcToolchainConfigInfo DebugPackageInfo ProtoInfo PyInfo JavaInfo visibility package package_name repository_name package_group exports_files glob licenses workspace register_toolchains register_execution_platforms bind module bazel_dep use_extension use_repo use_repo_rule archive_override git_override local_path_override single_version_override multiple_version_override include inject_repo override_repo existing_rule existing_rules module_name module_version package_relative_label subpackages package_default_visibility ignore_directories repo repo_name "
+
+pub fn Q.star_builtin(_q: Q, name: str) -> bool { STAR_NAMES.contains(" $name ") }
+
+
+/// A name in a Starlark file: its own, or loaded. `ABSENT` leaves built-in names to the caller.
+pub fn Q.star_name(mut q: Q, file: u32, h: u32) -> Hit {
+    for r in q.w.x.within(file, h) { if q.w.x.sym(r).parent == NONE && q.w.x.sym(r).kind != K_TARGET { return q.sym_hit(r, []) } }
+    let n = q.w.x.files[file.to_u64()].file.imports.len()
+    for i in 0..n {
+        let m = q.w.x.files[file.to_u64()].file.imports[i]
+        if m.alias_h != h || m.name.len == 0 { continue }
+        let l = q.label(file, q.w.x.str_of(file, m.path))
+        if l.path.len() == 0 { return Hit { def: DEF_FILE } }
+        if q.w.x.find(l.path) is .Some(f) {
+            let nh = hash(std.bytes.of_str(q.w.x.str_of(file, m.name)))
+            if f == file || q.depth > 24 || q.burn() { return Hit { def: DEF_FILE, path: l.path } }
+            q.depth += 1
+            // A loaded file exports what it assigns, not what it loads.
+            let s = Hit.absent()
+            for r in q.w.x.within(f, nh) { if q.w.x.sym(r).parent == NONE && q.w.x.sym(r).kind != K_TARGET { s = q.sym_hit(r, []); break } }
+            q.depth -= 1
+            return if s.def == DEF_ABSENT { Hit { def: DEF_FILE, path: l.path } } else { s }
+        }
+        q.need(.File(l.path.clone()))
+        return Hit { def: DEF_FILE, path: l.path }
+    }
+    Hit.absent()
+}
+
+/// Follows `a = b` and `a = native.b` to what `a` is: a declaration, or a built-in rule's name.
+fn Q.star_origin(mut q: Q, r: Ref) -> (Ref, str) {
+    let at = r
+    for _k in 0..8 {
+        let y = q.w.x.sym(at)
+        if y.kind != K_VAR && y.kind != K_CONST { return (at, "") }
+        let ty = q.w.x.str_of(at.file, y.ty)
+        if !ty.starts_with("=") { return (at, "") }
+        let to = ty[1..].trim()
+        if to.starts_with("native.") { return (at, to[7..].clone()) }
+        if !plain_name(to) { return (at, "") }
+        let h = q.star_name(at.file, hash(std.bytes.of_str(to)))
+        if h.def == DEF_ABSENT { return (at, to) }
+        if h.def != DEF_SYM || h.r == at { return (at, "") }
+        at = h.r
+    }
+    (at, "")
+}
+
+fn plain_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() { if !ident_byte(s.byte(i)) { return false } }
+    true
+}
+
+/// The module that owns a file: the innermost, a workspace's root before anything it embeds.
+pub fn Q.star_owner(q: Q, path: str) -> Option<u64> {
+    let p = q.w.proj
+    let best: Option<u64> = .None
+    let n: u64 = 0
+    for i in 0..p.mods.len() {
+        let m = p.mods[i]
+        if !(m.lang is .Starlark) || (m.dir == "" && m.name != "") || !under(path, m.dir) { continue }
+        if best is .None || m.dir.len() > n || m.dir.len() == n && m.name == "" { best = .Some(i); n = m.dir.len() }
+    }
+    best
+}
+
+/// How sure a repository name's meaning is.
+pub const REPO_FOUND: u8 = 0
+/// It exists, but its sources are not on this machine.
+pub const REPO_UNFETCHED: u8 = 1
+/// No such name can be seen from here.
+pub const REPO_UNKNOWN: u8 = 2
+/// Nothing is known either way.
+pub const REPO_DOUBT: u8 = 3
+
+/// Where a Bazel label points. `path` is empty when the repository has no sources here.
+pub struct Label {
+    pub repo: str, pub root: str, pub pkg: str, pub name: str, pub path: str, pub state: u8 = REPO_FOUND
+    /// The repository's canonical name.
+    pub canon: str = ""
+    /// The module of the project it lies in.
+    pub own: Option<u64> = .None
+}
+
+fn Q.repo_named(q: Q, space: u32, name: str) -> Option<u64> {
+    let p = q.w.proj
+    for i in 0..p.mods.len() { if p.mods[i].lang is .Starlark && p.mods[i].space == space && p.mods[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Repository `name` as seen from module `own`: its module, canonical name and state.
+fn Q.repo(q: Q, own: u64, name: str, canon: bool) -> (Option<u64>, str, u8) {
+    let p = q.w.proj
+    let m = p.mods[own]
+    if name == "" { return if canon { (q.repo_named(m.space, ""), "", REPO_FOUND) } else { (.Some(own), m.name.clone(), REPO_FOUND) } }
+    let to = ""
+    let hit = canon
+    let sure = m.sure
+    if canon { to = name.clone() } else {
+        for d in m.deps { if d.name == name { to = d.to.clone(); hit = true; break } }
+        // A repository made by an extension sees its siblings and what the extension's module sees.
+        if !hit && m.deps.len() == 0 {
+            let e = m.name.len()
+            while e > 0 && m.name.byte(e - 1) != '+' { e -= 1 }
+            let sib = "${m.name[0..e]}$name"
+            if e > 0 && q.repo_named(m.space, sib) is .Some(_) { to = sib; hit = true }
+            else if e > 0 {
+                let host = std.text.split(m.name, "+")[0]
+                let hm = q.repo_named(m.space, if host == "" { "" } else { "$host+" }) ?? (q.repo_named(m.space, host) ?? own)
+                if hm != own {
+                    for d in p.mods[hm].deps { if d.name == name { to = d.to.clone(); hit = true; break } }
+                }
+                sure = false
+            }
+        }
+    }
+    if !hit {
+        if name == "bazel_tools" || name == "local_config_platform" || name == "local_config_cc" { return (.None, name.clone(), REPO_UNFETCHED) }
+        // Without modules the WORKSPACE file may still define it.
+        if sure { for n in ["WORKSPACE", "WORKSPACE.bazel"] { if q.w.x.find("${m.dir}/$n") is .Some(f) { for r in q.w.x.within(f, hash(std.bytes.of_str(name))) { if q.w.x.sym(r).kind == K_TARGET { sure = false } } } } }
+        return (.None, "", if sure { REPO_UNKNOWN } else { REPO_DOUBT })
+    }
+    let at = q.repo_named(m.space, to)
+    if at is .Some(i) && p.mods[i].dir != "" { (at, to, REPO_FOUND) } else { (at, to, REPO_UNFETCHED) }
+}
+
+/// Resolves `label` as written in `file`, through the repository mapping of the module that owns it.
+pub fn Q.label(q: Q, file: u32, label: str) -> Label {
+    let from = q.w.x.path(file)
+    let p = q.w.proj
+    let own = q.star_owner(from)
+    let root = if own is .Some(i) { p.mods[i].dir.clone() } else { dir_of(from) }
+    let l = label.clone()
+    let out = Label { repo: "", root, pkg: "", name: "", path: "", own }
+    if l.starts_with("@") {
+        let canon = l.starts_with("@@")
+        let skip: u64 = if canon { 2 } else { 1 }
+        l = l[skip..].clone()
+        let e: u64 = 0
+        while e < l.len() && l.byte(e) != '/' && l.byte(e) != ':' { e += 1 }
+        let name = l[0..e].clone()
+        l = l[e..].clone()
+        out.repo = name.clone()
+        let i = own ?? { out.state = REPO_DOUBT; return out }
+        let (at, to, state) = q.repo(i, name, canon)
+        out.canon = to
+        out.state = state
+        out.own = at
+        if l == "" { l = "//:$name" }
+        if state != REPO_FOUND { out.root = "" } else if at is .Some(m) { out.root = p.mods[m].dir.clone() }
+    }
+    if l.starts_with("//") {
+        l = l[2..].clone()
+        let c: u64 = 0
+        while c < l.len() && l.byte(c) != ':' { c += 1 }
+        out.pkg = l[0..c].clone()
+        out.name = if c < l.len() { l[c + 1..].clone() } else { base_of(l) }
+    } else {
+        // Relative to the package: the nearest directory with a BUILD file.
+        let d = dir_of(from)
+        while d.len() > out.root.len() && q.w.x.find("$d/BUILD") is .None && q.w.x.find("$d/BUILD.bazel") is .None { d = dir_of(d) }
+        out.pkg = if d.len() > out.root.len() { d[out.root.len() + 1..].clone() } else { "" }
+        out.name = if l.starts_with(":") { l[1..].clone() } else { l }
+    }
+    if out.state != REPO_FOUND { return out }
+    out.path = if out.pkg == "" { "${out.root}/${out.name}" } else { "${out.root}/${out.pkg}/${out.name}" }
+    out
+}
+
+/// The BUILD file of a label's package, when it is indexed.
+pub fn Q.build_file(q: Q, l: Label) -> Option<u32> {
+    let d = if l.pkg == "" { l.root.clone() } else { "${l.root}/${l.pkg}" }
+    for n in ["BUILD.bazel", "BUILD"] { if q.w.x.find("$d/$n") is .Some(f) { return .Some(f) } }
+    .None
+}
+
+/// Whether a file exists; `NONE` in doubt because it has not been looked for yet.
+fn Q.on_disk(mut q: Q, path: str) -> Option<bool> {
+    if q.w.x.find(path) is .Some(_) || q.w.here.contains(path) { return .Some(true) }
+    if q.tried(.File(path.clone())) { return .Some(false) }
+    q.need(.File(path.clone()))
+    .None
+}
+
+/// Whether something Bazel evaluates loads `file`: a BUILD file or MODULE.bazel, directly or not.
+/// Support files for WORKSPACE setups are not, and name repositories nobody sees here.
+pub fn Q.bzl_live(q: Q, file: u32) -> bool {
+    let found: Vec<u32> = [file]
+    let i: u64 = 0
+    while i < found.len() && i < 200 {
+        let to = q.w.x.path(found[i])
+        i += 1
+        let base = base_of(to)
+        if is_build(base) || base == "MODULE.bazel" { return true }
+        for f in 0..q.w.x.files.len() {
+            let e = q.w.x.files[f]
+            if !(e.file.lang is .Starlark) || found.contains(f.to_u32()) { continue }
+            for m in e.file.imports {
+                if m.name.len > 0 { continue }
+                let s = e.file.str_of(m.path)
+                if s.ends_with(base) && q.label(f.to_u32(), s).path == to { found.push(f.to_u32()); break }
+            }
+        }
+    }
+    false
+}
+
+// ---- What a call in a BUILD file calls
+
+pub const CALL_UNKNOWN: u8 = 0
+/// A rule built into Bazel; `attrs` is its row of `STAR_RULES`.
+pub const CALL_NATIVE: u8 = 1
+/// A rule or symbolic macro defined in a file we have.
+pub const CALL_RULE: u8 = 2
+/// A macro: an ordinary function.
+pub const CALL_MACRO: u8 = 3
+/// A built-in function with fixed keywords.
+pub const CALL_FUNC: u8 = 4
+/// Loaded from a repository that is not here.
+pub const CALL_AWAY: u8 = 5
+
+pub struct Callee { pub k: u8 = CALL_UNKNOWN, pub name: str = "", pub attrs: str = "", pub r: Ref = Ref { file: NONE, sym: NONE } }
+
+fn row(table: [(str, str)], name: str) -> str { for r in table { if r.0 == name { return r.1.clone() } }; "" }
+
+/// Rules that live in well-known repositories and make one target of the given name.
+const STAR_FAMOUS: str = " go_library go_binary go_test go_source go_proto_library bzl_library gazelle gazelle_binary proto_library py_library py_binary py_test sh_library sh_binary sh_test java_library java_binary java_test java_import kt_jvm_library rust_library rust_binary rust_test cc_library cc_binary cc_test cc_proto_library java_proto_library "
+
+/// What the call whose name is token `i` runs.
+pub fn Q.callee(mut q: Q, d: Doc, i: u64) -> Callee {
+    let name = d.tok_text(i)
+    let build = is_build(base_of(q.w.x.path(d.file)))
+    if i > 0 && is_punct(d.toks[i - 1], DOT) {
+        if i > 1 && d.toks[i - 2].h == hash(b"native") && (i == 2 || !is_punct(d.toks[i - 3], DOT)) { return native_callee(name) }
+        return Callee {}
+    }
+    if find_local(d.cx(), d.toks[i].h, d.toks[i].at) != NONE { return Callee {} }
+    let h = q.star_name(d.file, d.toks[i].h)
+    if h.def == DEF_FILE { return Callee { k: CALL_AWAY, name } }
+    if h.def == DEF_ABSENT { return if build || name == "select" || name == "glob" { native_callee(name) } else { Callee {} } }
+    if h.def != DEF_SYM { return Callee {} }
+    let (r, native) = q.star_origin(h.r)
+    if native != "" { return native_callee(native) }
+    let k = q.w.x.sym(r).kind
+    if k == K_RULE { Callee { k: CALL_RULE, name, r } } else if is_callable(k) { Callee { k: CALL_MACRO, name, r } } else { Callee { name } }
+}
+
+pub fn native_callee(name: str) -> Callee {
+    let a = row(STAR_RULES, name)
+    if a != "" { return Callee { k: CALL_NATIVE, name: name.clone(), attrs: a } }
+    let f = row(STAR_FUNCS, name)
+    if f != "" { Callee { k: CALL_FUNC, name: name.clone(), attrs: f } } else { Callee { name: name.clone() } }
+}
+
+pub fn is_build(base: str) -> bool { base == "BUILD" || base == "BUILD.bazel" }
+
+/// The type letter of attribute `a` in a row such as ` srcs:L name:s! `; 0 when it has none.
+fn letter(row: str, a: str) -> u8 {
+    let i = std.text.find(row, " $a:") ?? return 0
+    row.byte(i + a.len() + 2)
+}
+
+/// The type letter of `a` for this callee, and whether that is certain. 0 is unknown.
+fn Q.attr_type(q: Q, c: Callee, a: str) -> u8 {
+    if c.k == CALL_FUNC { return letter(c.attrs, a) }
+    if c.k == CALL_NATIVE || c.k == CALL_RULE {
+        let t = letter(c.attrs, a)
+        if t == 0 && c.k == CALL_RULE { t = q.own_attr(c.r, a).1 }
+        if t == 0 && c.k == CALL_RULE && a == "build_setting_default" { t = 'd' }
+        if t == 0 { t = letter(STAR_COMMON, a) }
+        if t == 0 { t = letter(STAR_RUNNABLE, a) }
+        return t
+    }
+    0
+}
+
+/// The declared attribute `a` of rule `r`, with its type letter.
+fn Q.own_attr(q: Q, r: Ref, a: str) -> (Ref, u8) {
+    let f = q.w.x.files[r.file.to_u64()].file
+    let h = hash(std.bytes.of_str(a))
+    for k in q.w.x.within(r.file, h) {
+        let y = f.syms[k.sym.to_u64()]
+        if y.parent == r.sym && y.kind == K_FIELD { return (k, attr_letter(f.str_of(y.ty))) }
+    }
+    (Ref { file: NONE, sym: NONE }, 0)
+}
+
+fn attr_letter(t: str) -> u8 {
+    if t.starts_with("attr.label_list(") { 'L' } else if t.starts_with("attr.label_keyed") { 'D' } else if t.starts_with("attr.string_keyed_label") { 'V' } else if t.starts_with("attr.label(") { 'l' }
+    else if t.starts_with("attr.output") { 'O' } else if t.starts_with("attr.string_list(") { 'S' } else if t.starts_with("attr.string(") { 's' }
+    else if t.starts_with("attr.bool") { 'b' } else if t.starts_with("attr.int(") { 'i' } else { 'd' }
+}
+
+// ---- Packages
+
+/// What can be said about the targets of one BUILD file besides those spelled out in it.
+pub struct Pkg {
+    /// Output files and other strings that may name a target.
+    pub made: Set<str>
+    /// Names whose variations exist too: implicit outputs, targets of macros.
+    pub vague: Vec<str>
+    /// Macros that run here, whose text may name targets.
+    pub macros: Vec<Ref>
+    /// Anything may exist.
+    pub open: bool
+}
+
+/// One keyword argument: its name token and the token range of its value.
+struct Kw { pub t: u64, pub a: u64, pub b: u64 }
+
+/// The keyword arguments of the call that opens at `lp`, and whether it also has `*` or `**`.
+fn kwargs(toks: [Tok], lp: u64) -> (Vec<Kw>, bool, u32) {
+    let out: Vec<Kw> = []
+    let e = past_group(toks, lp)
+    let star = false
+    let plain: u32 = 0
+    if e < lp + 2 || e > toks.len { return (out, true, 0) }
+    let parts = split_commas(toks, lp + 1, e - 1)
+    for k in 0..parts.len() - 1 {
+        let a = parts[k]
+        let b = parts[k + 1] - 1
+        if a >= b { continue }
+        if toks[a].kind == T_IDENT && a + 1 < b && is_punct(toks[a + 1], EQ) { out.push(Kw { t: a, a: a + 2, b }) }
+        else if is_punct(toks[a], STAR) || is_punct(toks[a], pk("**")) { star = true } else {
+            plain += 1
+            // `f(x for x in y)`
+            for j in a..b { if toks[j].h == PY_FOR && toks[j].kind == T_IDENT { star = true } }
+        }
+    }
+    (out, star, plain)
+}
+
+fn Doc.str_at(d: Doc, i: u64) -> str {
+    let t = d.toks[i]
+    let a = t.at.to_u64()
+    let e = t.end.to_u64()
+    while a < e && d.src[a] != '"' && d.src[a] != '\'' { a += 1 }
+    let n: u64 = if a + 6 <= e && d.src[a] == d.src[a + 1] && d.src[a] == d.src[a + 2] { 3 } else { 1 }
+    if a + 2 * n > e { return "" }
+    std.text.from_utf8_lossy(d.src[a + n..e - n])
+}
+
+/// The strings of `[a, b)` that are values: through lists, `+`, `select` and conditionals, but not
+/// into other calls. `.1` is whether anything else contributes.
+fn Q.strings(q: Q, d: Doc, a: u64, b: u64, keys: bool, mut out: Vec<u64>) {
+    let i = a
+    while i < b {
+        let t = d.toks[i]
+        if t.kind == T_STR {
+            // A formatted or concatenated string is not the text it shows.
+            let n = d.toks[i + 1]
+            let p = d.toks[if i > 0 { i - 1 } else { 0 }]
+            let part = is_punct(n, pk("%")) || is_punct(n, DOT) || n.kind == T_STR || p.kind == T_STR || is_punct(n, PLUS) || is_punct(p, PLUS) || is_punct(n, LB)
+            let key = is_punct(n, COLON)
+            if !part && key == keys { out.push(i) }
+            i += 1
+        } else if t.kind == T_IDENT && i + 1 < b && is_punct(d.toks[i + 1], LP) {
+            let e = past_group(d.toks, i + 1)
+            if t.h == hash(b"select") { q.strings(d, i + 2, e - 1, false, mut out) }
+            i = e
+        } else if t.kind == T_IDENT && (t.h == PY_FOR || t.h == hash(b"if") || t.h == hash(b"in")) && t.h != hash(b"in") {
+            // The sources and conditions of a comprehension are not results; an `else` branch is.
+            i += 1
+            while i < b && !is_close(d.toks[i]) && d.toks[i].h != hash(b"else") { i = if is_open(d.toks[i]) { past_group(d.toks, i) } else { i + 1 } }
+        } else if is_punct(t, LB) && i > a && (d.toks[i - 1].kind == T_IDENT && !is_keyword(.Starlark, d.toks[i - 1].h) || is_close(d.toks[i - 1])) { i = past_group(d.toks, i) }
+        else { i += 1 }
+    }
+}
+
+/// Reads the package whose BUILD file is `file`.
+fn Q.package(mut q: Q, file: u32) -> Option<Pkg> {
+    if q.pkgs.lookup(file) is .Some(p) { return .Some(p) }
+    let near = q.near.clone()
+    let d = q.doc(file) ?? return .None
+    q.near = near
+    let p = q.package_of(d)
+    q.pkgs.insert(file, p.clone())
+    .Some(p)
+}
+
+fn Q.package_of(mut q: Q, d: Doc) -> Pkg {
+    let p = Pkg { made: Set.new(), vague: [], macros: [], open: d.f.diags.len() > 0 }
+    let i: u64 = 0
+    while i + 1 < d.toks.len() {
+        let t = d.toks[i]
+        if t.kind != T_IDENT || !is_punct(d.toks[i + 1], LP) || is_keyword(.Starlark, t.h) || t.h == PY_LOAD { i += 1; continue }
+        q.fuel = 4000
+        let c = q.callee(d, i)
+        let known = c.k == CALL_NATIVE || c.k == CALL_RULE
+        if c.k == CALL_FUNC || is_punct(d.toks[if i > 0 { i - 1 } else { i }], DOT) {
+            if c.name == "exports_files" { let ss: Vec<u64> = []; q.strings(d, i + 2, past_group(d.toks, i + 1) - 1, false, mut ss); for s in ss { p.made.insert(d.str_at(s)) } }
+            i += 1
+            continue
+        }
+        let text = d.tok_text(i)
+        if c.k == CALL_UNKNOWN && q.star_builtin(text) { i += 1; continue }
+        let (ks, star, plain) = kwargs(d.toks, i + 1)
+        let named = false
+        for k in ks {
+            let a = d.tok_text(k.t)
+            let ty = q.attr_type(c, a)
+            if a == "name" {
+                named = true
+                if k.b == k.a + 1 && d.toks[k.a].kind == T_STR {
+                    let n = d.str_at(k.a)
+                    let loose = c.k == CALL_NATIVE && (n != "" && (c.name.starts_with("java") || c.name.starts_with("cc_") || c.name.starts_with("android") || c.name.starts_with("py_") || c.name.starts_with("proto"))) || c.k == CALL_RULE && q.w.x.sym(c.r).flags & S_OPAQUE != 0
+                    if !known || loose { p.vague.push(n) }
+                } else {
+                    // `"lib_" + x`, `"%s_test" % x`: what is spelled out is part of the name.
+                    let any = false
+                    for j in k.a..k.b { if d.toks[j].kind == T_STR { for w in std.text.split(d.str_at(j).replace("%s", "{").replace("}", "{"), "{") { if w.len() > 1 { p.vague.push(w.clone()); any = true } } } }
+                    if !any { p.open = true }
+                }
+                continue
+            }
+            if ty == 'l' || ty == 'L' || ty == 'D' || ty == 'V' || a == "visibility" || a == "deps" || a == "srcs" || a == "data" || a == "embed" { continue }
+            for j in k.a..k.b { if d.toks[j].kind == T_STR { let s = d.str_at(j); if s.starts_with(":") { s = s[1..].clone() }; p.made.insert(s) } }
+        }
+        if c.k == CALL_MACRO { p.macros.push(c.r); if !named && star { p.open = true } }
+        else if c.k == CALL_AWAY || c.k == CALL_UNKNOWN { if !named || !STAR_FAMOUS.contains(" $text ") { p.open = true } }
+        else if known && !named && plain == 0 && star { p.open = true }
+        i += 1
+    }
+    p
+}
+
+/// Whether the code of `f`, or of anything it loads, spells a piece of `name`; doubt counts as yes.
+fn Q.spelled(mut q: Q, f: u32, name: str) -> bool {
+    let todo: Vec<u32> = [f]
+    let i: u64 = 0
+    while i < todo.len() {
+        let g = todo[i]
+        i += 1
+        if i > 60 { return true }
+        let d = q.lexed(g) ?? return true
+        for k in 0..d.toks.len() { if d.toks[k].kind == T_STR && d.toks[k].end - d.toks[k].at < 200 {
+            for w in std.text.split(d.str_at(k).replace("%s", "{").replace("}", "{"), "{") { if w.len() > 2 && name.contains(w) { return true } }
+        } }
+        for m in d.f.imports {
+            if m.name.len > 0 { continue }
+            let l = q.label(g, d.f.str_of(m.path))
+            if l.path == "" { continue }
+            if q.w.x.find(l.path) is .Some(n) { if !todo.contains(n) { todo.push(n) } } else if q.on_disk(l.path) is .None { return true }
+        }
+    }
+    false
+}
+
+fn Q.lexed(mut q: Q, f: u32) -> Option<Doc> {
+    let near = q.near.clone()
+    let d = q.doc(f)
+    q.near = near
+    d
+}
+
+pub const T_SYM: u8 = 1
+pub const T_FILE: u8 = 2
+/// Certainly no such target, file or package.
+pub const T_GONE: u8 = 3
+pub const T_NO_PKG: u8 = 4
+/// The path crosses into a package of its own, named in `path`.
+pub const T_CROSSES: u8 = 5
+/// A rule's output, or something a macro may make.
+pub const T_MADE: u8 = 6
+
+/// What label `l` names: `T_*`, 0 in doubt.
+fn Q.target(mut q: Q, l: Label) -> (u8, Ref, str) {
+    let none = Ref { file: NONE, sym: NONE }
+    if l.path.len() == 0 { return (0, none, "") }
+    let dir = if l.pkg == "" { l.root.clone() } else { "${l.root}/${l.pkg}" }
+    let f = q.build_file(l) ?? {
+        let seen = false
+        for n in ["BUILD.bazel", "BUILD"] { if q.on_disk("$dir/$n") is .Some(b) { if b { seen = true } } else { seen = true } }
+        if q.w.x.find(l.path) is .Some(_) { return (T_FILE, none, l.path.clone()) }
+        return (if seen { 0 } else { T_NO_PKG }, none, l.pkg.clone())
+    }
+    let h = hash(std.bytes.of_str(l.name))
+    for r in q.w.x.within(f, h) { if q.w.x.sym(r).kind == K_TARGET { return (T_SYM, r, "") } }
+    // `a/b.txt` belongs to package `a` when that has a BUILD file.
+    let k = l.name.len()
+    while k > 0 {
+        k -= 1
+        if l.name.byte(k) != '/' { continue }
+        for n in ["BUILD.bazel", "BUILD"] {
+            if q.w.x.find("$dir/${l.name[0..k]}/$n") is .Some(_) { return (T_CROSSES, none, if l.pkg == "" { l.name[0..k].clone() } else { "${l.pkg}/${l.name[0..k]}" }) }
+        }
+    }
+    if q.w.x.find(l.path) is .Some(_) { return (T_FILE, none, l.path.clone()) }
+    let p = q.package(f) ?? return (0, none, "")
+    if p.made.contains(l.name) { return (T_MADE, none, "") }
+    let there = q.on_disk(l.path) ?? return (0, none, "")
+    if there { return (T_FILE, none, l.path.clone()) }
+    // `:dir` names a source directory.
+    if p.open || q.w.x.has_dir(l.path) { return (0, none, "") }
+    for v in p.vague { if v != "" && l.name.contains(v) { return (T_MADE, none, "") } }
+    for m in p.macros { if q.spelled(m.file, l.name) { return (0, none, "") } }
+    (T_GONE, none, "")
+}
+
+/// A string in a BUILD or bzl file: a target, a file, or nothing.
+pub fn Q.label_hit(mut q: Q, d: Doc, t: Tok) -> Hit {
+    if t.end - t.at < 3 { return Hit.none() }
+    let s = std.text.from_utf8_lossy(d.src[t.at.to_u64() + 1..t.end.to_u64() - 1])
+    if !label_like(s) { return Hit.none() }
+    let explicit = s.starts_with(":") || s.starts_with("//") || s.starts_with("@")
+    let l = q.label(d.file, s)
+    if l.path.len() == 0 { return if explicit && l.canon != "" { Hit { def: DEF_BUILTIN, path: unfetched(l) } } else { Hit.none() } }
+    let sub = l.name == "__pkg__" || l.name == "__subpackages__" || l.name == "all" || l.name == "..."
+    if sub { return if q.build_file(l) is .Some(f) { Hit { def: DEF_FILE, path: q.w.x.path(f) } } else { Hit.none() } }
+    let (k, r, path) = q.target(l)
+    if k == T_SYM { return q.sym_hit(r, []) }
+    if k == T_FILE { return Hit { def: DEF_FILE, path } }
+    // The BUILD file that makes it is the closest there is.
+    if explicit && k == T_MADE && q.build_file(l) is .Some(f) { return Hit { def: DEF_FILE, path: q.w.x.path(f) } }
+    if explicit && k >= T_GONE && k != T_MADE { Hit.absent() } else if explicit { Hit { def: DEF_FILE, path: "" } } else { Hit.none() }
+}
+
+fn unfetched(l: Label) -> str { "@@${l.canon}//${l.pkg}:${l.name}  (repository known, sources not on this machine)" }
+
+fn label_like(s: str) -> bool {
+    if s.len() == 0 || s.len() > 400 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= ' ' || c == '"' || c == '*' || c == '$' || c == '\\' || c == '{' || c == '%' || c == '\'' || c == '<' || c == '(' { return false }
+    }
+    true
+}
+
+/// `ctx.attr.x` in a rule's implementation: the attribute `x` that the rule declares.
+pub fn Q.ctx_attr(mut q: Q, d: Doc, i: u64) -> Hit {
+    if i < 4 || !is_punct(d.toks[i - 3], DOT) || d.toks[i - 4].kind != T_IDENT { return Hit.none() }
+    let w = d.toks[i - 2].h
+    if w != hash(b"attr") && w != hash(b"file") && w != hash(b"files") && w != hash(b"executable") && w != hash(b"outputs") { return Hit.none() }
+    let f = q.w.x.files[d.file.to_u64()].file
+    let o = enclosing(f, d.toks[i].at)
+    if o == NONE || !is_callable(f.syms[o.to_u64()].kind) { return Hit.none() }
+    let me = f.sym_name(o)
+    let name = d.tok_text(i)
+    for s in 0..f.syms.len() {
+        if f.syms[s].kind != K_RULE || f.str_of(f.syms[s].ty) != me { continue }
+        let r = q.own_attr(Ref { file: d.file, sym: s.to_u32() }, name)
+        if r.0.file != NONE { return q.sym_hit(r.0, []) }
+    }
+    Hit.none()
+}
+
+/// What a keyword in a call names: the rule's attribute, or the macro that takes it.
+pub fn Q.keyword_hit(mut q: Q, d: Doc, i: u64, call: u64) -> Hit {
+    let c = q.callee(d, call)
+    let a = d.tok_text(i)
+    if c.k == CALL_RULE { let r = q.own_attr(c.r, a); if r.0.file != NONE { return q.sym_hit(r.0, []) } }
+    if c.k == CALL_MACRO { return if q.params(c.r).names.contains(a) { q.sym_hit(c.r, []) } else { Hit.none() } }
+    let t = q.attr_type(c, a)
+    if t == 0 { return Hit.none() }
+    Hit { def: DEF_BUILTIN, path: "${c.name}.$a: ${type_word(t)}" }
+}
+
+fn type_word(t: u8) -> str {
+    match t {
+        'l' => "label", 'L' => "list of labels", 'D' | 'V' => "dictionary with labels", 'o' => "output", 'O' => "outputs", 's' => "string",
+        'S' => "list of strings", 'i' => "integer", 'b' => "boolean", _ => "dictionary",
+    }
+}
+
+/// Hover text of a built-in rule or function.
+pub fn builtin_text(name: str) -> str {
+    let c = native_callee(name)
+    if c.attrs == "" { return name.clone() }
+    let o = "$name("
+    let n: u64 = 0
+    for w in std.text.split(c.attrs, " ") {
+        if w == "" { continue }
+        if n > 0 { o.push(", ") }
+        o.push(std.text.split(w, ":")[0])
+        n += 1
+    }
+    "$o)"
+}
+
+/// The function that implements rule `r`.
+pub fn Q.rule_impl(mut q: Q, r: Ref) -> Option<Ref> {
+    let n = q.w.x.str_of(r.file, q.w.x.sym(r).ty)
+    if !plain_name(n) { return .None }
+    let h = q.star_name(r.file, hash(std.bytes.of_str(n)))
+    if h.def == DEF_SYM && is_callable(q.w.x.sym(h.r).kind) { .Some(h.r) } else { .None }
+}
+
+/// `name = rule(...)` as a signature: its attributes, required ones first.
+pub fn rule_text(f: File, s: u32) -> str {
+    let y = f.syms[s.to_u64()]
+    let first = ""
+    let rest = ""
+    for a in f.syms {
+        if a.parent != s || a.kind != K_FIELD { continue }
+        let n = f.str_of(a.name)
+        if n.starts_with("_") { continue }
+        if f.str_of(a.ty).replace(" ", "").contains("mandatory=True") { first.push(", $n") } else { rest.push(", $n = ${type_word(attr_letter(f.str_of(a.ty)))}") }
+    }
+    "${f.str_of(y.tparams)} ${f.str_of(y.name)}(name$first$rest${if y.flags & S_OPAQUE != 0 { ", ..." } else { "" }})"
+}
+
+/// The `doc` argument of a rule.
+pub fn rule_doc(src: [u8], y: Sym) -> str {
+    if y.end.to_u64() > src.len { return "" }
+    let toks: Vec<Tok> = []
+    let part: Vec<u8> = src[y.at.to_u64()..y.end.to_u64()].to_vec()
+    lex(.Starlark, part, mut toks)
+    let depth: u64 = 0
+    for i in 0..toks.len() - 1 {
+        if is_open(toks[i]) { depth += 1 } else if is_close(toks[i]) && depth > 0 { depth -= 1 }
+        if depth == 1 && toks[i].h == hash(b"doc") && is_punct(toks[i + 1], EQ) && toks[i + 2].kind == T_STR {
+            let s = std.text.from_utf8_lossy(part[toks[i + 2].at.to_u64()..toks[i + 2].end.to_u64()])
+            let n: u64 = if s.starts_with("\"\"\"") && s.len() >= 6 { 3 } else { 1 }
+            return if s.len() >= 2 * n { s[n..s.len() - n].trim() } else { "" }
+        }
+    }
+    ""
+}
+
+// ---- Macro parameters
+
+pub struct Params { pub names: Vec<str> = [], pub must: Vec<str> = [], pub more: bool = false, pub any: bool = false }
+
+/// The parameters of function `r`, from its header.
+fn Q.params(mut q: Q, r: Ref) -> Params {
+    let y = q.w.x.sym(r)
+    let src = q.text(r.file) ?? return Params { more: true, any: true }
+    if y.head.to_u64() > src.len() || y.at >= y.head { return Params { more: true, any: true } }
+    let toks: Vec<Tok> = []
+    let head: Vec<u8> = src[y.at.to_u64()..y.head.to_u64()].to_vec()
+    lex(.Starlark, head, mut toks)
+    let p = Params {}
+    if toks.len() < 3 || !is_punct(toks[1], LP) { return Params { more: true, any: true } }
+    let e = past_group(toks, 1)
+    let parts = split_commas(toks, 2, e - 1)
+    for k in 0..parts.len() - 1 {
+        let a = parts[k]
+        let b = parts[k + 1] - 1
+        if a >= b { continue }
+        if is_punct(toks[a], pk("**")) || is_punct(toks[a], STAR) && a + 1 < b && is_punct(toks[a + 1], STAR) { p.more = true; continue }
+        if is_punct(toks[a], STAR) { if b > a + 1 { p.any = true }; continue }
+        let n = std.text.from_utf8_lossy(head[toks[a].at.to_u64()..toks[a].end.to_u64()])
+        if b == a + 1 { p.must.push(n.clone()) }
+        p.names.push(n)
+    }
+    p
+}
+
+// ---- Diagnostics
+
+fn put(mut out: Vec<Diag>, t: Tok, code: str, msg: str) { out.push(Diag { at: t.at, end: t.end, sev: D_ERROR, code: code.clone(), msg: msg.clone() }) }
+
+/// Rule and macro calls: keywords, required attributes and the labels in them.
+pub fn Q.check_star(mut q: Q, d: Doc, mut out: Vec<Diag>) {
+    let path = q.w.x.path(d.file)
+    let base = base_of(path)
+    let build = is_build(base)
+    if !build && !base.ends_with(".bzl") { return }
+    let own = q.star_owner(path)
+    // Other people's packages are theirs to fix.
+    if own is .Some(i) && q.w.proj.mods[i].external || path.contains("/vendor/") { return }
+    let prelude = false
+    if build && own is .Some(i) { prelude = q.on_disk("${q.w.proj.mods[i].dir}/tools/build_rules/prelude_bazel") ?? true }
+    for i in 0..d.toks.len() - 1 {
+        let t = d.toks[i]
+        if t.kind != T_IDENT || !is_punct(d.toks[i + 1], LP) || is_keyword(.Starlark, t.h) || t.h == PY_LOAD { continue }
+        if i > 0 && d.toks[i - 1].h == PY_DEF { continue }
+        q.fuel = 4000
+        let name = d.tok_text(i)
+        let c = q.callee(d, i)
+        if c.k == CALL_UNKNOWN {
+            if build && !prelude && (i == 0 || !is_punct(d.toks[i - 1], DOT)) && find_local(d.cx(), t.h, t.at) == NONE && !q.star_builtin(name) && q.star_name(d.file, t.h).def == DEF_ABSENT {
+                put(mut out, t, "undefined", "'$name' is not loaded, and not a rule Bazel has built in")
+            }
+            continue
+        }
+        if c.k == CALL_AWAY { continue }
+        let (ks, star, plain) = kwargs(d.toks, i + 1)
+        if past_group(d.toks, i + 1) >= d.toks.len() { continue }
+        q.check_keywords(d, i, c, ks, star, plain, mut out)
+        // Labels in a macro are relative to whoever calls it.
+        if !build || c.k == CALL_MACRO || c.k == CALL_FUNC { continue }
+        for k in ks {
+            let a = d.tok_text(k.t)
+            let ty = q.attr_type(c, a)
+            if ty != 'l' && ty != 'L' && ty != 'D' && ty != 'V' { continue }
+            let ss: Vec<u64> = []
+            q.strings(d, k.a, k.b, ty == 'D', mut ss)
+            for s in ss { q.check_label(d, s, mut out) }
+        }
+    }
+}
+
+fn Q.check_keywords(mut q: Q, d: Doc, i: u64, c: Callee, ks: Vec<Kw>, star: bool, plain: u32, mut out: Vec<Diag>) {
+    let name = d.tok_text(i)
+    if c.k == CALL_MACRO {
+        let y = q.w.x.sym(c.r)
+        if y.flags & S_OPAQUE != 0 { return }
+        let p = q.params(c.r)
+        if q.want.len() > 0 { return }
+        let given: Vec<str> = []
+        for k in ks {
+            let a = d.tok_text(k.t)
+            if !p.more && !p.names.contains(a) { put(mut out, d.toks[k.t], "unknown-argument", "'$name' has no parameter '$a'") }
+            given.push(a)
+        }
+        if star || p.any { return }
+        for j in 0..p.names.len() {
+            if j < plain.to_u64() || given.contains(p.names[j]) || !p.must.contains(p.names[j]) { continue }
+            put(mut out, d.toks[i], "missing-argument", "'$name' needs '${p.names[j]}'")
+        }
+        return
+    }
+    let open = c.k == CALL_RULE && q.w.x.sym(c.r).flags & S_OPAQUE != 0
+    if c.k == CALL_RULE {
+        let maker = q.w.x.str_of(c.r.file, q.w.x.sym(c.r).tparams)
+        if maker != "rule" && maker != "macro" && maker != "materializer_rule" { return }
+    }
+    let given: Vec<str> = []
+    for k in ks {
+        let a = d.tok_text(k.t)
+        given.push(a.clone())
+        if open || q.attr_type(c, a) != 0 { continue }
+        // A rule under test may set what only its users know.
+        put(mut out, d.toks[k.t], "unknown-attribute", "'$name' has no attribute '$a'")
+    }
+    if star || c.k == CALL_FUNC { return }
+    if !given.contains("name") { put(mut out, d.toks[i], "missing-attribute", "'$name' needs a 'name'"); return }
+    if c.k == CALL_NATIVE {
+        for w in std.text.split(c.attrs, " ") { if w.ends_with("!") { let a = std.text.split(w, ":")[0].clone(); if !given.contains(a) { put(mut out, d.toks[i], "missing-attribute", "'$name' needs '$a'") } } }
+    } else {
+        let f = q.w.x.files[c.r.file.to_u64()].file
+        for y in f.syms {
+            if y.parent != c.r.sym || y.kind != K_FIELD { continue }
+            let ty = f.str_of(y.ty)
+            let a = f.str_of(y.name)
+            if ty.starts_with("attr.") && ty.replace(" ", "").contains("mandatory=True") && !given.contains(a) { put(mut out, d.toks[i], "missing-attribute", "'$name' needs '$a'") }
+        }
+    }
+}
+
+/// The label in string token `i`.
+fn Q.check_label(mut q: Q, d: Doc, i: u64, mut out: Vec<Diag>) {
+    let s = d.str_at(i)
+    let t = d.toks[i]
+    if !label_like(s) || s.starts_with("//visibility:") || s.starts_with("//conditions:") || s.starts_with("//external:") || s.starts_with("//command_line_option:") { return }
+    let l = q.label(d.file, s)
+    if l.state == REPO_UNKNOWN { put(mut out, t, "unknown-repository", "no repository '@${l.repo}' is visible here"); return }
+    if l.path == "" || l.name == "__pkg__" || l.name == "__subpackages__" { return }
+    if l.own is .Some(m) && q.w.proj.mods[m].external { return }
+    if q.ignored(l) { return }
+    let (k, _, p) = q.target(l)
+    if k == T_GONE { put(mut out, t, "unknown-target", "no target '${l.name}' in package '//${l.pkg}'") }
+    else if k == T_NO_PKG { put(mut out, t, "unknown-package", "no package '//$p': it has no BUILD file") }
+    else if k == T_CROSSES { put(mut out, t, "package-boundary", "'$s' crosses into package '//$p'") }
+}
+
+/// Whether the package lies where Bazel was told not to look.
+fn Q.ignored(q: Q, l: Label) -> bool {
+    for p in q.w.proj.skips { if under("${l.root}/${l.pkg}", p) { return true } }
+    false
+}
+
+// ---- Completion
+
+/// Completion in a Starlark file that depends on where the cursor is. `None` leaves it to the
+/// general one.
+pub fn Q.star_complete(mut q: Q, d: Doc, i: u64, pos: u32) -> Option<Vec<Item>> {
+    let t = d.toks[i]
+    let out: Vec<Item> = []
+    if t.kind == T_STR && t.at < pos && pos <= t.end {
+        let a = t.at.to_u64() + 1
+        let typed = if pos.to_u64() > a { std.text.from_utf8_lossy(d.src[a..pos.to_u64()]) } else { "" }
+        if q.load_names(d, i, typed, mut out) { return .Some(out) }
+        q.labels_from(d, typed, mut out)
+        return .Some(out)
+    }
+    // Attributes, when an argument starts here.
+    let k = i
+    let prefix = ""
+    if t.kind == T_IDENT && t.at < pos && pos <= t.end { prefix = std.text.from_utf8_lossy(d.src[t.at.to_u64()..pos.to_u64()]) } else if t.at >= pos && k > 0 { k -= 1 }
+    if prefix != "" && k > 0 { k -= 1 }
+    if !is_punct(d.toks[k], LP) && !is_punct(d.toks[k], COMMA) {
+        if !is_build(base_of(q.w.x.path(d.file))) || prefix == "" { return .None }
+        for r in STAR_RULES { if r.0.starts_with(prefix) { out.push(Item { name: r.0.clone(), kind: K_RULE, detail: "built in" }) } }
+        for r in STAR_FUNCS { if r.0.starts_with(prefix) { out.push(Item { name: r.0.clone(), kind: K_FUNC, detail: "built in" }) } }
+        for m in d.f.imports { if m.name.len > 0 { let n = d.f.str_of(if m.alias.len > 0 { m.alias } else { m.name }); if n.starts_with(prefix) { out.push(Item { name: n, kind: K_FUNC, detail: d.f.str_of(m.path) }) } } }
+        for y in q.w.x.files[d.file.to_u64()].file.syms { if y.parent == NONE && y.kind != K_TARGET { let n = d.f.str_of(y.name); if n.starts_with(prefix) { out.push(Item { name: n, kind: y.kind, detail: "" }) } } }
+        return .Some(out)
+    }
+    let b = if is_punct(d.toks[k], LP) { k } else { opener(d.toks, k) }
+    if !is_punct(d.toks[b], LP) || b == 0 || d.toks[b - 1].kind != T_IDENT { return .None }
+    let c = q.callee(d, b - 1)
+    let given: Vec<str> = []
+    for x in kwargs(d.toks, b).0 { let n = d.tok_text(x.t); if n != prefix || prefix == "" { given.push(n) } }
+    let all: Vec<(str, str)> = []
+    if c.k == CALL_MACRO { for n in q.params(c.r).names { all.push((n.clone(), "")) } }
+    else if c.k == CALL_NATIVE || c.k == CALL_RULE || c.k == CALL_FUNC {
+        if c.k == CALL_RULE {
+            let f = q.w.x.files[c.r.file.to_u64()].file
+            for y in f.syms { if y.parent == c.r.sym && y.kind == K_FIELD { all.push((f.str_of(y.name), type_word(attr_letter(f.str_of(y.ty))))) } }
+        }
+        let rows: Vec<str> = if c.k == CALL_FUNC { [c.attrs.clone()] } else { [c.attrs.clone(), STAR_COMMON.clone()] }
+        for r in rows { for w in std.text.split(r, " ") { if w != "" { let ws = std.text.split(w, ":"); all.push((ws[0].clone(), type_word(ws[1].byte(0)))) } } }
+    } else { return .None }
+    for w in all { if w.0.starts_with(prefix) && !w.0.starts_with("_") && !given.contains(w.0) { out.push(Item { name: w.0.clone(), kind: K_FIELD, detail: w.1.clone() }) } }
+    .Some(out)
+}
+
+fn opener(toks: [Tok], i: u64) -> u64 {
+    let k = i
+    while k > 0 {
+        k -= 1
+        if is_close(toks[k]) { k = back_group(toks, k) } else if is_open(toks[k]) { return k }
+    }
+    0
+}
+
+/// Inside `load("...", "|")`: what the file defines.
+fn Q.load_names(mut q: Q, d: Doc, i: u64, typed: str, mut out: Vec<Item>) -> bool {
+    let b = opener(d.toks, i)
+    if b == 0 || !is_punct(d.toks[b], LP) || d.toks[b - 1].h != PY_LOAD { return false }
+    if b + 1 == i { q.bzl_files(d, typed, mut out); return true }
+    if d.toks[b + 1].kind != T_STR { return true }
+    let l = q.label(d.file, d.str_at(b + 1))
+    if l.path == "" { return true }
+    let f = q.w.x.find(l.path) ?? { q.need(.File(l.path)); return true }
+    let e = q.w.x.files[f.to_u64()].file
+    for y in e.syms {
+        if y.parent != NONE || y.kind == K_TARGET { continue }
+        let n = e.str_of(y.name)
+        if n.starts_with(typed) && !n.starts_with("_") && !out.any({ o => o.name == n }) { out.push(Item { name: n, kind: y.kind, detail: "" }) }
+    }
+    true
+}
+
+fn Q.bzl_files(mut q: Q, d: Doc, typed: str, mut out: Vec<Item>) { q.label_items(d, typed, true, mut out) }
+
+fn Q.labels_from(mut q: Q, d: Doc, typed: str, mut out: Vec<Item>) { q.label_items(d, typed, false, mut out) }
+
+/// Labels that continue `typed`: repositories after `@`, packages after `//`, targets after `:`.
+fn Q.label_items(mut q: Q, d: Doc, typed: str, bzl: bool, mut out: Vec<Item>) {
+    let own = q.star_owner(q.w.x.path(d.file)) ?? return
+    let cut = (try std.text.find(typed, "//")).ok()
+    if typed.starts_with("@") && cut is .None {
+        for a in q.w.proj.mods[own].deps { let n = "@${a.name}"; if n.starts_with(typed) { out.push(Item { name: n, kind: K_MODULE, detail: "@@${a.to}" }) } }
+        return
+    }
+    let colon = (try std.text.find(typed, ":")).ok()
+    if cut is .Some(c) && colon is .None {
+        let l = q.label(d.file, "${typed[0..c]}//:x")
+        if l.path == "" { return }
+        let head = typed[0..c + 2].clone()
+        for f in q.w.x.files {
+            if !(f.file.lang is .Starlark) || !under(f.path, l.root) { continue }
+            let b = base_of(f.path)
+            if if bzl { !b.ends_with(".bzl") } else { !is_build(b) } { continue }
+            let dir = dir_of(f.path)
+            let pkg = if dir.len() > l.root.len() { dir[l.root.len() + 1..].clone() } else { "" }
+            let n = if bzl { "$head$pkg:$b" } else { "$head$pkg" }
+            if n.starts_with(typed) && out.len() < 1000 && !out.any({ o => o.name == n }) { out.push(Item { name: n, kind: K_MODULE, detail: "package" }) }
+        }
+        return
+    }
+    let e = if colon is .Some(c) { c + 1 } else { 0 }
+    let head = typed[0..e].clone()
+    let l = q.label(d.file, if head == "" || head == ":" { ":x" } else { "${head}x" })
+    if l.path == "" { return }
+    let dir = if l.pkg == "" { l.root.clone() } else { "${l.root}/${l.pkg}" }
+    if q.build_file(l) is .Some(f) && !bzl {
+        let e2 = q.w.x.files[f.to_u64()].file
+        for y in e2.syms { if y.kind == K_TARGET { let n = "$head${e2.str_of(y.name)}"; if n.starts_with(typed) { out.push(Item { name: n, kind: K_TARGET, detail: e2.str_of(y.ty) }) } } }
+    }
+    if head == "" || bzl {
+        for f in q.w.x.dir_files(dir) { let b = base_of(q.w.x.path(f)); if !is_build(b) && (!bzl || b.ends_with(".bzl")) && "$head$b".starts_with(typed) { out.push(Item { name: "$head$b", kind: K_MODULE, detail: "file" }) } }
+    }
+}

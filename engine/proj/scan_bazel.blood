@@ -1,0 +1,421 @@
+/// Finds and resolves Bazel workspaces from what is on disk: `.bazelrc`, module files, the lock
+/// file, registries and their caches, the output base, a vendor directory.
+namespace langserve
+
+/// What the workspace's settings say about resolution.
+pub struct Rc {
+    pub registries: Vec<str>
+    pub vendor: str
+    /// `external` in the output base, when the workspace was built here.
+    pub external: str
+    pub bazel: str
+    pub pinned: bool
+    pub no_dev: bool = false
+    pub modules: Vec<(str, str)> = []
+    pub repos: Vec<(str, str)> = []
+    pub yank_ok: Vec<str> = []
+    pub caches: Vec<str> = []
+    /// WORKSPACE repositories are visible beside those of modules.
+    pub workspace: bool = false
+    pub bzlmod: bool = true
+}
+
+/// Splits an rc line into words, honouring quotes and comments.
+fn rc_words(l: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let w = ""
+    let q: u8 = 0
+    let any = false
+    let i: u64 = 0
+    while i < l.len() {
+        let c = l.byte(i)
+        let e = i + 1
+        while e < l.len() && !l.is_char_boundary(e) { e += 1 }
+        if q == 0 && (c == ' ' || c == '\t' || c == '\r') { if any { out.push(w); w = ""; any = false } }
+        else if q == 0 && c == '#' && !any { break }
+        else if c == q && q != 0 { q = 0 }
+        else if q == 0 && (c == '"' || c == '\'') { q = c; any = true }
+        else if c == '\\' && e < l.len() { w.push(l[e..e + 1]); any = true; e += 1 }
+        else { w.push(l[i..e]); any = true }
+        i = e
+    }
+    if any { out.push(w) }
+    out
+}
+
+/// Reads the flags that matter from the rc files Bazel would read for `dir`.
+pub fn read_rc(dir: str) -> Rc needs { std.sys.Fs, std.sys.Env } {
+    let rc = Rc { registries: [], vendor: "", external: "", bazel: BAZEL_LATEST, pinned: false }
+    let home = env("HOME")
+    let files: Vec<str> = ["/etc/bazel.bazelrc", "$dir/.bazelrc", "$home/.bazelrc"]
+    // Flags with the config they belong to.
+    let flags: Vec<(str, str)> = []
+    let on: Vec<str> = [""]
+    let i: u64 = 0
+    while i < files.len() && i < 20 {
+        let t = (slurp(files[i]) ?? "").replace("\\\n", " ")
+        i += 1
+        for l in std.text.split(t, "\n") {
+            let w = rc_words(l)
+            if w.len() < 2 { continue }
+            if w[0] == "import" || w[0] == "try-import" {
+                let f = w[1].replace("%workspace%", dir)
+                if !files.contains(f) { files.push(f) }
+                continue
+            }
+            let c = cut(w[0], ':')
+            let config = if c < w[0].len() { w[0][c + 1..].clone() } else { "" }
+            let k: u64 = 1
+            while k < w.len() {
+                let f = w[k].clone()
+                k += 1
+                if !f.starts_with("--") { continue }
+                // `--flag value` is as good as `--flag=value`.
+                if !f.contains("=") && k < w.len() && !w[k].starts_with("-") { f = "$f=${w[k]}"; k += 1 }
+                if config == "" && f.starts_with("--config=") { on.push(f[9..].clone()) }
+                flags.push((config.clone(), f))
+            }
+        }
+    }
+    for f in flags {
+        if !on.contains(f.0) { continue }
+        let e = cut(f.1, '=')
+        let v = if e < f.1.len() { let t = f.1[e + 1..].clone(); t.replace("%workspace%", dir) } else { "" }
+        let yes = v == "" || v == "true" || v == "1" || v == "yes"
+        let to = if v.contains("=") { v[cut(v, '=') + 1..].clone() } else { "" }
+        let pair = (v[0..cut(v, '=')].clone(), if to != "" { join_path(dir, to) } else { "" })
+        match f.1[2..e] {
+            "registry" => rc.registries.push(trim_slash(v))
+            "vendor_dir" => { rc.vendor = v }
+            "ignore_dev_dependency" => { rc.no_dev = yes }
+            "override_module" => rc.modules.push(pair)
+            "override_repository" | "inject_repository" => rc.repos.push(pair)
+            "allow_yanked_versions" => { for y in std.text.split(v, ",") { rc.yank_ok.push(y.clone()) } }
+            "repository_cache" => { if v != "" { rc.caches.push(v) } }
+            "enable_workspace" => { rc.workspace = yes }
+            "enable_bzlmod" | "experimental_enable_bzlmod" => { rc.bzlmod = yes }
+            "noenable_bzlmod" => { rc.bzlmod = false }
+            _ => {}
+        }
+    }
+    for y in std.text.split(env("BZLMOD_ALLOW_YANKED_VERSIONS"), ",") { if y != "" { rc.yank_ok.push(y.clone()) } }
+    if rc.vendor != "" && !rc.vendor.starts_with("/") { rc.vendor = "$dir/${rc.vendor}" }
+    if rc.registries.len() == 0 { rc.registries.push("https://bcr.bazel.build") }
+    // `bazel-out` leads into the output base, beside `external`.
+    for link in ["$dir/bazel-out", "$dir/bazel-${base_of(dir)}"] {
+        if rc.external != "" { break }
+        if move (try std.sys.Fs.read_link(link)).ok() is .Some(t) {
+            let at = std.text.find(t, "/execroot/") ?? 0
+            if at > 0 {
+                rc.external = "${t[0..at]}/external"
+                rc.caches.push("${dir_of(t[0..at])}/cache/repos/v1")
+            }
+        }
+    }
+    let v = env("USE_BAZEL_VERSION")
+    if v == "" { for l in std.text.split(slurp("$dir/.bazeliskrc") ?? "", "\n") { if l.starts_with("USE_BAZEL_VERSION=") { v = l[18..].trim() } } }
+    if v == "" { let t = slurp("$dir/.bazelversion") ?? ""; v = t[0..cut(t, '\n')].trim() }
+    if v != "" && v.byte(0) >= '0' && v.byte(0) <= '9' {
+        rc.pinned = !v.contains("x") && !v.contains("*")
+        rc.bazel = if rc.pinned { v } else { v.replace("x", "999").replace("*", "999") }
+    }
+    if cmp_version(rc.bazel, "8.0.0-0") is .Less { rc.workspace = true }
+    if cmp_version(rc.bazel, "7.0.0-0") is .Less && !(slurp("$dir/.bazelrc") ?? "").contains("enable_bzlmod") { rc.bzlmod = false }
+    let user = env("USER")
+    let cache = env("XDG_CACHE_HOME")
+    if cache == "" { cache = "$home/.cache" }
+    for d in ["$cache/bazel/_bazel_$user/cache/repos/v1", "$cache/bazel-repo", "/private/var/tmp/_bazel_$user/cache/repos/v1"] { rc.caches.push(d.clone()) }
+    rc
+}
+
+fn trim_slash(s: str) -> str { if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+/// Where downloads made by a build-mode run, or a user's mirror, keep registry files.
+pub fn cache_root() -> str needs { std.sys.Env } {
+    let c = env("LANGSERVE_CACHE")
+    if c != "" { return c }
+    let x = env("XDG_CACHE_HOME")
+    if x != "" { "$x/langserve" } else { "${env("HOME")}/.cache/langserve" }
+}
+
+pub fn registry_file(url: str) -> str needs { std.sys.Env } {
+    let tail = url.clone()
+    for p in ["https://", "http://"] { if tail.starts_with(p) { tail = tail[p.len()..].clone() } }
+    "${cache_root()}/registry/$tail"
+}
+
+/// What `MODULE.bazel.lock` records: registry files by hash (empty for a file known not to
+/// exist), and the directories of local repositories that extensions made.
+pub struct Lock { pub hashes: Map<str, str>, pub dirs: Vec<(str, str)> }
+
+pub fn read_lock(text: str) -> Lock {
+    let k = Lock { hashes: Map.new(), dirs: [] }
+    // One entry a line, always: Bazel writes the file so that merges work.
+    for l in text.lines() {
+        if !l.trim_start().starts_with("\"http") { continue }
+        let w = std.text.split(l, "\"")
+        if w.len() >= 5 { k.hashes.insert(w[1].clone(), w[3].clone()) }
+        else if w.len() == 3 && w[2].contains("null") { k.hashes.insert(w[1].clone(), "") }
+    }
+    if text.contains("local_repository\"") { let _ = try lock_dirs(text, mut k.dirs) }
+    k
+}
+
+fn lock_dirs(text: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+    let src = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(src)
+    let exts = c.get_field("moduleExtensions")? ?? return
+    while exts.next_field()? is .Some(x) {
+        // `@@host+//pkg:file.bzl%name`
+        let key = std.text.from_utf8_lossy(x.key_raw)
+        let host = if key.starts_with("@@") { key[2..cut(key, '/')].clone() } else { "" }
+        let name = key[cut(key, '%')..].clone()
+        let per = x.value
+        while per.next_field()? is .Some(os) {
+            let specs = os.value.get_field("generatedRepoSpecs")? ?? continue
+            while specs.next_field()? is .Some(r) {
+                let rule = r.value.opt_str("repoRuleId")? ?? (r.value.opt_str("ruleClassName")? ?? "")
+                if !rule.ends_with("local_repository") { continue }
+                let at = r.value.get_field("attributes")? ?? continue
+                if at.opt_str("path")? is .Some(p) && name.len() > 1 { out.push((ext_repo(host, name[1..], std.text.from_utf8_lossy(r.key_raw)), p)) }
+            }
+        }
+    }
+}
+
+/// Module files parsed for one workspace, reused by the next.
+pub struct BzlCache { pub files: Map<str, u64>, pub mods: Vec<BMod>, pub texts: Map<str, Vec<u8>> }
+pub fn BzlCache.new() -> BzlCache { BzlCache { files: Map.new(), mods: [], texts: Map.new() } }
+
+/// Contents of a registry file from disk: a `file://` registry, our own downloads, or Bazel's
+/// repository cache through the hashes in the lock file. The flag says the answer is final.
+fn registry_read(url: str, lock: Lock, caches: Vec<str>) -> (Option<Vec<u8>>, bool) needs { std.sys.Fs, std.sys.Env } {
+    if url.starts_with("file://") { return ((try std.sys.Fs.read(url[7..])).ok(), true) }
+    if !url.starts_with("http") { return ((try std.sys.Fs.read(url)).ok(), true) }
+    let mine = registry_file(url)
+    if (try std.sys.Fs.read(mine)).ok() is .Some(b) { return (.Some(b), true) }
+    if lock.hashes.lookup_str(url) is .Some(h) {
+        if h == "" { return (.None, true) }
+        for d in caches { if (try std.sys.Fs.read("$d/content_addressable/sha256/$h/file")).ok() is .Some(b) { return (.Some(b), true) } }
+        return (.None, false)
+    }
+    (.None, is_there("$mine.404"))
+}
+
+/// Repositories on disk, by directory name.
+struct Shelf { dir: str, names: Set<str> }
+
+fn shelf(dir: str) -> Shelf needs { std.sys.Fs } {
+    let s = Shelf { dir: dir.clone(), names: Set.new() }
+    if dir != "" { for n in names_in(dir) { s.names.insert(n.clone()) } }
+    s
+}
+
+/// The directory of canonical repository `name`, whose host module has version `v`: as Bazel 8
+/// names it, with the `~` of Bazel 7, or with the version that Bazel 6 and 7.0 added.
+fn locate(shelves: Vec<Shelf>, name: str, v: str) -> str {
+    if name == "" { return "" }
+    for s in shelves {
+        if s.names.len() == 0 { continue }
+        if s.names.contains(name) { return "${s.dir}/$name" }
+        let c = cut(name, '+')
+        if c == name.len() { continue }
+        let host = if c == 0 { "_main" } else { name[0..c].clone() }
+        let rest = name[c..].clone()
+        let tail = rest.replace("+", "~")
+        for n in ["$host$tail", if tail == "~" { host.clone() } else { "" }, if tail == "~" { "$host~$v" } else { "$host~$v$tail" }, if tail == "~" { "$host~override" } else { "$host~override$tail" }] {
+            if n != "" && s.names.contains(n) { return "${s.dir}/$n" }
+        }
+    }
+    ""
+}
+
+/// Resolves the workspace at `dir` into `p`, reusing `cache`. Returns the registry URLs that only
+/// the network has, and whether the graph is complete.
+pub fn resolve_bazel(dir: str, space: u32, root: str, mut cache: BzlCache, mut p: Project) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Env } {
+    let need: Vec<str> = []
+    let rc = read_rc(dir)
+    let lock = read_lock(slurp("$dir/MODULE.bazel.lock") ?? "")
+    let shelves: Vec<Shelf> = [shelf(rc.vendor), shelf(rc.external)]
+    let z = Bzl.new(dir, rc.registries)
+    z.online = true
+    z.bazel = rc.bazel.clone()
+    z.pinned = rc.pinned
+    z.no_dev = rc.no_dev
+    z.flags = rc.modules.clone()
+    z.yank_ok = rc.yank_ok.clone()
+    z.tools = .Some(bazel_tools(rc.bazel))
+    // The Bazel that built here says exactly what its tools need.
+    if !rc.pinned && rc.external != "" {
+        if (try std.sys.Fs.read("${rc.external}/bazel_tools/MODULE.bazel")).ok() is .Some(b) { z.tools = .Some(read_module(b)) }
+        for n in shelves[1].names.items_view() { if n.contains("~") { z.bazel = "7.999"; break } }
+    }
+    z.files = std.mem.replace(mut cache.files, Map.new())
+    z.mods = std.mem.replace(mut cache.mods, [])
+    z.step()
+    for _r in 0..200 {
+        if z.want.len() == 0 { break }
+        for f in std.mem.take(mut z.want) {
+            if f.starts_with("fetched:") {
+                let at = locate(shelves, "${f[8..]}+", "")
+                let b = (try std.sys.Fs.read("$at/MODULE.bazel")).ok()
+                if at != "" && b is .Some(src) { z.give(f, .Some(src.view_of())) } else { z.lose(f) }
+                continue
+            }
+            let r = registry_read(f, lock, rc.caches)
+            if r.0 is .Some(src) { z.give(f, .Some(src.view_of())) }
+            else if r.1 { z.give(f, .None) } else { z.lose(f); need.push(f.clone()) }
+        }
+        z.step()
+    }
+    let g = z.graph()
+    for y in z.metadata(g) {
+        if !cache.texts.contains_str(y.1) {
+            let r = registry_read(y.1, lock, rc.caches)
+            if r.0 is .None && !r.1 { need.push(y.1.clone()) }
+            cache.texts.insert(y.1.clone(), r.0 ?? [])
+        }
+        if cache.texts.get_view_str(y.1) is .Some(b) && b.len() > 0 { z.check_yanked(mut g, y.0, b.view_of()) }
+    }
+    let ms = z.modules(mut g)
+    let have: u64 = 0
+    let names: Map<str, str> = Map.new()
+    for m in ms { names.insert(m.name.clone(), m.version.clone()) }
+    for d in lock.dirs { g.dirs.push((d.0.clone(), if d.1.starts_with("/") { d.1.clone() } else { normal("$dir/${d.1}") })) }
+    // Repositories of extensions, fetched or not.
+    let extra: Vec<Module> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..ms.len() { for a in ms[i].deps {
+        if names.contains_str(a.to) || seen.contains(a.to) { continue }
+        seen.insert(a.to.clone())
+        let host = "${a.to[0..cut(a.to, '+')]}+"
+        let at = locate(shelves, a.to, names.lookup_str(host) ?? "")
+        for d in g.dirs { if at == "" && d.0 == a.to { at = d.1.clone() } }
+        extra.push(Module { lang: .Starlark, name: a.to.clone(), dir: at, external: true, space })
+    } }
+    // What an extension made but nobody imports is still named by its siblings.
+    for s in shelves { for n in s.names.items_view() {
+        let c = n.replace("~", "+").replace("_main+", "+")
+        if cut(c, '+') + 1 >= c.len() || seen.contains(c) || names.contains_str(c) { continue }
+        seen.insert(c.clone())
+        extra.push(Module { lang: .Starlark, name: c, dir: "${s.dir}/$n", external: true, space })
+    } }
+    let total: u64 = 0
+    let visible = !(rc.workspace && (is_there("$dir/WORKSPACE") || is_there("$dir/WORKSPACE.bazel") || is_there("$dir/WORKSPACE.bzlmod")))
+    for i in 0..ms.len() {
+        let k = Module { ..ms[i] }
+        k.space = space
+        k.external = i > 0 && (k.dir == "" || !under(k.dir, root))
+        if i == 0 && !visible { k.sure = false }
+        if k.dir == "" { k.dir = locate(shelves, k.name, k.version) }
+        if k.dir == "" { k.dir = registry_dir(g.nodes[i]) }
+        for r in rc.repos {
+            if r.0 == k.name { k.dir = r.1.clone() }
+            if i > 0 { continue }
+            let hit = false
+            for a in k.deps { if a.name == r.0 { hit = true; for j in 0..extra.len() { if extra[j].name == a.to { extra[j].dir = r.1.clone() } } } }
+            if !hit { k.deps.push(Alias { name: r.0.clone(), to: r.0.clone() }); extra.push(Module { lang: .Starlark, name: r.0.clone(), dir: r.1.clone(), external: true, space }) }
+        }
+        if k.name == "bazel_tools" || i == 0 { } else { total += 1; if k.dir != "" { have += 1 } }
+        p.mods.push(k)
+    }
+    let made = extra.len()
+    for m in move extra { p.mods.push(m) }
+    for q in move g.problems { p.problems.push(q) }
+    p.status.push(Status { adapter: "bazel", dir: dir.clone(), ok: g.complete, detail: "$total modules resolved, $have with sources on disk, $made extension repositories${if g.complete { "" } else if need.len() > 0 { "; ${need.len()} registry files are not on this machine" } else { "; graph incomplete" }}" })
+    cache.files = std.mem.replace(mut z.files, Map.new())
+    cache.mods = std.mem.replace(mut z.mods, [])
+    let done = g.complete
+    // Unreachable files may be there for the next workspace's lock file.
+    for f in need { let _ = cache.files.remove(f) }
+    (need, done)
+}
+
+/// A module of a `file://` registry whose sources are a directory next to it.
+fn registry_dir(n: BNode) -> str needs { std.sys.Fs } {
+    if !n.registry.starts_with("file://") { return "" }
+    let reg = n.registry[7..].clone()
+    let v: std.json.Value = std.json.Value.parse(slurp("$reg/modules/${n.name}/${n.version}/source.json") ?? return "") ?? return ""
+    if json_str(v, "type") != "local_path" { return "" }
+    let base: std.json.Value = std.json.Value.parse(slurp("$reg/bazel_registry.json") ?? "{}") ?? return ""
+    let at = json_str(v, "path")
+    let from = json_str(base, "module_base_path")
+    if at.starts_with("/") { return at }
+    if from != "" { at = "$from/$at" }
+    if at.starts_with("/") { normal(at) } else { normal("$reg/$at") }
+}
+
+fn json_str(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) && x.as_str() is .Some(s) { s } else { "" } }
+
+/// Resolves every Bazel workspace in the index. Returns the registry URLs that only the network
+/// has.
+pub fn scan_bazel(root: str, x: Index, mut p: Project) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let need: Vec<str> = []
+    let complete = true
+    let space: u32 = 0
+    let cache = BzlCache.new()
+    for e in 0..x.files.len() {
+        if x.files[e].external { continue }
+        let b = base_of(x.files[e].path)
+        if b != "MODULE.bazel" && b != "WORKSPACE" && b != "WORKSPACE.bazel" { continue }
+        let dir = dir_of(x.files[e].path)
+        let both = x.find("$dir/MODULE.bazel") is .Some(_)
+        if b != "MODULE.bazel" && both { continue }
+        let mods = b == "MODULE.bazel"
+        if mods && !read_rc(dir).bzlmod && (x.find("$dir/WORKSPACE") is .Some(_) || x.find("$dir/WORKSPACE.bazel") is .Some(_)) { mods = false }
+        space += 1
+        for l in std.text.split(slurp("$dir/.bazelignore") ?? "", "\n") { let t = l.trim(); if t != "" && !t.starts_with("#") { p.skips.push(join_path(dir, t)) } }
+        if mods {
+            let r = resolve_bazel(dir, space, root, mut cache, mut p)
+            for u in r.0 { if !need.contains(u) { need.push(u.clone()) } }
+            if !r.1 { complete = false }
+        } else {
+            // Macros add repositories nobody can enumerate without running them.
+            complete = false
+            let at = e
+            if b == "MODULE.bazel" { for n in ["WORKSPACE.bazel", "WORKSPACE"] { if x.find("$dir/$n") is .Some(f) { at = f.to_u64() } } }
+            scan_workspace(dir, space, x.files[at], mut p)
+        }
+    }
+    if space == 0 && root != "" { p.mods.push(Module { lang: .Starlark, name: "", dir: root.clone() }) }
+    if space > 0 && complete { p.sure |= 1 << Lang.Starlark.id() }
+    need
+}
+
+/// A workspace without modules: the repositories its WORKSPACE file spells out.
+fn scan_workspace(dir: str, space: u32, e: Entry, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
+    let rc = read_rc(dir)
+    let shelves: Vec<Shelf> = [shelf(rc.vendor), shelf(rc.external)]
+    let deps: Vec<Alias> = []
+    let found: Vec<Module> = []
+    let text = slurp(e.path) ?? ""
+    for y in e.file.syms {
+        if y.kind != K_TARGET { continue }
+        let n = e.file.str_of(y.name)
+        let rule = e.file.str_of(y.ty)
+        if rule == "workspace" { deps.push(Alias { name: n, to: "" }); continue }
+        deps.push(Alias { name: n.clone(), to: n.clone() })
+        let at = ""
+        if rule == "local_repository" || rule == "new_local_repository" {
+            let body = text[clip(text, y.start)..clip(text, y.end)].clone()
+            let q = std.text.split(body, "path = \"")
+            if q.len() > 1 { at = join_path(dir, std.text.split(q[1], "\"")[0]) }
+        }
+        if at == "" { at = locate(shelves, n, "") }
+        found.push(Module { lang: .Starlark, name: n, dir: at, external: true, space })
+    }
+    // Everything fetched by macros is in the output base.
+    for s in shelves { for n in s.names.items_view() {
+        if n.starts_with("@") || n.starts_with(".") || deps.any({ d => d.name == n }) { continue }
+        deps.push(Alias { name: n.clone(), to: n.clone() })
+        found.push(Module { lang: .Starlark, name: n.clone(), dir: "${s.dir}/$n", external: true, space })
+    } }
+    p.mods.push(Module { lang: .Starlark, name: "", dir: dir.clone(), deps, space })
+    let n = found.len()
+    for m in move found { p.mods.push(m) }
+    p.status.push(Status { adapter: "bazel", dir: dir.clone(), ok: true, detail: "WORKSPACE with $n repositories, read without running its macros" })
+}
+
+fn join_path(dir: str, p: str) -> str { if p.starts_with("/") { normal(p) } else { normal("$dir/$p") } }
+
+fn clip(s: str, at: u32) -> u64 { if at.to_u64() < s.len() { at.to_u64() } else { s.len() } }

@@ -37,8 +37,9 @@ build/langserve ask failures symbol=Session.send --root ~/src/requests
 ### Editors
 
 Run `langserve serve` on stdin/stdout. It supports hover, definition, type definition,
-implementation, references, highlight, symbols, completion, signature help, rename, call hierarchy,
-inlay hints (failures a declaration does not mention) and diagnostics. `rename` edits only uses it
+implementation, references, highlight, symbols, completion (with the import a name needs), signature
+help, rename, call and type hierarchy, semantic tokens, folding, selection, inlay hints (failures a
+declaration does not mention), diagnostics, quick fixes and formatting through the usual formatters. `rename` edits only uses it
 resolved, and says how many it left alone. The commands `langserve.build` and `langserve.status`
 run the build tools and report on them.
 
@@ -48,6 +49,11 @@ run the build tools and report on them.
 { "mcpServers": { "langserve": { "command": "langserve", "args": ["mcp", "--root", "/path/to/repo"] } } }
 ```
 
+The same server debugs: `debug_launch`, `debug_attach`, breakpoints, stepping, stacks, variables and
+evaluation for Go (delve), Python (debugpy), Rust and native programs (gdb or lldb) and Java (built
+in, needs only a JDK). Each answer says why the program stopped and shows the source, stack and
+locals there. `langserve debug` gives the same tools in a terminal.
+
 ## Modes
 
 | mode | what it does |
@@ -56,6 +62,12 @@ run the build tools and report on them.
 | `source` | best effort from sources, installed toolchains and build files, running nothing |
 | `build` | asks the build systems for source roots, dependencies and compiler errors |
 | `auto` | `source` at once, upgraded in the background as `build` answers arrive |
+
+The language server is progressive in every language. It answers `initialize` before reading
+anything, works from the sources as soon as they are indexed, checks open files first and the rest of
+the workspace in the background (`background_check = false` turns that off), and takes in each build
+tool's answer the moment it arrives: first the project's shape, then what the compilers say. Requests
+are never held up by a build.
 
 A diagnostic is reported only when the engine knows everything it depends on. If an import, a base
 class or a macro could not be resolved, nothing is claimed about names that might come from it.
@@ -78,6 +90,9 @@ detect = ["pants.toml"]         # run where this file is; omit to run once at th
 command = ["./tools/langserve-model"]
 format = "json"                 # or "paths": one source root a line, with `language`
 replaces = ["python"]
+
+[format]                        # default: gofmt, rustfmt, ruff or black, google-java-format, buildifier
+python = ["black", "-q", "-"]   # reads standard input; {path} is the file
 
 [[debugger]]
 name = "my-debugger"

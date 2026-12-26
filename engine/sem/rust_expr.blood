@@ -1,0 +1,1264 @@
+/// Rust expressions, patterns and calls: what a value's type is, by reading tokens forward.
+namespace langserve
+
+/// Nested evaluations allowed; real code stays far below.
+pub const RS_DEPTH: u32 = 60
+
+const RS_RETURN: u32 = hash(b"return")
+const RS_BREAK: u32 = hash(b"break")
+const RS_CONTINUE: u32 = hash(b"continue")
+const RS_LOOP: u32 = hash(b"loop")
+const RS_COLLECT: u32 = hash(b"collect")
+/// Calls that add what they are given to a collection, which types an empty one.
+const RS_FILLS: [u32; 7] = [hash(b"push"), hash(b"insert"), hash(b"push_back"), hash(b"push_front"), hash(b"extend"), hash(b"set"), hash(b"send")]
+
+fn rs_kw(t: Tok, h: u32) -> bool { t.kind == T_IDENT && t.h == h }
+
+/// Whether nothing in `t` is left open.
+fn rs_full(t: Ty) -> bool {
+    if !t.known() { return false }
+    for a in t.args { if !rs_full(a) { return false } }
+    true
+}
+
+/// Two views of one type, each filling what the other leaves open.
+fn rs_merge(a: Ty, b: Ty) -> Ty {
+    if !a.known() || a.is_b("never") { return if b.known() { b.clone() } else { a.clone() } }
+    if !b.known() || b.is_b("never") { return a.clone() }
+    if a.is_b("int") || a.is_b("float") { return if b.k == TY_BUILTIN { b.clone() } else { a.clone() } }
+    if a.k != b.k || a.r != b.r || a.name != b.name { return a.clone() }
+    let o = a.clone()
+    for i in 0..b.args.len() { if i < o.args.len() { o.args[i] = rs_merge(o.args[i], b.args[i]) } else { o.args.push(b.args[i].clone()) } }
+    o
+}
+
+// ---- Names
+
+/// The value or type parameter `h` names at `pos`. Items of a body are found by their owner.
+fn rust_local(cx: Cx, h: u32, pos: u32, ns: u8) -> u32 {
+    if ns == NS_MAC || cx.order.len == 0 { return NONE }
+    let lo: u64 = 0
+    let hi = cx.order.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if cx.locals[cx.order[m].to_u64()].h < h { lo = m + 1 } else { hi = m }
+    }
+    let best = NONE
+    let from: u32 = 0
+    while lo < cx.order.len() {
+        let i = cx.order[lo]
+        let l = cx.locals[i.to_u64()]
+        lo += 1
+        if l.h != h { break }
+        if l.how == L_ITEM || l.how == L_USE || ns == NS_TYPE && l.how != L_TPARAM { continue }
+        if l.at == pos { return i }
+        if l.from <= pos && pos < l.to && (best == NONE || l.from >= from) { best = i; from = l.from }
+    }
+    best
+}
+
+/// The declaration around `pos`, counting constants, whose values may hold items.
+pub fn rust_enclosing(f: File, pos: u32) -> u32 {
+    let best = NONE
+    for i in 0..f.syms.len() {
+        let s = f.syms[i]
+        if s.start > pos { break }
+        if pos < s.end && (s.kind <= K_CTOR || s.kind == K_IMPL || s.kind == K_MODULE || s.kind == K_CONST || s.kind == K_VAR) { best = i.to_u32() }
+    }
+    best
+}
+
+/// Whether an item written in a body stands between local `l` and its use at `at`.
+fn rust_outside(f: File, l: Local, at: u32) -> bool {
+    let s = rust_enclosing(f, at)
+    while s != NONE {
+        let y = f.syms[s.to_u64()]
+        if l.at >= y.start { return false }
+        let inner = y.parent != NONE && rs_body(f.syms[y.parent.to_u64()].kind)
+        if inner || l.how != L_TPARAM && rs_body(y.kind) { return true }
+        s = y.parent
+    }
+    false
+}
+
+/// A name with nothing before it.
+pub fn Q.rust_ident(mut q: Q, cx: Cx, h: u32, at: u32, ns: u8) -> Hit {
+    if ns != NS_MAC && cx.env.get(h) is .Some(t) { return Hit { def: DEF_BUILTIN, path: t.name.clone(), ty: t.as_type() } }
+    let l = rust_local(cx, h, at, ns)
+    if l != NONE && !(cx.doc && rust_outside(q.w.x.files[cx.file.to_u64()].file, cx.locals[l.to_u64()], at)) {
+        let y = cx.locals[l.to_u64()]
+        let ty = q.rust_local_ty(cx, l)
+        return Hit { def: DEF_LOCAL, local: l, ty: if y.how == L_TPARAM { ty.as_type() } else { ty } }
+    }
+    q.rust_global(cx.file, q.rust_owner(cx, at), h, ns)
+}
+
+pub fn Q.rust_owner(q: Q, cx: Cx, at: u32) -> u32 { if cx.doc { rust_enclosing(q.w.x.files[cx.file.to_u64()].file, at) } else { cx.owner } }
+
+pub fn Q.rust_local_ty(mut q: Q, cx: Cx, i: u32) -> Ty {
+    let l = cx.locals[i.to_u64()]
+    let key = Ref { file: cx.file, sym: l.at }
+    if q.rs.locals.lookup(key) is .Some(t) { return t }
+    if q.depth > RS_DEPTH - 10 || q.burn() { return Ty {} }
+    q.rs.locals.insert(key, Ty {})
+    q.depth += 1
+    let t = q.rust_local_now(cx, l)
+    q.depth -= 1
+    if q.fuel > 0 { q.rs.locals.insert(key, t.clone()) } else { let _ = q.rs.locals.remove(key) }
+    t
+}
+
+priv fn Q.rust_local_now(mut q: Q, cx: Cx, l: Local) -> Ty {
+    if l.how == L_TPARAM {
+        let s = q.rust_owner(cx, l.at)
+        while s != NONE {
+            let y = q.w.x.sym(Ref { file: cx.file, sym: s })
+            if y.tparams.len > 0 && y.kind != K_VARIANT && y.kind != K_MODULE && rust_tparams_of(q.w.x.files[cx.file.to_u64()].file, y.tparams).contains(l.h) { return q.rust_param(Ref { file: cx.file, sym: s }, l.h) }
+            s = y.parent
+        }
+        return Ty { k: TY_PARAM, name: std.text.from_utf8_lossy(cx.src[l.at.to_u64()..l.nend.to_u64()]) }
+    }
+    if l.how == L_OPAQUE || l.how == L_ITEM || l.how == L_USE { return Ty {} }
+    let said = if l.ty_b > l.ty_a { q.rust_type_at(cx, l.ty_a.to_u64(), l.ty_b.to_u64()) } else { Ty {} }
+    if l.how == L_SELF { return if said.known() { said } else { q.rust_self(cx.file, q.rust_owner(cx, l.at)) } }
+    let t = said
+    if l.how == L_CLOSURE { if !rs_full(t) { t = rs_merge(t, q.rust_closure_param(cx, l.in_a.to_u64(), l.nth.to_u64())) } }
+    else if l.in_b > l.in_a && !rs_full(t) {
+        let a = l.in_a.to_u64()
+        let b = l.in_b.to_u64()
+        let v = q.rust_expr(cx, a, b).0
+        if !v.known() && t.args.len() > 0 && b >= a + 5 && is_punct(cx.toks[b - 1], RP) && rs_kw(cx.toks[b - 3], RS_COLLECT) {
+            // `let v: Vec<_> = it.collect();`
+            let src = q.rust_expr(cx, a, b - 4).0.clone()
+            let e = q.rust_elem(src)
+            t = q.rust_collected(t, e)
+        }
+        if l.how == L_ITER { v = q.rust_elem(v) } else if l.how == L_PLAIN && l.nth == 1 { v = q.rust_await(v) }
+        t = rs_merge(t, v)
+    }
+    if l.pat_b > l.pat_a { return q.rust_pat(cx, l.pat_a.to_u64(), l.pat_b.to_u64(), t, l.at, 0) }
+    if cx.doc && t.k == TY_INST && !l.param && t.r.file == q.rust_std() && !rs_full(t) { return q.rust_filled(cx, l, t) }
+    t
+}
+
+/// `Vec<_>` and friends with the element type an iterator has.
+priv fn Q.rust_collected(q: Q, t: Ty, e: Ty) -> Ty {
+    if t.k != TY_INST || !e.known() { return t.clone() }
+    let o = t.clone()
+    if t.args.len() == 0 { return o }
+    if q.rust_is(t, "Result") || q.rust_is(t, "Option") {
+        o.args[0] = q.rust_collected(t.args[0], if e.args.len() > 0 { e.args[0].clone() } else { Ty {} })
+        if t.args.len() > 1 && e.args.len() > 1 { o.args[1] = rs_merge(t.args[1], e.args[1]) }
+        return o
+    }
+    let n = q.w.x.name(t.r)
+    if n == "HashMap" || n == "BTreeMap" { if e.is_b("tuple") { for i in 0..2u64 { if i < o.args.len() { o.args[i] = rs_merge(o.args[i], e.arg(i)) } } } }
+    else { o.args[0] = rs_merge(o.args[0], e) }
+    o
+}
+
+/// The type of a collection that starts empty, from the first thing put into it.
+priv fn Q.rust_filled(mut q: Q, cx: Cx, l: Local, t: Ty) -> Ty {
+    let lo: u64 = 0
+    let hi = cx.toks.len - 1
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if cx.toks[m].end <= l.nend { lo = m + 1 } else { hi = m }
+    }
+    let i = lo
+    let tries: u32 = 0
+    while i + 4 < cx.toks.len && cx.toks[i].at < l.to && tries < 3 {
+        if cx.toks[i].kind == T_IDENT && cx.toks[i].h == l.h && is_punct(cx.toks[i + 1], DOT) && has(RS_FILLS, cx.toks[i + 2].h) && is_punct(cx.toks[i + 3], LP) && !is_punct(cx.toks[i - 1], DOT) {
+            tries += 1
+            let e = past_group(cx.toks, i + 3)
+            let parts = rust_split(cx.toks, i + 4, e - 1)
+            let o = t.clone()
+            let ext = cx.toks[i + 2].h == hash(b"extend")
+            for k in 0..parts.len() - 1 {
+                if parts[k] >= parts[k + 1] - 1 { continue }
+                let u = q.rust_expr(cx, parts[k], parts[k + 1] - 1).0
+                if ext { let e = q.rust_elem(u); o = q.rust_collected(o, e); continue }
+                // `Vec::insert(index, value)` gives its element second.
+                let n = q.w.x.name(t.r)
+                let at = if parts.len() == 3 && (n == "Vec" || n == "VecDeque") { if k == 0 { continue }; 0 } else { k }
+                if at < o.args.len() { o.args[at] = rs_merge(o.args[at], u) }
+            }
+            if rs_full(o.arg(0)) { return o }
+        }
+        i += 1
+    }
+    t.clone()
+}
+
+// ---- Patterns
+
+/// The type the pattern `[from, b)` gives the name at byte `at` when it matches a `t`.
+priv fn Q.rust_pat(mut q: Q, cx: Cx, from: u64, b: u64, t: Ty, at: u32, depth: u32) -> Ty {
+    let a = from
+    if depth > 16 || q.burn() { return Ty {} }
+    while a < b && (is_punct(cx.toks[a], AMP) || is_punct(cx.toks[a], pk("&&")) || is_punct(cx.toks[a], PIPE) || rs_kw(cx.toks[a], RS_MUT) || rs_kw(cx.toks[a], RS_REF) || rs_kw(cx.toks[a], RS_BOX)) { a += 1 }
+    if a >= b { return Ty {} }
+    // Alternatives.
+    let p = rust_find(cx.toks, a, b, PIPE)
+    if p < b { return if cx.toks[p].at > at { q.rust_pat(cx, a, p, t, at, depth + 1) } else { q.rust_pat(cx, p + 1, b, t, at, depth + 1) } }
+    let k = cx.toks[a]
+    if k.kind == T_IDENT && k.at == at { return t.clone() }
+    if a + 1 < b && is_punct(cx.toks[a + 1], AT) { return q.rust_pat(cx, a + 2, b, t, at, depth + 1) }
+    if is_punct(k, LP) || is_punct(k, LB) {
+        let e = past_group(cx.toks, a) - 1
+        let parts = rust_split(cx.toks, a + 1, e)
+        let j = rs_part(cx.toks, parts, at)
+        if j >= parts.len() - 1 { return Ty {} }
+        if is_punct(k, LB) {
+            let u = t.clone()
+            for _i in 0..4 { if !u.is_b("slice") && u.known() { u = q.rust_deref(u) } }
+            // `rest @ ..` is a slice of the same.
+            let rest = parts[j + 1] - 1 > parts[j] + 1 && is_punct(cx.toks[parts[j] + 1], AT)
+            return if rest { u } else { q.rust_pat(cx, parts[j], parts[j + 1] - 1, u.arg(0), at, depth + 1) }
+        }
+        if parts.len() == 2 { return q.rust_pat(cx, a + 1, e, t, at, depth + 1) }
+        let u = if t.is_b("tuple") { t.clone() } else { q.rust_deref(t) }
+        return q.rust_pat(cx, parts[j], parts[j + 1] - 1, u.arg(rs_slot(cx.toks, parts, j, u.args.len())), at, depth + 1)
+    }
+    if k.kind != T_IDENT && !is_punct(k, PATHSEP) && !is_punct(k, LT) { return Ty {} }
+    let o = a
+    while o < b && !is_punct(cx.toks[o], LP) && !is_punct(cx.toks[o], LC) { o = if is_open(cx.toks[o]) { past_group(cx.toks, o) } else { o + 1 } }
+    if o >= b { return Ty {} }
+    let brace = is_punct(cx.toks[o], LC)
+    let h = q.rust_path_at(cx, a, o, false, if brace { NS_TYPE } else { NS_VAL }).hit
+    let e = past_group(cx.toks, o) - 1
+    let parts = rust_split(cx.toks, o + 1, e)
+    let j = rs_part(cx.toks, parts, at)
+    if j >= parts.len() - 1 { return Ty {} }
+    let s = parts[j]
+    let z = parts[j + 1] - 1
+    let own = q.rust_ctor_of(h, t)
+    if brace {
+        while s < z && (rs_kw(cx.toks[s], RS_REF) || rs_kw(cx.toks[s], RS_MUT)) { s += 1 }
+        if s >= z { return Ty {} }
+        let f = q.rust_ctor_field(h, own, cx.toks[s].h)
+        return if s + 1 < z && is_punct(cx.toks[s + 1], COLON) { q.rust_pat(cx, s + 2, z, f, at, depth + 1) } else { f }
+    }
+    let pay = q.rust_payload(h, own)
+    q.rust_pat(cx, s, z, pay.arg(rs_slot(cx.toks, parts, j, pay.args.len())), at, depth + 1)
+}
+
+/// Which of the comma-separated `parts` holds byte `at`.
+priv fn rs_part(toks: [Tok], parts: Vec<u64>, at: u32) -> u64 {
+    for j in 0..parts.len() - 1 { if parts[j] < parts[j + 1] - 1 && toks[parts[j]].at <= at && at < toks[parts[j + 1] - 2].end { return j } }
+    parts.len()
+}
+
+/// The field that part `j` matches, counting from the end after a `..`.
+priv fn rs_slot(toks: [Tok], parts: Vec<u64>, j: u64, n: u64) -> u64 {
+    let have = parts.len() - 1
+    if have > 0 && parts[have - 1] >= parts[have] - 1 { have -= 1 }
+    for k in 0..j { if parts[k + 1] - 1 == parts[k] + 1 && is_punct(toks[parts[k]], pk("..")) { return if n + j >= have { n + j - have } else { n } } }
+    j
+}
+
+/// The enum or struct instance a constructor `h` builds, with the arguments `t` has.
+priv fn Q.rust_ctor_of(q: Q, h: Hit, t: Ty) -> Ty {
+    let r = h.ty.r
+    if r.file == NONE || r.sym == NONE { return Ty {} }
+    let y = q.w.x.sym(r)
+    if y.kind == K_VARIANT { r = Ref { file: r.file, sym: y.parent } }
+    if t.k == TY_INST && t.r == r { return t.clone() }
+    // Seen through a pointer.
+    for a in t.args { if a.k == TY_INST && a.r == r { return a.clone() } }
+    Ty { k: TY_INST, r, args: h.ty.args.clone() }
+}
+
+/// What the tuple constructor `h` holds, as a tuple.
+priv fn Q.rust_payload(mut q: Q, h: Hit, own: Ty) -> Ty {
+    let r = if h.def == DEF_SYM { h.r } else { h.ty.r }
+    if r.file == NONE || r.sym == NONE { return Ty {} }
+    let y = q.w.x.sym(r)
+    let text = if y.kind == K_VARIANT { y.tparams } else if y.kind == K_STRUCT { y.ty } else { return Ty {} }
+    let src: Vec<u8> = q.w.x.files[r.file.to_u64()].file.bytes(text).to_vec()
+    let env = q.rust_env(own.r, own.args, own)
+    let t = q.rust_eval(r.file, if own.r.sym == NONE { r.sym } else { own.r.sym }, move env, src)
+    // `(T)` reads as a parenthesised type, but is a payload of one.
+    if y.pmax == 1 { Ty.of("tuple", [t]) } else { t }
+}
+
+/// Field `f` of the braced constructor `h`.
+pub fn Q.rust_ctor_field(mut q: Q, h: Hit, own: Ty, f: u32) -> Ty {
+    let c = q.rust_ctor_hit(h, own, f)
+    c.ty
+}
+
+pub fn Q.rust_ctor_hit(mut q: Q, h: Hit, own: Ty, f: u32) -> Hit {
+    if h.def == DEF_SYM && q.w.x.sym(h.r).kind == K_VARIANT {
+        for r in q.rust_children(h.r, f) {
+            let env = q.rust_env(own.r, own.args, own)
+            let text: Vec<u8> = q.w.x.files[r.file.to_u64()].file.bytes(q.w.x.sym(r).ty).to_vec()
+            return Hit { def: DEF_SYM, r, ty: q.rust_eval(r.file, own.r.sym, move env, text) }
+        }
+        return Hit.none()
+    }
+    if own.k != TY_INST { return Hit.none() }
+    if q.w.x.sym(own.r).kind == K_ALIAS { return q.rust_member(q.rust_alias(own), f, RS_FIELD) }
+    q.rust_member(own, f, RS_FIELD)
+}
+
+// ---- Calls
+
+/// The parameters a call leaves open, and what its arguments make of them.
+struct RsInfer { names: Vec<u32>, got: Vec<Ty>, base: Env, sig: RsSig }
+
+fn RsInfer.env(o: RsInfer, open: bool) -> Env {
+    let e = Env { hs: o.base.hs.clone(), ts: [] }
+    for t in o.base.ts { e.ts.push(rs_subst(t, o.got, open, 0)) }
+    for i in 0..o.names.len() {
+        e.hs.push(o.names[i])
+        e.ts.push(if o.got[i].known() { o.got[i].clone() } else if open && i < 200 { Ty { k: TY_PARAM, name: "_", ptr: (i + 1).to_u8() } } else { Ty {} })
+    }
+    e
+}
+
+/// `t` with its open parameters replaced by what is known of them.
+priv fn rs_subst(t: Ty, got: Vec<Ty>, open: bool, depth: u32) -> Ty {
+    if t.k == TY_PARAM && t.ptr > 0 {
+        let i = t.ptr.to_u64() - 1
+        return if i < got.len() && got[i].known() { got[i].clone() } else if open { t.clone() } else { Ty {} }
+    }
+    let o = t.clone()
+    if depth < 8 { for i in 0..o.args.len() { o.args[i] = rs_subst(t.args[i], got, open, depth + 1) } }
+    o
+}
+
+/// Starts inferring a call of `f` from its type arguments and those of its arguments that are no
+/// closures. `skip` is the receiver written as first argument: `Type::method(x)`.
+priv fn Q.rust_infer(mut q: Q, cx: Cx, f: Ty, targs: Vec<Ty>, args: Vec<(u64, u64)>, skip: u64) -> RsInfer {
+    let file = q.w.x.files[f.r.file.to_u64()].file
+    let y = q.w.x.sym(f.r)
+    let o = RsInfer { names: rust_tparams_of(file, y.tparams), got: [], base: Env {}, sig: q.rust_sig(f.r) }
+    for i in 0..o.names.len() { o.got.push(if i < targs.len() { targs[i].clone() } else { Ty {} }) }
+    let env = q.rust_fn_env(f)
+    for i in 0..env.hs.len() { if env.ts[i].known() { o.base.hs.push(env.hs[i]); o.base.ts.push(env.ts[i].clone()) } }
+    if y.parent != NONE {
+        let own = enclosing_type(file, y.parent)
+        if own != NONE { for h in rust_tparams_of(file, file.syms[own.to_u64()].tparams) { if o.base.get(h) is .None && !o.names.contains(h) { o.names.push(h); o.got.push(Ty {}) } } }
+    }
+    if o.names.len() == 0 { return o }
+    // `Wrap::new(x)`: `Self` is the impl's type with those parameters open.
+    if y.parent != NONE && q.w.x.sym(Ref { file: f.r.file, sym: y.parent }).kind == K_IMPL {
+        for i in 0..o.base.hs.len() {
+            if o.base.hs[i] != RS_BIGSELF || o.base.ts[i].k != TY_INST || o.base.ts[i].args.len() > 0 { continue }
+            let text: Vec<u8> = q.w.x.files[f.r.file.to_u64()].file.side_text(q.w.x.sym(Ref { file: f.r.file, sym: y.parent })).to_vec()
+            let t = q.rust_eval(f.r.file, y.parent, rs_open(o.names), text)
+            if t.k == TY_INST { o.base.ts[i] = t }
+        }
+    }
+    for k in skip..args.len() {
+        if k - skip >= o.sig.ps.len() || args[k].0 >= args[k].1 || rs_closure_at(cx.toks, args[k].0) { continue }
+        q.rust_learn(cx, f, mut o, k - skip, args[k])
+    }
+    o
+}
+
+fn rs_closure_at(toks: [Tok], a: u64) -> bool {
+    let i = a
+    while rs_kw(toks[i], RS_MOVE) || rs_kw(toks[i], RS_ASYNC) { i += 1 }
+    is_punct(toks[i], PIPE) || is_punct(toks[i], pk("||"))
+}
+
+/// Takes what argument `arg` of a call says about its open parameters.
+priv fn Q.rust_learn(mut q: Q, cx: Cx, f: Ty, mut o: RsInfer, k: u64, arg: (u64, u64)) {
+    let p = q.rust_sig_param(f, o.sig, k, o.env(true))
+    if !p.known() { return }
+    let open = p.k == TY_PARAM && p.ptr > 0
+    if !open && !rs_mentions(p, 0) { return }
+    let a = q.rust_expr(cx, arg.0, arg.1).0
+    if !a.known() { return }
+    let _ = q.rust_unify(p, a, mut o.got, 0)
+    if open {
+        // Its bounds say more: `F: Fn(A) -> B`, `I: Iterator<Item = T>`.
+        let b = q.rust_param_in(f, o.names[p.ptr.to_u64() - 1], o.env(true))
+        for t in b.args { if rs_mentions(t, 0) {
+            let fnv = a.clone()
+            if t.is_b("fn") && a.k == TY_FUNC { fnv = q.rust_fn_value(a) }
+            let _ = q.rust_unify(t, fnv, mut o.got, 0)
+        } }
+    } else if p.is_b("fn") && a.k == TY_FUNC { let v = q.rust_fn_value(a); let _ = q.rust_unify(p, v, mut o.got, 0) }
+}
+
+/// Whether an open parameter occurs in `t`.
+priv fn rs_mentions(t: Ty, depth: u32) -> bool {
+    if t.k == TY_PARAM && t.ptr > 0 { return true }
+    if depth > 8 { return false }
+    for a in t.args { if rs_mentions(a, depth + 1) { return true } }
+    false
+}
+
+/// A named function as a value of `fn` type: only its result is worked out.
+priv fn Q.rust_fn_value(mut q: Q, f: Ty) -> Ty { Ty.of("fn", [q.rust_ret(f)]) }
+
+/// What calling `f` yields, its arguments unseen.
+pub fn Q.rust_ret(mut q: Q, f: Ty) -> Ty {
+    let none: Vec<Local> = []
+    let ord: Vec<u32> = []
+    let toks: Vec<Tok> = []
+    let src: Vec<u8> = []
+    let cx = Cx { src: src.view_of(), toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file: f.r.file, lang: .Rust, owner: NONE, env: Env {} }
+    q.rust_call(cx, f, [], [], 0)
+}
+
+/// What calling `f` with `args` yields.
+pub fn Q.rust_call(mut q: Q, cx: Cx, f: Ty, targs: Vec<Ty>, args: Vec<(u64, u64)>, hops: u32) -> Ty {
+    if q.depth > RS_DEPTH || hops > 4 || q.burn() { return Ty {} }
+    if f.is_b("fn") { return f.arg(0) }
+    if f.k == TY_PARAM { for b in f.args { if b.is_b("fn") { return b.arg(0) } }; return Ty {} }
+    if f.k == TY_INST {
+        let d = q.rust_deref(f)
+        return if d.known() { q.rust_call(cx, d, targs, args, hops + 1) } else { Ty {} }
+    }
+    if f.k == TY_TYPE {
+        let y = q.w.x.sym(f.r)
+        if y.kind == K_ALIAS { return q.rust_call(cx, q.rust_alias(f), targs, args, hops + 1) }
+        return q.rust_build(cx, f.r, f.r, f.args, args)
+    }
+    if f.k != TY_FUNC { return Ty {} }
+    let y = q.w.x.sym(f.r)
+    if y.kind == K_VARIANT { return q.rust_build(cx, f.r, Ref { file: f.r.file, sym: y.parent }, f.args, args) }
+    if !is_callable(y.kind) { return Ty {} }
+    q.depth += 1
+    // `Type::method(x, ...)` writes the receiver as an argument.
+    let skip: u64 = if y.flags & S_STATIC == 0 && y.kind == K_METHOD && args.len() == y.pmin.to_u64() + 1 { 1 } else { 0 }
+    let o = q.rust_infer(cx, f, targs, args, skip)
+    for k in skip..args.len() { if o.names.len() > 0 && k - skip < o.sig.ps.len() && args[k].0 < args[k].1 && rs_closure_at(cx.toks, args[k].0) { q.rust_learn(cx, f, mut o, k - skip, args[k]) } }
+    let env = o.env(false)
+    let t = if o.sig.rb > o.sig.ra {
+        let text: Vec<u8> = o.sig.src[o.sig.toks[o.sig.ra].at.to_u64()..o.sig.toks[o.sig.rb - 1].end.to_u64()].to_vec()
+        q.rust_eval(f.r.file, f.r.sym, move env, text)
+    } else if y.ty.len == 0 { rs_unit() } else {
+        let text: Vec<u8> = q.w.x.files[f.r.file.to_u64()].file.bytes(y.ty).to_vec()
+        q.rust_eval(f.r.file, f.r.sym, move env, text)
+    }
+    q.depth -= 1
+    if y.flags & S_ASYNC != 0 { Ty.of("future", [t]) } else { t }
+}
+
+/// A value of `own` made by its constructor `ctor`, its type arguments read off the payload.
+priv fn Q.rust_build(mut q: Q, cx: Cx, ctor: Ref, own: Ref, given: Vec<Ty>, args: Vec<(u64, u64)>) -> Ty {
+    let f = q.w.x.files[own.file.to_u64()].file
+    let names = rust_tparams_of(f, q.w.x.sym(own).tparams)
+    if names.len() == 0 { return Ty { k: TY_INST, r: own } }
+    let got: Vec<Ty> = []
+    for i in 0..names.len() { got.push(if i < given.len() { given[i].clone() } else { Ty {} }) }
+    let open = rs_open(names)
+    let y = q.w.x.sym(ctor)
+    let text: Vec<u8> = f.bytes(if y.kind == K_VARIANT { y.tparams } else { y.ty }).to_vec()
+    if text.len() > 0 && args.len() > 0 {
+        let p = q.rust_eval(own.file, own.sym, move open, text)
+        for k in 0..args.len() {
+            if args[k].0 >= args[k].1 { continue }
+            let want = if y.pmax == 1 { p.clone() } else { p.arg(k) }
+            if rs_mentions(want, 0) { let a = q.rust_expr(cx, args[k].0, args[k].1).0; let _ = q.rust_unify(want, a, mut got, 0) }
+        }
+    }
+    Ty { k: TY_INST, r: own, args: got }
+}
+
+/// The type parameter `nth` of the closure at token `i` has, from the call it is given to.
+priv fn Q.rust_closure_param(mut q: Q, cx: Cx, i: u64, nth: u64) -> Ty {
+    if !cx.doc { return Ty {} }
+    let s = i
+    while s > 0 && (rs_kw(cx.toks[s - 1], RS_MOVE) || rs_kw(cx.toks[s - 1], RS_ASYNC)) { s -= 1 }
+    if s == 0 || !(is_punct(cx.toks[s - 1], LP) || is_punct(cx.toks[s - 1], COMMA)) { return Ty {} }
+    let o = s - 1
+    while o > 0 && !is_open(cx.toks[o]) { o = if is_close(cx.toks[o]) { back_group(cx.toks, o) } else { o }; if o > 0 { o -= 1 } }
+    if o == 0 || !is_punct(cx.toks[o], LP) || s - o > 3000 { return Ty {} }
+    let c = rust_recv(cx.toks, o - 1)
+    if c.1 { return Ty {} }
+    let v = q.rust_callee(cx, c.0, o)
+    let f = v.0
+    for _k in 0..4 { if f.k == TY_INST { f = q.rust_deref(f) } }
+    if f.k == TY_PARAM { for b in f.args { if b.is_b("fn") { f = b.clone(); break } } }
+    let args = rs_call_args(cx.toks, o)
+    let k: u64 = 0
+    while k < args.len() && args[k].0 != s { k += 1 }
+    if f.is_b("fn") { let p = f.arg(k + 1); return if p.is_b("fn") { p.arg(nth + 1) } else { Ty {} } }
+    if f.k != TY_FUNC || !is_callable(q.w.x.sym(f.r).kind) { return Ty {} }
+    let y = q.w.x.sym(f.r)
+    let skip: u64 = if y.flags & S_STATIC == 0 && y.kind == K_METHOD && args.len() == y.pmin.to_u64() + 1 { 1 } else { 0 }
+    if k < skip { return Ty {} }
+    let sig = q.rust_infer(cx, f, v.1, args, skip)
+    let env = sig.env(true)
+    let p = q.rust_sig_param(f, sig.sig, k - skip, env)
+    if p.k == TY_PARAM && p.ptr > 0 {
+        let b = q.rust_param_in(f, sig.names[p.ptr.to_u64() - 1], sig.env(false))
+        for t in b.args { if t.is_b("fn") { return t.arg(nth + 1) } }
+        return Ty {}
+    }
+    for _k in 0..4 { if p.k == TY_INST { p = q.rust_deref(p) } }
+    if p.k == TY_PARAM { for t in p.args { if t.is_b("fn") { p = t.clone(); break } } }
+    if !p.is_b("fn") { return Ty {} }
+    let r = p.arg(nth + 1)
+    if rs_mentions(r, 0) { Ty {} } else { r }
+}
+
+/// The argument ranges of the call whose `(` is token `o`.
+pub fn rs_call_args(toks: [Tok], o: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let e = past_group(toks, o)
+    if e <= o + 2 { return out }
+    let s = o + 1
+    let i = s
+    while i < e - 1 {
+        // A closure's own parameter list has commas too.
+        if i == s {
+            let j = i
+            while rs_kw(toks[j], RS_MOVE) || rs_kw(toks[j], RS_ASYNC) { j += 1 }
+            if is_punct(toks[j], PIPE) { i = rust_find(toks, j + 1, e - 1, PIPE); if i < e - 1 { i += 1 }; continue }
+        }
+        if is_punct(toks[i], COMMA) { out.push((s, i)); s = i + 1; i = s; continue }
+        if is_punct(toks[i], PATHSEP) && is_punct(toks[i + 1], LT) { let z = past_angles(toks, i + 1); i = if z < e { z } else { e - 1 }; continue }
+        i = if is_open(toks[i]) { past_group(toks, i) } else { i + 1 }
+    }
+    if s < e - 1 { out.push((s, e - 1)) }
+    out
+}
+
+/// The function expression `[a, o)` and the type arguments its last segment gives.
+priv fn Q.rust_callee(mut q: Q, cx: Cx, a: u64, o: u64) -> (Ty, Vec<Ty>) {
+    // `recv.name` or `recv.name::<T>`; else a path or any expression.
+    let e = o
+    let targs: Vec<Ty> = []
+    if e > a + 1 && is_punct(cx.toks[e - 1], GT) {
+        let l = rs_back_angles(cx.toks, e - 1)
+        if l > a + 1 && is_punct(cx.toks[l - 1], PATHSEP) { targs = q.rust_args(cx, l + 1, e - 1); e = l - 1 }
+    }
+    if e >= a + 2 && cx.toks[e - 1].kind == T_IDENT && is_punct(cx.toks[e - 2], DOT) {
+        let t = q.rust_expr(cx, a, e - 2).0
+        return (q.rust_member(t, cx.toks[e - 1].h, RS_METHOD).ty, targs)
+    }
+    if cx.toks[a].kind == T_IDENT || is_punct(cx.toks[a], LT) {
+        let p = q.rust_path_at(cx, a, o, false, NS_VAL)
+        if p.end >= o { return (p.hit.ty, p.args) }
+    }
+    (q.rust_expr(cx, a, o).0, targs)
+}
+
+/// The `<` matching the `>` at `i`.
+pub fn rs_back_angles(toks: [Tok], i: u64) -> u64 {
+    let d: u64 = 0
+    let k = i
+    while k > 0 && i - k < 400 {
+        if is_close(toks[k]) { k = back_group(toks, k) }
+        else if is_punct(toks[k], GT) { d += 1 }
+        else if is_punct(toks[k], LT) { d -= 1; if d == 0 { return k } }
+        else if is_punct(toks[k], SEMI) || is_open(toks[k]) { return i }
+        if k == 0 { break }
+        k -= 1
+    }
+    i
+}
+
+/// Where the postfix expression that ends at token `e` begins. True when it cannot be told.
+pub fn rust_recv(toks: [Tok], e: u64) -> (u64, bool) {
+    let i = e
+    loop {
+        let t = toks[i]
+        let more = false
+        if is_punct(t, QUES) { if i == 0 { return (0, true) }; i -= 1; continue }
+        if is_punct(t, GT) {
+            // `name::<T>` as a callee, or `<T as Trait>::name`.
+            let l = rs_back_angles(toks, i)
+            if l == i { return (i, true) }
+            if l == 0 { return (0, false) }
+            if is_punct(toks[l - 1], PATHSEP) && l > 1 { i = l - 2; continue }
+            if toks[l - 1].kind == T_IDENT && !is_keyword(.Rust, toks[l - 1].h) { i = l - 1; continue }
+            return (l, false)
+        }
+        if is_close(t) {
+            let g = back_group(toks, i)
+            if g == 0 { return (0, !is_open(toks[0])) }
+            let p = toks[g - 1]
+            if is_punct(t, RC) {
+                // A literal's type, or the block of a keyword expression.
+                if is_punct(p, BANG) && g > 1 { i = g - 2; more = true }
+                else if p.kind == T_IDENT && !is_keyword(.Rust, p.h) && toks[g].flags & F_NL == 0 { return rs_block_head(toks, g) }
+                else if rs_kw(p, RS_UNSAFE) || rs_kw(p, RS_ASYNC) || rs_kw(p, RS_LOOP) { return (g - 1, false) }
+                else if rs_kw(p, RS_MOVE) { return (if g > 1 && rs_kw(toks[g - 2], RS_ASYNC) { g - 2 } else { g - 1 }, false) }
+                else { return rs_block_head(toks, g) }
+            } else if p.kind == T_IDENT && !is_keyword(.Rust, p.h) || rs_kw(p, RS_BIGSELF) || is_close(p) && !is_punct(p, RC) || is_punct(p, QUES) || is_punct(p, GT) && rs_back_angles(toks, g - 1) > 0 && is_punct(toks[rs_back_angles(toks, g - 1) - 1], PATHSEP) { i = g - 1; continue }
+            else if is_punct(p, BANG) && g > 1 && toks[g - 2].kind == T_IDENT { i = g - 2; more = true }
+            else { i = g }
+        } else if t.kind != T_IDENT && t.kind != T_STR && t.kind != T_NUM && t.kind != T_CHAR { return (i, true) }
+        let _ = more
+        if i >= 2 && (is_punct(toks[i - 1], DOT) || is_punct(toks[i - 1], PATHSEP)) {
+            if is_punct(toks[i - 1], PATHSEP) && toks[i - 2].kind != T_IDENT && !is_punct(toks[i - 2], GT) { return (i - 1, false) }
+            i -= 2
+            continue
+        }
+        return (i, false)
+    }
+}
+
+/// Where the statement-like expression whose last block opens at `g` begins: `match x {`,
+/// `if c {} else {`, or a struct literal.
+priv fn rs_block_head(toks: [Tok], g: u64) -> (u64, bool) {
+    let k = g
+    while k > 0 && g - k < 200 {
+        k -= 1
+        let t = toks[k]
+        if is_close(t) { k = back_group(toks, k); continue }
+        if rs_kw(t, RS_MATCH) { return (k, false) }
+        if rs_kw(t, RS_IF) { if k > 0 && rs_kw(toks[k - 1], RS_ELSE) { continue }; return (k, false) }
+        if rs_kw(t, RS_WHILE) || rs_kw(t, RS_FOR) || rs_kw(t, RS_FN) { return (k, true) }
+        if is_open(t) || is_punct(t, SEMI) || is_punct(t, COMMA) || is_punct(t, EQ) || is_punct(t, FATARROW) || is_punct(t, AMP) || rs_kw(t, RS_RETURN) || rs_kw(t, RS_LET) || rs_kw(t, RS_IN) {
+            if k + 1 == g { return (g, false) }
+            // `Foo::<T> { .. }`
+            return (k + 1, toks[k + 1].kind != T_IDENT)
+        }
+    }
+    (g, true)
+}
+
+// ---- Expressions
+
+/// Binding strength of the binary operator at `i`, and its token count; 0 when there is none.
+priv fn rs_op(toks: [Tok], i: u64, b: u64) -> (u32, u64) {
+    let t = toks[i]
+    if t.kind == T_IDENT { return if t.h == RS_AS { (12, 1) } else { (0, 0) } }
+    if t.kind != T_PUNCT { return (0, 0) }
+    let n = if i + 1 < b { toks[i + 1] } else { t }
+    let glued = i + 1 < b && n.at == t.end && n.kind == T_PUNCT
+    if (t.h == LT || t.h == GT) && glued && n.h == t.h { return if i + 2 < b && is_punct(toks[i + 2], EQ) && toks[i + 2].at == n.end { (1, 3) } else { (9, 2) } }
+    if (t.h == LT || t.h == GT) && glued && t.h == GT && n.h == pk(">=") { return (1, 2) }
+    if t.h == LT && glued && n.h == pk("<=") { return (1, 2) }
+    match t.h {
+        STAR | SLASH | PERCENT => (11, 1)
+        PLUS | MINUS => (10, 1)
+        AMP => (8, 1)
+        CARET => (7, 1)
+        PIPE => (6, 1)
+        LT | GT => (5, 1)
+        EQ => (1, 1)
+        _ => {
+            if t.h == pk("==") || t.h == pk("!=") || t.h == pk("<=") || t.h == pk(">=") { return (5, 1) }
+            if t.h == pk("&&") { return (4, 1) }
+            if t.h == pk("||") { return (3, 1) }
+            if t.h == pk("..") { return (2, if glued && n.h == EQ { 2 } else { 1 }) }
+            if t.h == pk("+=") || t.h == pk("-=") || t.h == pk("*=") || t.h == pk("/=") || t.h == pk("%=") || t.h == pk("^=") || t.h == pk("&=") || t.h == pk("|=") { return (1, 1) }
+            (0, 0)
+        }
+    }
+}
+
+const SLASH: u32 = 47
+const PERCENT: u32 = 37
+const CARET: u32 = 94
+
+/// The type of the expression in `[a, b)`, and the token after what was understood.
+pub fn Q.rust_expr(mut q: Q, cx: Cx, a: u64, b: u64) -> (Ty, u64) {
+    if a >= b || q.depth > RS_DEPTH || q.burn() { return (Ty {}, b) }
+    q.depth += 1
+    let r = q.rust_bin(cx, a, b, 1)
+    q.depth -= 1
+    r
+}
+
+priv fn Q.rust_bin(mut q: Q, cx: Cx, a: u64, b: u64, min: u32) -> (Ty, u64) {
+    if q.depth > RS_DEPTH || q.burn() { return (Ty {}, b) }
+    let l = Ty {}
+    let i = a
+    if is_punct(cx.toks[a], pk("..")) {
+        // `..`, `..b`, `..=b`
+        let s = a + 1
+        if s < b && is_punct(cx.toks[s], EQ) { s += 1 }
+        if s >= b { return (q.rust_lib("RangeFull", []), b) }
+        let r = q.rust_bin(cx, s, b, 3)
+        return (q.rust_lib("RangeTo", [r.0]), r.1)
+    }
+    let u = q.rust_unary(cx, a, b)
+    l = u.0
+    i = u.1
+    while i < b {
+        let o = rs_op(cx.toks, i, b)
+        if o.0 == 0 || o.0 < min { break }
+        if o.0 == 12 {
+            let z = rust_type_end(cx.toks, i + 1, b)
+            l = q.rust_type_at(cx, i + 1, z)
+            i = if z > i { z } else { i + 1 }
+            continue
+        }
+        let s = i + o.1
+        if o.0 == 2 {
+            if s >= b || is_close(cx.toks[s]) || is_punct(cx.toks[s], LC) { return (q.rust_lib("RangeFrom", [l]), s) }
+            let r = q.rust_bin(cx, s, b, 3)
+            l = q.rust_lib(if o.1 == 2 { "RangeInclusive" } else { "Range" }, [rs_merge(if l.is_b("int") { r.0.clone() } else { l.clone() }, l)])
+            i = r.1
+            continue
+        }
+        if s >= b { return (Ty {}, b) }
+        // Comparisons and logic need no right side; it is walked only to find its end.
+        if o.0 == 1 { return (rs_unit(), b) }
+        let need = l.is_b("int") || l.is_b("float") || !l.known() || l.k == TY_INST && o.0 > 5
+        let r = if need || min > 1 { q.rust_bin(cx, s, b, o.0 + 1) } else { q.rust_bin(cx, s, b, o.0 + 1) }
+        if o.0 <= 5 { l = Ty.builtin("bool") }
+        else if l.is_b("int") || l.is_b("float") { if r.0.known() { l = r.0 } }
+        else if l.k == TY_INST {
+            // An operator trait's `Output`; most give the type back.
+            let c = cx.toks[i].h
+            let tr = if c == PLUS { "Add" } else if c == MINUS { "Sub" } else if c == STAR { "Mul" } else if c == SLASH { "Div" } else if c == PIPE { "BitOr" } else if c == AMP { "BitAnd" } else { "" }
+            if q.w.x.name(l.r) != "String" && tr != "" { let out = q.rust_out(l, tr); if out.known() { l = out } }
+        }
+        i = r.1
+    }
+    (l, i)
+}
+
+/// `Output` in `impl tr for t`.
+priv fn Q.rust_out(mut q: Q, t: Ty, tr: str) -> Ty {
+    let h = hash(std.bytes.of_str(tr))
+    for r in q.w.x.named(q.w.x.sym(t.r).h) {
+        let y = q.w.x.sym(r)
+        if y.kind != K_IMPL || y.own != h { continue }
+        for c in q.rust_children(r, RS_OUTPUT) { return rs_inst(q.rust_hit(c, [], t).ty) }
+    }
+    Ty {}
+}
+
+/// The end of the type that starts at `a`, as `as` reads it.
+pub fn rust_type_end(toks: [Tok], a: u64, b: u64) -> u64 {
+    let i = a
+    while i < b && (is_punct(toks[i], AMP) || is_punct(toks[i], STAR) || toks[i].kind == T_LIFETIME || rs_kw(toks[i], RS_MUT) || rs_kw(toks[i], RS_CONST) || rs_kw(toks[i], RS_DYN) || rs_kw(toks[i], RS_IMPL) || rs_kw(toks[i], RS_UNSAFE) || rs_kw(toks[i], RS_EXTERN) || toks[i].kind == T_STR) { i += 1 }
+    if i >= b { return b }
+    if rs_kw(toks[i], RS_FN) && i + 1 < b && is_punct(toks[i + 1], LP) {
+        i = past_group(toks, i + 1)
+        return if i < b && is_punct(toks[i], ARROW) { rust_type_end(toks, i + 1, b) } else { i }
+    }
+    if is_open(toks[i]) { return past_group(toks, i) }
+    if is_punct(toks[i], LT) { i = past_angles(toks, i) }
+    if i < b && is_punct(toks[i], PATHSEP) { i += 1 }
+    while i < b && toks[i].kind == T_IDENT {
+        i += 1
+        if i < b && is_punct(toks[i], LT) && !(i + 1 < b && is_punct(toks[i + 1], LT)) { i = past_angles(toks, i) }
+        if i + 1 < b && is_punct(toks[i], PATHSEP) { i += 1 } else { break }
+    }
+    if i < b { i } else { b }
+}
+
+/// Prefix operators, one primary and its postfixes.
+pub fn Q.rust_unary(mut q: Q, cx: Cx, from: u64, b: u64) -> (Ty, u64) {
+    let a = from
+    let star: u32 = 0
+    while a < b {
+        let t = cx.toks[a]
+        if is_punct(t, AMP) || is_punct(t, pk("&&")) || is_punct(t, MINUS) || is_punct(t, BANG) || rs_kw(t, RS_MUT) || is_punct(t, HASH) || rs_kw(t, hash(b"raw")) && a + 1 < b && cx.toks[a + 1].kind == T_IDENT {
+            a = if is_punct(t, HASH) { past_group(cx.toks, a + 1) } else { a + 1 }
+        }
+        else if is_punct(t, STAR) { star += 1; a += 1 }
+        else { break }
+    }
+    if a >= b { return (Ty {}, b) }
+    let p = q.rust_primary(cx, a, b)
+    let r = q.rust_postfix(cx, p, b)
+    while star > 0 {
+        star -= 1
+        if r.0.is_b("ptr") { r.0 = r.0.arg(0) }
+        else if r.0.k == TY_INST && r.0.r.file == q.rust_std() {
+            let n = q.w.x.name(r.0.r)
+            if n != "String" && n != "Vec" && n != "PathBuf" && n != "OsString" { let d = q.rust_deref(r.0); if d.known() { r.0 = d } }
+        }
+    }
+    r
+}
+
+/// A primary: its type, the token after it, and the type arguments a path ended with.
+struct RsPrim { ty: Ty, end: u64, targs: Vec<Ty> }
+fn rs_prim(move ty: Ty, end: u64) -> RsPrim { RsPrim { ty, end, targs: [] } }
+
+fn rs_num(cx: Cx, t: Tok) -> Ty {
+    let s = cx.src[t.at.to_u64()..t.end.to_u64()]
+    let hex = s.len > 1 && s[0] == '0' && (s[1] | 32) == 'x'
+    let f = false
+    for i in 0..s.len {
+        if i > 0 && !hex && s[i] == 'f' || i > 0 && (s[i] == 'u' || s[i] == 'i') { return Ty.builtin(std.text.from_utf8_lossy(s[i..])) }
+        if s[i] == '.' || !hex && (s[i] | 32) == 'e' { f = true }
+    }
+    Ty.builtin(if f { "float" } else { "int" })
+}
+
+priv fn Q.rust_primary(mut q: Q, cx: Cx, a: u64, b: u64) -> RsPrim {
+    let t = cx.toks[a]
+    if t.kind == T_NUM { return rs_prim(rs_num(cx, t), a + 1) }
+    if t.kind == T_CHAR { return rs_prim(Ty.builtin("char"), a + 1) }
+    if t.kind == T_STR {
+        let c = cx.src[t.at.to_u64()]
+        return rs_prim(if c == 'b' { Ty.of("slice", [Ty.builtin("u8")]) } else if c == 'c' { q.rust_lib("CStr", []) } else { Ty.builtin("str") }, a + 1)
+    }
+    if t.kind == T_LIFETIME {
+        // A labelled loop or block.
+        return if a + 2 < b && is_punct(cx.toks[a + 1], COLON) { q.rust_primary(cx, a + 2, b) } else { rs_prim(Ty {}, b) }
+    }
+    if is_punct(t, LP) {
+        let e = past_group(cx.toks, a)
+        if e > b { return rs_prim(Ty {}, b) }
+        let args = rs_call_args(cx.toks, a)
+        if args.len() == 0 { return rs_prim(rs_unit(), e) }
+        if args.len() == 1 && !is_punct(cx.toks[e - 2], COMMA) { return rs_prim(q.rust_expr(cx, a + 1, e - 1).0.clone(), e) }
+        let ts: Vec<Ty> = []
+        for g in args { ts.push(q.rust_expr(cx, g.0, g.1).0.clone()) }
+        return rs_prim(Ty.of("tuple", move ts), e)
+    }
+    if is_punct(t, LB) {
+        let e = past_group(cx.toks, a)
+        if e > b { return rs_prim(Ty {}, b) }
+        return rs_prim(Ty.of("slice", [q.rust_elems(cx, a + 1, e - 1)]), e)
+    }
+    if is_punct(t, LC) { let e = past_group(cx.toks, a); return rs_prim(q.rust_block_ty(cx, a, if e > b { b } else { e }), if e > b { b } else { e }) }
+    if is_punct(t, PIPE) || is_punct(t, pk("||")) { return rs_prim(q.rust_closure_ty(cx, a, b), b) }
+    if t.kind != T_IDENT && !is_punct(t, LT) && !is_punct(t, PATHSEP) { return rs_prim(Ty {}, b) }
+    let n = if a + 1 < b { cx.toks[a + 1] } else { cx.toks[cx.toks.len - 1] }
+    if t.kind == T_IDENT {
+        if t.h == RS_TRUE || t.h == RS_FALSE { return rs_prim(Ty.builtin("bool"), a + 1) }
+        if t.h == hash(b"b") && n.kind == T_CHAR && n.at == t.end { return rs_prim(Ty.builtin("u8"), a + 2) }
+        if t.h == RS_IF { return q.rust_if(cx, a, b) }
+        if t.h == RS_MATCH { return q.rust_match(cx, a, b) }
+        if t.h == RS_UNSAFE || t.h == RS_CONST { return q.rust_primary(cx, if a + 1 < b { a + 1 } else { a }, b).self_or(a, b) }
+        if t.h == RS_ASYNC {
+            let s = if rs_kw(n, RS_MOVE) { a + 2 } else { a + 1 }
+            if s < b && is_punct(cx.toks[s], LC) { let e = past_group(cx.toks, s); return rs_prim(Ty.of("future", [q.rust_block_ty(cx, s, e)]), if e > b { b } else { e }) }
+            if s < b { let c = q.rust_closure_ty(cx, s, b); if c.args.len() > 0 { c.args[0] = Ty.of("future", [c.args[0].clone()]) }; return rs_prim(c, b) }
+            return rs_prim(Ty {}, b)
+        }
+        if t.h == RS_MOVE { return if a + 1 < b { rs_prim(q.rust_closure_ty(cx, a + 1, b), b) } else { rs_prim(Ty {}, b) } }
+        if t.h == RS_RETURN || t.h == RS_BREAK || t.h == RS_CONTINUE { return rs_prim(rs_never(), b) }
+        if t.h == RS_LET { return rs_prim(Ty.builtin("bool"), b) }
+        if t.h == RS_LOOP || t.h == RS_WHILE || t.h == RS_FOR {
+            let h = if t.h == RS_LOOP { a + 1 } else { rs_head(cx.toks, a, b) }
+            let e = if h < b { past_group(cx.toks, h) } else { b }
+            if t.h != RS_LOOP { return rs_prim(rs_unit(), e) }
+            return rs_prim(q.rust_break_ty(cx, h, e), e)
+        }
+    }
+    // A path, a macro call or a struct literal.
+    let z = a
+    if is_punct(cx.toks[z], LT) { z = past_angles(cx.toks, z) } else if is_punct(cx.toks[z], PATHSEP) { z += 1 }
+    else { z += 1 }
+    loop {
+        if z + 1 < b && is_punct(cx.toks[z], PATHSEP) { z = if is_punct(cx.toks[z + 1], LT) { past_angles(cx.toks, z + 1) } else { z + 2 } }
+        else if z < b && z == a + 1 && is_punct(cx.toks[a], PATHSEP) && cx.toks[z].kind == T_IDENT { z += 1 }
+        else { break }
+    }
+    if z > b { z = b }
+    if z + 1 < b && is_punct(cx.toks[z], BANG) && is_open(cx.toks[z + 1]) && cx.toks[z - 1].kind == T_IDENT {
+        let e = past_group(cx.toks, z + 1)
+        return rs_prim(q.rust_macro_ty(cx, z - 1, z + 1, if e > b { b } else { e }), if e > b { b } else { e })
+    }
+    if z < b && is_punct(cx.toks[z], LC) && (cx.toks[z - 1].kind == T_IDENT || is_punct(cx.toks[z - 1], GT)) {
+        let p = q.rust_path_at(cx, a, z, false, NS_TYPE)
+        let e = past_group(cx.toks, z)
+        let ty = if p.hit.ty.k == TY_FUNC { Ty {} } else { rs_inst(p.hit.ty) }
+        if ty.k == TY_INST && q.w.x.sym(ty.r).kind == K_ALIAS { ty = q.rust_alias(ty) }
+        if ty.k == TY_INST && ty.args.len() == 0 && q.w.x.sym(ty.r).tparams.len > 0 { ty = q.rust_literal(cx, ty, p.hit, z, e) }
+        return rs_prim(ty, if e > b { b } else { e })
+    }
+    let p = q.rust_path_at(cx, a, b, false, NS_VAL)
+    let ty = p.hit.ty.clone()
+    if !p.hit.found() && z == a + 1 { ty = q.rust_ident(cx, t.h, t.at, NS_ANY).ty }
+    let end = if p.end > a { p.end } else { a + 1 }
+    if ty.k == TY_TYPE && !(end < b && is_punct(cx.toks[end], LP)) { ty = rs_inst(ty) }
+    RsPrim { ty, end, targs: p.args.clone() }
+}
+
+/// `unsafe` and `const` before something that is no block leave nothing.
+fn RsPrim.self_or(p: RsPrim, a: u64, b: u64) -> RsPrim { if p.end <= a { rs_prim(Ty {}, b) } else { RsPrim { ty: p.ty.clone(), end: p.end, targs: [] } } }
+
+/// The type arguments of a generic struct literal, from its fields.
+priv fn Q.rust_literal(mut q: Q, cx: Cx, ty: Ty, h: Hit, o: u64, e: u64) -> Ty {
+    let names = rust_tparams_of(q.w.x.files[ty.r.file.to_u64()].file, q.w.x.sym(ty.r).tparams)
+    let got: Vec<Ty> = Vec.filled<Ty>(names.len(), Ty {})
+    let at = if h.def == DEF_SYM && q.w.x.sym(h.r).kind == K_VARIANT { h.r } else { ty.r }
+    for g in rs_call_args(cx.toks, o) {
+        let t = cx.toks[g.0]
+        if t.kind != T_IDENT { continue }
+        for r in q.rust_children(at, t.h) {
+            let y = q.w.x.sym(r)
+            if y.kind != K_FIELD { continue }
+            let text: Vec<u8> = q.w.x.files[r.file.to_u64()].file.bytes(y.ty).to_vec()
+            let p = q.rust_eval(r.file, ty.r.sym, rs_open(names), text)
+            if !rs_mentions(p, 0) { continue }
+            let v = q.rust_expr(cx, if g.1 > g.0 + 2 && is_punct(cx.toks[g.0 + 1], COLON) { g.0 + 2 } else { g.0 }, g.1).0
+            let _ = q.rust_unify(p, v, mut got, 0)
+        }
+    }
+    let _ = e
+    Ty { k: TY_INST, r: ty.r, args: got }
+}
+
+/// The element type of `a, b, c` or `x; n`.
+priv fn Q.rust_elems(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
+    if a >= b { return Ty {} }
+    let s = rust_find(cx.toks, a, b, SEMI)
+    if s < b { return q.rust_expr(cx, a, s).0 }
+    let t = Ty {}
+    for g in rs_call_args(cx.toks, a - 1) {
+        t = rs_merge(t, q.rust_expr(cx, g.0, g.1).0)
+        if rs_full(t) && !t.is_b("int") { break }
+    }
+    t
+}
+
+/// What `loop` breaks with.
+priv fn Q.rust_break_ty(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
+    let any = false
+    let i = a
+    while i + 1 < b {
+        if rs_kw(cx.toks[i], RS_BREAK) {
+            any = true
+            let s = i + 1
+            if cx.toks[s].kind == T_LIFETIME { s += 1 }
+            let z = s
+            while z < b && !is_punct(cx.toks[z], SEMI) && !is_punct(cx.toks[z], COMMA) && !is_close(cx.toks[z]) { z = if is_open(cx.toks[z]) { past_group(cx.toks, z) } else { z + 1 } }
+            if z > s { let t = q.rust_expr(cx, s, z).0; if t.known() { return t } }
+        }
+        i += 1
+    }
+    if any { rs_unit() } else { rs_never() }
+}
+
+priv fn Q.rust_if(mut q: Q, cx: Cx, a: u64, b: u64) -> RsPrim {
+    let t = Ty {}
+    let i = a
+    let els = false
+    while i < b {
+        let h = if rs_kw(cx.toks[i], RS_IF) { rs_head(cx.toks, i, b) } else { i }
+        if h >= b { return rs_prim(t, b) }
+        let e = past_group(cx.toks, h)
+        if !rs_full(t) { t = rs_merge(t, q.rust_block_ty(cx, h, e)) }
+        i = e
+        if !(i < b && rs_kw(cx.toks[i], RS_ELSE)) { break }
+        i += 1
+        els = i < b && is_punct(cx.toks[i], LC)
+    }
+    rs_prim(if els { t } else { rs_unit() }, if i > b { b } else { i })
+}
+
+priv fn Q.rust_match(mut q: Q, cx: Cx, a: u64, b: u64) -> RsPrim {
+    let h = rs_head(cx.toks, a, b)
+    if h >= b { return rs_prim(Ty {}, b) }
+    let end = past_group(cx.toks, h) - 1
+    let t = Ty {}
+    let i = h + 1
+    let n: u32 = 0
+    while i < end && n < 40 && !(rs_full(t) && !t.is_b("never")) {
+        n += 1
+        i = rust_find(cx.toks, i, end, FATARROW)
+        if i + 1 >= end { break }
+        let s = i + 1
+        let e = if is_punct(cx.toks[s], LC) { past_group(cx.toks, s) } else { rust_find(cx.toks, s, end, COMMA) }
+        t = rs_merge(t, q.rust_expr(cx, s, e).0)
+        i = e
+    }
+    rs_prim(t, if end + 1 > b { b } else { end + 1 })
+}
+
+/// The value of the block whose `{` is token `a`; `e` is past its `}`.
+priv fn Q.rust_block_ty(mut q: Q, cx: Cx, a: u64, e: u64) -> Ty {
+    if q.depth > RS_DEPTH { return Ty {} }
+    let end = if e > a + 1 { e - 1 } else { return rs_unit() }
+    let s = a + 1
+    let last = s
+    let i = s
+    while i < end {
+        if is_punct(cx.toks[i], SEMI) { last = s; s = i + 1; i = s; continue }
+        if i == s && is_punct(cx.toks[i], HASH) && i + 1 < end { i = past_group(cx.toks, i + 1); s = i; continue }
+        let brace = is_punct(cx.toks[i], LC)
+        i = if is_open(cx.toks[i]) { past_group(cx.toks, i) } else { i + 1 }
+        // A block-like statement ends without a semicolon.
+        if brace && i < end && rs_blocky(cx.toks[s]) && !rs_kw(cx.toks[i], RS_ELSE) && !is_punct(cx.toks[i], DOT) && !is_punct(cx.toks[i], QUES) && !(cx.toks[i].kind == T_PUNCT && !is_open(cx.toks[i]) && cx.toks[i].flags & F_NL == 0) && !rs_kw(cx.toks[i], RS_AS) { last = s; s = i }
+    }
+    if s < end { return if rs_kw(cx.toks[s], RS_LET) { rs_unit() } else { q.rust_expr(cx, s, end).0 } }
+    let t = cx.toks[last]
+    if rs_kw(t, RS_RETURN) || rs_kw(t, RS_BREAK) || rs_kw(t, RS_CONTINUE) || is_punct(cx.toks[last + 1], BANG) && (t.h == hash(b"panic") || t.h == hash(b"unreachable") || t.h == hash(b"todo") || t.h == hash(b"unimplemented") || t.h == hash(b"bail")) { return rs_never() }
+    rs_unit()
+}
+
+fn rs_blocky(t: Tok) -> bool { is_punct(t, LC) || t.kind == T_LIFETIME || t.kind == T_IDENT && (t.h == RS_IF || t.h == RS_MATCH || t.h == RS_FOR || t.h == RS_WHILE || t.h == RS_LOOP || t.h == RS_UNSAFE || t.h == RS_FN || t.h == RS_STRUCT || t.h == RS_ENUM || t.h == RS_IMPL || t.h == RS_TRAIT || t.h == RS_MOD || t.h == RS_ASYNC) }
+
+/// The closure whose `|` is token `a`.
+priv fn Q.rust_closure_ty(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
+    if a >= b { return Ty {} }
+    let s = a + 1
+    let args: Vec<Ty> = [Ty {}]
+    if is_punct(cx.toks[a], PIPE) {
+        let e = rust_find(cx.toks, a + 1, b, PIPE)
+        if e >= b { return Ty {} }
+        let parts = rust_split(cx.toks, a + 1, e)
+        for k in 0..parts.len() - 1 {
+            if parts[k] >= parts[k + 1] - 1 { continue }
+            let c = rust_find(cx.toks, parts[k], parts[k + 1] - 1, COLON)
+            args.push(if c < parts[k + 1] - 1 { q.rust_type_at(cx, c + 1, parts[k + 1] - 1) } else { Ty {} })
+        }
+        s = e + 1
+    } else if !is_punct(cx.toks[a], pk("||")) { return Ty {} }
+    if s >= b { return Ty {} }
+    if is_punct(cx.toks[s], ARROW) { let z = rust_find(cx.toks, s, b, LC); args[0] = q.rust_type_at(cx, s + 1, z) }
+    else { args[0] = q.rust_expr(cx, s, b).0 }
+    Ty.of("fn", move args)
+}
+
+/// The value of the macro named by token `n`, with its arguments in the group at `o`.
+priv fn Q.rust_macro_ty(mut q: Q, cx: Cx, n: u64, o: u64, e: u64) -> Ty {
+    let name = std.text.from_utf8_lossy(cx.src[cx.toks[n].at.to_u64()..cx.toks[n].end.to_u64()])
+    match name {
+        "format" => q.rust_lib("String", [])
+        "vec" => { let t = q.rust_elems(cx, o + 1, e - 1); q.rust_lib("Vec", [t]) }
+        "matches" | "cfg" => Ty.builtin("bool")
+        "println" | "print" | "eprintln" | "eprint" | "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq" | "debug_assert_ne" => rs_unit()
+        "panic" | "todo" | "unreachable" | "unimplemented" | "bail" => rs_never()
+        "write" | "writeln" => q.rust_lib("Result", [rs_unit(), Ty {}])
+        "concat" | "stringify" | "include_str" | "env" | "file" | "module_path" => Ty.builtin("str")
+        "include_bytes" => Ty.of("slice", [Ty.builtin("u8")])
+        "line" | "column" => Ty.builtin("u32")
+        "option_env" => q.rust_lib("Option", [Ty.builtin("str")])
+        "format_args" => q.rust_lib("Arguments", [])
+        "dbg" => q.rust_expr(cx, o + 1, e - 1).0
+        "pin" => { let t = q.rust_expr(cx, o + 1, e - 1).0.clone(); q.rust_lib("Pin", [t]) }
+        "ready" => { let t = q.rust_expr(cx, o + 1, e - 1).0; if q.rust_is(t, "Poll") { t.arg(0) } else { Ty {} } }
+        "addr_of" | "addr_of_mut" => Ty.of("ptr", [q.rust_expr(cx, o + 1, e - 1).0])
+        _ => Ty {}
+    }
+}
+
+/// `.name`, `.0`, `.await`, calls, indexing and `?` after a primary.
+priv fn Q.rust_postfix(mut q: Q, cx: Cx, p: RsPrim, b: u64) -> (Ty, u64) {
+    let ty = p.ty.clone()
+    let targs = p.targs.clone()
+    let i = p.end
+    while i < b {
+        if q.burn() { return (Ty {}, b) }
+        let t = cx.toks[i]
+        if t.kind != T_PUNCT { break }
+        if t.h == DOT {
+            if i + 1 >= b { return (ty, b) }
+            let n = cx.toks[i + 1]
+            targs = []
+            if n.kind == T_NUM {
+                // `x.0.1` lexes as one number.
+                for s in std.text.split(std.text.from_utf8_lossy(cx.src[n.at.to_u64()..n.end.to_u64()]), ".") { ty = q.rust_nth(ty, std.text.parse_u64(s) ?? 99) }
+                i += 2
+                continue
+            }
+            if n.kind != T_IDENT { return (Ty {}, b) }
+            i += 2
+            if n.h == KW_AWAIT { ty = q.rust_await(ty); continue }
+            let call = i < b && is_punct(cx.toks[i], LP)
+            if i + 1 < b && is_punct(cx.toks[i], PATHSEP) && is_punct(cx.toks[i + 1], LT) {
+                let z = past_angles(cx.toks, i + 1)
+                targs = q.rust_args(cx, i + 2, z - 1)
+                i = z
+                call = true
+            }
+            if call && n.h == RS_COLLECT && targs.len() > 0 && i < b && is_punct(cx.toks[i], LP) {
+                let e = q.rust_elem(ty)
+                ty = q.rust_collected(targs[0], e)
+                i = past_group(cx.toks, i)
+                continue
+            }
+            ty = q.rust_member(ty, n.h, if call { RS_METHOD } else { RS_FIELD }).ty
+            continue
+        }
+        if t.h == LP {
+            let e = past_group(cx.toks, i)
+            if ty.known() { ty = q.rust_call(cx, ty, targs, rs_call_args(cx.toks, i), 0) }
+            targs = []
+            i = e
+            continue
+        }
+        if t.h == LB {
+            let e = past_group(cx.toks, i)
+            ty = q.rust_index(ty, rs_has_range(cx.toks, i + 1, e - 1))
+            i = e
+            continue
+        }
+        if t.h == QUES {
+            ty = if q.rust_is(ty, "Option") || q.rust_is(ty, "Result") { ty.arg(0) } else { Ty {} }
+            i += 1
+            continue
+        }
+        break
+    }
+    (ty, if i > b { b } else { i })
+}
+
+fn rs_has_range(toks: [Tok], a: u64, b: u64) -> bool { rust_find(toks, a, b, pk("..")) < b }
+
+/// Field `n` of a tuple or tuple struct.
+pub fn Q.rust_nth(mut q: Q, t: Ty, n: u64) -> Ty {
+    let u = t.clone()
+    for _i in 0..6 {
+        if u.is_b("tuple") { return u.arg(n) }
+        if u.k == TY_INST {
+            let y = q.w.x.sym(u.r)
+            if y.kind == K_STRUCT && y.ty.len > 0 { return q.rust_payload(Hit { def: DEF_SYM, r: u.r, ty: u.as_type() }, u).arg(n) }
+        }
+        u = q.rust_deref(u)
+        if !u.known() { break }
+    }
+    Ty {}
+}
+
+priv fn Q.rust_index(mut q: Q, t: Ty, range: bool) -> Ty {
+    let u = t.clone()
+    for _i in 0..6 {
+        if u.is_b("slice") { return if range { u } else { u.arg(0) } }
+        if u.is_b("str") { return u }
+        if u.k == TY_INST { let o = q.rust_out(u, "Index"); if o.known() { return o } }
+        u = q.rust_deref(u)
+        if !u.known() { break }
+    }
+    Ty {}
+}
+
+// ---- Positions
+
+/// What the identifier at token `i` of a document refers to.
+pub fn Q.rust_at(mut q: Q, d: Doc, i: u64) -> Hit {
+    let t = d.toks[i]
+    if t.kind == T_LIFETIME || t.kind == T_NUM || t.kind == T_STR {
+        if t.kind == T_NUM && i > 0 && is_punct(d.toks[i - 1], DOT) { return Hit.none() }
+        return Hit.none()
+    }
+    if t.kind != T_IDENT { return Hit.none() }
+    let cx = d.cx()
+    let prev = if i > 0 { d.toks[i - 1] } else { d.toks[d.toks.len() - 1] }
+    let n = d.toks[if i + 1 < d.toks.len() { i + 1 } else { i }]
+    let u = rust_use_path(d, i)
+    if u.0 {
+        if t.h == RS_AS || rs_kw(t, RS_USE) || u.1.len() == 0 { return Hit.none() }
+        return q.rust_use_hit(d.file, rust_enclosing(q.w.x.files[d.file.to_u64()].file, t.at), u.1, NS_ANY)
+    }
+    for k in 0..d.f.syms.len() { if d.f.syms[k].at == t.at && d.f.syms[k].h == t.h && d.f.syms[k].kind != K_IMPL {
+        let r = Ref { file: d.file, sym: k.to_u32() }
+        return Hit { def: DEF_SYM, r, ty: q.rust_sym_ty(r, []) }
+    } }
+    if is_keyword(.Rust, t.h) && t.h != RS_SELF && t.h != RS_BIGSELF && t.h != RS_SUPER && t.h != RS_CRATE { return Hit.none() }
+    if is_punct(prev, DOT) && i > 1 {
+        let s = rust_recv(d.toks, i - 2)
+        if s.1 { return Hit.none() }
+        let ty = q.rust_expr(cx, s.0, i - 1)
+        if ty.1 < i - 1 { return Hit.none() }
+        let call = is_punct(n, LP) || is_punct(n, PATHSEP)
+        return q.rust_member(ty.0, t.h, if call { RS_METHOD } else { RS_FIELD })
+    }
+    let mac = is_punct(n, BANG) && i + 2 < d.toks.len() && (is_open(d.toks[i + 2]) || d.toks[i + 2].kind == T_IDENT && t.h == RS_MACRO_RULES) && !(is_punct(d.toks[i + 2], EQ))
+    let ns = if mac { NS_MAC } else if is_punct(n, PATHSEP) { NS_TYPE } else if is_punct(n, LP) { NS_VAL } else if is_punct(n, LC) && t.kind == T_IDENT && d.src[t.at.to_u64()] >= 'A' && d.src[t.at.to_u64()] <= 'Z' { NS_TYPE } else { NS_ANY }
+    if is_punct(prev, PATHSEP) {
+        let s = rs_path_start(d.toks, i)
+        let h = q.rust_path_at(cx, s, i + 1, false, ns).hit
+        if !h.found() && ns != NS_ANY { let k = q.rust_path_at(cx, s, i + 1, false, NS_ANY).hit; if k.found() { return k } }
+        return h
+    }
+    if mac {
+        if t.h == RS_MACRO_RULES { return Hit.none() }
+        return q.rust_macro(d.file, q.rust_scope(d.file, q.rust_owner(cx, t.at)), t.h)
+    }
+    // `Foo { name: value }`, and the same in patterns.
+    if is_punct(n, COLON) && (is_punct(prev, LC) || is_punct(prev, COMMA) || is_punct(prev, RB)) {
+        let o = i - 1
+        while o > 0 && !is_open(d.toks[o]) { o = if is_close(d.toks[o]) { back_group(d.toks, o) } else { o }; if o > 0 { o -= 1 } }
+        if o > 0 && is_punct(d.toks[o], LC) && (d.toks[o - 1].kind == T_IDENT && !is_keyword(.Rust, d.toks[o - 1].h) || rs_kw(d.toks[o - 1], RS_BIGSELF) || is_punct(d.toks[o - 1], GT)) {
+            let s = rs_path_start(d.toks, if is_punct(d.toks[o - 1], GT) { let l = rs_back_angles(d.toks, o - 1); if l > 0 { l - 1 } else { 0 } } else { o - 1 })
+            let p = if rs_literal(d.toks, s) { q.rust_path_at(cx, s, o, true, NS_TYPE) } else { RsPath { hit: Hit.none(), end: 0, args: [] } }
+            if p.end >= o && p.hit.found() {
+                let own = q.rust_ctor_of(p.hit, rs_inst(p.hit.ty))
+                return q.rust_ctor_hit(p.hit, own, t.h)
+            }
+            if p.end > 0 { return Hit.none() }
+        }
+    }
+    // `Iterator<Item = T>`
+    if is_punct(n, EQ) && (is_punct(prev, LT) || is_punct(prev, COMMA)) {
+        let k = i - 1
+        let deep: u64 = 0
+        while k > 0 && i - k < 200 {
+            if is_close(d.toks[k]) { k = back_group(d.toks, k) } else if is_punct(d.toks[k], GT) { deep += 1 } else if is_punct(d.toks[k], LT) { if deep == 0 { break }; deep -= 1 } else if is_open(d.toks[k]) || is_punct(d.toks[k], SEMI) { k = 0; break }
+            if k > 0 { k -= 1 }
+        }
+        if k > 0 && is_punct(d.toks[k], LT) && d.toks[k - 1].kind == T_IDENT {
+            let p = q.rust_path_at(cx, rs_path_start(d.toks, k - 1), k, true, NS_TYPE).hit
+            let r = rs_inst(p.ty)
+            if r.k == TY_INST && q.w.x.sym(r.r).kind == K_INTERFACE { return q.rust_trait_item(Ty { k: TY_INST, r: r.r }, t.h, RS_ASSOC, Ty {}, 0) }
+        }
+    }
+    let h = q.rust_ident(cx, t.h, t.at, ns)
+    if !h.found() && ns != NS_ANY {
+        let k = q.rust_ident(cx, t.h, t.at, NS_ANY)
+        if k.found() { return k }
+        if k.def == DEF_NONE { return k }
+    }
+    h
+}
+
+/// Whether the path at token `s`, with a `{` after it, is a struct literal or pattern rather than
+/// the head of an item or a condition.
+fn rs_literal(toks: [Tok], from: u64) -> bool {
+    let s = from
+    while s > 0 && (is_punct(toks[s - 1], AMP) || rs_kw(toks[s - 1], RS_MUT) || toks[s - 1].kind == T_LIFETIME) { s -= 1 }
+    if s == 0 { return false }
+    let p = toks[s - 1]
+    if p.kind == T_IDENT { return p.h == RS_RETURN || p.h == RS_LET || p.h == RS_REF || p.h == RS_BREAK || p.h == RS_ELSE }
+    is_punct(p, EQ) || is_punct(p, LP) || is_punct(p, LB) || is_punct(p, COMMA) || is_punct(p, LC) || is_punct(p, RC) || is_punct(p, SEMI) || is_punct(p, FATARROW) || is_punct(p, COLON) || is_punct(p, PIPE) || is_punct(p, STAR) || is_punct(p, RB) || is_punct(p, AT)
+}
+
+/// Where the path that token `i` is a segment of begins.
+pub fn rs_path_start(toks: [Tok], i: u64) -> u64 {
+    let s = i
+    while s > 0 && is_punct(toks[s - 1], PATHSEP) {
+        if s < 2 { return s - 1 }
+        let p = toks[s - 2]
+        if p.kind == T_IDENT { s -= 2; continue }
+        if is_punct(p, GT) {
+            let l = rs_back_angles(toks, s - 2)
+            if l == s - 2 || l == 0 { return l }
+            if is_punct(toks[l - 1], PATHSEP) && l > 1 && toks[l - 2].kind == T_IDENT { s = l - 2; continue }
+            if toks[l - 1].kind == T_IDENT && !is_keyword(.Rust, toks[l - 1].h) { s = l - 1; continue }
+            return l
+        }
+        return s - 1
+    }
+    s
+}
+
+/// Whether token `i` is inside a `use`, and the path up to and including it.
+priv fn rust_use_path(d: Doc, i: u64) -> (bool, str) {
+    let segs: Vec<str> = []
+    let k = i
+    let alias = i > 0 && rs_kw(d.toks[i - 1], RS_AS)
+    if alias { if i < 2 { return (false, "") }; k = i - 2 }
+    if d.toks[k].kind != T_IDENT { return (false, "") }
+    if rs_kw(d.toks[k], RS_CRATE) && k > 0 && rs_kw(d.toks[k - 1], RS_EXTERN) { return (true, "") }
+    if k > 1 && rs_kw(d.toks[k - 1], RS_CRATE) && rs_kw(d.toks[k - 2], RS_EXTERN) { return (true, d.tok_text(k)) }
+    if !rs_kw(d.toks[k], RS_SELF) || k == 0 || is_punct(d.toks[k - 1], PATHSEP) || rs_kw(d.toks[k - 1], RS_USE) || is_punct(d.toks[k + 1], PATHSEP) { segs.push(d.tok_text(k)) }
+    while k > 0 && i - k < 4000 {
+        k -= 1
+        let t = d.toks[k]
+        if rs_kw(t, RS_USE) { segs.reverse(); return (true, std.text.join(segs, "::")) }
+        if is_punct(t, PATHSEP) {
+            if k == 0 { return (false, "") }
+            if rs_kw(d.toks[k - 1], RS_USE) { continue }
+            if d.toks[k - 1].kind != T_IDENT { return (false, "") }
+            k -= 1
+            segs.push(d.tok_text(k))
+            continue
+        }
+        if is_punct(t, COMMA) || is_punct(t, LC) {
+            // Back to the brace this list opened with.
+            while k > 0 && !is_punct(d.toks[k], LC) {
+                let z = d.toks[k]
+                if is_punct(z, RC) { k = back_group(d.toks, k) } else if !(z.kind == T_IDENT || is_punct(z, COMMA) || is_punct(z, PATHSEP) || is_punct(z, STAR)) { return (false, "") }
+                if k > 0 { k -= 1 }
+            }
+            if k == 0 || !(is_punct(d.toks[k - 1], PATHSEP) || rs_kw(d.toks[k - 1], RS_USE)) { return (false, "") }
+            continue
+        }
+        return (false, "")
+    }
+    (false, "")
+}

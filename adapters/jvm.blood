@@ -1,0 +1,179 @@
+/// What the Maven and Gradle adapters share: the facts their helpers print, and javac's messages.
+namespace adapters
+
+fn getenv(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// Writes `text` unless the file already says so.
+fn put_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let had: Vec<u8> = std.sys.Fs.read(path) ?? []
+    if had.len() > 0 && std.text.from_utf8_lossy(had) == text { return true }
+    let _ = try std.sys.Fs.make_dir_all(langserve.dir_of(path))
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))).is_ok()
+}
+
+/// A directory of this run's own.
+fn run_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = "${langserve.cache_root()}/run"
+    let _ = try std.sys.Fs.make_dir_all(base)
+    for i in 0..10000u32 { if (try std.sys.Fs.create_dir("$base/$i")).is_ok() { return "$base/$i" } }
+    base
+}
+
+/// The build files with one of `names`, shallowest first. Those in sources are test data.
+pub fn tops(manifests: Vec<str>, names: Vec<str>, root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in manifests { if names.contains(langserve.base_of(m)) && !(m.len() > root.len() && m[root.len()..].contains("/src/")) { out.push(m.clone()) } }
+    out.sort_by { a, b =>
+        let x = std.text.split(a, "/").len()
+        let y = std.text.split(b, "/").len()
+        if x != y { x.cmp(y) } else { a.cmp(b) }
+    }
+    out
+}
+
+/// Reads the facts a helper printed. Returns whether it got to the end, and how many projects have
+/// something missing.
+pub fn read_facts(text: str, mut o: Outcome) -> (bool, u64) {
+    let done = false
+    let projects: u64 = 0
+    let shaky: u64 = 0
+    let notes: Vec<str> = []
+    let jars: Set<str> = Set.new()
+    for l in std.text.split(text, "\n") {
+        let f = std.text.split(l, "\t")
+        match f[0] {
+            "done" => { done = true }
+            "root" => { if f.len() > 3 { o.mods.push(langserve.Module { lang: .Java, name: f[1].clone(), dir: langserve.normal(f[2]), root: f[3].clone() }) } }
+            "jar" => { if f.len() > 1 && !jars.contains_str(f[1]) { jars.insert(f[1].clone()); o.classpath.push(f[1].clone()) } }
+            "module" => {
+                if f.len() > 4 {
+                    projects += 1
+                    let sure = f[4] == "true"
+                    if !sure { shaky += 1 }
+                    // Its roots came before it.
+                    let i = o.mods.len()
+                    while i > 0 && o.mods[i - 1].name == f[1] && o.mods[i - 1].version == "" {
+                        i -= 1
+                        o.mods[i].version = if f[3] == "" { "?" } else { f[3].clone() }
+                        o.mods[i].sure = sure
+                    }
+                }
+            }
+            "problem" => {
+                if f.len() > 5 {
+                    let sev = if f[1] == "warning" { langserve.D_WARN } else { langserve.D_ERROR }
+                    o.problems.push(langserve.Problem { path: langserve.normal(f[2]), at: small(f[3], 1), end: small(f[4], 0), sev: sev | UNPLACED, msg: f[5].clone() })
+                }
+            }
+            "note" => { if f.len() > 1 { notes.push(f[1].clone()) } }
+            _ => {}
+        }
+    }
+    o.status.detail = "$projects projects, ${o.classpath.len()} jars"
+    if shaky > 0 { o.status.detail = "${o.status.detail}, $shaky with something missing" }
+    for i in 0..notes.len() { if i < 5 { o.status.detail = "${o.status.detail}; ${notes[i]}" } }
+    if notes.len() > 5 { o.status.detail = "${o.status.detail}; and ${notes.len() - 5} more notes" }
+    (done, shaky)
+}
+
+priv fn small(s: str, or: u32) -> u32 { let n = std.text.parse_u64(s) ?? or.to_u64(); if n < 100000000 { n.to_u32() } else { or } }
+
+/// The byte offset of the 1-based column `col`, which counts UTF-16 units and, with `tabs`, a tab
+/// as reaching the next multiple of eight.
+pub fn column(line: [u8], col: u64, tabs: bool) -> u64 {
+    let c: u64 = 1
+    let i: u64 = 0
+    while i < line.len && c < col {
+        let b = line[i]
+        if b == '\t' && tabs { c = (c - 1) / 8 * 8 + 9 } else { c += if b >= 0xF0 { 2 } else { 1 } }
+        i += if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    }
+    if i > line.len { line.len } else { i }
+}
+
+struct Said { path: str, line: u64, col: u64, sev: u8, msg: str }
+
+/// The number at `from` and where it ends.
+fn number(s: str, from: u64) -> (u64, u64) {
+    let i = from
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    (if i > from && i - from < 10 { std.text.parse_u64(s[from..i]) ?? 0 } else { 0 }, i)
+}
+
+/// javac's messages: as Maven prints them (`[ERROR] /p/A.java:[3,14] msg`), or as javac does
+/// (`/p/A.java:3: error: msg`, the line, and a caret below the column).
+fn read_javac(text: str, maven: bool) -> Vec<Said> {
+    let out: Vec<Said> = []
+    let open = false
+    for raw in std.text.split(text, "\n") {
+        let l = raw.trim_end()
+        let sev = langserve.D_ERROR
+        let tagged = false
+        if maven {
+            if l.starts_with("[ERROR] ") { l = l[8..].clone(); tagged = true }
+            else if l.starts_with("[WARNING] ") { l = l[10..].clone(); sev = langserve.D_WARN; tagged = true }
+            else if l.starts_with("[") { open = false; continue }
+        }
+        let k = std.text.find(l, ".java:") ?? 0
+        if k > 1 && (l.starts_with("/") || l.byte(1) == ':') {
+            let path = l[0..k + 5].clone()
+            let bracket = k + 6 < l.len() && l.byte(k + 6) == '['
+            let (line, e) = number(l, if bracket { k + 7 } else { k + 6 })
+            if line == 0 || bracket != maven { open = false; continue }
+            if bracket {
+                let (col, z) = number(l, e + 1)
+                let msg = if z + 1 < l.len() { l[z + 1..].trim() } else { "" }
+                if msg.starts_with("error: ") { msg = msg[7..].clone() }
+                // Maven prints every error again at the end.
+                open = true
+                for x in out { if x.path == path && x.line == line && x.col == col && (x.msg == msg || x.msg.starts_with("$msg;")) { open = false } }
+                if open { out.push(Said { path, line, col, sev, msg }) }
+                continue
+            }
+            let msg = if e + 1 < l.len() { l[e + 1..].trim() } else { "" }
+            if msg.starts_with("error: ") { msg = msg[7..].clone() }
+            else if msg.starts_with("warning: ") { msg = msg[9..].clone(); sev = langserve.D_WARN }
+            else { open = false; continue }
+            out.push(Said { path, line, col: 0, sev, msg })
+            open = true
+            continue
+        }
+        if !open || out.len() == 0 { continue }
+        let n = out.len() - 1
+        let t = l.trim()
+        if !maven && t == "^" && out[n].col == 0 { out[n].col = l.len(); continue }
+        // These say what the first line left out.
+        if t.starts_with("symbol:") || t.starts_with("location:") || t.starts_with("required:") || t.starts_with("found:") || t.starts_with("reason:") { out[n].msg = "${out[n].msg}; ${squeeze(t)}" }
+        else if t == "" || tagged { open = false }
+    }
+    out
+}
+
+/// `s` with runs of spaces as one.
+fn squeeze(s: str) -> str {
+    let w: Vec<str> = []
+    for x in std.text.split(s, " ") { if x != "" { w.push(x.clone()) } }
+    std.text.join(w, " ")
+}
+
+/// Adds the compiler's messages as problems at byte offsets. Returns how many there were.
+pub fn add_javac(text: str, maven: bool, mut o: Outcome) -> u64 needs { std.sys.Fs } {
+    let said = read_javac(text, maven)
+    let texts: Map<str, Vec<u8>> = Map.new()
+    for s in said {
+        if !texts.contains_str(s.path) { texts.insert(s.path.clone(), std.sys.Fs.read(s.path) ?? []) }
+        let src = texts.lookup_str(s.path) ?? []
+        // The text of the line, then back over its indentation, which the column counts.
+        let (at, end) = span_at(src, s.line.to_u32(), 0)
+        let ls = at.to_u64()
+        while ls > 0 && src[ls - 1] != '\n' { ls -= 1 }
+        if s.col > 0 {
+            let k = column(src[ls..end.to_u64()], s.col, maven)
+            let z = span_at(src, s.line.to_u32(), (k + 1).to_u32())
+            at = z.0
+            end = z.1
+        }
+        o.problems.push(langserve.Problem { path: langserve.normal(s.path), at, end, sev: s.sev, msg: s.msg.clone() })
+    }
+    said.len()
+}
