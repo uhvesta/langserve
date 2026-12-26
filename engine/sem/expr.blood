@@ -34,6 +34,15 @@ const KW_VOID: u32 = hash(b"void")
 /// The type of the expression `[a, b)`.
 pub fn Q.expr(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
     if a >= b || q.burn() { return Ty {} }
+    if !(cx.lang is .Java) { return q.expr_at(cx, a, b) }
+    if q.range_ty(cx, a, b) is .Some(t) { return t }
+    let missed = q.missed
+    let t = q.expr_at(cx, a, b)
+    q.keep_range(cx, a, b, t, missed)
+    t
+}
+
+priv fn Q.expr_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
     let r = q.unary(cx, a, b)
     let i = r.1
     if i >= b { return r.0 }
@@ -105,8 +114,9 @@ pub fn Q.unary(mut q: Q, cx: Cx, a: u64, b: u64) -> (Ty, u64) {
         if t.h == KW_AWAIT || t.h == KW_MUT || t.h == KW_MOVE { return q.unary(cx, a + 1, b) }
         if t.h == KW_NOT { return (Ty.builtin("bool"), q.unary(cx, a + 1, b).1) }
     }
+    let missed = q.missed
     let p = q.primary(cx, a, b)
-    q.postfix(cx, move p.0, p.1, b)
+    q.postfix(cx, move p.0, p.1, b, a, missed)
 }
 
 priv fn Q.primary(mut q: Q, cx: Cx, a: u64, b: u64) -> (Ty, u64) {
@@ -209,17 +219,18 @@ priv fn Q.primary(mut q: Q, cx: Cx, a: u64, b: u64) -> (Ty, u64) {
                     e = past_group(cx.toks, e)
                 }
                 if e < b && is_punct(cx.toks[e], LP) { e = past_group(cx.toks, e) }
-                if e < b && is_punct(cx.toks[e], LC) { e = past_group(cx.toks, e) }
+                if e < b && is_punct(cx.toks[e], LC) {
+                    if cx.doc && is_punct(cx.toks[e - 1], RP) {
+                        // A class of its own.
+                        let f = q.w.x.files[cx.file.to_u64()].file
+                        for k in 0..f.syms.len() { if f.syms[k].at == cx.toks[e].at { ty = Ty { k: TY_INST, r: Ref { file: cx.file, sym: k.to_u32() } } } }
+                    }
+                    e = past_group(cx.toks, e)
+                }
                 return (ty, e)
             }
             if t.h == KW_THIS || t.h == KW_SUPER {
-                let owner = if !cx.doc { cx.owner } else { enclosing(q.w.x.files[cx.file.to_u64()].file, t.at) }
-                if cx.doc {
-                    // An anonymous class's `this` is not modelled; its `super` is what it extends.
-                    let z: Option<Anon> = .None
-                    for y in cx.anon { if y.at < t.at && t.at < y.end { z = .Some(y) } }
-                    if z is .Some(y) { return (if y.b > y.a && t.h == KW_SUPER { q.type_at(cx, y.a, y.b) } else { Ty {} }, a + 1) }
-                }
+                let owner = if !cx.doc { cx.owner } else { q.enclosing(cx.file, t.at) }
                 let me = q.self_ty(cx.file, owner)
                 if t.h == KW_SUPER { return (q.java_super(me), a + 1) }
                 return (me, a + 1)
@@ -227,6 +238,24 @@ priv fn Q.primary(mut q: Q, cx: Cx, a: u64, b: u64) -> (Ty, u64) {
             if t.h == KW_TRUE || t.h == KW_FALSE { return (Ty.builtin("boolean"), a + 1) }
             if t.h == KW_NULL { return (Ty.builtin("null"), a + 1) }
             if t.h == JV_SWITCH || is_punct(n, ARROW) { return (Ty {}, b) }
+            if t.h == JV_VOID { return (Ty {}, a + 1) }
+            q.argc = argc(cx.toks, a + 1)
+            let h = if q.argc == NONE { q.name(cx, t.h, t.at) } else { q.global(cx, t.h, t.at) }
+            q.argc = NONE
+            q.java_refine(cx, mut h, a + 1)
+            if !h.found() && is_punct(n, DOT) {
+                // Fully qualified: up to the first segment that is a class.
+                let e = a + 1
+                while e + 1 < b && e < a + 20 && is_punct(cx.toks[e], DOT) && cx.toks[e + 1].kind == T_IDENT {
+                    e += 2
+                    let c = cx.src[cx.toks[e - 1].at.to_u64()]
+                    if c < 'A' || c > 'Z' { continue }
+                    let r = q.java_class(std.text.from_utf8_lossy(cx.src[t.at.to_u64()..cx.toks[e - 1].end.to_u64()]), cx.file)
+                    if r.file != NONE { return (Ty { k: TY_TYPE, r }, e) }
+                    break
+                }
+            }
+            return (if h.vague { Ty {} } else { h.ty }, a + 1)
         }
         .Python | .Starlark => {
             if t.h == PY_LAMBDA { return (Ty {}, b) }
@@ -307,21 +336,35 @@ fn num_ty(cx: Cx, t: Tok) -> Ty {
 }
 
 /// `.name`, calls, indexing, `?`, struct literals.
-priv fn Q.postfix(mut q: Q, cx: Cx, move start: Ty, from: u64, b: u64) -> (Ty, u64) {
+priv fn Q.postfix(mut q: Q, cx: Cx, move start: Ty, from: u64, b: u64, whole: u64, missed: u64) -> (Ty, u64) {
     let ty = start
     let i = from
     while i < b {
         let t = cx.toks[i]
         if t.kind != T_PUNCT { break }
+        // The next member's receiver, which is asked about on its own later.
+        if cx.lang is .Java && t.h == DOT { q.keep_range(cx, whole, i, ty, missed) }
         if t.h == DOT || t.h == PATHSEP {
             if i + 1 >= b { return (Ty {}, b) }
+            if cx.lang is .Java && is_punct(cx.toks[i + 1], LT) {
+                // `Foo.<T>bar()`
+                let g = past_angles(cx.toks, i + 1)
+                if g >= b || cx.toks[g].kind != T_IDENT { return (Ty {}, b) }
+                i = g - 1
+            }
             let n = cx.toks[i + 1]
             if n.kind == T_IDENT {
                 if cx.lang is .Rust && n.h == KW_AWAIT {
                     i += 2
                     continue
                 }
-                if cx.lang is .Java && n.h == KW_CLASS { return (Ty {}, i + 2) }
+                if cx.lang is .Java && n.h == KW_CLASS {
+                    let c = q.java_lang("Class")
+                    if c.k == TY_INST { c.args.push(ty.instance()) }
+                    ty = c
+                    i += 2
+                    continue
+                }
                 if cx.lang is .Java && n.h == KW_THIS {
                     ty = ty.instance()
                     i += 2
@@ -330,7 +373,8 @@ priv fn Q.postfix(mut q: Q, cx: Cx, move start: Ty, from: u64, b: u64) -> (Ty, u
                 q.argc = if i + 2 < b { argc(cx.toks, i + 2) } else { NONE }
                 let m = q.member_at(cx, ty, n.h)
                 q.argc = NONE
-                ty = m.ty
+                if cx.lang is .Java { q.java_refine(cx, mut m, i + 2) }
+                ty = if m.vague { Ty {} } else { m.ty }
                 i += 2
                 continue
             }
@@ -354,7 +398,7 @@ priv fn Q.postfix(mut q: Q, cx: Cx, move start: Ty, from: u64, b: u64) -> (Ty, u
         }
         if t.h == LP {
             let e = past_group(cx.toks, i)
-            ty = q.call(ty)
+            ty = if cx.lang is .Java { q.java_call(cx, ty, i) } else { q.call(ty) }
             i = e
             continue
         }
