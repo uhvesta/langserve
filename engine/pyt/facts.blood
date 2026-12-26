@@ -4,7 +4,8 @@ namespace langserve
 
 /// One name: its type as text (a position in `PyFacts.texts`), and the declaration it leads to:
 /// a file of the index or `NONE`, and the byte in it. For the library's stubs the file is
-/// `FACT_LIB`, and `pos` is the text `module:class` that has the name, or 0 for a module.
+/// `FACT_LIB`, and `pos` is the text `module:class|stub|byte` that has the name; for a module the
+/// byte is missing.
 @derive(Copy)
 pub struct Fact { pub at: u32, pub ty: u32, pub file: u32, pub pos: u32 }
 
@@ -57,6 +58,11 @@ pub fn Ck.site(mut c: Ck, y: u32) -> (u32, u32) needs { std.sys.Fs } {
     let r = c.follow(y)
     if r.0 == 0 { return (r.1, 0) }
     let m = c.scopes[c.syms[r.0.to_u64()].scope.to_u64()].m
+    if c.guess && c.scopes[c.syms[r.0.to_u64()].scope.to_u64()].kind == SC_CLASS {
+        // The class that says what it is, rather than one that gives it a value.
+        let _ = c.sym_type(r.0)
+        if c.from_base.lookup(r.0) is .Some(b) { return c.site(b.1) }
+    }
     let ds = c.decls_of(r.0)
     if ds.len() == 0 { return (m, 0) }
     // What is written with a type speaks for the rest; then the first assignment.
@@ -92,6 +98,28 @@ priv fn Ck.attr_site(mut c: Ck, on: u32, name: u32, text: str) -> (u32, u32) nee
         if f.y != 0 { return c.site(f.y) }
         if f.k != 0 { if c.field(f.k, name) is .Some(q) { if q.at != 0 { return (c.classes[(if q.cls != 0 { q.cls } else { f.k }).to_u64()].m, q.at) } } }
     }
+    for p in c.p.parts(on) {
+        let i = if c.p.kind(p) == V_TVAR { c.tv_bound(c.p.g(p).a) } else { p }
+        if i != 0 && c.p.kind(i) == V_INST { let s = c.slot_site(c.p.g(i).a, name); if s.0 != 0 { return s } }
+    }
+    (0, 0)
+}
+
+/// Where `__slots__` of class `k` or a base lists `name`.
+fn Ck.slot_site(mut c: Ck, k: u32, name: u32) -> (u32, u32) {
+    for t in c.classes[k.to_u64()].mro.clone() {
+        let g = c.p.g(t)
+        if g.k != V_INST { continue }
+        let q = c.classes[g.a.to_u64()].scope
+        let m = c.scopes[q.to_u64()].m
+        let y = c.scopes[q.to_u64()].syms.lookup(hash(b"__slots__")) ?? continue
+        for d in c.decls_of(y) {
+            if d.k != DK_ASSIGN { continue }
+            let v = c.nd(m, c.nd(m, d.aux).b)
+            if v.k != PY_E_TUPLE && v.k != E_LIST { continue }
+            for e in c.kids(m, v.a) { if c.nd(m, e).k == E_STR && c.str_hash(m, e) == name { return (m, c.nd(m, e).at) } }
+        }
+    }
     (0, 0)
 }
 
@@ -120,6 +148,28 @@ pub fn Ck.note_expr(mut c: Ck, x: PAt, d: PyNd, ty: u32) needs { std.sys.Fs } {
     c.note_at(x.m, d.c, ty, to)
 }
 
+/// Remembers which library modules the parts of the dotted path in bytes `from` to `to` are.
+pub fn Ck.note_path(mut c: Ck, m: u32, from: u32, to: u32) needs { std.sys.Fs } {
+    let s = c.src(m, from, to)
+    let at: u64 = 0
+    while at < s.len() {
+        let e = std.text.find_from(s, ".", at) ?? s.len()
+        let r = c.import(m, s[0..e].clone(), 0)
+        if r.0 != 0 && c.mods[r.0.to_u64()].shed { let t = c.p.mk(V_MOD, r.0, 0, 0); c.note_at(m, from + at.to_u32(), t, (r.0, 0)) }
+        at = e + 1
+    }
+}
+
+/// Remembers that nothing is left for the name `h` in what follows byte `from` up to `to`.
+pub fn Ck.note_never(mut c: Ck, x: PAt, h: u32, from: u32, to: u32) needs { std.sys.Fs } {
+    if !c.note_on || x.m != c.cur { return }
+    let y = c.lookup(x.s, h)
+    for n in 1..c.mods[x.m.to_u64()].tree.nodes.len() {
+        let d = c.mods[x.m.to_u64()].tree.nodes[n]
+        if d.k == E_NAME && d.a == h && d.at >= from && d.at < to { c.note(x.m, d.at, NEVER, y) }
+    }
+}
+
 /// The named argument at byte `at` of a call of `f`: the parameter it is for.
 pub fn Ck.note_arg(mut c: Ck, x: PAt, at: u32, v: u32, given: u32, f: u32, name: u32, ty0: u32) needs { std.sys.Fs } {
     let m = x.m
@@ -134,7 +184,11 @@ pub fn Ck.note_arg(mut c: Ck, x: PAt, at: u32, v: u32, given: u32, f: u32, name:
         if c.p.unk(ty) && d.b == 0 {
             c.quiet += 1
             if d.c != 0 && c.nd(fd.m, d.c).k == E_CONST && c.nd(fd.m, d.c).op == 0 { ty = NONE_T }
-            else if d.c != 0 { let hs = c.outer_scope(fd.m, fd.node, fd.up); ty = c.default_type(PAt { m: fd.m, s: hs }, d.c) }
+            else if d.c != 0 { let hs = c.outer_scope(fd.m, fd.node, fd.up); ty = c.default_type(PAt { m: fd.m, s: hs }, d.c)
+                // An empty container as the default does not say what goes in.
+                let dk = c.nd(fd.m, d.c).k
+                if dk == E_LIST || dk == E_DICT || dk == E_SET || dk == PY_E_TUPLE { let w = if v != 0 { c.expr(x, v, 0) } else { given }; ty = c.widen(w) }
+            }
             else { let w = if v != 0 { c.expr(x, v, 0) } else { given }; ty = c.widen(w) }
             c.quiet -= 1
         }
@@ -176,7 +230,7 @@ priv fn Ck.note_decls(mut c: Ck, m: u32) needs { std.sys.Fs } {
             c.quiet += 1
             let t = if d.k == DK_DEF { let f = c.fd_of(m, d.node, s.scope); c.fd_type(f) } else if s.declared && d.k == DK_ASSIGN { c.sym_type(y.to_u32()) } else { c.decl_type(y.to_u32(), d) }
             c.quiet -= 1
-            if d.k == DK_IMPORT { continue }
+            if d.k == DK_IMPORT { if c.nd(m, d.node).op == 1 && c.p.kind(t) == V_MOD { let to = c.site(y.to_u32()); if to.0 != 0 { c.note_at(m, d.at, t, to) } }; continue }
             if d.k == DK_FROM {
                 let to = c.site(y.to_u32())
                 if t != 0 && (to.0 != 0 || t != UNK) { c.note_at(m, d.at, t, to); let al = c.nd(m, d.node); if al.c != d.at { c.note_at(m, al.c, t, to) } }
@@ -192,13 +246,13 @@ priv fn Ck.note_decls(mut c: Ck, m: u32) needs { std.sys.Fs } {
 priv fn Ck.home_of(c: Ck, m: u32, at: u32) -> str {
     let name = ""
     let from: u32 = 0
-    for k in 1..c.classes.len() {
+    if at != 0 { for k in 1..c.classes.len() {
         if c.classes[k].m != m || c.classes[k].node == 0 { continue }
         let n = c.classes[k].node
         let start = c.rec(m, n, D_AT)
         if start < at && c.nd(m, n).end >= at && start > from { from = start; name = c.classes[k].name.clone() }
-    }
-    "${c.mods[m.to_u64()].name}:$name"
+    } }
+    "${c.mods[m.to_u64()].name}:$name|${c.mods[m.to_u64()].path}|${if at == 0 { "" } else { "$at" }}"
 }
 
 priv fn Ck.facts(mut c: Ck) -> PyFacts {
@@ -216,7 +270,7 @@ priv fn Ck.facts(mut c: Ck) -> PyFacts {
         let m = e.2.to_u64()
         let file = if m == 0 { NONE } else if c.mods[m].shed { FACT_LIB } else { c.mods[m].file }
         let pos = e.3
-        if file == FACT_LIB && pos != 0 {
+        if file == FACT_LIB {
             let key = e.2.to_u64() << 32 | pos.to_u64()
             pos = homes.lookup(key) ?? { let i = out.texts.len().to_u32(); let s = c.home_of(e.2, e.3); out.texts.push(s); homes.insert(key, i); i }
         }
@@ -241,6 +295,13 @@ pub fn Ck.infer_ret(mut c: Ck, f: u32) -> u32 needs { std.sys.Fs } {
         return UNK
     }
     if d.cls != 0 && c.classes[d.cls.to_u64()].fl & CF_PROTO != 0 { return UNK }
+    c.run_body(f)
+}
+
+/// Goes through the body of `f`, which leaves in `landed` what it assigns, and tells its result
+/// where results are inferred.
+pub fn Ck.run_body(mut c: Ck, f: u32) -> u32 needs { std.sys.Fs } {
+    let d = c.fds[f.to_u64()]
     let sol = std.mem.take(mut c.sol.v)
     let later = std.mem.take(mut c.later)
     let env = c.no_env
@@ -257,13 +318,16 @@ pub fn Ck.infer_ret(mut c: Ck, f: u32) -> u32 needs { std.sys.Fs } {
     c.epoch = c.clock
     let keep = c.p.keep
     let cut = c.cut
-    c.p.keep = true
-    if !keep { c.p.any_too = true }
+    if c.guess { c.p.keep = true; if !keep { c.p.any_too = true } }
+    let whole = c.given.len() == 0
+    c.last_ret = UNK
     c.cut = CUT_NONE
     c.check_fn(f, d.up)
     let r = c.last_ret
     c.p.keep = keep
-    if !keep { c.p.any_too = false }
+    if c.guess && !keep { c.p.any_too = false }
+    if whole && c.cut == CUT_NONE { c.fds[f.to_u64()].ran = 2 }
+    if !c.guess { r = UNK }
     if !keep && c.p.kind(r) == V_UNION && c.p.has(r, ANY) { r = ANY }
     // An unknown part hides the others, unless it is only that the function calls itself.
     if !keep && c.p.kind(r) == V_UNION && c.p.has(r, UNK) { r = if c.cut != CUT_NONE { c.p.without(r, UNK) } else { UNK } }
