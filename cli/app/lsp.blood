@@ -21,16 +21,28 @@ pub struct Server {
     pub want_build: bool
     fallback: str
     mode: langserve.Mode
+    /// Initialised, but the workspace is not read yet.
+    pub pending: bool
+    root: str
+    /// Answers of build tools not taken in yet.
+    pub fresh: Vec<adapters.Outcome>
+    /// Files still to check in the background, last first, and those with problems on show.
+    queue: Vec<str>
+    /// Edits since the other open files were last looked at.
+    touched: bool = false
+    shown: Set<str>
+    /// The client can show progress.
+    progress: bool
 }
 
 pub fn Server.new(root: str, mode: langserve.Mode) -> Server {
-    Server { t: Tools { ws: langserve.Workspace.new(), conf: adapters.Config {}, built: false, auto_sync: false }, ready: false, down: false, exit: false, utf8: false, snippets: false, markdown: true, open: Set.new(), dirty: Set.new(), out: [], want_build: false, fallback: root.clone(), mode }
+    Server { t: Tools { ws: langserve.Workspace.new(), conf: adapters.Config {}, built: false, auto_sync: false }, ready: false, down: false, exit: false, utf8: false, snippets: false, markdown: true, open: Set.new(), dirty: Set.new(), out: [], want_build: false, fallback: root.clone(), mode, pending: false, root: "", fresh: [], queue: [], shown: Set.new(), progress: false }
 }
 
 fn id_json(v: std.json.Value) -> str { v.encode() }
 
-priv fn Server.reply(mut s: Server, id: std.json.Value, result: str) { s.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id_json(id)},\"result\":$result}") }
-priv fn Server.refuse(mut s: Server, id: std.json.Value, code: i64, msg: str) {
+fn Server.reply(mut s: Server, id: std.json.Value, result: str) { s.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id_json(id)},\"result\":$result}") }
+fn Server.refuse(mut s: Server, id: std.json.Value, code: i64, msg: str) {
     s.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id_json(id)},\"error\":{\"code\":$code,\"message\":${std.json.encode(msg)}}}")
 }
 pub fn Server.notify(mut s: Server, method: str, params: str) { s.out.push("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}") }
@@ -48,18 +60,18 @@ priv fn real_path(ws: langserve.Workspace, path: str) -> str needs { std.sys.Fs,
 
 struct Texts { by: Map<str, (Vec<u8>, Lines)> }
 
-priv fn Server.span(s: Server, src: [u8], ls: Lines, a: u32, b: u32) -> str {
+fn Server.span(s: Server, src: [u8], ls: Lines, a: u32, b: u32) -> str {
     let p = ls.point(src, a, s.utf8)
     let q = ls.point(src, b, s.utf8)
     "{\"start\":{\"line\":${p.0},\"character\":${p.1}},\"end\":{\"line\":${q.0},\"character\":${q.1}}}"
 }
 
-priv fn Server.loc(s: Server, l: langserve.Loc) -> str needs { std.sys.Fs, std.sys.Env } {
+fn Server.loc(s: Server, l: langserve.Loc) -> str needs { std.sys.Fs, std.sys.Env } {
     let src = s.t.ws.text(l.path) ?? []
     "{\"uri\":${std.json.encode(uri_of(real_path(s.t.ws, l.path)))},\"range\":${s.span(src, Lines.new(src), l.at, l.end)}}"
 }
 
-priv fn Server.locs(s: Server, ls: Vec<langserve.Loc>) -> str needs { std.sys.Fs, std.sys.Env } {
+fn Server.locs(s: Server, ls: Vec<langserve.Loc>) -> str needs { std.sys.Fs, std.sys.Env } {
     let o = "["
     // Many uses share a file; read and split it once.
     let path = ""
@@ -81,7 +93,7 @@ priv fn Server.locs(s: Server, ls: Vec<langserve.Loc>) -> str needs { std.sys.Fs
 }
 
 /// The indexed file and byte offset a request points at.
-priv fn Server.where_at(s: Server, params: std.json.Value) -> Option<(str, u32)> needs { std.sys.Fs } {
+fn Server.where_at(s: Server, params: std.json.Value) -> Option<(str, u32)> needs { std.sys.Fs } {
     let path = path_of(jstr(params, "textDocument.uri"))
     if s.t.ws.w.x.find(path) is .None { return .None }
     let src = s.t.ws.text(path) ?? return .None
@@ -121,6 +133,7 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
     let p = jget(m, "params")
     if method == "exit" { s.exit = true; return }
     if method == "initialize" { s.initialize(id, p); return }
+    if s.pending { s.open_root() }
     if !s.ready { if call { s.refuse(id, -32002, "not initialized") }; return }
     if s.down { if call { s.refuse(id, -32600, "shutting down") }; return }
     if !call { s.note(method, p); return }
@@ -187,12 +200,6 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
             s.reply(id, o)
         }
         "textDocument/completion" => s.completion(id, p)
-        "completionItem/resolve" => {
-            // The label's declaration was sent along as `data`.
-            let r = langserve.Ref { file: jnum(p, "data.file") ?? langserve.NONE, sym: jnum(p, "data.sym") ?? langserve.NONE }
-            let _ = r
-            s.reply(id, p.encode())
-        }
         "textDocument/signatureHelp" => s.signature_help(id, p)
         "textDocument/prepareRename" => {
             let r = "null"
@@ -243,6 +250,24 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
             s.reply(id, o)
         }
         "textDocument/inlayHint" => s.inlay(id, p)
+        "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => s.semantic(id, p)
+        "textDocument/foldingRange" => s.folding(id, p)
+        "textDocument/selectionRange" => s.selection(id, p)
+        "textDocument/codeAction" => s.code_action(id, p)
+        "textDocument/formatting" => s.formatting(id, p)
+        "textDocument/prepareTypeHierarchy" => {
+            let r = "null"
+            if s.where_at(p) is .Some(w) && s.t.ws.symbol_at(w.0, w.1) is .Some(x) && langserve.is_type_kind(s.t.ws.w.x.sym(x).kind) { r = "[${s.call_item(x)}]" }
+            s.reply(id, r)
+        }
+        "typeHierarchy/supertypes" | "typeHierarchy/subtypes" => {
+            let x = langserve.Ref { file: jnum(p, "item.data.file") ?? langserve.NONE, sym: jnum(p, "item.data.sym") ?? langserve.NONE }
+            let up = method == "typeHierarchy/supertypes"
+            let o = "["
+            if s.valid(x) { for r in s.t.ws.settle({ q => if up { q.supertypes(x) } else { q.implementations(x) } }) { if o.len() > 1 { o.push(",") }; o.push(s.call_item(r)) } }
+            o.push("]")
+            s.reply(id, o)
+        }
         "workspace/executeCommand" => {
             let c = jstr(p, "command")
             if c == "langserve.build" { s.want_build = true; s.reply(id, "null") }
@@ -253,9 +278,9 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
     }
 }
 
-priv fn Server.valid(s: Server, r: langserve.Ref) -> bool { r.file.to_u64() < s.t.ws.w.x.files.len() && r.sym.to_u64() < s.t.ws.w.x.files[r.file.to_u64()].file.syms.len() }
+fn Server.valid(s: Server, r: langserve.Ref) -> bool { r.file.to_u64() < s.t.ws.w.x.files.len() && r.sym.to_u64() < s.t.ws.w.x.files[r.file.to_u64()].file.syms.len() }
 
-priv fn Server.ranges(s: Server, ls: Vec<langserve.Loc>) -> str needs { std.sys.Fs } {
+fn Server.ranges(s: Server, ls: Vec<langserve.Loc>) -> str needs { std.sys.Fs } {
     if ls.len() == 0 { return "[]" }
     let src = s.t.ws.text(ls[0].path) ?? []
     let lines = Lines.new(src)
@@ -265,7 +290,7 @@ priv fn Server.ranges(s: Server, ls: Vec<langserve.Loc>) -> str needs { std.sys.
     o
 }
 
-priv fn Server.call_item(s: Server, r: langserve.Ref) -> str needs { std.sys.Fs, std.sys.Env } {
+fn Server.call_item(s: Server, r: langserve.Ref) -> str needs { std.sys.Fs, std.sys.Env } {
     let y = s.t.ws.w.x.sym(r)
     let path = s.t.ws.w.x.path(r.file)
     let src = s.t.ws.text(path) ?? []
@@ -273,7 +298,7 @@ priv fn Server.call_item(s: Server, r: langserve.Ref) -> str needs { std.sys.Fs,
     "{\"name\":${std.json.encode(s.t.ws.w.x.name(r))},\"detail\":${std.json.encode(s.t.ws.w.x.qualified(r))},\"kind\":${symbol_kind(y.kind)},\"uri\":${std.json.encode(uri_of(real_path(s.t.ws, path)))},\"range\":${s.span(src, ls, y.start, y.end)},\"selectionRange\":${s.span(src, ls, y.at, y.at + y.name.len)},\"data\":{\"file\":${r.file},\"sym\":${r.sym}}}"
 }
 
-priv fn Server.initialize(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+fn Server.initialize(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let root = ""
     let folders = jlist(p, "workspaceFolders")
     if folders.len() > 0 { root = path_of(jstr(folders[0], "uri")) }
@@ -286,18 +311,107 @@ priv fn Server.initialize(mut s: Server, id: std.json.Value, p: std.json.Value) 
     if formats.len() > 0 { s.markdown = false; for f in formats { if f.as_str() is .Some(x) && x == "markdown" { s.markdown = true } } }
     let conf = adapters.read_config(root)
     let mode = s.mode
+    s.progress = jbool(p, "capabilities.window.workDoneProgress")
     if conf.mode != "" && langserve.Mode.parse(conf.mode) is .Some(m) { mode = m }
     if langserve.Mode.parse(jstr(p, "initializationOptions.mode")) is .Some(m) { mode = m }
-    s.t = Tools.open(root, mode, conf)
-    s.t.auto_sync = false
-    s.ready = true
-    s.want_build = mode is .Build || mode is .Auto
+    s.root = root
+    s.mode = mode
+    s.t.conf = conf
+    s.pending = true
     let enc = if s.utf8 { "utf-8" } else { "utf-16" }
-    s.reply(id, "{\"capabilities\":{\"positionEncoding\":\"$enc\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"implementationProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\",\"/\",\"@\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"renameProvider\":{\"prepareProvider\":true},\"callHierarchyProvider\":true,\"inlayHintProvider\":true,\"executeCommandProvider\":{\"commands\":[\"langserve.build\",\"langserve.status\"]}},\"serverInfo\":{\"name\":\"langserve\",\"version\":\"$VERSION\"}}")
+    s.reply(id, "{\"capabilities\":{\"positionEncoding\":\"$enc\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"implementationProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\",\"/\",\"@\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"renameProvider\":{\"prepareProvider\":true},\"callHierarchyProvider\":true,\"inlayHintProvider\":true,\"foldingRangeProvider\":true,\"selectionRangeProvider\":true,\"typeHierarchyProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},\"semanticTokensProvider\":{\"legend\":$LEGEND,\"full\":true,\"range\":true},\"executeCommandProvider\":{\"commands\":[\"langserve.build\",\"langserve.status\"]}},\"serverInfo\":{\"name\":\"langserve\",\"version\":\"$VERSION\"}}")
     for e in s.t.conf.errors.clone() { s.notify("window/showMessage", "{\"type\":2,\"message\":${std.json.encode(e)}}") }
 }
 
-priv fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+/// Reads the workspace.
+pub fn Server.open_root(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    s.pending = false
+    s.t = Tools.open(s.root, s.mode, s.t.conf)
+    s.t.auto_sync = false
+    s.t.ws.track = true
+    s.ready = true
+    s.want_build = s.mode is .Build || s.mode is .Auto
+    s.requeue()
+}
+
+/// Puts every workspace file back in line for a background check.
+fn Server.requeue(mut s: Server) {
+    s.queue.clear()
+    if s.t.ws.mode is .Index || !s.t.conf.background { return }
+    for f in s.t.ws.w.x.files { if !f.external && f.file.size > 0 { s.queue.push(f.path.clone()) } }
+}
+
+/// Puts the files in line that the edits since the last time can have affected.
+fn Server.affected(mut s: Server) {
+    let got = s.t.ws.take_changes()
+    if move got is .Some(list) {
+        for o in s.open.items_view() { if list.contains(o) { s.dirty.insert(o.clone()) } }
+        if !s.t.conf.background { return }
+        for p in s.queue { if !list.contains(p) { list.push(p.clone()) } }
+        s.queue = list
+    } else {
+        for o in s.open.items_view() { s.dirty.insert(o.clone()) }
+        s.requeue()
+    }
+}
+
+/// Takes in what build tools answered since the last time.
+pub fn Server.settle(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if s.fresh.is_empty() { return }
+    let outs = std.mem.replace<Vec<adapters.Outcome>>(mut s.fresh, [])
+    s.absorb(move outs)
+}
+
+/// How long a background check may keep a request waiting.
+const SLICE_NS: u64 = 10000000
+
+/// Checks the next files in line. False when there are none left.
+pub fn Server.sweep(mut s: Server) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if !s.ready || s.down || s.queue.is_empty() { return false }
+    if s.queue.len() > 200 { s.t.ws.prepare_all() }
+    // A few files at a time, one after the other, so that a request never waits long and only one
+    // core is ever busy.
+    let paths: Vec<str> = []
+    let found: Vec<(str, Vec<langserve.Diag>)> = []
+    let t0 = std.sys.Clock.now()
+    while !s.queue.is_empty() && std.sys.Clock.now() - t0 < SLICE_NS {
+        let p = s.queue.pop() ?? break
+        if s.open.contains(p) { continue }
+        for r in move s.t.ws.check_all([p.clone()]) { found.push(r) }
+        paths.push(p)
+    }
+    let none: Vec<langserve.Diag> = []
+    for p in paths {
+        if !s.shown.contains(p) { continue }
+        let still = false
+        for r in found { if r.0 == p { still = true } }
+        if !still { s.shown.remove(p); s.publish(p, none) }
+    }
+    for r in found {
+        // Hints are for files someone looks at.
+        let ds: Vec<langserve.Diag> = []
+        for d in r.1 { if d.sev <= langserve.D_WARN { ds.push(langserve.Diag { at: d.at, end: d.end, sev: d.sev, code: d.code.clone(), msg: d.msg.clone() }) } }
+        if ds.is_empty() && !s.shown.contains(r.0) { continue }
+        if ds.is_empty() { s.shown.remove(r.0) } else { let _ = s.shown.insert(r.0.clone()) }
+        s.publish(r.0, ds)
+    }
+    true
+}
+
+fn Server.publish(mut s: Server, path: str, ds: Vec<langserve.Diag>) needs { std.sys.Fs } {
+    let src = s.t.ws.text(path) ?? []
+    let ls = Lines.new(src)
+    let o = "["
+    for d in ds {
+        if o.len() > 1 { o.push(",") }
+        let tags = if d.code.starts_with("unused") { ",\"tags\":[1]" } else { "" }
+        o.push("{\"range\":${s.span(src, ls, d.at, d.end)},\"severity\":${d.sev},\"code\":\"${d.code}\",\"source\":\"${if d.code == "build" { "build" } else { "langserve" }}\",\"message\":${std.json.encode(d.msg)}$tags}")
+    }
+    o.push("]")
+    s.notify("textDocument/publishDiagnostics", "{\"uri\":${std.json.encode(uri_of(path))},\"diagnostics\":$o}")
+}
+
+fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let path = path_of(jstr(p, "textDocument.uri"))
     match method {
         "initialized" => {
@@ -329,8 +443,9 @@ priv fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.s
                 src = n
             }
             s.t.ws.put_bytes(path, move src, (jnum(p, "textDocument.version") ?? 0).to_i64())
-            // An edit here can make or mend an error in any other open file.
-            for o in s.open.items_view() { s.dirty.insert(o.clone()) }
+            let _ = s.dirty.insert(path)
+            // An edit here can make or mend an error in another open file.
+            if s.open.len() > 1 { s.touched = true }
         }
         "textDocument/didClose" => {
             if !s.open.contains(path) { return }
@@ -338,8 +453,10 @@ priv fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.s
             s.dirty.remove(path)
             s.t.ws.refresh(path)
             s.notify("textDocument/publishDiagnostics", "{\"uri\":${jget(p, "textDocument.uri").encode()},\"diagnostics\":[]}")
+            if s.t.conf.background { s.queue.push(path) }
+            s.affected()
         }
-        "textDocument/didSave" => { if s.t.ws.mode is .Build || s.t.ws.mode is .Auto { s.want_build = true } }
+        "textDocument/didSave" => { s.affected(); if s.t.ws.mode is .Build || s.t.ws.mode is .Auto { s.want_build = true } }
         "workspace/didChangeWatchedFiles" => {
             let builds = false
             for c in jlist(p, "changes") {
@@ -354,8 +471,10 @@ priv fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.s
                 let _ = s.t.ws.sync()
                 s.t.ws.rescan()
                 if s.t.ws.mode is .Build || s.t.ws.mode is .Auto { s.want_build = true }
+                for o in s.open.items_view() { s.dirty.insert(o.clone()) }
+                s.requeue()
             }
-            for o in s.open.items_view() { s.dirty.insert(o.clone()) }
+            s.affected()
         }
         _ => ()
     }
@@ -363,50 +482,27 @@ priv fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.s
 
 /// Publishes diagnostics for the open files that need it. Call when no message is waiting.
 pub fn Server.idle(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if s.touched { s.touched = false; s.affected() }
     if s.dirty.is_empty() || s.t.ws.mode is .Index { return }
     let paths: Vec<str> = []
     for d in s.dirty.items_view() { paths.push(d.clone()) }
     s.dirty.clear()
-    let found = s.t.ws.check_all(paths)
-    for p in paths {
-        let src = s.t.ws.text(p) ?? []
-        let ls = Lines.new(src)
-        let o = "["
-        for r in found {
-            if r.0 != p { continue }
-            for d in r.1 {
-                if o.len() > 1 { o.push(",") }
-                o.push("{\"range\":${s.span(src, ls, d.at, d.end)},\"severity\":${d.sev},\"code\":\"${d.code}\",\"source\":\"langserve\",\"message\":${std.json.encode(d.msg)}}")
-            }
-        }
-        o.push("]")
-        s.notify("textDocument/publishDiagnostics", "{\"uri\":${std.json.encode(uri_of(p))},\"diagnostics\":$o}")
-    }
+    // Files without problems are not in the answer, and may have had some on show.
+    let none: Vec<langserve.Diag> = []
+    let clean: Set<str> = Set.new()
+    for p in paths { clean.insert(p.clone()) }
+    for r in s.t.ws.check_all(paths) { clean.remove(r.0); s.publish(r.0, r.1) }
+    for p in paths { if clean.contains(p) { s.publish(p, none) } }
 }
 
-/// Takes in the build tools' answers and refreshes what they affect.
+/// Takes in the build tools' answers and checks everything again with what they told.
 pub fn Server.absorb(mut s: Server, move outs: Vec<adapters.Outcome>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     s.t.absorb(move outs)
     for o in s.open.items_view() { s.dirty.insert(o.clone()) }
-    s.notify("window/logMessage", "{\"type\":3,\"message\":${std.json.encode(s.t.status())}}")
-    // Compiler errors in files that are not open.
-    let paths: Set<str> = Set.new()
-    for q in s.t.ws.w.proj.problems { if !s.open.contains(q.path) { paths.insert(q.path.clone()) } }
-    for p in paths.items_view() {
-        let src = s.t.ws.text(p) ?? []
-        let ls = Lines.new(src)
-        let o = "["
-        for q in s.t.ws.w.proj.problems {
-            if q.path != p { continue }
-            if o.len() > 1 { o.push(",") }
-            o.push("{\"range\":${s.span(src, ls, q.at, q.end)},\"severity\":${q.sev},\"source\":\"build\",\"message\":${std.json.encode(q.msg)}}")
-        }
-        o.push("]")
-        s.notify("textDocument/publishDiagnostics", "{\"uri\":${std.json.encode(uri_of(p))},\"diagnostics\":$o}")
-    }
+    s.requeue()
 }
 
-priv fn Server.document_symbols(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
+fn Server.document_symbols(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
     let path = path_of(jstr(p, "textDocument.uri"))
     let f = s.t.ws.w.x.find(path) ?? { s.reply(id, "[]"); return }
     let src = s.t.ws.text(path) ?? []
@@ -414,7 +510,7 @@ priv fn Server.document_symbols(mut s: Server, id: std.json.Value, p: std.json.V
     s.reply(id, s.children(f, langserve.NONE, src, ls, 0))
 }
 
-priv fn Server.children(s: Server, f: u32, parent: u32, src: [u8], ls: Lines, depth: u32) -> str {
+fn Server.children(s: Server, f: u32, parent: u32, src: [u8], ls: Lines, depth: u32) -> str {
     let e = s.t.ws.w.x.files[f.to_u64()].file
     let o = "["
     let from: u64 = if parent == langserve.NONE { 0 } else { parent.to_u64() + 1 }
@@ -436,9 +532,10 @@ priv fn Server.children(s: Server, f: u32, parent: u32, src: [u8], ls: Lines, de
     o
 }
 
-priv fn Server.completion(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
+fn Server.completion(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
     let o = "["
     let n: u64 = 0
+    let far = false
     if s.where_at(p) is .Some(w) && s.t.ws.w.x.find(w.0) is .Some(f) {
         let at = w.1
         for i in s.t.ws.settle({ q => q.complete(f, at) }) {
@@ -447,12 +544,22 @@ priv fn Server.completion(mut s: Server, id: std.json.Value, p: std.json.Value) 
             o.push("{\"label\":${std.json.encode(i.name)},\"kind\":${item_kind(i.kind)},\"detail\":${std.json.encode(i.detail)},\"sortText\":\"${1000 + n}\"}")
             n += 1
         }
+        let src = s.t.ws.text(w.0) ?? []
+        let ls = Lines.new(src)
+        let extra = s.t.ws.settle({ q => { let have = q.complete(f, at); q.complete_far(f, at, have) } })
+        far = extra.len() >= 40
+        for i in extra {
+            if n > 0 { o.push(",") }
+            // After everything already in scope.
+            o.push("{\"label\":${std.json.encode(i.0.name)},\"kind\":${item_kind(i.0.kind)},\"detail\":${std.json.encode(i.0.detail)},\"sortText\":\"${5000 + n}\",\"additionalTextEdits\":[{\"range\":${s.span(src, ls, i.1.at, i.1.end)},\"newText\":${std.json.encode(i.1.text)}}]}")
+            n += 1
+        }
     }
     o.push("]")
-    s.reply(id, "{\"isIncomplete\":${n == 500},\"items\":$o}")
+    s.reply(id, "{\"isIncomplete\":${n >= 500 || far},\"items\":$o}")
 }
 
-priv fn Server.signature_help(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
+fn Server.signature_help(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
     let r = "null"
     if s.where_at(p) is .Some(w) && s.t.ws.w.x.find(w.0) is .Some(f) {
         let at = w.1
@@ -496,7 +603,7 @@ pub fn param_texts(label: str) -> Vec<str> {
     out
 }
 
-priv fn Server.rename(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+fn Server.rename(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let to = jstr(p, "newName")
     if to == "" { s.refuse(id, -32602, "the new name is empty"); return }
     for c in std.bytes.of_str(to) { if !langserve.ident_byte(c) { s.refuse(id, -32602, "'$to' is not a name"); return } }
@@ -528,7 +635,7 @@ priv fn Server.rename(mut s: Server, id: std.json.Value, p: std.json.Value) need
 }
 
 /// After a function's signature: failures it can have that its declaration does not say.
-priv fn Server.inlay(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
+fn Server.inlay(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
     let path = path_of(jstr(p, "textDocument.uri"))
     let f = s.t.ws.w.x.find(path) ?? { s.reply(id, "[]"); return }
     let src = s.t.ws.text(path) ?? []
@@ -554,8 +661,6 @@ priv fn Server.inlay(mut s: Server, id: std.json.Value, p: std.json.Value) needs
     o.push("]")
     s.reply(id, o)
 }
-
-enum Msg { In(str), Built(Vec<adapters.Outcome>), Eof }
 
 struct Job { ask: adapters.Ask, conf: adapters.Config }
 
@@ -589,7 +694,7 @@ pub fn take_frames(mut b: Vec<u8>, mut out: Vec<str>) -> bool {
 }
 
 pub fn serve_lsp(root: str, mode: langserve.Mode) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
-    let ch: std.sync.Channel<Msg> = std.sync.Channel.new(0)
+    let ch: std.sync.Channel<adapters.News> = std.sync.Channel.new(0)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let vars = std.sys.Env.snapshot()
     let code: u8 = 0
@@ -613,7 +718,13 @@ pub fn serve_lsp(root: str, mode: langserve.Mode) -> u8 needs { std.sys.Host, st
             provide { std.sys.Env.Fixed(vars.clone()) } {
                 loop {
                     let r = try jobs.recv()
-                    if move r is .Ok(j) { { let _ = ch.send(.Built(adapters.run_all(j.ask, j.conf))) } } else { break }
+                    if move r is .Ok(j) {
+                        // The project's shape first, which is quick; then what the compilers say.
+                        adapters.run_each(j.ask, j.conf, ch)
+                        let more = adapters.Ask { root: j.ask.root.clone(), manifests: j.ask.manifests.clone(), offline: j.ask.offline, diagnose: true, timeout_ns: j.ask.timeout_ns }
+                        adapters.run_each(more, j.conf, ch)
+                        let _ = ch.send(.BuildDone)
+                    } else { break }
                 }
             }
         }
@@ -621,17 +732,20 @@ pub fn serve_lsp(root: str, mode: langserve.Mode) -> u8 needs { std.sys.Host, st
         let building = false
         loop {
             // Answer everything that is waiting before spending time on diagnostics.
-            let m: Option<Msg> = .None
+            let m: Option<adapters.News> = .None
             let r = ch.try_recv()
             if move r is .Ok(x) { m = .Some(x) } else {
+                s.settle()
                 s.idle()
                 flush(mut s)
                 if !building && s.want_build && s.ready && !s.down {
                     s.want_build = false
                     building = true
-                    let ask = adapters.Ask { root: s.t.ws.root.clone(), manifests: s.t.ws.manifests.clone(), offline: s.t.conf.offline, diagnose: true, timeout_ns: s.t.conf.timeout_ns }
+                    let ask = adapters.Ask { root: s.t.ws.root.clone(), manifests: s.t.ws.manifests.clone(), offline: s.t.conf.offline, diagnose: false, timeout_ns: s.t.conf.timeout_ns }
                     jobs.send(Job { ask, conf: s.t.conf.clone() })
                 }
+                // The rest of the workspace a slice at a time, looking for messages in between.
+                if s.sweep() { flush(mut s); continue }
                 let w = try ch.recv()
                 if move w is .Ok(x) { m = .Some(x) }
             }
@@ -640,13 +754,14 @@ pub fn serve_lsp(root: str, mode: langserve.Mode) -> u8 needs { std.sys.Host, st
                     .In(text) => {
                         let v: Option<std.json.Value> = try std.json.Value.parse(text)
                         if v is .Some(j) {
-                            let first = !s.ready
                             s.handle(j)
                             flush(mut s)
-                            if first && s.ready { let _ = s.t.ws.save() }
+                            // `initialize` is answered before the workspace is read.
+                            if s.pending { s.open_root(); flush(mut s); let _ = s.t.ws.save() }
                         } else { s.out.push("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not valid JSON\"}}") }
                     }
-                    .Built(outs) => { building = false; s.absorb(move outs) }
+                    .Built(o) => { let _ = s.fresh.push(o) }
+                    .BuildDone => { building = false; s.settle(); s.notify("window/logMessage", "{\"type\":3,\"message\":${std.json.encode(s.t.status())}}") }
                     .Eof => { s.exit = true }
                 }
             } else { s.exit = true }

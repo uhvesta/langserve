@@ -1,0 +1,252 @@
+/// Gradle: an init script prints each project's source sets and resolved class paths. A project
+/// that fails to configure is reported and does not stop the others.
+namespace adapters
+
+/// The builds under `ask.root`: source roots, class path, and what is wrong with the scripts. With
+/// `diagnose`, also what the compiler says.
+pub fn run_gradle(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let o = Outcome { status: langserve.Status { adapter: "gradle", dir: ask.root.clone(), ok: false, detail: "" } }
+    let builds = gradle_builds(ask)
+    if builds.len() == 0 { o.status.ok = true; o.status.detail = "no Gradle build"; return o }
+    let init = "${langserve.cache_root()}/gradle/${langserve.hash(std.bytes.of_str(GRADLE_INIT))}/init.gradle"
+    if !put_file(init, GRADLE_INIT) { o.status.detail = "cannot write $init"; return o }
+    let ok = true
+    let said: Vec<str> = []
+    for dir in builds {
+        let one = Outcome { status: langserve.Status { adapter: "gradle", dir: dir.clone(), ok: false, detail: "" } }
+        gradle_build(ask, dir, init, mut one)
+        if !one.status.ok { ok = false }
+        said.push(if builds.len() == 1 { one.status.detail.clone() } else { "$dir: ${one.status.detail}" })
+        let Outcome { mods, classpath, problems, .. } = move one
+        o.mods.append_move(move mods)
+        for c in classpath { if !o.classpath.contains(c) { o.classpath.push(c.clone()) } }
+        o.problems.append_move(move problems)
+    }
+    o.status.ok = ok
+    o.status.detail = std.text.join(said, "; ")
+    o
+}
+
+/// Directories that start a build: those with settings, and those with only a script below none.
+/// Builds inside another are its included builds, or samples.
+priv fn gradle_builds(ask: Ask) -> Vec<str> {
+    let out: Vec<str> = []
+    let files = tops(ask.manifests, ["settings.gradle", "settings.gradle.kts"], ask.root)
+    for m in tops(ask.manifests, ["build.gradle", "build.gradle.kts"], ask.root) { files.push(m.clone()) }
+    for m in files {
+        let d = langserve.dir_of(m)
+        let inner = false
+        for x in out { if langserve.under(d, x) { inner = true } }
+        if !inner { out.push(d) }
+    }
+    out
+}
+
+/// Whether the distribution that `dir`'s wrapper names is unpacked already.
+priv fn wrapper_ready(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/gradle/wrapper/gradle-wrapper.properties") ?? [])
+    let at = std.text.find(p, "distributionUrl=") ?? return false
+    let url = p[at..std.text.find_from(p, "\n", at) ?? p.len()].trim()
+    let name = langserve.base_of(url)
+    if name.ends_with(".zip") { name = name[0..name.len() - 4].clone() }
+    let home = getenv("GRADLE_USER_HOME")
+    if home == "" { home = "${getenv("HOME")}/.gradle" }
+    for e in std.sys.Fs.list("$home/wrapper/dists/$name") ?? [] { if std.sys.Fs.exists("$home/wrapper/dists/$name/${e.name}/$name.zip.ok") ?? false { return true } }
+    false
+}
+
+priv fn gradle_build(ask: Ask, dir: str, init: str, mut o: Outcome) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let tools: Vec<str> = []
+    // The version the build asks for, unless that would mean a download.
+    if (std.sys.Fs.exists("$dir/gradlew") ?? false) && (!ask.offline || wrapper_ready(dir)) { tools.push("$dir/gradlew") }
+    tools.push("gradle")
+    let run = run_dir()
+    let facts = "$run/facts"
+    let used = ""
+    let r = Ran { ok: false, out: "", err: "", missing: true }
+    for t in tools {
+        let args: Vec<str> = [t.clone(), "--no-daemon", "-q", "--console=plain", "--no-configuration-cache", "--no-configure-on-demand", "--continue", "-I", init.clone(), "-Dlangserve.out=$facts"]
+        if ask.offline { args.push("--offline") }
+        args.push("langserveModel")
+        let x = tool(args, dir, ask.timeout_ns)
+        if x.missing && !r.missing { break }
+        r = x
+        used = t.clone()
+        if r.timed_out || (std.sys.Fs.read(facts) ?? []).len() > 0 { break }
+    }
+    let (done, shaky) = read_facts(std.text.from_utf8_lossy(std.sys.Fs.read(facts) ?? []), mut o)
+    let _ = try std.sys.Fs.remove(facts)
+    let _ = try std.sys.Fs.remove(run)
+    place(mut o.problems)
+    o.status.ok = done && shaky == 0
+    if !done {
+        let why = if r.missing { "gradle is not on PATH" } else if r.timed_out { "timed out after ${ask.timeout_ns / 1000000000} s" } else { gradle_failure(r.err) }
+        o.status.detail = "partial: ${o.status.detail}; $why"
+    }
+    if ask.diagnose && !r.missing && !r.timed_out {
+        let args: Vec<str> = [used, "--no-daemon", "-q", "--console=plain", "--continue"]
+        if ask.offline { args.push("--offline") }
+        args.push("testClasses")
+        let b = tool(args, dir, ask.timeout_ns)
+        let n = add_javac(b.err, false, mut o)
+        if !b.ok && n == 0 { o.status.ok = false; o.status.detail = "${o.status.detail}; compiling: ${if b.timed_out { "timed out" } else { gradle_failure(b.err) }}" }
+    }
+}
+
+/// The paragraph after "What went wrong".
+priv fn gradle_failure(s: str) -> str {
+    let a = std.text.find(s, "* What went wrong:") ?? return last_lines(s, 3)
+    let e = std.text.find_from(s, "* Try:", a) ?? s.len()
+    let w: Vec<str> = []
+    for l in std.text.split(s[a + 18..e].clone(), "\n") { let t = l.trim(); if t != "" && w.len() < 4 { w.push(t.clone()) } }
+    std.text.join(w, " ")
+}
+
+const GRADLE_INIT: str = r#"// Prints what Gradle knows about each project, one tab-separated fact per line.
+def target = System.getProperty('langserve.out')
+def say = { Object... parts ->
+    def line = parts.collect { String.valueOf(it).replaceAll('[\\t\\r\\n]+', ' ') }.join('\t') + '\n'
+    // One write per line: included builds append to the same file.
+    synchronized (String) { new FileOutputStream(target, true).withCloseable { it.write(line.getBytes('UTF-8')) } }
+}
+def reason = { Throwable t ->
+    def said = []
+    while (t != null) { if (t.message && !said.any { it.contains(t.message) }) said << t.message; t = t.cause }
+    said.join(': ')
+}
+// The build file and line a failure points at.
+def blame = { Throwable t, File file ->
+    for (def x = t; x != null; x = x.cause) {
+        def m = x.message =~ /(?:Build|Settings|Script|build) file '([^']+)' line: (\d+)/
+        if (m.find()) return [m.group(1), m.group(2)]
+        m = x.message =~ /(\/[^\s:']+\.gradle(?:\.kts)?):(\d+)/
+        if (m.find()) return [m.group(1), m.group(2)]
+        m = x.message =~ /Line (\d+):/
+        if (m.find()) return [file, m.group(1)]
+        for (def e : x.stackTrace) if (e.fileName && file != null && (e.fileName == file.path || e.fileName == file.name)) return [file, e.lineNumber]
+    }
+    [file, 1]
+}
+def quiet = { Closure c -> try { c() } catch (Throwable t) { say('note', reason(t)) } }
+def broken = new HashSet()
+def checks = ~/error_?prone|nullaway|checker|auto-service|auto-common|log4j|lombok|configuration-processor|autoconfigure-processor|jmh/
+def generators = ~/protobuf|antlr|openapi|swagger|avro|thrift|jooq|wsdl|jaxb|xjc|jflex|javacc|apollo|wire|graphql|smithy/
+
+// The source roots below `dir`, judged by the package each directory's files name.
+def packages = { File dir ->
+    def out = new LinkedHashSet()
+    if (!dir.isDirectory()) return out
+    def done = new HashSet()
+    dir.eachFileRecurse { f ->
+        if (!f.name.endsWith('.java') || !done.add(f.parentFile)) return
+        def d = f.parentFile
+        def m = f.getText('UTF-8') =~ /(?m)^\s*package\s+([\w.]+)\s*;/
+        if (m.find() && (d.path.replace(File.separator, '/')).endsWith('/' + m.group(1).replace('.', '/'))) m.group(1).split('\\.').each { d = d.parentFile }
+        out << d
+    }
+    out
+}
+
+gradle.beforeProject { p -> quiet { say('project', p.path, p.projectDir) } }
+gradle.afterProject { p, state ->
+    if (state.failure == null) return
+    broken << p.path
+    def at = blame(state.failure, p.buildFile)
+    say('problem', 'error', at[0] ?: p.buildFile, at[1], 0, reason(state.failure.cause ?: state.failure))
+    // One broken project does not hide the others.
+    try {
+        def f = null
+        for (def c = state.getClass(); c != null && f == null; c = c.superclass) f = c.declaredFields.find { it.name == 'failure' }
+        f.accessible = true
+        f.set(state, null)
+    } catch (Throwable t) { say('note', 'cannot go on after a broken project: ' + t) }
+}
+
+def describe = { p ->
+    def name = p.path == ':' ? p.name : p.path
+    def sure = !broken.contains(p.path)
+    def sets = p.extensions.findByName('sourceSets')
+    if (sets == null) {
+        def dirs = ['src/main/java', 'src/test/java'].collect { new File(p.projectDir, it) }.findAll { it.isDirectory() }
+        dirs.each { say('root', name, it, it.path.contains('test') ? 'test' : 'main') }
+        if (dirs) say('module', name, p.projectDir, p.version, false)
+        return
+    }
+    def foreign = ['org.jetbrains.kotlin.jvm', 'groovy', 'scala', 'org.jetbrains.kotlin.multiplatform'].any { p.pluginManager.hasPlugin(it) }
+    def generates = null
+    p.plugins.each { if (it.getClass().name.toLowerCase() =~ generators) generates = it.getClass().simpleName }
+    def seen = new HashSet()
+    def told = new HashSet()
+    def made = false
+    def jars = new LinkedHashSet()
+    def build = p.layout.buildDirectory.get().asFile
+    sets.each { set ->
+        quiet {
+            def kind = set.name.toLowerCase().contains('test') ? 'test' : 'main'
+            set.java.srcDirs.each { d ->
+                if (!d.isDirectory() || !seen.add(d)) return
+                def gen = d.path.startsWith(build.path)
+                if (gen) made = true
+                say('root', name, d, gen ? 'generated' : kind)
+            }
+        }
+        [set.compileClasspathConfigurationName, set.annotationProcessorConfigurationName].eachWithIndex { conf, i ->
+            def c = p.configurations.findByName(conf)
+            if (c == null) return
+            quiet {
+                def view = c.incoming.artifactView { v ->
+                    v.lenient = true
+                    v.componentFilter { !(it instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier) }
+                }.artifacts
+                view.artifactFiles.files.each { f ->
+                    if (i == 0) jars << f
+                    if (i == 1 && f.name.endsWith('.jar') && !(f.name =~ checks) && f.isFile()) {
+                        def z = new java.util.zip.ZipFile(f)
+                        try { if (z.getEntry('META-INF/services/javax.annotation.processing.Processor')) generates = f.name } finally { z.close() }
+                    }
+                }
+                if (i == 1) return
+                view.failures.each { t ->
+                    sure = false
+                    def text = reason(t)
+                    if (!told.add((text =~ /resolve ([\w.:+-]+)/).with { it.find() ? it.group(1) : text })) return
+                    // The line that names the dependency, when there is one.
+                    def m = text =~ /([\w.-]+):([\w.-]+):?([\w.+-]*)/
+                    def line = 1
+                    if (m.find() && p.buildFile.isFile()) p.buildFile.readLines('UTF-8').eachWithIndex { l, n -> if (line == 1 && l.contains(m.group(1)) && l.contains(m.group(2))) line = n + 1 }
+                    say('problem', 'error', p.buildFile, line, 0, text)
+                }
+            }
+        }
+    }
+    packages(new File(build, 'generated')).each { d ->
+        made = true
+        if (seen.add(d)) say('root', name, d, 'generated')
+    }
+    jars.each { say('jar', it) }
+    if (generates && !made) say('note', name + ': sources from ' + generates + ' are missing until it is built')
+    say('module', name, p.projectDir, p.version, sure && !foreign && (made || !generates))
+}
+
+gradle.projectsEvaluated { g ->
+    if (g.parent != null) {
+        // An included build runs none of our tasks, so only its shape is known.
+        g.rootProject.allprojects { p -> quiet {
+            def sets = p.extensions.findByName('sourceSets')
+            sets?.each { set -> set.java.srcDirs.each { d -> if (d.isDirectory()) say('root', p.path, d, 'main') } }
+            if (sets) say('module', p.path, p.projectDir, p.version, false)
+        } }
+        return
+    }
+    g.rootProject.allprojects { p ->
+        def t = p.tasks.create('langserveModel')
+        t.doLast { quiet { describe(p) } }
+        if (t.respondsTo('notCompatibleWithConfigurationCache')) t.notCompatibleWithConfigurationCache('reads the project')
+    }
+}
+gradle.buildFinished { r ->
+    if (gradle.parent != null) return
+    if (r.failure == null) say('done')
+    else { def at = blame(r.failure, null); if (at[0]) say('problem', 'error', at[0], at[1], 0, reason(r.failure)); say('note', reason(r.failure)) }
+}
+"#
