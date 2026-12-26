@@ -1,0 +1,238 @@
+/// Which declarations are looked at, who can see them, and which are used by rule rather than by
+/// name: entry points, tests, what a library offers, members the language calls by itself.
+namespace langserve
+
+/// What a project says about its own entry points, from the `dead_code` table of its configuration.
+pub struct DeadOptions {
+    /// Public names are for users outside. `None`: judged from the build files.
+    pub library: Option<bool> = .None
+    /// Files whose declarations are all entry points, as globs relative to the root.
+    pub paths: Vec<str> = []
+    /// Names that are entry points; `*` stands for any text.
+    pub names: Vec<str> = []
+    /// Annotations, decorators and attributes that make what they sit on an entry point.
+    pub annotations: Vec<str> = []
+}
+
+/// Whether `s` fits `pat`, where `*` is any text and, in a path, `**` crosses directories.
+pub fn glob_fits(pat: [u8], s: [u8], path: bool) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    // Where to try again: the last `*` and what it had taken.
+    let star: Option<(u64, u64, bool)> = .None
+    while j < s.len {
+        if i < pat.len && pat[i] == '*' {
+            let two = i + 1 < pat.len && pat[i + 1] == '*'
+            i += if two { 2 } else { 1 }
+            // `**/x` also fits `x`.
+            if two && i < pat.len && pat[i] == '/' && glob_fits(pat[i + 1..], s[j..], path) { return true }
+            star = .Some((i, j, two || !path))
+            continue
+        }
+        if i < pat.len && (pat[i] == s[j] || pat[i] == '?') { i += 1; j += 1; continue }
+        if star is .Some(b) && (b.2 || s[b.1] != '/') {
+            star = .Some((b.0, b.1 + 1, b.2))
+            i = b.0
+            j = b.1 + 1
+            continue
+        }
+        return false
+    }
+    while i < pat.len && pat[i] == '*' { i += 1 }
+    i == pat.len
+}
+
+fn has_part(path: str, part: str) -> bool { path.contains("/$part/") }
+
+/// Whether a file belongs to tests, by the conventions of its language's tools. `p` starts at the
+/// root with a `/`.
+fn is_test_file(lang: Lang, p: str) -> bool {
+    let b = base_of(p)
+    match lang {
+        .Go => b.ends_with("_test.go")
+        .Python => b.starts_with("test_") || b.ends_with("_test.py") || b == "conftest.py" || b == "tests.py" || has_part(p, "tests") || has_part(p, "test") || has_part(p, "testdata")
+        .Java => has_part(p, "test") || has_part(p, "tests") || has_part(p, "javatests") || has_part(p, "testdata") || has_part(p, "androidTest") || has_part(p, "testFixtures") || b.ends_with("Test.java") || b.ends_with("Tests.java")
+        .Rust => has_part(p, "tests") || has_part(p, "benches") || b == "tests.rs"
+        _ => has_part(p, "tests") || has_part(p, "test")
+    }
+}
+
+/// Code whose purpose is to help tests, though it is not in a test itself.
+fn helps_tests(p: str) -> bool {
+    for w in std.text.split(p, "/") {
+        let l = std.text.ascii_lower_str(w)
+        if l.contains("test") || l.contains("mock") || l.contains("fake") || l.contains("fixture") || l.contains("benchmark") || l.contains("example") { return true }
+    }
+    false
+}
+
+/// Files that hold no code of the project: copies of others' code and inputs of tests.
+fn not_ours(lang: Lang, p: str) -> bool {
+    has_part(p, "vendor") || has_part(p, "third_party") || has_part(p, "node_modules") || has_part(p, "site-packages") || lang is .Go && (has_part(p, "testdata") || base_of(p).starts_with("_"))
+}
+
+fn first_byte(f: File, y: Sym) -> u8 { if y.name.len == 0 { 0 } else { f.bytes(y.name)[0] } }
+fn go_public(c: u8) -> bool { c >= 'A' && c <= 'Z' || c >= 128 }
+
+/// `v2` and the like, which a Go import path ends with but the package is not named after.
+fn is_version(s: [u8]) -> bool {
+    if s.len < 2 || s[0] != 'v' { return false }
+    for i in 1..s.len { if s[i] < '0' || s[i] > '9' { return false } }
+    true
+}
+
+fn begins(s: [u8], p: [u8]) -> bool { s.len >= p.len && std.bytes.eq(s[0..p.len], p) }
+fn finishes(s: [u8], p: [u8]) -> bool { s.len >= p.len && std.bytes.eq(s[s.len - p.len..], p) }
+
+const H_MAIN: u32 = hash(b"main")
+const JV_CALLED: [u32; 9] = [hash(b"readObject"), hash(b"writeObject"), hash(b"readResolve"), hash(b"writeReplace"), hash(b"readObjectNoData"), hash(b"finalize"), hash(b"serialVersionUID"), hash(b"serialPersistentFields"), hash(b"main")]
+const PY_CALLED: [u32; 6] = [hash(b"setUpModule"), hash(b"tearDownModule"), hash(b"setup_module"), hash(b"teardown_module"), hash(b"load_tests"), hash(b"_")]
+
+/// Declarations inside functions belong to the function. One answer per declaration.
+fn inner_syms(f: File) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(f.syms.len())
+    for i in 0..f.syms.len() { let y = f.syms[i]; out.push(y.flags & S_LOCAL != 0 || y.parent != NONE && y.parent.to_u64() < i && out[y.parent.to_u64()]) }
+    out
+}
+
+/// Makes file `i`'s declarations known by the names they can be used by, and marks those that need
+/// no use.
+fn Dead.enter(mut d: Dead, e: Entry, i: u64) {
+    let b = d.base[i]
+    let df = d.files[i]
+    let f = e.file
+    let inner = inner_syms(f)
+    let go_seg: Vec<u32> = []
+    let main_pkg = false
+    if df.lang is .Go {
+        let pkg = f.bytes(f.pkg)
+        main_pkg = std.bytes.eq(pkg, b"main")
+        go_seg.push(hash(pkg))
+        let dir = dir_of(e.path)
+        let last = base_of(dir)
+        go_seg.push(hash(std.bytes.of_str(last)))
+        if is_version(std.bytes.of_str(last)) { go_seg.push(hash(std.bytes.of_str(base_of(dir_of(dir))))) }
+        if go_seg[1] == go_seg[0] { go_seg.truncate(1) }
+    }
+    for k in 0..f.syms.len() {
+        let y = f.syms[k]
+        let n = b + k.to_u32()
+        let fl: u16 = if df.tests { N_TEST } else { 0 }
+        if inner[k] || y.name.len == 0 || y.h == 0 { d.fl[n.to_u64()] = fl | N_UP | N_AUTO | N_MUTE; continue }
+        let name = f.bytes(y.name)
+        let up = if y.parent == NONE { NONE } else { f.syms[y.parent.to_u64()].kind.to_u32() }
+        if y.parent == NONE { fl |= N_UP } else if d.fl[(b + y.parent).to_u64()] & N_TEST != 0 { fl |= N_TEST }
+        match df.lang {
+            .Go => {
+                let pubname = go_public(name[0])
+                if pubname { fl |= N_PUB }
+                if y.kind == K_FIELD {
+                    fl |= N_AUTO
+                    if pubname || y.flags & S_EMBED != 0 || y.h == UNDERSCORE { fl |= N_MUTE }
+                    d.g.join(n, G_MEMD, df.scope, y.h)
+                    d.g.join(n, G_KEYLESS, df.scope, y.own)
+                } else if y.kind == K_METHOD && y.parent == NONE {
+                    let t = d.g.find(gkey(G_TYPE, df.scope, y.own))
+                    if t != NONE { fl &= ~N_UP; d.g.subs.push((t.to_u64() << 32) | (n.to_u64() << 1) | 1) }
+                    if pubname {
+                        d.g.join(n, G_MEM, 0, y.h)
+                        if df.lib { fl |= N_API }
+                    } else { d.g.join(n, G_MEMD, df.scope, y.h) }
+                } else if y.parent != NONE { fl |= N_AUTO | N_MUTE } else {
+                    d.g.join(n, G_PKG, df.scope, y.h)
+                    if pubname {
+                        for s in go_seg { d.g.join(n, G_SEL, s, y.h) }
+                        if df.lib && !main_pkg { fl |= N_API }
+                    }
+                    if y.h == UNDERSCORE || y.kind == K_FUNC && (y.h == hash(b"init") || y.h == H_MAIN && main_pkg) { fl |= N_ROOT | N_MUTE }
+                    if df.tests && y.kind == K_FUNC && (begins(name, b"Test") || begins(name, b"Benchmark") || begins(name, b"Example") || begins(name, b"Fuzz")) { fl |= N_ROOT }
+                }
+            }
+            .Rust => {
+                if y.flags & S_TEST != 0 { fl |= N_TEST }
+                let public = y.flags & S_PRIVATE == 0
+                let hidden = y.flags & S_CFG != 0
+                if name[0] == '_' { fl |= N_MUTE | N_AUTO }
+                if y.kind == K_MODULE { fl |= N_AUTO | N_MUTE }
+                else if y.kind == K_IMPL {
+                    fl |= N_AUTO | N_MUTE
+                    let t = d.g.find(gkey(G_TYPE, 0, y.h))
+                    if t != NONE && y.parent == NONE { fl &= ~N_UP; d.g.subs.push((t.to_u64() << 32) | (n.to_u64() << 1) | 1) }
+                } else if up == K_INTERFACE.to_u32() || up == K_IMPL.to_u32() && f.syms[y.parent.to_u64()].ty.len > 0 { fl |= N_AUTO | N_MUTE }
+                else {
+                    let member = y.kind == K_METHOD || y.kind == K_FIELD || y.kind == K_VARIANT || up == K_IMPL.to_u32()
+                    if y.kind == K_FIELD || y.kind == K_VARIANT { fl |= N_AUTO }
+                    if member && y.kind != K_VARIANT { d.g.join(n, G_RM, df.scope, y.h) }
+                    if y.kind != K_FIELD { d.g.join(n, G_RB, df.scope, y.h) }
+                    if public || y.kind == K_MACRO || y.kind == K_VARIANT {
+                        if member && y.kind != K_VARIANT { d.g.join(n, G_RM, NONE - 1, y.h) }
+                        if y.kind != K_FIELD { d.g.join(n, G_RB, NONE - 1, y.h) }
+                    }
+                    d.g.join(n, G_TEXT, 3, y.h)
+                    if y.kind == K_FUNC && y.h == H_MAIN && y.parent == NONE { fl |= N_ROOT | N_MUTE }
+                }
+                if hidden { fl |= N_SOFT }
+            }
+            .Java => {
+                let own = y.flags & S_PRIVATE != 0
+                let member = y.kind == K_METHOD || y.kind == K_CTOR
+                if has(JV_CALLED, y.h) { fl |= N_ROOT | N_MUTE }
+                if !own { fl |= N_PUB }
+                if y.kind == K_CTOR { fl |= N_AUTO | N_MUTE }
+                // Fields and accessors of a record, and what an interface asks for.
+                if y.kind == K_METHOD && y.flags & S_BODY == 0 { fl |= N_AUTO | N_MUTE }
+                if y.kind == K_FIELD || y.kind == K_VARIANT { fl |= N_AUTO }
+                let tag = if member { G_JM } else { G_JN }
+                if own { d.g.join(n, tag, i.to_u32() + 1, y.h) } else { d.g.join(n, tag, 0, y.h) }
+                if y.kind == K_VARIANT { d.g.join(n, G_JE, 0, y.own) }
+                d.g.join(n, G_TEXT, 1, y.h)
+            }
+            .Python => {
+                let dunder = begins(name, b"__") && finishes(name, b"__")
+                let own = name[0] == '_'
+                if !own { fl |= N_PUB }
+                d.g.join(n, G_TEXT, 2, y.h)
+                d.g.join(n, G_PD, 0, y.h)
+                if y.parent == NONE {
+                    d.g.join(n, G_PF, i.to_u32(), y.h)
+                    d.g.join(n, G_PB, 0, y.h)
+                    if dunder || has(PY_CALLED, y.h) { fl |= N_ROOT | N_MUTE }
+                    if df.lib && !own && !df.tests { fl |= N_API }
+                    if df.tests && (begins(name, b"test") || begins(name, b"Test") || y.kind == K_CLASS && (finishes(name, b"Test") || finishes(name, b"Tests") || finishes(name, b"TestCase"))) { fl |= N_ROOT }
+                    if begins(name, b"pytest_") { fl |= N_ROOT }
+                } else {
+                    if dunder { fl |= N_AUTO | N_MUTE }
+                    if y.kind == K_FIELD {
+                        fl |= N_AUTO
+                        d.g.join(n, G_PK, 0, y.h)
+                        d.g.join(n, G_PF, i.to_u32(), y.h)
+                        // Enum members and declarative classes are read as a whole.
+                        if !own || y.flags & S_STATIC != 0 && f.syms[y.parent.to_u64()].ty.len > 0 { fl |= N_MUTE }
+                    } else if df.lib && !own && !df.tests { fl |= N_API }
+                    if df.tests && begins(name, b"test") { fl |= N_ROOT }
+                }
+                if y.flags & S_OPAQUE != 0 { fl |= if y.kind == K_CLASS { N_ROOT | N_WHOLE } else { N_ROOT } }
+            }
+            .Starlark => {
+                let own = name[0] == '_'
+                if y.kind == K_TARGET { d.g.join(n, G_ST, 0, y.h); fl |= N_ROOT | N_MUTE }
+                else if y.parent != NONE { fl |= N_AUTO | N_MUTE } else {
+                    d.g.join(n, G_SF, i.to_u32(), y.h)
+                    if !own { fl |= N_PUB; d.g.join(n, G_SL, 0, y.h); if df.lib { fl |= N_API } }
+                }
+            }
+            _ => { fl |= N_UP | N_AUTO | N_MUTE }
+        }
+        if name[0] == '_' && name.len == 1 { fl |= N_MUTE | N_AUTO }
+        d.fl[n.to_u64()] = fl
+    }
+    d.fl[(b + f.syms.len().to_u32()).to_u64()] = if df.tests { N_TEST | N_MUTE } else { N_MUTE }
+}
+
+/// The types of file `i`, before any members are entered.
+fn Dead.enter_types(mut d: Dead, e: Entry, i: u64) {
+    let go = d.files[i].lang is .Go
+    if !go && !(d.files[i].lang is .Rust) { return }
+    let inner = inner_syms(e.file)
+    for k in 0..e.file.syms.len() { let y = e.file.syms[k]; if is_type_kind(y.kind) && !inner[k] { let _ = d.g.id(gkey(G_TYPE, if go { d.files[i].scope } else { 0 }, y.h)) } }
+}

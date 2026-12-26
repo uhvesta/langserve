@@ -1,0 +1,238 @@
+/// Puts unreached declarations together into what can be removed in one go.
+namespace langserve
+
+/// A declaration that can go, with the others it holds or that go with it.
+struct Lump { n: u32, sure: bool, tests: bool, to: Vec<u32>, from: Vec<u32>, size: u32, done: bool }
+
+/// The declaration that `n` goes with: the outermost dead one around it, or its dead type.
+fn Dead.rep(d: Dead, x: Index, w: Walk, types: Map<u64, u32>, n: u32) -> u32 {
+    let r = d.ref_of(n)
+    let f = x.files[r.file.to_u64()].file
+    if r.sym.to_u64() >= f.syms.len() { return NONE }
+    let b = d.base[r.file.to_u64()]
+    let best = n
+    let s = r.sym
+    for _i in 0..64 {
+        let y = f.syms[s.to_u64()]
+        let p = y.parent
+        if p == NONE {
+            // Go methods and Rust impls stand apart from their type.
+            if f.lang is .Go && y.kind == K_METHOD || y.kind == K_IMPL {
+                let key = gkey(G_TYPE, if f.lang is .Go { d.files[r.file.to_u64()].scope } else { 0 }, if y.kind == K_IMPL { y.h } else { y.own })
+                if w.fl[(b + s).to_u64()] & N_UP == 0 && types.lookup(key) is .Some(t) { return t }
+            }
+            return best
+        }
+        if w.fl[(b + p).to_u64()] & N_LIVE == 0 && !(f.syms[p.to_u64()].kind == K_IMPL && w.fl[(b + p).to_u64()] & N_UP != 0) { best = b + p }
+        s = p
+    }
+    best
+}
+
+fn sym_word(lang: Lang, y: Sym) -> str {
+    if lang is .Go && y.kind == K_ALIAS { return "type" }
+    if lang is .Rust && y.kind == K_INTERFACE { return "trait" }
+    if lang is .Rust && y.kind == K_VAR { return "static" }
+    if lang is .Python && y.kind == K_FIELD { return "attribute" }
+    kind_name(y.kind)
+}
+
+/// Lines from `a` to `b`, both included.
+fn lines_in(s: [u8], a: u32, b: u32) -> u32 {
+    let n: u32 = 1
+    let e = if b.to_u64() < s.len { b.to_u64() } else { s.len }
+    for i in a.to_u64()..e { if s[i] == '\n' { n += 1 } }
+    n
+}
+
+fn Dead.report(d: Dead, ws: Workspace, all: Walk, plain: Walk) -> Vec<DeadFind> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<DeadFind> = []
+    // What the first round tells is not told again as used by tests only.
+    let live: Vec<bool> = Vec.with_capacity(all.fl.len())
+    for f in all.fl { live.push(f & N_LIVE != 0) }
+    d.lumps(ws, all, live, false, mut out)
+    d.lumps(ws, plain, live, true, mut out)
+    d.lines_of(ws, mut out)
+    out.sort_by { a, b => if a.lines != b.lines { b.lines.cmp(a.lines) } else if a.loc.path != b.loc.path { a.loc.path.cmp(b.loc.path) } else { a.loc.at.cmp(b.loc.at) } }
+    out
+}
+
+/// What walk `w` did not reach, in lumps. With `tests`, only what tests reach (`live`).
+fn Dead.lumps(d: Dead, ws: Workspace, w: Walk, live: Vec<bool>, tests: bool, mut out: Vec<DeadFind>) {
+    let x: Index = ws.w.x
+    let picked: Vec<u32> = []
+    let types: Map<u64, u32> = Map.new()
+    for i in 0..d.files.len() {
+        if d.files[i].skip { continue }
+        let f = x.files[i].file
+        let root = x.files[i].path
+        let help = tests && helps_tests(if root.starts_with(ws.root) { root[ws.root.len()..].clone() } else { root.clone() })
+        for k in 0..f.syms.len() {
+            let n = d.base[i].to_u64() + k
+            let fl = w.fl[n]
+            if !unused(fl) || help { continue }
+            if tests && (fl & (N_TEST | N_AUTO) != 0 || !live[n]) { continue }
+            picked.push(n.to_u32())
+            let y = f.syms[k]
+            if is_type_kind(y.kind) { types.insert(gkey(G_TYPE, if f.lang is .Go { d.files[i].scope } else { 0 }, y.h), n.to_u32()) }
+        }
+    }
+    let lumps: Vec<Lump> = []
+    let num: Map<u32, u32> = Map.new()
+    for n in picked {
+        if d.rep(x, w, types, n) != n { continue }
+        let r = d.ref_of(n)
+        let y = x.sym(r)
+        num.insert(n, lumps.len().to_u32())
+        lumps.push(Lump { n, sure: !tests && d.certain(x, w, n), tests, to: [], from: [], size: y.end - y.start, done: false })
+    }
+    if lumps.len() == 0 { return }
+    // Members of groups that are in some lump, and who names them.
+    let into: Map<u32, Vec<u32>> = Map.new()
+    for g in 0..d.g.n.to_u64() { for k in d.sub_at[g]..d.sub_at[g + 1] {
+        let s = d.sub[k.to_u64()]
+        if s & 1 == 1 || w.fl[(s >> 1).to_u64()] & N_LIVE != 0 { continue }
+        if num.lookup(d.rep(x, w, types, s >> 1)) is .Some(l) { into.push_entry(g.to_u32(), l) }
+    } }
+    for i in 0..d.files.len() {
+        if d.files[i].skip { continue }
+        let last = NONE
+        let me: Option<u32> = .None
+        for e in d.scans[i].edges {
+            let s = (e >> 33).to_u32()
+            if s != last {
+                last = s
+                let n = d.base[i] + s
+                me = if s.to_u64() >= x.files[i].file.syms.len() || w.fl[n.to_u64()] & N_LIVE != 0 { .None } else { num.lookup(d.rep(x, w, types, n)) }
+            }
+            if me is .Some(a) && e & 1 == 0 && into.get_view(((e >> 1) & 0xFFFFFFFF).to_u32()) is .Some(ts) {
+                for k in 0..ts.len() { let t = ts[k]; if t != a && !lumps[a.to_u64()].to.contains(t) { lumps[a.to_u64()].to.push(t); lumps[t.to_u64()].from.push(a) } }
+            }
+        }
+    }
+    // Sure only as long as whatever names it is sure to be dead.
+    let again = true
+    while again {
+        again = false
+        for i in 0..lumps.len() {
+            if !lumps[i].sure { continue }
+            let ok = true
+            for a in lumps[i].from { if !lumps[a.to_u64()].sure { ok = false; break } }
+            if !ok { lumps[i].sure = false; again = true }
+        }
+    }
+    let order: Vec<u32> = []
+    for i in 0..lumps.len() { order.push(i.to_u32()) }
+    order.sort_by { a, b => lumps[b.to_u64()].size.cmp(lumps[a.to_u64()].size) }
+    // First what nothing names, then what only that names, then rings.
+    let left = lumps.len()
+    let from: u64 = 0
+    while left > 0 {
+        let before = left
+        for a in order {
+            let ready = !lumps[a.to_u64()].done
+            if ready { for b in lumps[a.to_u64()].from { if !lumps[b.to_u64()].done { ready = false; break } } }
+            if ready { left -= d.gather(x, mut lumps, a, w, false, mut out) }
+        }
+        if left == before {
+            while from < order.len() && lumps[order[from].to_u64()].done { from += 1 }
+            if from == order.len() { break }
+            left -= d.gather(x, mut lumps, order[from], w, true, mut out)
+        }
+    }
+}
+
+/// One finding: lump `a` and everything that only it keeps. Answers how many lumps that took.
+fn Dead.gather(d: Dead, x: Index, mut ls: Vec<Lump>, a: u32, w: Walk, ring: bool, mut out: Vec<DeadFind>) -> u64 {
+    let took: Vec<u32> = [a]
+    ls[a.to_u64()].done = true
+    // Only what still has all its users in here goes along.
+    let mine: Set<u32> = Set.new()
+    mine.insert(a)
+    let i: u64 = 0
+    while i < took.len() {
+        for t in ls[took[i].to_u64()].to.clone() {
+            if ls[t.to_u64()].done { continue }
+            let only = true
+            for b in ls[t.to_u64()].from { if !mine.contains(b) { only = false; break } }
+            if !only { continue }
+            ls[t.to_u64()].done = true
+            mine.insert(t)
+            took.push(t)
+            // Something passed over may be free now.
+            i = 0
+        }
+        i += 1
+    }
+    let head = ls[a.to_u64()].n
+    let r = d.ref_of(head)
+    let y = x.sym(r)
+    let lang = d.files[r.file.to_u64()].lang
+    let users: Vec<str> = []
+    for b in ls[a.to_u64()].from { if users.len() < 3 { users.push(x.qualified(d.ref_of(ls[b.to_u64()].n))) } }
+    let fl = w.fl[head.to_u64()]
+    let hidden = fl & N_PUB == 0
+    let why = if ls[a.to_u64()].tests { if users.len() > 0 { "only tests use it, through ${std.text.join(users, ", ")}" } else { "only tests use it" } }
+        else if ring { "only names itself in a circle: ${std.text.join(users, ", ")}" }
+        else if users.len() > 0 { "only dead code uses it: ${std.text.join(users, ", ")}" }
+        else if y.kind == K_FIELD && fl & N_STORED != 0 { "assigned but never read" }
+        else if d.files[r.file.to_u64()].tests { "no test uses it" }
+        else if hidden { "private, and nothing uses it" } else { "nothing in this project uses it" }
+    let parts: Vec<DeadPart> = []
+    for k in 1..took.len() { let q = d.ref_of(ls[took[k].to_u64()].n); parts.push(DeadPart { kind: sym_word(d.files[q.file.to_u64()].lang, x.sym(q)), name: x.qualified(q), loc: whole_of(x, q), lines: 0 }) }
+    let sure: DeadSure = if ls[a.to_u64()].tests { .Tests } else if ls[a.to_u64()].sure { .Certain } else { .Likely }
+    out.push(DeadFind { kind: sym_word(lang, y), name: x.qualified(r), loc: whole_of(x, r), sure, why, lines: 0, parts })
+    took.len()
+}
+
+/// The declaration with all of its text.
+fn whole_of(x: Index, r: Ref) -> Loc { let y = x.sym(r); Loc { path: x.path(r.file), at: y.start, end: y.end } }
+
+/// Whether the language itself keeps everyone else from using `n`.
+fn Dead.certain(d: Dead, x: Index, w: Walk, n: u32) -> bool {
+    let fl = w.fl[n.to_u64()]
+    if fl & N_SOFT != 0 { return false }
+    let r = d.ref_of(n)
+    let y = x.sym(r)
+    let df = d.files[r.file.to_u64()]
+    if y.kind == K_FIELD && fl & N_STORED != 0 { return false }
+    match df.lang {
+        .Go => {
+            if fl & N_PUB == 0 { return true }
+            // Exported, but where no one else can import it from.
+            let f = x.files[r.file.to_u64()].file
+            y.kind != K_METHOD && y.kind != K_FIELD && (std.bytes.eq(f.bytes(f.pkg), b"main") || df.tests)
+        }
+        .Rust => !df.lib || fl & N_PUB == 0
+        .Java => y.flags & S_PRIVATE != 0
+        .Python => fl & N_PUB == 0
+        .Starlark => fl & N_PUB == 0
+        _ => false
+    }
+}
+
+/// Fills in names' places and line counts, reading each file once.
+fn Dead.lines_of(d: Dead, ws: Workspace, mut out: Vec<DeadFind>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let _ = d
+    // `file, finding, part` for everything to measure.
+    let want: Map<str, Vec<(u32, u32, u32, u32)>> = Map.new()
+    for i in 0..out.len() {
+        want.push_entry(out[i].loc.path.clone(), (i.to_u32(), NONE, out[i].loc.at, out[i].loc.end))
+        for k in 0..out[i].parts.len() { want.push_entry(out[i].parts[k].loc.path.clone(), (i.to_u32(), k.to_u32(), out[i].parts[k].loc.at, out[i].parts[k].loc.end)) }
+    }
+    let todo = want.into_entries()
+    let w: World = ws.w
+    let got = std.tasks.par_map_dynamic(todo.view_of(), 4, { t =>
+        let rs: Vec<(u32, u32, u32)> = []
+        let f = w.x.find(t.0) ?? return rs
+        let src: Vec<u8> = ws_read(w, f) ?? []
+        for q in t.1 { rs.push((q.0, q.1, lines_in(src, q.2, q.3))) }
+        rs
+    })
+    for rs in got { for q in rs {
+        let i = q.0.to_u64()
+        out[i].lines += q.2
+        if q.1 != NONE { out[i].parts[q.1.to_u64()].lines = q.2 }
+    } }
+    for i in 0..out.len() { out[i].parts.sort_by { a, b => b.lines.cmp(a.lines) } }
+}

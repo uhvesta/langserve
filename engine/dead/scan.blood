@@ -1,0 +1,513 @@
+/// One pass over a file's tokens: which declaration mentions which names, and what the text says
+/// about the declarations themselves (annotations, linker names, visibility).
+namespace langserve
+
+struct Scan {
+    /// `declaration << 33 | group << 1 | only assigns`, sorted. The file itself comes last.
+    edges: Vec<u64>
+    /// Flags to add to declarations.
+    marks: Vec<(u32, u16)>
+    /// Beginnings (`visit_*`) and ends (`*_handler`) of names put together at run time.
+    made_names: Vec<str>
+    /// Interface methods asked for inside bodies, and names tied by `//go:linkname`.
+    asked: Vec<u32>
+    linked: Vec<u32>
+    /// Written by a tool, or told to be left alone.
+    made: bool
+    soft: bool
+    /// Rust: names under `pub use`, and the modules of `pub use m::*`.
+    out: Vec<u32>
+    found: Vec<DeadLine>
+    want_lines: bool
+}
+
+/// What is not used within one body or file.
+pub struct DeadLine { pub at: u32, pub end: u32, pub code: str, pub msg: str, pub sure: bool }
+
+/// Finds the declaration around each position of a forward pass.
+struct Sweep { order: Vec<u64>, k: u64, stack: Vec<(u32, u32, u32)>, all: u32 }
+
+fn Sweep.new(f: File, inner: Vec<bool>) -> Sweep {
+    let order: Vec<u64> = Vec.with_capacity(f.syms.len())
+    let sorted = true
+    for i in 0..f.syms.len() {
+        let y = f.syms[i]
+        if inner[i] { continue }
+        let k = (y.start.to_u64() << 32) | i
+        if order.len() > 0 && order[order.len() - 1] > k { sorted = false }
+        order.push(k)
+    }
+    if !sorted { order.sort_unstable() }
+    Sweep { order, k: 0, stack: [], all: f.syms.len().to_u32() }
+}
+
+/// Whether the text of a declaration takes effect only when something uses it.
+fn owns(lang: Lang, k: u8) -> bool {
+    if is_callable(k) || is_type_kind(k) || k == K_IMPL || k == K_MACRO || k == K_MODULE { return true }
+    match lang {
+        .Go => k == K_CONST
+        .Rust => k == K_CONST || k == K_VAR
+        .Starlark => k != K_FIELD
+        _ => false
+    }
+}
+
+/// Moves to `pos`: the innermost declaration there, and the one that answers for the text.
+fn Sweep.to(mut s: Sweep, f: File, pos: u32) -> (u32, u32) {
+    while s.k < s.order.len() && s.order[s.k] >> 32 <= pos.to_u64() {
+        let i = (s.order[s.k] & 0xFFFFFFFF).to_u32()
+        let y = f.syms[i.to_u64()]
+        s.k += 1
+        while s.stack.len() > 0 && s.stack[s.stack.len() - 1].0 <= y.start { s.stack.truncate(s.stack.len() - 1) }
+        let owner = if s.stack.len() > 0 { s.stack[s.stack.len() - 1].2 } else { s.all }
+        // `a, b = f()`: neither can answer for `f` alone.
+        let shared = s.k < s.order.len() && s.order[s.k] >> 32 == y.start.to_u64() || s.k > 1 && s.order[s.k - 2] >> 32 == y.start.to_u64()
+        if owns(f.lang, y.kind) && !(shared && y.kind != K_METHOD) { owner = i }
+        s.stack.push((y.end, i, owner))
+    }
+    while s.stack.len() > 0 && s.stack[s.stack.len() - 1].0 <= pos { s.stack.truncate(s.stack.len() - 1) }
+    if s.stack.len() == 0 { (NONE, s.all) } else { let t = s.stack[s.stack.len() - 1]; (t.1, t.2) }
+}
+
+const JV_INERT: [u32; 24] = [hash(b"Deprecated"), hash(b"SuppressWarnings"), hash(b"Nullable"), hash(b"CheckForNull"), hash(b"Nonnull"), hash(b"NonNull"), hash(b"NotNull"), hash(b"NullMarked"), hash(b"NullUnmarked"),
+    hash(b"VisibleForTesting"), hash(b"SafeVarargs"), hash(b"FunctionalInterface"), hash(b"CanIgnoreReturnValue"), hash(b"CheckReturnValue"), hash(b"GuardedBy"), hash(b"ThreadSafe"), hash(b"Immutable"), hash(b"Internal"),
+    hash(b"Contract"), hash(b"J2ktIncompatible"), hash(b"GwtIncompatible"), hash(b"GwtCompatible"), hash(b"ParametricNullness"), hash(b"Serial")]
+const RS_INERT: [u32; 34] = [hash(b"allow"), hash(b"warn"), hash(b"deny"), hash(b"forbid"), hash(b"expect"), hash(b"cfg"), hash(b"cfg_attr"), hash(b"doc"), hash(b"inline"), hash(b"cold"), hash(b"derive"), hash(b"must_use"),
+    hash(b"deprecated"), hash(b"repr"), hash(b"path"), hash(b"macro_use"), hash(b"non_exhaustive"), hash(b"track_caller"), hash(b"link"), hash(b"ignore"), hash(b"should_panic"), hash(b"target_feature"), hash(b"rustfmt"), hash(b"clippy"),
+    hash(b"diagnostic"), hash(b"default"), hash(b"tracing"), hash(b"instrument"), hash(b"rustversion"), hash(b"automatically_derived"), hash(b"rustc_on_unimplemented"), hash(b"link_name"), hash(b"unsafe"), hash(b"test")]
+const RS_PLAIN_DERIVES: [u32; 12] = [hash(b"derive"), hash(b"Debug"), hash(b"Clone"), hash(b"Copy"), hash(b"PartialEq"), hash(b"Eq"), hash(b"PartialOrd"), hash(b"Ord"), hash(b"Hash"), hash(b"Default"), hash(b"std"), hash(b"core")]
+const H_DEAD_CODE: u32 = hash(b"dead_code")
+const H_UNUSED: u32 = hash(b"unused")
+const H_OVERRIDE: u32 = hash(b"Override")
+const H_VALUES: [u32; 4] = [hash(b"values"), hash(b"valueOf"), hash(b"class"), hash(b"getEnumConstants")]
+const PY_REFLECT: [u32; 6] = [hash(b"getattr"), hash(b"globals"), hash(b"locals"), hash(b"vars"), hash(b"eval"), hash(b"exec")]
+const GO_IFACE: u32 = hash(b"interface")
+const GO_CONST_H: u32 = hash(b"const")
+
+/// Calls `f` for each identifier in `s[a..b]`, with where it starts and ends.
+fn idents_in(s: [u8], a: u64, b: u64, f: |u64, u64, u32| -> ()) {
+    let i = a
+    while i < b {
+        if !ident_byte(s[i]) { i += 1; continue }
+        let from = i
+        let h: u32 = 2166136261
+        while i < b && ident_byte(s[i]) { h = hash_more(h, s[i]); i += 1 }
+        f(from, i, h)
+    }
+}
+
+/// Where a string's text starts and ends, inside its quotes.
+fn inside_quotes(s: [u8], t: Tok) -> (u64, u64) {
+    let a = t.at.to_u64()
+    let b = t.end.to_u64()
+    while a < b && s[a] != '"' && s[a] != '\'' && s[a] != '`' { a += 1 }
+    if a >= b { return (b, b) }
+    let q = s[a]
+    let n: u64 = 0
+    while n < 3 && a < b && s[a] == q { a += 1; n += 1 }
+    if n == 2 { return (a, a) }
+    while n > 0 && b > a && s[b - 1] == q { b -= 1; n -= 1 }
+    (a, b)
+}
+
+struct Emit { es: Vec<u64>, last: u64 }
+
+@inline fn Emit.put(mut o: Emit, g: Groups, owner: u32, tag: u32, scope: u32, h: u32, store: bool) {
+    let i = g.find(gkey(tag, scope, h))
+    if i == NONE { return }
+    let e = (owner.to_u64() << 33) | (i.to_u64() << 1) | (if store { 1 } else { 0 })
+    if e != o.last { o.es.push(e); o.last = e }
+}
+
+/// Names a string may stand for: all of a short one's, or those beside placeholders of a longer.
+fn text_names(mut o: Emit, g: Groups, owner: u32, lang: u32, s: [u8], t: Tok, mut made: Vec<str>) {
+    let (a, b) = inside_quotes(s, t)
+    if b <= a || b - a > 4000 { return }
+    let gaps: u64 = 0
+    let holes = false
+    for i in a..b { if s[i] == ' ' || s[i] == '\n' { gaps += 1 } else if s[i] == '{' || s[i] == '%' { holes = true } }
+    if gaps <= 2 || holes { idents_in(s, a, b, { _, _, h => if g.has(h) { o.put(g, owner, G_TEXT, lang, h, false) } }) }
+    if gaps > 0 { return }
+    // `"visit_" + kind`, `"on_%s"`, `f"{kind}_handler"`.
+    let i = a
+    while i < b && ident_byte(s[i]) { i += 1 }
+    if i > a && (i == b && s[b - 1] == '_' || i < b && (s[i] == '{' || s[i] == '%')) { made.push("${std.text.from_utf8_lossy(s[a..i])}*") }
+    let j = b
+    while j > a && ident_byte(s[j - 1]) { j -= 1 }
+    if j < b && (j > a && s[j - 1] == '}' || j == a && s[a] == '_') { made.push("*${std.text.from_utf8_lossy(s[j..b])}") }
+    else if j + 1 < b && j > a && s[j - 1] == '%' && s[j] == 's' { made.push("*${std.text.from_utf8_lossy(s[j + 1..b])}") }
+}
+
+/// The scope that stands for "any crate".
+const ANYWHERE: u32 = 4294967294
+
+/// Reads file `i`. `lines` also asks for what is not used within the file.
+fn Dead.scan(d: Dead, e: Entry, i: u32, src: [u8], notes: Vec<u32>, mut sc: Scratch) -> Scan {
+    let r = Scan { edges: [], marks: [], made_names: [], asked: [], linked: [], made: false, soft: false, out: [], found: [], want_lines: false }
+    let f = e.file
+    let df = d.files[i.to_u64()]
+    let all = f.syms.len().to_u32()
+    let inner = inner_syms(f)
+    let g: Groups = d.g
+    lex(df.lang, src, mut sc.toks)
+    let own_toks = sc.toks.len()
+    if df.lang is .Python { lex_fields(df.lang, src, mut sc.toks) }
+    let toks = sc.toks.view_of()
+    let head = if src.len < 2000 { src.len } else { 2000 }
+    if tool_made(src[0..head]) { r.made = true }
+    let ats: Vec<u32> = Vec.with_capacity(f.syms.len())
+    for y in f.syms { ats.push(y.at) }
+    ats.sort_unstable()
+    let o = Emit { es: [], last: NONE.to_u64() << 33 }
+    let at_k: u64 = 0
+    let sw = Sweep.new(f, inner)
+    // What imports bind here.
+    let bound: Map<u32, u32> = Map.new()
+    let glob = false
+    let dots: Vec<u32> = []
+    for m in f.imports {
+        if df.lang is .Go {
+            let p = f.bytes(m.path)
+            let a = p.len
+            while a > 0 && p[a - 1] != '/' { a -= 1 }
+            let seg = p[a..]
+            if m.flags & I_STAR != 0 { dots.push(hash(seg)) }
+            if is_version(seg) && a > 1 { let z = a - 1; while z > 0 && p[z - 1] != '/' { z -= 1 }; seg = p[z..a - 1] }
+            bound.insert(m.alias_h, hash(seg))
+            if std.bytes.eq(p, b"unsafe") || std.bytes.eq(p, b"C") || std.bytes.eq(p, b"syscall") || begins(p, b"golang.org/x/sys") { r.soft = true }
+        } else if df.lang is .Python {
+            if m.flags & I_STAR != 0 { glob = true; continue }
+            if m.name.len == 0 { continue }
+            let h = hash(f.bytes(m.name))
+            if m.alias_h == h { bound.insert(h, h) }
+            if m.alias_h != h || base_of(e.path) == "__init__.py" { o.put(g, all, G_PB, 0, h, false) }
+        } else if df.lang is .Starlark {
+            if m.name.len > 0 { o.put(g, all, G_SL, 0, hash(f.bytes(m.name)), false) }
+        }
+    }
+    // Go: imports that a local variable may hide, so that `x.f` may be a method.
+    let hidden: Set<u32> = Set.new()
+    if df.lang is .Go {
+        for k in 1..toks.len - 1 { if toks[k].kind == T_IDENT && !is_punct(toks[k + 1], DOT) && !is_punct(toks[k - 1], DOT) && bound.contains(toks[k].h) { hidden.insert(toks[k].h) } }
+        go_comments(src, mut r, notes)
+    }
+    let skip_to: u64 = 0
+    let im: u64 = 0
+    let k: u64 = 0
+    while k < toks.len {
+        if k == own_toks { sw = Sweep.new(f, inner); at_k = 0; o.last = NONE.to_u64() << 33 }
+        let t = toks[k]
+        let j = k
+        k += 1
+        if t.kind != T_IDENT && t.kind != T_STR && !is_punct(t, AT) && !is_punct(t, HASH) { continue }
+        while at_k < ats.len() && ats[at_k] < t.at { at_k += 1 }
+        let decl = at_k < ats.len() && (ats[at_k] == t.at || t.kind == T_STR && ats[at_k] == t.at + 1)
+        let n = if j + 1 < toks.len { toks[j + 1] } else { t }
+        let prev = if j > 0 { toks[j - 1] } else { Tok { at: 0, end: 0, h: 0, kind: T_EOF, flags: 0 } }
+        match df.lang {
+            .Go => {
+                if t.kind == T_STR {
+                    // Templates call exported methods by name.
+                    if src[t.at.to_u64()] == '`' && t.end - t.at > 6 {
+                        let (a, b) = inside_quotes(src, t)
+                        let two = false
+                        for z in a..b { if src[z] == '{' && z + 1 < b && src[z + 1] == '{' { two = true; break } }
+                        if two { let (_, me) = sw.to(f, t.at); idents_in(src, a, b, { x, _, h => if x > a && src[x - 1] == '.' && g.has(h) { o.put(g, me, G_MEM, 0, h, false) } }) }
+                    }
+                    continue
+                }
+                if t.kind != T_IDENT { continue }
+                if t.h == GO_IFACE && is_punct(n, LC) {
+                    let z = past_group(toks, j + 1)
+                    let q = j + 2
+                    while q + 1 < z { if toks[q].kind == T_IDENT && is_punct(toks[q + 1], LP) { r.asked.push(toks[q].h) }; q = if is_open(toks[q]) { past_group(toks, q) } else { q + 1 } }
+                }
+                if t.h == GO_CONST_H && is_punct(n, LP) && t.flags & F_BOL != 0 { go_const_block(f, g, df.scope, inner, t.at, toks[past_group(toks, j + 1) - 1].end, mut o) }
+                if decl || !g.has(t.h) { continue }
+                let (_, me) = sw.to(f, t.at)
+                if is_punct(prev, DOT) {
+                    let pubname = go_public(src[t.at.to_u64()])
+                    let q = if j >= 2 { toks[j - 2] } else { prev }
+                    let single = q.kind == T_IDENT && !(j >= 3 && is_punct(toks[j - 3], DOT))
+                    let pkg = false
+                    if single {
+                        if bound.lookup(q.h) is .Some(s) { pkg = !hidden.contains(q.h); o.put(g, me, G_SEL, s, t.h, false) }
+                        o.put(g, me, G_SEL, q.h, t.h, false)
+                    }
+                    if !pkg { if pubname { o.put(g, me, G_MEM, 0, t.h, false) }; o.put(g, me, G_MEMD, df.scope, t.h, false) }
+                } else {
+                    o.put(g, me, G_PKG, df.scope, t.h, false)
+                    for s in dots { o.put(g, me, G_SEL, s, t.h, false) }
+                    if is_punct(n, COLON) { o.put(g, me, G_MEMD, df.scope, t.h, false) }
+                }
+                // `T{1, 2}` fills every field without naming any.
+                if is_punct(n, LC) && j + 2 < toks.len {
+                    let a = toks[j + 2]
+                    let list = is_punct(prev, RB) || is_punct(prev, STAR)
+                    let bare = !is_punct(a, RC) && !(a.kind == T_IDENT && is_punct(toks[j + 3], COLON))
+                    if list {
+                        bare = false
+                        let z = past_group(toks, j + 1)
+                        let q = j + 2
+                        while q + 2 < z { if is_punct(toks[q], LC) && !is_punct(toks[q + 1], RC) && !(toks[q + 1].kind == T_IDENT && is_punct(toks[q + 2], COLON)) { bare = true; break }; q += 1 }
+                    }
+                    if bare { o.put(g, me, G_KEYLESS, df.scope, t.h, false) }
+                }
+            }
+            .Rust => {
+                if is_punct(t, HASH) {
+                    let a = if is_punct(n, BANG) { j + 2 } else { j + 1 }
+                    if a < toks.len && is_punct(toks[a], LB) { k = rust_attribute(d, f, src, toks, j, a, mut sw, mut o, mut r) }
+                    continue
+                }
+                if t.kind == T_STR {
+                    // `"{NAME}"` in a format string.
+                    let (_, me) = sw.to(f, t.at)
+                    let (a, b) = inside_quotes(src, t)
+                    let has_hole = false
+                    for z in a..b { if src[z] == '{' { has_hole = true; break } }
+                    if has_hole { idents_in(src, a, b, { x, _, h => if x > a && src[x - 1] == '{' && g.has(h) { o.put(g, me, G_RB, df.scope, h, false); o.put(g, me, G_RB, ANYWHERE, h, false) } }) }
+                    continue
+                }
+                if t.kind != T_IDENT { continue }
+                if t.h == RS_USE && (n.kind == T_IDENT || is_punct(n, PATHSEP) || is_punct(n, LC)) {
+                    let public = prev.kind == T_IDENT && prev.h == RS_PUB || is_punct(prev, RP) && j >= 4 && toks[j - 4].h == RS_PUB
+                    let z = j + 1
+                    let (_, me) = sw.to(f, t.at)
+                    while z < toks.len && !is_punct(toks[z], SEMI) && toks[z].kind != T_EOF {
+                        if toks[z].kind == T_IDENT {
+                            let h = toks[z].h
+                            if public { r.out.push(h) }
+                            // What is imported and not mentioned again is not used.
+                            if public || toks[z + 1].kind == T_IDENT && toks[z + 1].h == RS_AS { o.put(g, me, G_RB, df.scope, h, false); o.put(g, me, G_RB, ANYWHERE, h, false) }
+                        }
+                        z += 1
+                    }
+                    k = z
+                    continue
+                }
+                if t.h == RS_PUB {
+                    let (at, _) = sw.to(f, t.at)
+                    if at != NONE && t.at < f.syms[at.to_u64()].at && !is_punct(n, LP) { r.marks.push((at, N_PUB)) }
+                    continue
+                }
+                if decl || !g.has(t.h) { continue }
+                let (_, me) = sw.to(f, t.at)
+                if is_punct(prev, DOT) {
+                    let store = is_punct(n, EQ)
+                    o.put(g, me, G_RM, df.scope, t.h, store)
+                    o.put(g, me, G_RM, ANYWHERE, t.h, store)
+                    continue
+                }
+                o.put(g, me, G_RB, df.scope, t.h, false)
+                o.put(g, me, G_RB, ANYWHERE, t.h, false)
+                let key = is_punct(n, COLON)
+                let short = (is_punct(n, COMMA) || is_punct(n, RC)) && (is_punct(prev, LC) || is_punct(prev, COMMA) || prev.kind == T_IDENT && (prev.h == hash(b"ref") || prev.h == hash(b"mut")))
+                if key || short || is_punct(prev, PATHSEP) || is_punct(prev, HASH) {
+                    // Giving a field its value is not reading it.
+                    let store = key && !is_punct(prev, PATHSEP) && rust_builds(toks, j)
+                    o.put(g, me, G_RM, df.scope, t.h, store)
+                    o.put(g, me, G_RM, ANYWHERE, t.h, store)
+                }
+            }
+            .Java => {
+                if is_punct(t, AT) {
+                    if n.kind != T_IDENT || n.h == JV_INTERFACE { continue }
+                    let z = j + 1
+                    while z + 2 < toks.len && is_punct(toks[z + 1], DOT) { z += 2 }
+                    let h = toks[z].h
+                    let (at, _) = sw.to(f, t.at)
+                    if at != NONE && t.at < f.syms[at.to_u64()].at {
+                        if h == H_OVERRIDE { r.marks.push((at, N_AUTO | N_MUTE)) }
+                        else if !has(JV_INERT, h) || has(notes, h) { r.marks.push((at, if is_type_kind(f.syms[at.to_u64()].kind) { N_ROOT | N_WHOLE } else { N_ROOT })) }
+                        else if h == hash(b"SuppressWarnings") && is_punct(toks[z + 1], LP) {
+                            let e2 = past_group(toks, z + 1)
+                            for q in z..e2 { if toks[q].kind == T_STR && std.bytes.eq(src[toks[q].at.to_u64()..toks[q].end.to_u64()], b"\"unused\"") { r.marks.push((at, N_ROOT)) } }
+                        }
+                    }
+                    continue
+                }
+                if t.kind == T_STR { let (_, me) = sw.to(f, t.at); text_names(mut o, g, me, 1, src, t, mut r.made_names); continue }
+                if t.kind != T_IDENT { continue }
+                if t.h == hash(b"import") && t.flags & F_BOL != 0 && t.at < 4294967295 && java_import_end(toks, j) is .Some(z) { k = z; continue }
+                if t.h == hash(b"native") { let (at, _) = sw.to(f, t.at); if at != NONE && t.at < f.syms[at.to_u64()].at { r.marks.push((at, N_SOFT)) }; continue }
+                if has(H_VALUES, t.h) && j >= 2 && toks[j - 2].kind == T_IDENT { let (_, me) = sw.to(f, t.at); o.put(g, me, G_JE, 0, toks[j - 2].h, false) }
+                if decl || !g.has(t.h) { continue }
+                let (_, me) = sw.to(f, t.at)
+                let call = is_punct(n, LP) && !(prev.kind == T_IDENT && prev.h == KW_NEW) && !is_punct(prev, AT) || is_punct(prev, PATHSEP)
+                let tag = if call { G_JM } else { G_JN }
+                let store = !call && is_punct(n, EQ)
+                o.put(g, me, tag, i + 1, t.h, store)
+                o.put(g, me, tag, 0, t.h, store)
+            }
+            .Python => {
+                if t.kind == T_STR {
+                    // A string that is a statement is documentation.
+                    if t.flags & F_BOL != 0 && n.flags & F_BOL != 0 { continue }
+                    let (_, me) = sw.to(f, t.at)
+                    text_names(mut o, g, me, 2, src, t, mut r.made_names)
+                    continue
+                }
+                if t.kind != T_IDENT { continue }
+                if has(PY_REFLECT, t.h) && is_punct(n, LP) && (t.h != PY_REFLECT[0] || !(j + 4 < toks.len && toks[j + 4].kind == T_STR)) { r.soft = true }
+                if (t.h == PY_IMPORT || t.h == PY_FROM) && t.flags & F_BOL != 0 && j < own_toks {
+                    while k < own_toks && toks[k].flags & F_BOL == 0 && !is_punct(toks[k], SEMI) { k += 1 }
+                    continue
+                }
+                if decl || !g.has(t.h) { continue }
+                let (_, me) = sw.to(f, t.at)
+                let store = is_punct(n, EQ)
+                if is_punct(prev, DOT) { o.put(g, me, G_PD, 0, t.h, store); continue }
+                if store && (is_punct(prev, LP) || is_punct(prev, COMMA)) { o.put(g, me, G_PK, 0, t.h, false); continue }
+                if store && t.flags & F_BOL != 0 { o.put(g, me, G_PF, i, t.h, true); continue }
+                o.put(g, me, G_PF, i, t.h, false)
+                if glob || bound.contains(t.h) { o.put(g, me, G_PB, 0, t.h, false) }
+            }
+            .Starlark => {
+                let (_, me) = sw.to(f, t.at)
+                if t.kind == T_STR {
+                    let (a, b) = inside_quotes(src, t)
+                    let c = b
+                    while c > a && src[c - 1] != ':' && src[c - 1] != '/' { c -= 1 }
+                    o.put(g, me, G_ST, 0, hash(src[c..b]), false)
+                    if c > a { o.put(g, me, G_ST, 0, hash(src[a..b]), false) }
+                    continue
+                }
+                if t.kind != T_IDENT || decl || !g.has(t.h) { continue }
+                o.put(g, me, G_SF, i, t.h, false)
+                o.put(g, me, G_SL, 0, t.h, false)
+            }
+            _ => ()
+        }
+    }
+    let Emit { es, .. } = move o
+    es.sort_unstable()
+    drop_doubles(mut es)
+    r.edges = es
+    r
+}
+
+/// Whether a file says that a tool wrote it.
+fn tool_made(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 9 < s.len {
+        if s[i] == 'e' && begins(s[i..], b"enerated ") || s[i] == 'D' && begins(s[i..], b"DO NOT EDIT") {
+            // Only in a comment.
+            let a = i
+            while a > 0 && s[a - 1] != '\n' { a -= 1 }
+            while a < i && (s[a] == ' ' || s[a] == '\t') { a += 1 }
+            if s[a] == '/' || s[a] == '#' || s[a] == '*' || s[a] == '"' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// `//export` and `//go:linkname` tie Go names to code outside the language.
+fn go_comments(s: [u8], mut r: Scan, notes: Vec<u32>) {
+    let _ = notes
+    if !r.soft { return }
+    let i: u64 = 0
+    while i + 12 < s.len {
+        if (i == 0 || s[i - 1] == '\n') && s[i] == '/' {
+            let link = begins(s[i..], b"//go:linkname ")
+            if link || begins(s[i..], b"//export ") {
+                let e = i
+                while e < s.len && s[e] != '\n' { e += 1 }
+                idents_in(s, i + (if link { 14 } else { 9 }), e, { _, _, h => r.linked.push(h) })
+                i = e
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Constants of one block often count up together: if one is in use, all are.
+fn go_const_block(f: File, g: Groups, scope: u32, inner: Vec<bool>, a: u32, b: u32, mut o: Emit) {
+    let first = NONE
+    let last = NONE
+    for i in 0..f.syms.len() {
+        let y = f.syms[i]
+        if y.at < a || y.at >= b || inner[i] || y.kind != K_CONST || y.h == UNDERSCORE { continue }
+        if last != NONE { o.put(g, last, G_PKG, scope, y.h, false) } else { first = i.to_u32() }
+        last = i.to_u32()
+    }
+    if first != last && first != NONE { o.put(g, last, G_PKG, scope, f.syms[first.to_u64()].h, false) }
+}
+
+/// Past `import a.b.C;`, whose mention of a class is not a use.
+fn java_import_end(toks: [Tok], i: u64) -> Option<u64> {
+    let z = i + 1
+    while z < toks.len && !is_punct(toks[z], SEMI) { if toks[z].kind != T_IDENT && !is_punct(toks[z], DOT) && !is_punct(toks[z], STAR) { return .None }; z += 1 }
+    .Some(z)
+}
+
+/// Whether `name:` at token `i` gives a field its value: in `T { name: v }`, not in a pattern, a
+/// parameter or a `let`.
+fn rust_builds(toks: [Tok], i: u64) -> bool {
+    if i == 0 || !is_punct(toks[i - 1], LC) && !is_punct(toks[i - 1], COMMA) { return false }
+    // To the brace that encloses it.
+    let depth: u64 = 0
+    let k = i
+    while k > 0 && i - k < 4000 {
+        k -= 1
+        if is_close(toks[k]) { depth += 1 } else if is_open(toks[k]) {
+            if depth == 0 { break }
+            depth -= 1
+        }
+    }
+    if !is_punct(toks[k], LC) || k == 0 { return false }
+    // The matching brace, and what follows it: `=>`, `=`, `|` and `if` make it a pattern.
+    let e = past_group(toks, k)
+    let a = toks[e]
+    if is_punct(a, FATARROW) || is_punct(a, EQ) || is_punct(a, PIPE) || is_punct(a, RP) || is_punct(a, RB) || is_punct(a, COMMA) || a.kind == T_IDENT && a.h == RS_IF || is_punct(a, RC) && k > 1 && (is_punct(toks[k - 2], COLON) || is_punct(toks[k - 2], COMMA)) {
+        // Arguments look the same as nested patterns; a value is there when it is clearly one.
+        let v = toks[i + 2]
+        return is_punct(a, RP) && v.kind != T_IDENT && !is_open(v) && v.kind != T_PUNCT
+    }
+    toks[k - 1].kind == T_IDENT || is_punct(toks[k - 1], GT)
+}
+
+/// Reads `#[...]` at token `i`, whose bracket is token `a`; answers where to go on.
+fn rust_attribute(d: Dead, f: File, src: [u8], toks: [Tok], i: u64, a: u64, mut sw: Sweep, mut o: Emit, mut r: Scan) -> u64 {
+    let z = past_group(toks, a)
+    let (at, me) = sw.to(f, toks[i].at)
+    let whole = is_punct(toks[i + 1], BANG)
+    let kind = if a + 1 < toks.len { toks[a + 1].h } else { 0 }
+    let spares = false
+    let fl: u16 = 0
+    let quoted = kind == hash(b"doc")
+    let derive = kind == hash(b"derive")
+    let scope = d.files[0].scope
+    let _ = scope
+    for k in a + 1..z {
+        let t = toks[k]
+        if t.kind == T_STR && !quoted {
+            let (x, y) = inside_quotes(src, t)
+            idents_in(src, x, y, { _, _, h => if d.g.has(h) { o.put(d.g, me, G_TEXT, 3, h, false) } })
+        }
+        if t.kind != T_IDENT { continue }
+        if t.h == H_DEAD_CODE || t.h == H_UNUSED { spares = true }
+        if derive && !has(RS_PLAIN_DERIVES, t.h) { fl |= N_WHOLE }
+        if t.h == hash(b"repr") { fl |= N_WHOLE }
+        if t.h == hash(b"no_mangle") || t.h == hash(b"export_name") || t.h == hash(b"used") || t.h == hash(b"link_section") { fl |= N_ROOT }
+    }
+    if spares { fl |= if whole { N_ROOT } else { N_ROOT | N_WHOLE } }
+    if !whole && !derive && !has(RS_INERT, kind) && kind != hash(b"macro_export") { fl |= N_ROOT | N_WHOLE }
+    if whole {
+        // `#![allow(dead_code)]` speaks for everything around it.
+        if spares { for k in 0..f.syms.len() { if at == NONE || f.syms[at.to_u64()].start <= f.syms[k].start && f.syms[k].end <= f.syms[at.to_u64()].end { r.marks.push((k.to_u32(), N_ROOT | N_WHOLE)) } } }
+    } else {
+        // The declaration may start here, at the attribute.
+        if fl != 0 && at != NONE && toks[i].at < f.syms[at.to_u64()].at { r.marks.push((at, fl)) }
+        if kind == hash(b"macro_export") && at != NONE { r.marks.push((at, N_PUB)) }
+    }
+    z
+}
+
+fn drop_doubles(mut v: Vec<u64>) {
+    let n: u64 = 0
+    for i in 0..v.len() { if n == 0 || v[i] != v[n - 1] { let x = v[i]; v[n] = x; n += 1 } }
+    v.truncate(n)
+}
