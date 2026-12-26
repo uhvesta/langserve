@@ -228,6 +228,8 @@ pub fn Q.jc_decl(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
     let me_name = q.w.x.name(me_ref)
 
     q.jc_fresh()
+    let decl_tgt = if y.kind == K_INTERFACE && q.w.x.files[cx.file.to_u64()].file.str_of(y.ty) == "java.lang.annotation.Annotation" { hash(b"ANNOTATION_TYPE") } else { hash(b"TYPE") }
+    q.jc_anns(cx, mut c, n.a.to_u64(), n.t.to_u64(), decl_tgt)
     let my_pkg = q.w.x.files[cx.file.to_u64()].file.pkg
     let n_syms = q.w.x.files[cx.file.to_u64()].file.syms.len()
 
@@ -1194,4 +1196,382 @@ pub fn Q.jc_type_check(mut q: Q, cx: Cx, mut c: JCheck, a: u64, b: u64) {
         }
     }
 }
+
+// ---- Access control, inner/static context, and annotation usage (JLS 6.6, 8.1.3, 9.6, 9.7)
+
+/// Outermost enclosing declaration symbol in the same file (for Java 11+ nestmate checks).
+pub fn Q.jd_top(q: Q, r: Ref) -> Ref {
+    let cur = r.sym
+    let f = q.w.x.files[r.file.to_u64()].file
+    for _step in 0..32u32 {
+        let p = f.syms[cur.to_u64()].parent
+        if p == NONE { break }
+        cur = p
+    }
+    Ref { file: r.file, sym: cur }
+}
+
+/// Whether `outer` encloses `inner` in the same file (or equals it).
+pub fn Q.jd_encloses(q: Q, inner: Ref, outer: Ref) -> bool {
+    if inner.file != outer.file { return false }
+    let cur = inner.sym
+    let f = q.w.x.files[inner.file.to_u64()].file
+    for _step in 0..32u32 {
+        if cur == outer.sym { return true }
+        let p = f.syms[cur.to_u64()].parent
+        if p == NONE { break }
+        cur = p
+    }
+    false
+}
+
+/// Whether `me` or any enclosing type of `me` is `target` or a subtype of `target`.
+pub fn Q.jd_enclosing_is_sub(mut q: Q, me: Ref, target: Ref) -> bool {
+    let cur = me.sym
+    for _step in 0..32u32 {
+        let r = Ref { file: me.file, sym: cur }
+        if r == target || q.java_is_sub(r, target) { return true }
+        let p = q.w.x.files[me.file.to_u64()].file.syms[cur.to_u64()].parent
+        if p == NONE { break }
+        cur = p
+    }
+    false
+}
+
+/// Walks enclosing types from `me` (starting with `in_static` / `ctor_arg`) to find `target` (or a subtype).
+/// Returns true iff reaching `target` crosses a static boundary (illegal access from static context).
+pub fn Q.jd_static_boundary(mut q: Q, me: Ref, in_static: bool, ctor_arg: bool, target: Ref, exact: bool) -> bool {
+    let cur = me.sym
+    let st = in_static
+    let first = true
+    for _step in 0..32u32 {
+        let r = Ref { file: me.file, sym: cur }
+        let matched = if exact { r == target } else { r == target || q.java_is_sub(r, target) }
+        if matched { return st || (first && ctor_arg) }
+        let sy = q.w.x.files[me.file.to_u64()].file.syms[cur.to_u64()]
+        if sy.flags & (S_STATIC | S_RECORD) != 0 || sy.kind == K_INTERFACE || sy.kind == K_ENUM { st = true }
+        if sy.parent == NONE { break }
+        cur = sy.parent
+        first = false
+    }
+    false
+}
+
+/// Checks member and constructor access control (private/nestmate/inherited, package-private, protected).
+pub fn Q.jc_access(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, h: Hit, recv_ty: Ty) {
+    if h.def != DEF_SYM || h.vague || q.doubt || c.class == NONE { return }
+    let y = q.w.x.sym(h.r)
+    if h.weak && !(y.kind == K_FIELD && y.flags & S_PRIVATE != 0) { return }
+    if y.parent == NONE { return }
+    let decl_r = Ref { file: h.r.file, sym: y.parent }
+    let decl_y = q.w.x.sym(decl_r)
+    if !is_type_kind(decl_y.kind) { return }
+    let me_ref = Ref { file: cx.file, sym: c.class }
+    let same_pkg = cx.file == decl_r.file || q.w.x.files[cx.file.to_u64()].pkg_h == q.w.x.files[decl_r.file.to_u64()].pkg_h
+    let mname = q.w.x.name(h.r)
+    let dname = q.w.x.name(decl_r)
+    // Private access (nestmates allowed, but private members are not inherited).
+    if y.flags & S_PRIVATE != 0 {
+        if q.jd_top(me_ref) != q.jd_top(decl_r) {
+            c.at(q, cx, id, "private-access", "$mname has private access in $dname")
+            return
+        }
+        if y.kind == K_CTOR { return }
+        let is_qual = n.k == J_FIELD || (n.k == J_CALL && n.f & JF_RECV != 0)
+        if is_qual {
+            if recv_ty.k == TY_INST && recv_ty.r != decl_r {
+                c.at(q, cx, id, "private-access", "$mname has private access in $dname")
+                return
+            }
+        } else if n.k == J_NAME || (n.k == J_CALL && n.f & JF_RECV == 0) {
+            if !q.jd_encloses(me_ref, decl_r) {
+                c.at(q, cx, id, "private-access", "$mname has private access in $dname")
+                return
+            }
+        }
+        return
+    }
+    // Package-private access.
+    if y.flags & (S_PUBLIC | S_PROTECTED | S_PRIVATE) == 0 && decl_y.kind != K_INTERFACE {
+        if !same_pkg {
+            c.at(q, cx, id, "package-access", "$mname is not public in $dname; cannot be accessed from outside package")
+        }
+        return
+    }
+    // Protected access across packages.
+    if y.flags & S_PROTECTED != 0 && !same_pkg {
+        if recv_ty.is_b("array") && y.h == JD_CLONE { return }
+        if y.kind == K_CTOR {
+            let is_anon = n.k == J_NEW && n.f & JF_BODY != 0
+            if is_anon { return }
+            let is_super = n.k == J_CALL && cx.toks[n.t.to_u64()].h == KW_SUPER
+            if !is_super || !q.jd_enclosing_is_sub(me_ref, decl_r) {
+                c.at(q, cx, id, "protected-access", "$dname() has protected access in $dname")
+            }
+            return
+        }
+        if !q.jd_enclosing_is_sub(me_ref, decl_r) {
+            c.at(q, cx, id, "protected-access", "$mname has protected access in $dname")
+            return
+        }
+        if y.flags & S_STATIC == 0 && (n.k == J_FIELD || (n.k == J_CALL && n.f & JF_RECV != 0)) {
+            if n.n == 0 || recv_ty.k != TY_INST { return }
+            let rk = c.tree.node(c.tree.kid(n, 0)).k
+            if rk == J_THIS || rk == J_SUPER { return }
+            let cur = me_ref.sym
+            let ok = false
+            for _step in 0..32u32 {
+                let s = Ref { file: me_ref.file, sym: cur }
+                if (s == decl_r || q.java_is_sub(s, decl_r)) && (recv_ty.r == s || q.java_is_sub(recv_ty.r, s)) {
+                    ok = true
+                    break
+                }
+                let p = q.w.x.files[me_ref.file.to_u64()].file.syms[cur.to_u64()].parent
+                if p == NONE { break }
+                cur = p
+            }
+            if !ok {
+                c.at(q, cx, id, "protected-access", "$mname has protected access in $dname")
+            }
+        }
+    }
+}
+
+/// Checks type visibility (private/package-private) and non-static class type variables in static contexts.
+pub fn Q.jc_type_access(mut q: Q, cx: Cx, mut c: JCheck, a: u64, b: u64) {
+    if a >= b || b > cx.toks.len || q.doubt || c.class == NONE { return }
+    let ty = q.java_type_at(cx, a, b)
+    while ty.is_b("array") { ty = ty.arg(0) }
+    if q.doubt { return }
+    let me_ref = Ref { file: cx.file, sym: c.class }
+    if ty.k == TY_VAR && ty.r.file != NONE && is_type_kind(q.w.x.sym(ty.r).kind) {
+        if q.jd_static_boundary(me_ref, c.static_, c.ctor_arg, ty.r, true) {
+            c.say(q, cx, a.to_u32(), b.to_u32(), a.to_u32(), "static-context", "non-static type variable ${ty.name} cannot be referenced from a static context")
+        }
+        return
+    }
+    if ty.k != TY_INST { return }
+    let ty_sym = q.w.x.sym(ty.r)
+    let tname = q.w.x.name(ty.r)
+    if ty_sym.flags & S_PRIVATE != 0 && q.jd_top(me_ref) != q.jd_top(ty.r) {
+        c.say(q, cx, a.to_u32(), b.to_u32(), a.to_u32(), "private-access", "$tname has private access")
+        return
+    }
+    if ty_sym.flags & (S_PUBLIC | S_PROTECTED | S_PRIVATE) == 0 {
+        let in_iface = ty_sym.parent != NONE && q.w.x.sym(Ref { file: ty.r.file, sym: ty_sym.parent }).kind == K_INTERFACE
+        let same_pkg = cx.file == ty.r.file || q.w.x.files[cx.file.to_u64()].pkg_h == q.w.x.files[ty.r.file.to_u64()].pkg_h
+        if !in_iface && !same_pkg {
+            c.say(q, cx, a.to_u32(), b.to_u32(), a.to_u32(), "package-access", "$tname is not public; cannot be accessed from outside package")
+        }
+    }
+}
+
+priv fn jd_is_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+/// Returns whether byte slice `hay` contains ASCII needle `ndl`.
+priv fn jd_bytes_has(hay: [u8], ndl: str) -> bool {
+    let nb = std.bytes.of_str(ndl)
+    let nlen = nb.len()
+    if nlen == 0 || hay.len < nlen { return false }
+    let lim = hay.len - nlen + 1
+    for i in 0..lim {
+        let ok = true
+        for j in 0..nlen { if hay[i + j] != nb[j] { ok = false; break } }
+        if ok { return true }
+    }
+    false
+}
+
+/// Returns whether byte slice `hay` contains identifier `ndl` with ASCII identifier boundaries.
+priv fn jd_ident_has(hay: [u8], ndl: str) -> bool {
+    let nb = std.bytes.of_str(ndl)
+    let nlen = nb.len()
+    if nlen == 0 || hay.len < nlen { return false }
+    let lim = hay.len - nlen + 1
+    for i in 0..lim {
+        if i > 0 && jd_is_id_byte(hay[i - 1]) { continue }
+        if i + nlen < hay.len && jd_is_id_byte(hay[i + nlen]) { continue }
+        let ok = true
+        for j in 0..nlen { if hay[i + j] != nb[j] { ok = false; break } }
+        if ok { return true }
+    }
+    false
+}
+
+/// Extracts recognized `ElementType` names from `@Target(...)` inside an annotation declaration header.
+/// Returns `(allowed_hashes, has_target)`.
+priv fn jd_parse_targets(hdr: [u8]) -> (Set<u32>, bool) {
+    let out: Set<u32> = Set.new()
+    let nb = std.bytes.of_str("@Target(")
+    let nlen = nb.len()
+    if hdr.len < nlen { return (out, false) }
+    let at: u64 = hdr.len
+    let lim = hdr.len - nlen + 1
+    for i in 0..lim {
+        let ok = true
+        for j in 0..nlen { if hdr[i + j] != nb[j] { ok = false; break } }
+        if ok { at = i + nlen; break }
+    }
+    if at >= hdr.len { return (out, false) }
+    let d: u64 = 1
+    let e = at
+    while e < hdr.len && d > 0 {
+        if hdr[e] == '(' { d += 1 } else if hdr[e] == ')' { d -= 1 }
+        e += 1
+    }
+    if e <= at { return (out, false) }
+    let body = hdr[at..e - 1]
+    let all_names: [str; 10] = ["TYPE", "FIELD", "METHOD", "PARAMETER", "CONSTRUCTOR", "LOCAL_VARIABLE", "ANNOTATION_TYPE", "PACKAGE", "TYPE_PARAMETER", "TYPE_USE"]
+    for nm in all_names {
+        if jd_ident_has(body, nm) { out.insert(hash(std.bytes.of_str(nm))) }
+    }
+    (out, out.len() > 0)
+}
+
+/// Checks annotation usage on declarations in token range `[a, b)` for target `target_h`.
+pub fn Q.jc_anns(mut q: Q, cx: Cx, mut c: JCheck, a: u64, b: u64, target_h: u32) {
+    if a >= b || b > cx.toks.len || q.doubt { return }
+    let seen_anns: Set<Ref> = Set.new()
+    let val_h = hash(b"value")
+    let type_use_h = hash(b"TYPE_USE")
+    let ann_type_h = hash(b"ANNOTATION_TYPE")
+    let type_h = hash(b"TYPE")
+    let i = a
+    while i + 1 < b {
+        let tok = cx.toks[i]
+        if is_punct(tok, LT) { i = past_angles(cx.toks, i); continue }
+        if is_open(tok) { i = past_group(cx.toks, i); continue }
+        if !is_punct(tok, AT) { i += 1; continue }
+        if i > a && is_punct(cx.toks[i - 1], DOT) { i += 1; continue }
+        let at_tok = i.to_u32()
+        let nt = i + 1
+        while nt + 2 < b && cx.toks[nt].kind == T_IDENT && is_punct(cx.toks[nt + 1], DOT) { nt += 2 }
+        if nt >= b || cx.toks[nt].kind != T_IDENT { i += 1; continue }
+        let lp = nt + 1
+        let has_args = lp < b && is_punct(cx.toks[lp], LP)
+        let next_i = if has_args { past_group(cx.toks, lp) } else { lp }
+        let ah = q.java_ref(cx, nt)
+        if ah.def != DEF_SYM || q.doubt { i = next_i; continue }
+        let ann_r = ah.r
+        let ay = q.w.x.sym(ann_r)
+        if ay.kind != K_INTERFACE { i = next_i; continue }
+        if q.w.x.files[ann_r.file.to_u64()].file.str_of(ay.ty) != "java.lang.annotation.Annotation" { i = next_i; continue }
+        let is_java_src = !q.w.x.files[ann_r.file.to_u64()].external && q.w.x.files[ann_r.file.to_u64()].path.ends_with(".java")
+        if !is_java_src { i = next_i; continue }
+        let hdr_a = ay.start.to_u64()
+        let hdr_b = ay.at.to_u64()
+        let is_rep = false
+        let (targets, has_tgt): (Set<u32>, bool) = (Set.new(), false)
+        let elems: Set<u32> = Set.new()
+        let reqs: Vec<u32> = []
+        let src_ok = false
+        if ann_r.file == cx.file {
+            if hdr_b <= cx.src.len && hdr_a < hdr_b {
+                src_ok = true
+                let hdr = cx.src[hdr_a..hdr_b]
+                is_rep = jd_bytes_has(hdr, "Repeatable")
+                let tt = jd_parse_targets(hdr)
+                targets = tt.0
+                has_tgt = tt.1
+                let af_n = q.w.x.files[ann_r.file.to_u64()].file.syms.len()
+                for j in ann_r.sym.to_u64() + 1..af_n {
+                    let ey = q.w.x.files[ann_r.file.to_u64()].file.syms[j]
+                    if ey.start >= ay.end { break }
+                    if ey.parent != ann_r.sym || ey.kind != K_METHOD { continue }
+                    elems.insert(ey.h)
+                    let ea0 = ey.at.to_u64()
+                    let eb0 = ey.head.to_u64()
+                    let has_def = eb0 <= cx.src.len && ea0 < eb0 && jd_ident_has(cx.src[ea0..eb0], "default")
+                    if !has_def { reqs.push(ey.h) }
+                }
+            }
+        } else if q.text(ann_r.file) is .Some(tvec) {
+            let af_src = tvec.view_of()
+            if hdr_b <= af_src.len && hdr_a < hdr_b {
+                src_ok = true
+                let hdr = af_src[hdr_a..hdr_b]
+                is_rep = jd_bytes_has(hdr, "Repeatable")
+                let tt = jd_parse_targets(hdr)
+                targets = tt.0
+                has_tgt = tt.1
+                let af_n = q.w.x.files[ann_r.file.to_u64()].file.syms.len()
+                for j in ann_r.sym.to_u64() + 1..af_n {
+                    let ey = q.w.x.files[ann_r.file.to_u64()].file.syms[j]
+                    if ey.start >= ay.end { break }
+                    if ey.parent != ann_r.sym || ey.kind != K_METHOD { continue }
+                    elems.insert(ey.h)
+                    let ea0 = ey.at.to_u64()
+                    let eb0 = ey.head.to_u64()
+                    let has_def = eb0 <= af_src.len && ea0 < eb0 && jd_ident_has(af_src[ea0..eb0], "default")
+                    if !has_def { reqs.push(ey.h) }
+                }
+            }
+        }
+        if !src_ok { i = next_i; continue }
+        // 1. Duplicate non-repeatable annotation.
+        if seen_anns.contains(ann_r) {
+            if !is_rep {
+                let aname = q.w.x.name(ann_r)
+                c.say(q, cx, at_tok, (nt + 1).to_u32(), at_tok, "not-repeatable", "$aname is not a repeatable annotation interface")
+            }
+        } else {
+            seen_anns.insert(ann_r)
+        }
+        // 2. @Target applicability.
+        let tgt_ok = !has_tgt || targets.contains(target_h) || targets.contains(type_use_h) || (target_h == ann_type_h && targets.contains(type_h))
+        if !tgt_ok {
+            c.say(q, cx, at_tok, (nt + 1).to_u32(), at_tok, "bad-target", "annotation interface not applicable to this kind of declaration")
+        }
+        // 3. Elements: unknown, missing required, null / non-final identifier values.
+        let provided: Set<u32> = Set.new()
+        if has_args {
+            let rp = next_i - 1
+            if rp > lp + 1 {
+                let parts = java_commas(cx.toks, lp + 1, rp)
+                for p in 0..parts.len() - 1 {
+                    let ea = parts[p]
+                    let eb = parts[p + 1] - 1
+                    if ea >= eb { continue }
+                    let va = ea
+                    let vb = eb
+                    if ea + 1 < eb && cx.toks[ea].kind == T_IDENT && is_punct(cx.toks[ea + 1], EQ) {
+                        let kh = cx.toks[ea].h
+                        if elems.len() > 0 && !elems.contains(kh) {
+                            c.say(q, cx, ea.to_u32(), (ea + 1).to_u32(), ea.to_u32(), "unknown-ann-element", "cannot find symbol: annotation element")
+                        }
+                        provided.insert(kh)
+                        va = ea + 2
+                    } else {
+                        provided.insert(val_h)
+                    }
+                    if vb == va + 1 && cx.toks[va].kind == T_IDENT {
+                        let vh_kw = cx.toks[va].h
+                        if vh_kw == KW_NULL {
+                            c.say(q, cx, va.to_u32(), (va + 1).to_u32(), va.to_u32(), "non-constant-ann", "element value must be a constant expression")
+                        } else if vh_kw != KW_TRUE && vh_kw != KW_FALSE {
+                            let vh = q.java_ref(cx, va)
+                            if vh.def == DEF_SYM && !q.doubt {
+                                let vs = q.w.x.sym(vh.r)
+                                if vs.kind == K_FIELD && vs.flags & S_FINAL == 0 {
+                                    c.say(q, cx, va.to_u32(), (va + 1).to_u32(), va.to_u32(), "non-constant-ann", "attribute value must be constant")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for rq in reqs {
+            if !provided.contains(rq) {
+                let aname = q.w.x.name(ann_r)
+                c.say(q, cx, at_tok, (nt + 1).to_u32(), at_tok, "missing-ann-value", "annotation @$aname is missing a default value for the element")
+                break
+            }
+        }
+        i = next_i
+    }
+}
+
 
