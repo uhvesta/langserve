@@ -1,0 +1,168 @@
+/// Values as trees: fetched to a bounded depth and width, and written compactly.
+namespace debugger
+
+pub struct Node {
+    pub name: str
+    pub type_name: str = ""
+    pub value: str = ""
+    /// The debugger's handle on the members, 0 for none; good until the program goes on.
+    pub handle: i64 = 0
+    pub members: u64 = 0
+    pub kids: Vec<u64> = []
+    /// Members left out.
+    pub more: u64 = 0
+    /// Why members could not be read.
+    pub note: str = ""
+}
+
+/// Nodes refer to each other by index; `roots` are the ones asked for.
+pub struct Tree { pub nodes: Vec<Node> = [], pub roots: Vec<u64> = [] }
+
+@derive(Copy)
+pub struct Limits {
+    pub depth: u64 = 2
+    /// Members per value.
+    pub width: u64 = 20
+    /// Members skipped at the top level.
+    pub from: u64 = 0
+    pub total: u64 = 400
+    /// Open only values whose own text says nothing.
+    pub lazy: bool = false
+}
+
+fn node_of(v: std.json.Value) -> Node {
+    Node {
+        name: text_of(v, "name"), type_name: text_of(v, "type"), value: text_of(v, "value").trim().clone(), handle: int_of(v, "variablesReference"),
+        members: (int_of(v, "namedVariables") + int_of(v, "indexedVariables")).to_u64(),
+    }
+}
+
+/// Debuggers' own groupings rather than members.
+fn is_group(name: str) -> bool { name == "special variables" || name == "function variables" || name == "class variables" || name == "protected variables" || name == "len()" || name == "[raw]" || name == "[Raw View]" }
+
+fn is_pointer(v: str) -> bool {
+    if !v.starts_with("0x") { return false }
+    for i in 2..v.len() { let c = v.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false } }
+    true
+}
+fn is_null(v: str) -> bool {
+    if !v.starts_with("0x") { return false }
+    for i in 2..v.len() { if v.byte(i) != '0' { return false } }
+    true
+}
+/// Whether a value's text tells nothing about what is in it.
+fn dull(n: Node) -> bool {
+    if n.handle <= 0 || is_null(n.value) { return false }
+    for skip in ["<function", "<class", "<module", "<built", "<bound"] { if n.value.starts_with(skip) { return false } }
+    if n.value.contains(" @ 0x") { return true }
+    !n.value.contains("{") && !n.value.contains("[") && !n.value.contains("\"") && !n.value.contains("'")
+}
+
+/// Whether the text already is the whole value, as Python writes lists and tuples.
+fn complete(v: str) -> bool {
+    if v.len() < 2 || v.len() > 100 { return false }
+    let a = v.byte(0)
+    let b = v.byte(v.len() - 1)
+    (a == '[' && b == ']') || (a == '(' && b == ')') || (a == '{' && b == '}')
+}
+
+/// Fetches the members of `at` and theirs, level by level, asking for each level in one go.
+pub fn Session.open(mut s: Session, mut t: Tree, move at: Vec<u64>, lim: Limits) needs { std.sys.Host } fails { Fault } {
+    let level = at
+    for d in 0..lim.depth {
+        let asked: Vec<(u64, i64)> = []
+        for i in level {
+            if t.nodes[i].handle <= 0 || t.nodes[i].kids.len() > 0 { continue }
+            if lim.lazy && (!dull(t.nodes[i]) || (d > 0 && is_pointer(t.nodes[i].value))) { continue }
+            if complete(t.nodes[i].value) { continue }
+            if !lim.lazy && (is_null(t.nodes[i].value) || (t.nodes[i].value.starts_with("0x") && t.nodes[i].value.contains("\""))) { continue }
+            if asked.len() * 4 > lim.total { t.nodes[i].note = "..."; continue }
+            let o = Obj.new()
+            o.n("variablesReference", t.nodes[i].handle)
+            let from = if d == 0 { lim.from } else { 0 }
+            // gdb fails when asked for more members than there are.
+            let all = t.nodes[i].members
+            if all > lim.width || (from > 0 && all > from) {
+                o.n("start", from.to_i64())
+                o.n("count", (if all - from > lim.width + 1 { lim.width + 1 } else { all - from }).to_i64())
+            } else if from > 0 && all > 0 { t.nodes[i].note = "it has only $all members"; continue }
+            asked.push((i, s.send("variables", o.done())?))
+        }
+        let next: Vec<u64> = []
+        for (i, n) in asked {
+            let from = if d == 0 { lim.from } else { 0 }
+            let r = try s.reply(n, ASK_NS)
+            match r {
+                .Err(e) => { if s.closed { fail Fault { msg: e.msg.clone() } }; t.nodes[i].note = clip(e.msg, 120) },
+                .Ok(v) => {
+                    let c = count_of(v, "variables")
+                    let kept: u64 = 0
+                    // A debugger that ignores `start` and `count` sends everything.
+                    let skip = if c > lim.width + 1 || t.nodes[i].members == 0 { from } else { 0 }
+                    for k in skip..c {
+                        let x = node_of(item_of(v, "variables", k))
+                        if is_group(x.name) || (lim.lazy && x.type_name == "module") { continue }
+                        if kept >= lim.width || t.nodes.len() >= lim.total {
+                            let all = if t.nodes[i].members > c { t.nodes[i].members } else { c }
+                            t.nodes[i].more = if all > kept + from { all - kept - from } else { 1 }
+                            break
+                        }
+                        kept += 1
+                        t.nodes[i].kids.push(t.nodes.len())
+                        next.push(t.nodes.len())
+                        t.nodes.push(x)
+                    }
+                },
+            }
+        }
+        level = next
+        if level.len() == 0 { return }
+    }
+}
+
+fn is_index(name: str) -> bool {
+    let a: u64 = if name.starts_with("[") { 1 } else { 0 }
+    let b = if a == 1 && name.ends_with("]") { name.len() - 1 } else { name.len() }
+    if a >= b { return false }
+    for i in a..b { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }
+    true
+}
+
+/// The value on one line: `{a = 1, b = [1, 2, ... 7 more]}`.
+pub fn Tree.inline(t: Tree, i: u64) -> str {
+    let n: view Node = t.nodes[i]
+    let v = clip(n.value.replace("\n", "\\n"), 200)
+    // The members follow, so `Name{a=1, ...}` need only say `Name`.
+    if n.kids.len() > 0 && v.ends_with("}") { let b = v.find("{") ?? 0; if b > 0 { v = v[..b].clone() } }
+    if n.kids.len() == 0 {
+        if n.note != "" { return if v == "" { "<${n.note}>" } else { "$v <${n.note}>" } }
+        return if v == "" { if n.handle > 0 { "{...}" } else { "<empty>" } } else { v }
+    }
+    // A pointer whose only member is what it points to.
+    if n.kids.len() == 1 && is_pointer(n.value) && n.more == 0 { return "$v -> ${t.inline(n.kids[0])}" }
+    let list = true
+    for k in n.kids { if !is_index(t.nodes[k].name) { list = false } }
+    let out = if v == "" || (n.type_name != "" && v.starts_with("${n.type_name} @")) { "" } else { "$v " }
+    out.push(if list { "[" } else { "{" })
+    let first = true
+    for k in n.kids {
+        if !first { out.push(", ") }
+        first = false
+        if !list { out.push("${t.nodes[k].name} = ") }
+        out.push(t.inline(k))
+    }
+    if n.more > 0 { out.push(", ... ${n.more} more") }
+    out.push(if list { "]" } else { "}" })
+    out
+}
+
+/// `name: type = value`, on several lines when one would be long.
+pub fn Tree.show(t: Tree, i: u64, indent: str, wide: bool, mut out: str) {
+    let n: view Node = t.nodes[i]
+    let ty = if n.type_name == "" || n.type_name.len() > 80 { "" } else { ": ${n.type_name}" }
+    let one = t.inline(i)
+    if one.len() <= 160 || !wide || n.kids.len() == 0 { out.push("$indent${n.name}$ty = ${clip(one, if wide { 2000 } else { 400 })}\n"); return }
+    out.push("$indent${n.name}$ty = ${clip(n.value.replace("\n", "\\n"), 200)}\n")
+    for k in n.kids { t.show(k, "$indent  ", wide, mut out) }
+    if n.more > 0 { out.push("$indent  ... ${n.more} more\n") }
+}

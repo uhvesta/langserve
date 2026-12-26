@@ -1,0 +1,729 @@
+/// The session manager: the typed interface that library callers use and `call` forwards to.
+namespace debugger
+
+/// What to debug and where to stop first.
+pub struct Launch {
+    /// A binary, script, Go package directory or `.go` file, Java class name, `.java` or `.jar` file.
+    pub program: str
+    pub args: Vec<str> = []
+    /// "" for the directory of the caller.
+    pub cwd: str = ""
+    /// `K=V` entries added to the environment.
+    pub env: Vec<str> = []
+    /// "" to tell from the program.
+    pub language: str = ""
+    /// A debugger by name; "" for the first that works for the language.
+    pub adapter: str = ""
+    pub breaks: Vec<Break> = []
+    /// `uncaught`, `all`, `none`, or the debugger's own filter names.
+    pub exceptions: Vec<str> = ["uncaught"]
+    pub stop_on_entry: bool = false
+    /// Java class path.
+    pub classpath: Vec<str> = []
+    /// Python interpreter; "" looks for a virtual environment first.
+    pub python: str = ""
+    /// A JSON object laid over the launch request, for settings only the debugger knows.
+    pub options: str = ""
+    /// How long to wait for the first stop.
+    pub wait_ns: u64 = 10_000_000_000
+}
+
+pub struct Attach {
+    pub pid: i64 = 0
+    pub host: str = ""
+    pub port: i64 = 0
+    /// The binary, when the debugger cannot find it by itself.
+    pub program: str = ""
+    pub cwd: str = ""
+    pub language: str = ""
+    pub adapter: str = ""
+    pub breaks: Vec<Break> = []
+    pub exceptions: Vec<str> = ["uncaught"]
+    /// Stop the program once attached.
+    pub stop: bool = true
+    pub options: str = ""
+    pub wait_ns: u64 = 10_000_000_000
+}
+
+@derive(Copy, Eq)
+pub enum Step { Over, In, Out }
+
+/// Every session, and the debuggers they can use. Must be closed, which ends all programs it started.
+pub struct Debugger {
+    pub adapters: Vec<Adapter>
+    /// Directory that relative paths are relative to.
+    pub root: str
+    sessions: Vec<Session>
+    next: u64 = 1
+}
+
+/// `extra` adapters come before the built-in ones, and replace those of the same name.
+pub fn Debugger.new(root: str, extra: Vec<Adapter>) -> Debugger needs { std.sys.Host } {
+    let all = extra.clone()
+    for a in builtin_adapters() { if !all.any({ x => x.name == a.name }) { all.push(a.clone()) } }
+    Debugger { adapters: all, root: std.sys.Fs.resolve(if root == "" { "." } else { root }) ?? "/", sessions: Vec.new_linear() }
+}
+
+pub fn Debugger.close(move d: Debugger) needs { std.sys.Host } {
+    let Debugger { sessions, .. } = move d
+    for s in move sessions { s.drop() }
+}
+
+/// Index of session `id`; "" means the newest.
+fn Debugger.find(d: Debugger, id: str) -> u64 fails { Fault } {
+    let n = d.sessions.len()
+    if n == 0 { fail Fault { msg: "there is no debug session; start one with debug_launch" } }
+    if id == "" { return n - 1 }
+    for i in 0..n { if d.sessions[i].id == id { return i } }
+    let ids: Vec<str> = []
+    for i in 0..n { ids.push(d.sessions[i].id.clone()) }
+    fail Fault { msg: "there is no session '$id'; there is: ${std.text.join(ids, ", ")}" }
+}
+
+/// Like `find`, and the program must be stopped.
+fn Debugger.stopped(d: Debugger, id: str) -> u64 fails { Fault } {
+    let i = d.find(id)?
+    let p = d.sessions[i].phase
+    if p is .Stopped { return i }
+    if p is .Ended { fail Fault { msg: "${d.sessions[i].over_text()}; start it again with debug_launch (debug_output still has what it printed)" } }
+    fail Fault { msg: "the program in session ${d.sessions[i].id} is running; stop it with debug_pause, or wait for a breakpoint with debug_wait" }
+}
+
+fn absolute(base: str, p: str) -> str needs { std.sys.Host } {
+    let full = if p.starts_with("/") { p.clone() } else { std.path.join(base, p) }
+    std.sys.Fs.resolve(full) ?? std.path.normalize(full)
+}
+
+fn is_dir(p: str) -> bool needs { std.sys.Host } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(p)
+    if st is .Some(s) { s.kind is .Dir } else { false }
+}
+
+fn install_text(a: Adapter) -> str { if a.install == "" { "" } else { " (to get it: ${a.install})" } }
+
+/// The debuggers to try, best first.
+fn Debugger.candidates(d: Debugger, language: str, name: str) -> Vec<Adapter> fails { Fault } {
+    let out: Vec<Adapter> = []
+    if name != "" {
+        for a in d.adapters { if a.name == name || a.command[0] == name { out.push(a.clone()) } }
+        if out.len() == 0 { fail Fault { msg: "there is no debugger '$name'; there is: ${std.text.join([a.name.clone() for a in d.adapters], ", ")}" } }
+        return out
+    }
+    let want = match std.text.ascii_lower_str(language) { "c++" | "cc" => "cpp", "golang" => "go", "py" => "python", "rs" => "rust", x => x.clone() }
+    for a in d.adapters { if a.languages.contains(want) { out.push(a.clone()) } }
+    if out.len() == 0 {
+        let known: Vec<str> = []
+        for a in d.adapters { for l in a.languages { if !known.contains(l) { known.push(l.clone()) } } }
+        fail Fault { msg: if want == "" { "cannot tell what language this program is in; pass language (${std.text.join(known, ", ")}) or adapter" } else { "no debugger is configured for '$language'; languages: ${std.text.join(known, ", ")}" } }
+    }
+    out
+}
+
+/// The program that `a.command` starts, as a path; "" when it is not installed.
+fn locate(a: Adapter, f: Fields) -> str needs { std.sys.Host } {
+    let (first, _) = fill_text(a.command[0], f)
+    let names: Vec<str> = [first]
+    for x in a.alternates { names.push(x.clone()) }
+    for n in names { if std.sys.which(n, .BinaryOnly) is .Some(p) { return p } }
+    ""
+}
+
+/// Whether a debugger is installed, for listings.
+pub fn Adapter.available(a: Adapter) -> bool needs { std.sys.Host } {
+    let f = Fields {}
+    f.text("python", "python3")
+    locate(a, f) != ""
+}
+
+const START_NS: u64 = 15_000_000_000
+/// Launching may compile the program first.
+const LAUNCH_NS: u64 = 120_000_000_000
+
+/// Starts the debugger itself and greets it.
+fn Session.boot(mut s: Session, mut f: Fields, env: Vec<str>) needs { std.sys.Host } fails { Fault } {
+    let a = s.adapter.clone()
+    if s.server is .Some(at) {
+        s.link.program = a.name.clone()
+        let (host, port) = at.clone()
+        s.link.dial(host, port, std.sys.Clock.now() + START_NS)?
+    } else if a.transport != "jdwp" {
+        let exe = locate(a, f)
+        if exe == "" { fail Fault { msg: "${fill_text(a.command[0], f).0} is not installed${install_text(a)}" } }
+        let port: u16 = 0
+        let g = Fields { items: f.items.clone() }
+        if a.transport == "tcp" { port = free_port()?; g.items = []; g.set("port", std.json.Value.from_u64(port.to_u64())); for (k, v) in f.items { if k != "port" { g.set(k, v.clone()) } } }
+        let argv: Vec<str> = [exe]
+        for i in 1..a.command.len() { let (t, full) = fill_text(a.command[i], g); if full { argv.push(t) } }
+        let own_env = if a.launch.contains("{env") { let none: Vec<str> = []; none } else { env.clone() }
+        s.link.start(argv, s.cwd, own_env, a.transport == "stdio")?
+        if a.transport == "tcp" {
+            s.link.dial("127.0.0.1", port, std.sys.Clock.now() + START_NS)?
+            // What it printed so far is about itself, not the program.
+            s.link.drain(0)
+            for x in std.mem.replace(mut s.link.side, []) { s.console.push(x.text) }
+        }
+    }
+    let o = Obj.new()
+    o.s("clientID", "langserve"); o.s("clientName", "langserve"); o.s("adapterID", a.name); o.s("locale", "en"); o.s("pathFormat", "path")
+    for k in ["linesStartAt1", "columnsStartAt1", "supportsVariableType", "supportsVariablePaging"] { o.b(k, true) }
+    o.b("supportsRunInTerminalRequest", false)
+    o.b("supportsStartDebuggingRequest", false)
+    let n = s.send("initialize", o.done())?
+    s.caps = s.reply(n, START_NS)?
+}
+
+fn Session.configure(mut s: Session) needs { std.sys.Host } fails { Fault } {
+    let files: Vec<str> = []
+    for b in s.breaks { if b.file != "" && !files.contains(b.file) { files.push(b.file.clone()) } }
+    for p in files { s.sync_file(p)? }
+    if s.breaks.any({ b => b.function != "" }) { s.sync_functions()? }
+    s.sync_filters()?
+}
+
+/// Sends `launch` or `attach` with everything around it in the order the debugger wants.
+fn Session.begin(mut s: Session, command: str, move args: std.json.Value) needs { std.sys.Host } fails { Fault } {
+    let done = s.can("supportsConfigurationDoneRequest")
+    let n: i64 = 0
+    if s.adapter.eager {
+        let until = std.sys.Clock.now() + 300_000_000
+        while !s.initialized && !s.closed && std.sys.Clock.now() < until { s.pump(20_000_000) }
+        s.configure()?
+        s.phase = .Running
+        n = s.send(command, move args)?
+        // Refused by gdb 15 when the program is already running, needed by later ones.
+        if done { let _ = s.send("configurationDone", .Null)? }
+    } else {
+        n = s.send(command, move args)?
+        let until = std.sys.Clock.now() + LAUNCH_NS
+        while !s.initialized {
+            if s.closed || s.phase is .Ended || s.replies.any({ r => r.seq == n && !r.ok }) { break }
+            if std.sys.Clock.now() > until { fail Fault { msg: "${s.adapter.name} did not get ready within ${LAUNCH_NS / 1_000_000_000} s" } }
+            s.pump(100_000_000)
+        }
+        if s.initialized {
+            s.configure()?
+            if s.phase is .Starting { s.phase = .Running }
+            if done { let _ = s.ask("configurationDone", .Null)? }
+        }
+    }
+    let _ = s.reply(n, LAUNCH_NS)?
+    if s.phase is .Starting { s.phase = .Running }
+}
+
+/// What the debugger said, to explain a failed launch.
+fn Session.context(mut s: Session) -> str needs { std.sys.Host } {
+    if !s.closed { s.pump(100_000_000) }
+    let t = s.console.clone()
+    t.push(s.out.take())
+    let u = tail(t.trim(), 2000)
+    if u == "" { "" } else { "\n$u" }
+}
+
+fn python_for(given: str, cwd: str) -> str needs { std.sys.Host } {
+    if given != "" { return given.clone() }
+    for p in ["$cwd/.venv/bin/python", "$cwd/venv/bin/python"] { if std.sys.Fs.exists(p) ?? false { return p.clone() } }
+    "python3"
+}
+
+fn env_object(env: Vec<str>) -> std.json.Value {
+    let o = Obj.new()
+    for e in env { let at = e.find("=") ?? continue; let k = e[..at].clone(); let v = e[at + 1..].clone(); o.s(k, v) }
+    o.done()
+}
+
+fn overlay(base: std.json.Value, options: str) -> std.json.Value fails { Fault } {
+    if options.trim() == "" { return base.clone() }
+    let x = std.json.Value.parse(options) catch { e => fail Fault { msg: "options is not JSON: $e" } }
+    if !x.is_object() { fail Fault { msg: "options must be a JSON object" } }
+    merged(base, x)
+}
+
+fn Session.prepare(mut s: Session, asked: Vec<Break>, base: str) needs { std.sys.Host } fails { Fault } {
+    for b in asked { let _ = s.add_break(b, base)? }
+    for f in s.adapter.crash_functions.clone() { s.breaks.push(Break { id: 0, function: f.clone(), hidden: true }) }
+}
+
+/// Adds a breakpoint to the list without telling the debugger. The same place again replaces it.
+fn Session.add_break(mut s: Session, b: Break, base: str) -> u64 needs { std.sys.Host } fails { Fault } {
+    let n = b.clone()
+    if n.file == "" && n.function == "" { fail Fault { msg: "a breakpoint needs file and line, or function" } }
+    if n.file != "" {
+        if n.line <= 0 { fail Fault { msg: "a breakpoint in ${n.file} needs a line" } }
+        n.file = absolute(base, n.file)
+        n.function = ""
+        if !(std.sys.Fs.exists(n.file) ?? false) && s.adapter.transport != "jdwp" { fail Fault { msg: "there is no file ${n.file}" } }
+    }
+    for i in 0..s.breaks.len() {
+        if !s.breaks[i].hidden && s.breaks[i].file == n.file && s.breaks[i].line == n.line && s.breaks[i].function == n.function { n.id = s.breaks[i].id; let id = n.id; s.breaks[i] = n; return id }
+    }
+    n.id = s.next_break
+    s.next_break += 1
+    let id = n.id
+    s.breaks.push(n)
+    id
+}
+
+/// Remembers a session, forgetting the oldest finished ones.
+fn Debugger.keep(mut d: Debugger, move s: Session) -> u64 needs { std.sys.Host } {
+    let dead: u64 = 0
+    for i in 0..d.sessions.len() { if d.sessions[i].phase is .Ended { dead += 1 } }
+    if dead > 4 {
+        let old: Vec<Session> = std.mem.replace(mut d.sessions, Vec.new_linear())
+        let gone = false
+        for x in move old { if !gone && x.phase is .Ended { gone = true; x.drop() } else { d.sessions.push_linear(x) } }
+    }
+    d.sessions.push_linear(s)
+    d.sessions.len() - 1
+}
+
+/// Starts a program under a debugger and waits for its first stop, its end, or `wait_ns`.
+pub fn Debugger.launch(mut d: Debugger, spec: Launch) -> Snapshot needs { std.sys.Host } fails { Fault } {
+    if spec.program == "" { fail Fault { msg: "program is missing" } }
+    let cwd = if spec.cwd == "" { d.root.clone() } else { absolute(d.root, spec.cwd) }
+    if !(std.sys.Fs.exists(cwd) ?? false) { fail Fault { msg: "there is no directory $cwd" } }
+    let path = absolute(cwd, spec.program)
+    let there = std.sys.Fs.exists(path) ?? false
+    let lang = if spec.language != "" { spec.language.clone() } else { language_of(if there { path } else { spec.program }) }
+    if lang == "" && spec.adapter == "" && !there { fail Fault { msg: "there is no file $path" } }
+    let picks = d.candidates(lang, spec.adapter)?
+    let program = path.clone()
+    let mode = "exec"
+    if picks[0].languages.contains("java") {
+        if !there { program = spec.program.clone(); if program.contains("/") || program.ends_with(".java") || program.ends_with(".jar") { fail Fault { msg: "there is no file $path" } } }
+    } else {
+        if !there { fail Fault { msg: "there is no file $path" } }
+        if picks[0].languages.contains("go") {
+            if path.ends_with(".go") { mode = if path.ends_with("_test.go") { "test" } else { "debug" }; program = dir_name(path) }
+            else if is_dir(path) { mode = "debug" }
+        } else {
+            for (ext, how) in [(".c", "gcc -g -O0 -o prog"), (".cc", "g++ -g -O0 -o prog"), (".cpp", "g++ -g -O0 -o prog"), (".cxx", "g++ -g -O0 -o prog"), (".rs", "cargo build, or rustc -g")] {
+                if path.ends_with(ext) { fail Fault { msg: "$path is source code; compile it with debug information first ($how ${base_name(path)}) and launch the binary" } }
+            }
+        }
+    }
+    let why: Vec<str> = []
+    for a in picks {
+        let s = Session.new("s${d.next}", a)
+        s.cwd = cwd.clone()
+        s.program = spec.program.clone()
+        let f = Fields {}
+        f.text("program", program)
+        f.text("program_dir", if mode == "exec" { dir_name(program) } else { program })
+        f.set("args", jstrs(spec.args))
+        f.text("cwd", cwd)
+        f.set("env", env_object(spec.env))
+        f.set("env_list", jstrs(spec.env))
+        f.set("stop_on_entry", std.json.Value.Bool { value: spec.stop_on_entry })
+        f.text("python", python_for(spec.python, cwd))
+        f.text("go_mode", mode)
+        if a.launch.contains("{scratch}") || a.transport == "jdwp" {
+            s.scratch = "${std.sys.temp_dir()}/langserve-debug-${std.sys.Clock.now()}"
+            std.sys.Fs.make_dir_all(s.scratch) ?? ()
+            f.text("scratch", s.scratch)
+        }
+        let booted = try s.boot(mut f, spec.env)
+        if booted is .Err(e) {
+            why.push("${a.name}: ${e.msg}")
+            s.drop()
+            continue
+        }
+        d.next += 1
+        let r = try s.launch_with(spec, f, d.root)
+        if r is .Err(e) {
+            let msg = "${a.name} could not start ${spec.program}: ${e.msg}${s.context()}"
+            s.drop()
+            fail Fault { msg }
+        }
+        let _ = s.settle(spec.wait_ns)
+        let i = d.keep(move s)
+        return d.sessions[i].first_look(spec.wait_ns)
+    }
+    fail Fault { msg: if why.len() == 1 { "no debugger for this program: ${why[0]}" } else { "no debugger for this program works:\n- ${std.text.join(why, "\n- ")}" } }
+}
+
+fn Session.launch_with(mut s: Session, spec: Launch, f: Fields, root: str) needs { std.sys.Host } fails { Fault } {
+    s.choose_filters(spec.exceptions)?
+    s.prepare(spec.breaks, s.cwd)?
+    let args: std.json.Value = if s.adapter.transport == "jdwp" {
+        let o = Obj.new()
+        let (prog, _) = fill_text("{program}", f)
+        o.s("program", prog)
+        o.v("args", jstrs(spec.args))
+        o.v("env_list", jstrs(spec.env))
+        o.s("cwd", s.cwd)
+        let base = s.cwd.clone()
+        o.v("classpath", jstrs([absolute(base, c) for c in spec.classpath]))
+        o.b("stopOnEntry", spec.stop_on_entry)
+        o.done()
+    } else {
+        let v = std.json.Value.parse(s.adapter.launch) catch { e => fail Fault { msg: "the launch template of ${s.adapter.name} is not JSON: $e" } }
+        fill_json(v, f) ?? Obj.new().done()
+    }
+    s.begin("launch", overlay(args, spec.options)?)?
+}
+
+/// The snapshot after launching, with what became of the breakpoints.
+fn Session.first_look(mut s: Session, waited: u64) -> Snapshot needs { std.sys.Host } {
+    let base = s.cwd.clone()
+    let snap = s.snapshot()
+    if snap.phase is .Running { snap.waited_ms = waited / 1_000_000 }
+    for b in s.breaks { if !b.hidden && (!b.verified || (b.at > 0 && b.at != b.line && b.file != "")) { snap.notes.push(b.text(base)) } }
+    snap
+}
+
+pub fn Break.text(b: Break, base: str) -> str {
+    let out = "breakpoint #${b.id} "
+    out.push(if b.file != "" { "${if base.len() > 1 && b.file.starts_with("$base/") { b.file[base.len() + 1..].clone() } else { b.file.clone() }}:${b.line}" } else { b.function.clone() })
+    if b.condition != "" { out.push(" if ${b.condition}") }
+    if b.hit != "" { out.push(" on hit ${b.hit}") }
+    if b.log != "" { out.push(" logs \"${b.log}\"") }
+    if !b.verified { out.push(" is not set${if b.note != "" { ": ${b.note}" } else { " yet: no code found for it so far" }}") }
+    else if b.at > 0 && b.at != b.line && b.file != "" { out.push(" moved to line ${b.at}, the nearest with code") }
+    out
+}
+
+/// Takes hold of a running program.
+pub fn Debugger.attach(mut d: Debugger, spec: Attach) -> Snapshot needs { std.sys.Host } fails { Fault } {
+    if spec.pid == 0 && spec.port == 0 { fail Fault { msg: "attach needs a pid, or a port (with host) that a debug server listens on" } }
+    let cwd = if spec.cwd == "" { d.root.clone() } else { absolute(d.root, spec.cwd) }
+    let program = if spec.program == "" { "" } else { absolute(cwd, spec.program) }
+    let lang = spec.language.clone()
+    if lang == "" && spec.adapter == "" && program != "" { lang = language_of(program) }
+    if lang == "" && spec.adapter == "" && spec.pid > 0 { lang = language_of("/proc/${spec.pid}/exe"); if lang == "native" && (std.sys.Fs.resolve("/proc/${spec.pid}/exe") ?? "").contains("python") { lang = "python" } }
+    let picks = d.candidates(lang, spec.adapter)?
+    let why: Vec<str> = []
+    for a in picks {
+        if a.attach == "" && a.transport != "jdwp" { why.push("${a.name}: cannot attach"); continue }
+        let s = Session.new("s${d.next}", a)
+        s.cwd = cwd.clone()
+        s.attached = true
+        s.program = if program != "" { program.clone() } else if spec.pid > 0 { "pid ${spec.pid}" } else { "${spec.host}:${spec.port}" }
+        let f = Fields {}
+        f.text("program", program)
+        f.text("cwd", cwd)
+        if spec.pid > 0 { f.set("pid", std.json.Value.from_i64(spec.pid)) }
+        if spec.port > 0 {
+            let host = if spec.host == "" { "127.0.0.1" } else { spec.host.clone() }
+            f.text("host", host)
+            f.set("port", std.json.Value.from_i64(spec.port))
+            f.text("target", "$host:${spec.port}")
+        }
+        f.text("python", python_for("", cwd))
+        let none: Vec<str> = []
+        if spec.port > 0 && a.remote != "" { s.server = .Some((spec.host.clone(), spec.port.to_u16())) }
+        let booted = try s.boot(mut f, none)
+        if booted is .Err(e) { why.push("${a.name}: ${e.msg}"); s.drop(); continue }
+        d.next += 1
+        let r = try s.attach_with(spec, f)
+        if r is .Err(e) {
+            let msg = "${a.name} could not attach: ${e.msg}${s.context()}"
+            s.drop()
+            fail Fault { msg }
+        }
+        if spec.stop { if !s.settle(300_000_000) { s.halt(spec.wait_ns) ?? (); s.settle_pause(spec.wait_ns) ?? () } } else { s.pump(100_000_000) }
+        let i = d.keep(move s)
+        if !spec.stop && d.sessions[i].phase is .Stopped { let t = d.sessions[i].thread; d.sessions[i].go("continue", t)? }
+        return d.sessions[i].first_look(0)
+    }
+    fail Fault { msg: "no debugger can attach:\n- ${std.text.join(why, "\n- ")}" }
+}
+
+fn Session.attach_with(mut s: Session, spec: Attach, f: Fields) needs { std.sys.Host } fails { Fault } {
+    s.choose_filters(spec.exceptions)?
+    s.prepare(spec.breaks, s.cwd)?
+    let args: std.json.Value = if s.adapter.transport == "jdwp" {
+        if spec.port == 0 { fail Fault { msg: "a running JVM is attached to by port: start it with -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:5005 and pass port 5005" } }
+        let o = Obj.new()
+        o.s("host", spec.host)
+        o.n("port", spec.port)
+        o.done()
+    } else {
+        let v = std.json.Value.parse(if s.server is .Some(_) { s.adapter.remote } else { s.adapter.attach }) catch { e => fail Fault { msg: "the attach template of ${s.adapter.name} is not JSON: $e" } }
+        fill_json(v, f) ?? Obj.new().done()
+    }
+    s.begin("attach", overlay(args, spec.options)?)?
+}
+
+/// Goes on until the next stop, the end, or `wait_ns`. `to` stops at a `file:line` once.
+pub fn Debugger.go_on(mut d: Debugger, id: str, to: str, wait_ns: u64) -> Snapshot needs { std.sys.Host } fails { Fault } {
+    let i = d.stopped(id)?
+    if to == "" { return d.sessions[i].resume("continue", 0, wait_ns)? }
+    let colon = to.len()
+    for k in 0..to.len() { if to.byte(k) == ':' { colon = k } }
+    let line = if colon < to.len() { std.num.parse_i64(to[colon + 1..]) ?? 0 } else { std.num.parse_i64(to) ?? 0 }
+    let file = if colon < to.len() { to[..colon].clone() } else if d.sessions[i].frames.len() > 0 { d.sessions[i].frames[d.sessions[i].focus].file.clone() } else { "" }
+    if line <= 0 || file == "" { fail Fault { msg: "to must be file:line or a line of the current file, not '$to'" } }
+    let base = d.sessions[i].cwd.clone()
+    let full = absolute(base, file)
+    if d.sessions[i].breaks.any({ b => b.file == full && b.line == line }) { return d.sessions[i].resume("continue", 0, wait_ns)? }
+    let bid = d.sessions[i].add_break(Break { id: 0, file: full.clone(), line }, base)?
+    d.sessions[i].sync_file(full)?
+    let r = try d.sessions[i].resume("continue", 0, wait_ns)
+    let k = d.sessions[i].breaks.find_index({ b => b.id == bid })
+    let note = ""
+    if k is .Some(at) { if !d.sessions[i].breaks[at].verified { note = d.sessions[i].breaks[at].text(base) }; let _ = try d.sessions[i].breaks.remove(at) }
+    if !d.sessions[i].closed { let _ = try d.sessions[i].sync_file(full) }
+    match move r {
+        .Ok(x) => { let snap = x.clone(); snap.hits = [h for h in x.hits if h != bid]; if note != "" { snap.notes.push(note) }; snap },
+        .Err(e) => fail Fault { msg: e.msg.clone() },
+    }
+}
+
+fn Session.resume(mut s: Session, command: str, thread: i64, wait_ns: u64) -> Snapshot needs { std.sys.Host } fails { Fault } {
+    let t = if thread != 0 { thread } else { s.thread }
+    s.go(command, t)?
+    let there = s.settle(wait_ns)
+    let snap = s.snapshot()
+    if !there { snap.waited_ms = wait_ns / 1_000_000 }
+    snap
+}
+
+/// Steps `count` times, stopping early when something else stops the program.
+pub fn Debugger.step(mut d: Debugger, id: str, how: Step, count: u64, thread: i64, wait_ns: u64) -> Snapshot needs { std.sys.Host } fails { Fault } {
+    let i = d.stopped(id)?
+    let cmd = match how { .Over => "next", .In => "stepIn", .Out => "stepOut" }
+    let left = if count == 0 { 1 } else { count }
+    while left > 1 {
+        let t = if thread != 0 { thread } else { d.sessions[i].thread }
+        d.sessions[i].go(cmd, t)?
+        if !d.sessions[i].settle(wait_ns) || !(d.sessions[i].phase is .Stopped) || d.sessions[i].reason != "step" {
+            let snap = d.sessions[i].snapshot()
+            if snap.phase is .Running { snap.waited_ms = wait_ns / 1_000_000 }
+            snap.notes.push("$left of $count steps not taken")
+            return snap
+        }
+        left -= 1
+    }
+    d.sessions[i].resume(cmd, thread, wait_ns)?
+}
+
+pub fn Debugger.pause(mut d: Debugger, id: str, wait_ns: u64) -> Snapshot needs { std.sys.Host } fails { Fault } {
+    let i = d.find(id)?
+    if d.sessions[i].phase is .Ended { return d.sessions[i].snapshot() }
+    d.sessions[i].halt(wait_ns)?
+    d.sessions[i].settle_pause(wait_ns)?
+    d.sessions[i].snapshot()
+}
+
+/// Waits for a running program to stop or end; for any other, says how it is.
+pub fn Debugger.wait(mut d: Debugger, id: str, wait_ns: u64) -> Snapshot needs { std.sys.Host } fails { Fault } {
+    let i = d.find(id)?
+    let there = d.sessions[i].settle(wait_ns)
+    let snap = d.sessions[i].snapshot()
+    if !there { snap.waited_ms = wait_ns / 1_000_000 }
+    snap
+}
+
+/// Adds and removes breakpoints; `clear` drops the old ones first. Answers all that are set.
+pub fn Debugger.set_breakpoints(mut d: Debugger, id: str, add: Vec<Break>, remove: Vec<u64>, clear: bool, exceptions: Vec<str>) -> Vec<Break> needs { std.sys.Host } fails { Fault } {
+    let i = d.find(id)?
+    if d.sessions[i].phase is .Ended { fail Fault { msg: "${d.sessions[i].over_text()}; pass breakpoints to debug_launch when starting it again" } }
+    let files: Vec<str> = []
+    let functions = false
+    let kept: Vec<Break> = []
+    for b in d.sessions[i].breaks {
+        if !b.hidden && (clear || remove.contains(b.id)) { if b.file != "" { if !files.contains(b.file) { files.push(b.file.clone()) } } else { functions = true } }
+        else { kept.push(b.clone()) }
+    }
+    for r in remove { if !d.sessions[i].breaks.any({ b => b.id == r && !b.hidden }) { fail Fault { msg: "there is no breakpoint #$r" } } }
+    let before = d.sessions[i].breaks.clone()
+    d.sessions[i].breaks = kept
+    let base = d.sessions[i].cwd.clone()
+    for b in add {
+        let r = try d.sessions[i].add_break(b, base)
+        match r {
+            .Err(e) => { d.sessions[i].breaks = before; fail Fault { msg: e.msg.clone() } },
+            .Ok(n) => for x in d.sessions[i].breaks { if x.id == n { if x.file != "" { if !files.contains(x.file) { files.push(x.file.clone()) } } else { functions = true } } },
+        }
+    }
+    if exceptions.len() > 0 { d.sessions[i].choose_filters(exceptions)?; d.sessions[i].sync_filters()? }
+    for f in files { d.sessions[i].sync_file(f)? }
+    if functions { d.sessions[i].sync_functions()? }
+    [b.clone() for b in d.sessions[i].breaks if !b.hidden]
+}
+
+pub struct ThreadInfo { pub id: i64, pub name: str, pub current: bool, pub top: str = "" }
+
+/// Threads, and where each stands when the program is stopped (the first 50).
+pub fn Debugger.threads(mut d: Debugger, id: str) -> Vec<ThreadInfo> needs { std.sys.Host } fails { Fault } {
+    let i = d.stopped(id)?
+    let v = d.sessions[i].ask("threads", .Null)?
+    let out: Vec<ThreadInfo> = []
+    for k in 0..count_of(v, "threads") { let t = item_of(v, "threads", k); out.push(ThreadInfo { id: int_of(t, "id"), name: text_of(t, "name"), current: int_of(t, "id") == d.sessions[i].thread }) }
+    let total = d.sessions[i].total_frames
+    let base = d.sessions[i].cwd.clone()
+    for k in 0..out.len() {
+        if k >= 50 { break }
+        let f: Vec<Frame> = d.sessions[i].load_stack(out[k].id, 0, 1) ?? []
+        if f.len() > 0 { out[k].top = "${f[0].name}${place(f[0], base)}" }
+    }
+    d.sessions[i].total_frames = total
+    out
+}
+
+pub struct Stack { pub thread: i64, pub base: str, pub from: u64, pub frames: Vec<Frame>, pub total: u64 }
+
+/// `count` frames from `from` on. For another thread, makes it the current one.
+pub fn Debugger.stack(mut d: Debugger, id: str, thread: i64, from: u64, count: u64) -> Stack needs { std.sys.Host } fails { Fault } {
+    let i = d.stopped(id)?
+    if thread != 0 && thread != d.sessions[i].thread {
+        let f = d.sessions[i].load_stack(thread, 0, FRAMES)?
+        d.sessions[i].thread = thread
+        d.sessions[i].frames = f
+        d.sessions[i].reason = "pause"
+        d.sessions[i].refocus()
+    }
+    let t = d.sessions[i].thread
+    let keep = d.sessions[i].total_frames
+    let frames = d.sessions[i].load_stack(t, from, count)?
+    let total = d.sessions[i].total_frames
+    if total < keep { d.sessions[i].total_frames = keep; total = keep }
+    Stack { thread: t, base: d.sessions[i].cwd.clone(), from, frames, total }
+}
+
+/// The debugger's id for frame number `n` (0 is innermost); a negative `n` is the current one.
+fn Session.frame_id(mut s: Session, n: i64) -> i64 needs { std.sys.Host } fails { Fault } {
+    if s.frames.len() == 0 { let t = s.thread; s.frames = s.load_stack(t, 0, FRAMES)?; s.refocus() }
+    if n < 0 { if s.focus < s.frames.len() { return s.frames[s.focus].id }; fail Fault { msg: "this thread has no stack frames" } }
+    let k = n.to_u64()
+    if k >= s.frames.len() {
+        let t = s.thread
+        let more = s.load_stack(t, 0, k + 1)?
+        if k >= more.len() { fail Fault { msg: "there is no frame #$n; the stack has ${more.len()} frames" } }
+        s.frames = more
+    }
+    s.focus = k
+    s.frames[k].id
+}
+
+/// Variables of a frame: all locals, a named scope, or what the expression `path` holds. `lim.from`
+/// skips members, for paging through large collections.
+pub fn Debugger.variables(mut d: Debugger, id: str, frame: i64, path: str, scope: str, lim: Limits) -> Tree needs { std.sys.Host } fails { Fault } {
+    let i = d.stopped(id)?
+    let f = d.sessions[i].frame_id(frame)?
+    if path == "" { return d.sessions[i].locals_of(f, scope, lim)? }
+    let t = Tree {}
+    d.sessions[i].value_of(f, path, "watch", mut t)?
+    d.sessions[i].open(mut t, [0], lim)?
+    t
+}
+
+/// Evaluates into node 0 of `t`.
+fn Session.value_of(mut s: Session, frame: i64, expr: str, context: str, mut t: Tree) needs { std.sys.Host } fails { Fault } {
+    let o = Obj.new()
+    o.s("expression", expr)
+    o.n("frameId", frame)
+    o.s("context", context)
+    let v = s.ask("evaluate", o.done())?
+    t.roots.push(0)
+    t.nodes.push(Node { name: expr.clone(), type_name: text_of(v, "type"), value: text_of(v, "result").trim().clone(), handle: int_of(v, "variablesReference"), members: (int_of(v, "namedVariables") + int_of(v, "indexedVariables")).to_u64() })
+}
+
+/// Evaluates an expression of the program's language. With `command`, gives the text to the
+/// debugger's own command line instead (gdb and lldb commands, Python statements).
+pub fn Debugger.evaluate(mut d: Debugger, id: str, frame: i64, expr: str, command: bool, lim: Limits) -> Tree needs { std.sys.Host } fails { Fault } {
+    let i = d.stopped(id)?
+    if expr.trim() == "" { fail Fault { msg: "expression is empty" } }
+    let f = d.sessions[i].frame_id(frame)?
+    let t = Tree {}
+    d.sessions[i].value_of(f, expr, if command { "repl" } else { "watch" }, mut t)?
+    d.sessions[i].open(mut t, [0], lim)?
+    if command { d.sessions[i].frames = [] }
+    t
+}
+
+/// Assigns to a variable, field or element and answers its new value.
+pub fn Debugger.set_variable(mut d: Debugger, id: str, frame: i64, target: str, value: str) -> str needs { std.sys.Host } fails { Fault } {
+    let i = d.stopped(id)?
+    let f = d.sessions[i].frame_id(frame)?
+    let why = ""
+    if d.sessions[i].can("supportsSetExpression") {
+        let o = Obj.new()
+        o.s("expression", target); o.s("value", value); o.n("frameId", f)
+        let r = try d.sessions[i].ask("setExpression", o.done())
+        match r { .Ok(v) => return d.sessions[i].now_is(f, target, text_of(v, "value")), .Err(e) => why = e.msg.clone() }
+    }
+    if d.sessions[i].can("supportsSetVariable") {
+        // The variable's container: the scope for a plain name, else what comes before the last part.
+        let cut = target.len()
+        for k in 0..target.len() { if target.byte(k) == '.' || target.byte(k) == '[' { cut = k } }
+        let name = target.clone()
+        let holder: i64 = 0
+        if cut < target.len() {
+            name = if target.byte(cut) == '.' { target[cut + 1..].clone() } else { target[cut..].clone() }
+            let t = Tree {}
+            let outer = target[..cut].clone()
+            let r = try d.sessions[i].value_of(f, outer, "watch", mut t)
+            if r is .Err(e) { why = e.msg.clone() } else { holder = t.nodes[0].handle }
+        } else {
+            let o = Obj.new()
+            o.n("frameId", f)
+            let v = d.sessions[i].ask("scopes", o.done())?
+            for k in 0..count_of(v, "scopes") {
+                if holder != 0 { break }
+                let sc = item_of(v, "scopes", k)
+                if bool_of(sc, "expensive") || text_of(sc, "presentationHint") == "registers" { continue }
+                let q = Obj.new()
+                q.n("variablesReference", int_of(sc, "variablesReference"))
+                let vars: std.json.Value = d.sessions[i].ask("variables", q.done()) ?? .Null
+                for m in 0..count_of(vars, "variables") { if text_of(item_of(vars, "variables", m), "name") == target { holder = int_of(sc, "variablesReference") } }
+            }
+        }
+        if holder != 0 {
+            let names: Vec<str> = [name.clone()]
+            if name.starts_with("[") && name.ends_with("]") { names.push(name[1..name.len() - 1].clone()) }
+            for n in names {
+                let o = Obj.new()
+                o.n("variablesReference", holder); o.s("name", n); o.s("value", value)
+                let r = try d.sessions[i].ask("setVariable", o.done())
+                match r { .Ok(v) => return d.sessions[i].now_is(f, target, text_of(v, "value")), .Err(e) => why = e.msg.clone() }
+            }
+        } else if why == "" { why = "there is no variable '$target' in this frame" }
+    }
+    if d.sessions[i].can("supportsSetVariable") && d.sessions[i].can("supportsSetExpression") || d.sessions[i].adapter.transport != "stdio" { fail Fault { msg: why } }
+    // C-like debuggers assign by evaluating.
+    let t = Tree {}
+    let r = try d.sessions[i].value_of(f, "$target = $value", "watch", mut t)
+    if r is .Err(e) { fail Fault { msg: if why == "" { e.msg.clone() } else { why } } }
+    let u = Tree {}
+    d.sessions[i].value_of(f, target, "watch", mut u)?
+    u.nodes[0].value.clone()
+}
+
+/// What `target` holds after an assignment that answered `said`, which some debuggers leave empty.
+fn Session.now_is(mut s: Session, frame: i64, target: str, said: str) -> str needs { std.sys.Host } {
+    if said != "" { return said.clone() }
+    let t = Tree {}
+    let _ = try s.value_of(frame, target, "watch", mut t)
+    if t.nodes.len() > 0 { t.nodes[0].value.clone() } else { "" }
+}
+
+/// What the program printed since the last answer, or all that is kept.
+pub fn Debugger.output(mut d: Debugger, id: str, all: bool) -> str needs { std.sys.Host } fails { Fault } {
+    let i = d.find(id)?
+    if !d.sessions[i].closed { d.sessions[i].pump(20_000_000) }
+    if d.sessions[i].phase is .Ended { d.sessions[i].finish() }
+    let fresh = d.sessions[i].out.take()
+    if all { d.sessions[i].out.log.clone() } else { fresh }
+}
+
+/// Ends a session. An attached program runs on unless `kill`.
+pub fn Debugger.terminate(mut d: Debugger, id: str, kill: Option<bool>) -> Snapshot needs { std.sys.Host } fails { Fault } {
+    let i = d.find(id)?
+    let k = kill ?? !d.sessions[i].attached
+    d.sessions[i].end(k)
+    d.sessions[i].snapshot()
+}
+
+pub struct SessionInfo { pub id: str, pub debugger: str, pub program: str, pub phase: Phase, pub text: str }
+
+pub fn Debugger.list(mut d: Debugger) -> Vec<SessionInfo> needs { std.sys.Host } {
+    let out: Vec<SessionInfo> = []
+    for i in 0..d.sessions.len() {
+        if !d.sessions[i].closed { d.sessions[i].pump(1_000_000) }
+        if d.sessions[i].phase is .Ended { d.sessions[i].finish() }
+        let how = match d.sessions[i].phase { .Starting => "starting", .Running => "running", .Stopped => "stopped (${d.sessions[i].reason})", .Ended => d.sessions[i].over_text() }
+        out.push(SessionInfo { id: d.sessions[i].id.clone(), debugger: d.sessions[i].adapter.name.clone(), program: d.sessions[i].program.clone(), phase: d.sessions[i].phase, text: how })
+    }
+    out
+}
