@@ -1,0 +1,83 @@
+namespace adapters
+
+/// A directory of the test's own, with files given as `(path, text)`.
+fn sandbox(files: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let base = "/tmp/langserve-adapter-tests"
+    let _ = try std.sys.Fs.make_dir_all(base)
+    let dir = base
+    for i in 0..100000u32 { if (try std.sys.Fs.create_dir("$base/$i")).is_ok() { dir = "$base/$i"; break } }
+    for f in files { let _ = put_file("$dir/${f.0}", f.1) }
+    dir
+}
+
+fn sandbox_ask(root: str, manifests: [str]) -> Ask {
+    let ms: Vec<str> = []
+    for m in manifests { ms.push("$root/$m") }
+    Ask { root: root.clone(), manifests: ms, timeout_ns: 100000000000 }
+}
+
+fn env_of(root: str) -> std.sys.EnvMap needs { std.sys.Env } {
+    let m = std.sys.Env.snapshot().unset("VIRTUAL_ENV").unset("CONDA_PREFIX")
+    let c = m.clone()
+    m.set("LANGSERVE_CACHE", "$root/cache") ?? c
+}
+
+test "python: a project's environment, editable installs and what is missing" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let r = sandbox([
+            ("pyproject.toml", "[project]\nname = \"app\"\ndependencies = [\n  \"Foo_Bar>=1\",\n  \"gone[extra] ~= 2.0\",\n  \"winonly; sys_platform == 'win32'\",\n]\n[project.optional-dependencies]\ndocs = [\"sphinx\"]\n[tool.setuptools.packages.find]\nwhere = [\"python\"]\n"),
+            ("python/app/__init__.py", ""),
+            ("elsewhere/lib/ed/__init__.py", ""),
+            ("elsewhere/map/mapped/__init__.py", ""),
+            (".venv/pyvenv.cfg", "home = /nowhere/bin\nversion = 3.99.1\n"),
+            (".venv/lib/python3.99/site-packages/foo_bar-1.2.dist-info/METADATA", "Name: foo-bar\n"),
+            (".venv/lib/python3.99/site-packages/foo_bar/py.typed", "\n"),
+            (".venv/lib/python3.99/site-packages/_ed.pth", "../../../../elsewhere/lib\n"),
+            (".venv/lib/python3.99/site-packages/__editable___m_1_finder.py", ""),
+        ])
+        let _ = std.sys.Fs.write("$r/.venv/lib/python3.99/site-packages/__editable___m_1_finder.py", std.bytes.of_str("MAPPING: dict[str, str] = {'mapped': '$r/elsewhere/map/mapped', 'other': '/x/src'}\n"))?
+        provide { std.sys.Env.Fixed(env_of(r)) } {
+            let o = run_python(sandbox_ask(r, ["pyproject.toml"]))
+            let dirs: Vec<str> = []
+            for m in o.mods { dirs.push(m.dir.clone()) }
+            assert dirs.contains("$r/python") && dirs.contains("$r/.venv/lib/python3.99/site-packages")
+            assert dirs.contains("$r/elsewhere/lib") && dirs.contains("$r/elsewhere/map")
+            assert o.problems.len() == 1 && o.problems[0].msg.contains("'gone' is not installed in .venv")
+            let text = std.sys.Fs.read_text("$r/pyproject.toml")?
+            assert text[o.problems[0].at.to_u64()..o.problems[0].end.to_u64()] == "gone"
+            assert !o.status.ok && o.status.detail.contains("Python 3.99.1") && o.status.detail.contains("1 typed") && o.status.detail.contains("standard library")
+            assert o.sure == 0 && o.owns == 1 << langserve.Lang.Python.id()
+        }
+        std.sys.Fs.remove_tree(r)?
+    }
+}
+
+test "python: broken project files keep what can be read" {
+    provide { std.sys.SystemFs } {
+        let p = PyProject {}
+        read_pyproject("[project]\nname = \"x\"\ndependencies = [\"a\", \"b\"]\nversion = = 1\n[tool.poetry.dependencies]\npython = \"^3\"\nPyYAML = \"^6\"\nlocal = { path = \"../local\", develop = true }\nmaybe = { version = \"1\", optional = true }\n", "/p/pyproject.toml", "/p", mut p)
+        assert p.name == "x" && p.bad.len() == 1 && p.needs.len() == 5
+        assert p.needs[2].name == "pyyaml" && p.needs[2].at > 0 && p.needs[4].optional && p.paths[0] == "/local"
+        let c = PyProject {}
+        read_setup_cfg("[metadata]\nname = y\n[options]\npackage_dir =\n    = src\ninstall_requires =\n    six >= 1\n    # no\n    tomli; python_version < \"3.11\"\n[options.extras_require]\nz = q\n", "/p/setup.cfg", "/p", mut c)
+        assert c.name == "y" && c.roots[0] == "/p/src" && c.needs.len() == 3 && c.needs[0].name == "six" && !c.needs[0].optional && c.needs[1].optional
+        let s = PyProject {}
+        read_setup_py("setup(\n  package_dir={\"\": \"lib\"},\n  packages=find_packages(where='lib2'),\n  install_requires=[\n    'one>=1',  # 'not'\n    \"two\",\n  ] + more)\n", "/p/setup.py", "/p", mut s)
+        assert s.roots.len() == 2 && s.roots[1] == "/p/lib2" && s.needs.len() == 2 && s.needs[1].name == "two"
+        assert marker("sys_platform == 'win32' or os_name == 'posix'") == .Some(true)
+        assert marker("python_version < '3.8' and sys_platform == 'win32'") == .Some(false)
+        assert marker("python_version < '3.8'") is .None
+    }
+}
+
+test "python: no environment and no project files still finds the interpreter" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let r = sandbox([("requirements.txt", "# x\n-r other.txt\nsurely-not-installed-anywhere==1  # why\n")])
+        provide { std.sys.Env.Fixed(env_of(r)) } {
+            let o = run_python(sandbox_ask(r, ["requirements.txt"]))
+            assert o.sure == 0
+            assert o.problems.len() == 1 && o.problems[0].sev == langserve.D_INFO && o.problems[0].at == 17
+        }
+        std.sys.Fs.remove_tree(r)?
+    }
+}

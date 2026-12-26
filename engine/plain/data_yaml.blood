@@ -1,0 +1,819 @@
+/// YAML 1.2. The reader follows indentation; after something broken it goes on at the next line
+/// that can be read. Where every tool reads what the specification forbids (brackets that close
+/// to the left of their key), it stays silent.
+namespace langserve
+
+/// Where a node stands: what may start on the same line depends on it.
+const YC_DOC: u8 = 0
+const YC_MARK: u8 = 1
+const YC_ITEM: u8 = 2
+const YC_EXPL: u8 = 3
+const YC_VALUE: u8 = 4
+
+@derive(Copy)
+struct YKey { at: u32 = NONE, end: u32 = 0, h: u32 = 0, style: u8 = 0, node: bool = false }
+
+@derive(Copy)
+struct YProps { any: bool = false, at: u64 = 0, tag: Txt = Txt {}, mark: u32 = NONE }
+
+struct YamlP {
+    src: [u8]
+    i: u64
+    /// Start of the line `i` is on, its first byte that is no space, how many spaces it starts
+    /// with, and whether a tab follows them.
+    ls: u64
+    first: u64
+    ind: i64
+    tab: bool
+    t: DtTree
+    doc: u32
+    depth: u32
+    /// Reading broke off; the next line at a known place goes on.
+    lost: bool
+    /// Tag handles the document declares.
+    handles: Vec<Txt>
+}
+
+pub fn yaml_tree(src: [u8]) -> DtTree {
+    let p = YamlP { src, i: 0, ls: 0, first: 0, ind: 0, tab: false, t: DtTree.new(.Yaml), doc: 0, depth: 0, lost: false, handles: [] }
+    let n = src.len()
+    if n >= 2 && (src[0] == 0xFF && src[1] == 0xFE || src[0] == 0xFE && src[1] == 0xFF) { return p.done() }
+    if n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { p.i = 3; p.ls = 3 }
+    let open = true
+    loop {
+        p.skip()
+        let head = p.i
+        let told = false
+        let version = false
+        p.handles.clear()
+        while p.i < n && src[p.i] == '%' && p.i == p.ls {
+            if !open { p.t.err(p.i, line_end(src, p.i), "'...' is expected before a directive"); open = true }
+            told = true
+            p.directive(mut version)
+            p.skip()
+        }
+        if p.i >= n { if told { p.t.err(head, line_end(src, head), "a document should follow its directives") }; break }
+        if p.marker('.') { if told { p.t.err(head, line_end(src, head), "a document should follow its directives") }; p.i += 3; p.rest(); open = true; continue }
+        let mark = p.marker('-')
+        if mark { p.i += 3 } else if told { p.t.err(p.i, p.i + 1, "'---' is expected after directives") }
+        let id = p.node(NONE, YKey {}, -1, if mark { YC_MARK } else { YC_DOC })
+        p.t.docs.push(id)
+        p.doc += 1
+        open = false
+        if p.lost { p.resync(-2) }
+        p.skip()
+        if p.i >= n { break }
+        if p.marker('.') { p.i += 3; p.rest(); open = true; continue }
+        if p.marker('-') { continue }
+        p.fail(p.i, line_end(src, p.i), if p.i == p.first && p.tab { "a tab cannot indent" } else if p.i == p.first { "this line does not belong to what is above it" } else { "unexpected text after the value" })
+        p.resync(-2)
+        if p.i >= n { break }
+    }
+    if !std.bytes.is_valid_utf8(src) { let b = bad_utf8(src); p.t.err(b, b + 1, "this is not UTF-8") }
+    // Aliases, once everything they may name was read.
+    let bad: Vec<Mark> = []
+    let names: Set<u32> = Set.new()
+    let doc = NONE
+    for m in p.t.marks {
+        if m.doc != doc { doc = m.doc; names.clear() }
+        if !m.alias { let _ = names.insert(m.h) } else if !names.contains(m.h) { bad.push(m) }
+    }
+    for m in bad { if p.t.errs.len() < MAX_ERRS { p.t.errs.push(Diag { at: m.at, end: m.end, sev: D_ERROR, code: "unknown-alias", msg: "no anchor '${std.text.from_utf8_lossy(src[m.at.to_u64() + 1..m.end.to_u64()])}' above" }) } }
+    p.done()
+}
+
+fn YamlP.done(move p: YamlP) -> DtTree { let YamlP { t, .. } = move p; t }
+
+fn YamlP.fail(mut p: YamlP, at: u64, end: u64, msg: str) { if !p.lost { p.t.err(at, if end > at { end } else { at + 1 }, msg) }; p.lost = true }
+
+@inline fn YamlP.c(p: YamlP, i: u64) -> u8 { if i < p.src.len() { p.src[i] } else { 0 } }
+/// Whether a space, a line end or the file's end is at `i`.
+@inline fn YamlP.gap_at(p: YamlP, i: u64) -> bool { i >= p.src.len() || is_ws(p.src[i]) || is_nl(p.src[i]) }
+
+/// `---` or `...` at the start of a line.
+fn YamlP.marker(p: YamlP, c: u8) -> bool { p.i == p.ls && marker_at(p.src, p.i, c) }
+fn marker_at(s: [u8], i: u64, c: u8) -> bool { i + 3 <= s.len() && s[i] == c && s[i + 1] == c && s[i + 2] == c && (i + 3 == s.len() || is_ws(s[i + 3]) || is_nl(s[i + 3])) }
+fn any_marker(s: [u8], i: u64) -> bool { marker_at(s, i, '-') || marker_at(s, i, '.') }
+
+/// Measures the line that starts at `i` and goes to its first text.
+fn YamlP.lead(mut p: YamlP) {
+    p.ls = p.i
+    let k = p.i
+    let n = p.src.len()
+    while k < n && p.src[k] == ' ' { k += 1 }
+    p.ind = (k - p.ls).to_i64()
+    p.tab = k < n && p.src[k] == '\t'
+    while k < n && is_ws(p.src[k]) { k += 1 }
+    p.first = k
+    p.i = k
+}
+
+fn YamlP.eol(mut p: YamlP) { if p.src[p.i] == '\r' && p.c(p.i + 1) == '\n' { p.i += 1 }; p.i += 1; p.ls = p.i }
+
+/// Skips spaces, comments and line breaks.
+fn YamlP.skip(mut p: YamlP) {
+    if p.i == p.ls { p.lead() }
+    let n = p.src.len()
+    loop {
+        while p.i < n && is_ws(p.src[p.i]) { p.i += 1 }
+        if p.i >= n { return }
+        let c = p.src[p.i]
+        if c == '#' && (p.i == p.first || is_ws(p.src[p.i - 1])) { p.i = line_end(p.src, p.i); continue }
+        if is_nl(c) { p.eol(); p.lead(); continue }
+        return
+    }
+}
+
+/// What follows a marker or a header on its line must be a comment.
+fn YamlP.rest(mut p: YamlP) {
+    let a = p.i
+    while is_ws(p.c(p.i)) { p.i += 1 }
+    if p.i < p.src.len() && !is_nl(p.src[p.i]) && !(p.src[p.i] == '#' && p.i > a) { p.t.err(p.i, line_end(p.src, p.i), "the line should end here") }
+    p.i = line_end(p.src, p.i)
+}
+
+/// Goes to the next line that starts at or left of column `c`, or to the next document.
+fn YamlP.resync(mut p: YamlP, c: i64) {
+    let n = p.src.len()
+    p.lost = false
+    loop {
+        if p.i >= n { return }
+        p.i = std.bytes.find_byte(p.src, p.i, n, '\n')
+        if p.i >= n { return }
+        p.i += 1
+        p.ls = p.i
+        if any_marker(p.src, p.i) { p.lead(); return }
+        p.lead()
+        if p.i < n && !is_nl(p.src[p.i]) && p.src[p.i] != '#' && p.ind <= c && !p.tab { return }
+    }
+}
+
+fn YamlP.directive(mut p: YamlP, mut version: bool) {
+    let e = line_end(p.src, p.i)
+    let ws: Vec<(u64, u64)> = []
+    let k = p.i
+    while k < e {
+        while k < e && is_ws(p.src[k]) { k += 1 }
+        if k >= e || p.src[k] == '#' { break }
+        let a = k
+        while k < e && !is_ws(p.src[k]) { k += 1 }
+        ws.push((a, k))
+    }
+    let name = p.src[ws[0].0..ws[0].1]
+    if std.bytes.eq(name, b"%YAML") {
+        if version { p.t.err(p.i, e, "a second %YAML directive") }
+        version = true
+        let ok = ws.len() == 2 && ws[1].1 == ws[1].0 + 3 && is_digit(p.src[ws[1].0]) && p.src[ws[1].0 + 1] == '.' && is_digit(p.src[ws[1].0 + 2])
+        if !ok { p.t.err(p.i, e, "%YAML takes a version, such as 1.2") }
+    } else if std.bytes.eq(name, b"%TAG") {
+        if ws.len() != 3 { p.t.err(p.i, e, "%TAG takes a handle and a prefix") } else { p.handles.push(Txt { at: ws[1].0.to_u32(), len: (ws[1].1 - ws[1].0).to_u32() }) }
+    }
+    p.i = e
+}
+
+/// Anchors and tags on this line. Leaves `i` after them and the space that follows.
+fn YamlP.props(mut p: YamlP, flow: bool) -> YProps {
+    let r = YProps { at: p.i }
+    loop {
+        let c = p.c(p.i)
+        if c != '&' && c != '!' { break }
+        let a = p.i
+        p.i += 1
+        if c == '&' {
+            p.name()
+            if r.mark != NONE { p.fail(a, p.i, "a second anchor on one value") }
+            if p.i == a + 1 { p.fail(a, p.i, "an anchor needs a name") }
+            r.mark = p.t.marks.len().to_u32()
+            p.t.marks.push(Mark { h: hash(p.src[a + 1..p.i]), at: a.to_u32(), end: p.i.to_u32(), node: NONE, alias: false, doc: p.doc })
+        } else {
+            if p.c(p.i) == '<' { p.i = std.bytes.find_byte3(p.src, p.i, p.src.len(), '>', '\n', ' '); if p.c(p.i) == '>' { p.i += 1 } } else { while !p.gap_at(p.i) && !flow_byte(p.src[p.i]) { p.i += 1 } }
+            if r.tag.len > 0 { p.fail(a, p.i, "a second tag on one value") }
+            r.tag = Txt { at: a.to_u32(), len: (p.i - a).to_u32() }
+            // `!e!name` needs a %TAG for `!e!`.
+            let z = a + 1
+            while z < p.i && p.src[z] != '!' { z += 1 }
+            if z < p.i && z > a + 1 && p.src[a + 1] != '<' {
+                let known = false
+                for h in p.handles { if std.bytes.eq(p.src[h.at.to_u64()..h.at.to_u64() + h.len.to_u64()], p.src[a..z + 1]) { known = true } }
+                if !known { p.fail(a, p.i, "no %TAG directive declares this handle") }
+            }
+        }
+        r.any = true
+        if !p.gap_at(p.i) && !(flow && (p.src[p.i] == ',' || p.src[p.i] == ']' || p.src[p.i] == '}')) { p.fail(p.i, p.i + 1, "a space is expected here"); break }
+        while is_ws(p.c(p.i)) { p.i += 1 }
+    }
+    r
+}
+
+@inline fn flow_byte(c: u8) -> bool { c == ',' || c == '[' || c == ']' || c == '{' || c == '}' }
+
+/// The name of an anchor or an alias.
+fn YamlP.name(mut p: YamlP) { while !p.gap_at(p.i) && !flow_byte(p.src[p.i]) { p.i += 1 } }
+
+/// Whether a key and its colon start at `i`, on this line.
+fn YamlP.key_here(p: YamlP, i: u64) -> bool {
+    let k = i
+    let s = p.src
+    let c = p.c(k)
+    if c == '"' || c == '\'' {
+        k = quote_end(s, k, true)
+        if k == 0 { return false }
+    } else if c == '[' || c == '{' {
+        let d: u64 = 0
+        loop {
+            if k >= s.len() || is_nl(s[k]) { return false }
+            let x = s[k]
+            if (x == '"' || x == '\'') && (is_ws(s[k - 1]) || flow_byte(s[k - 1]) || s[k - 1] == ':') { let e = quote_end(s, k, true); if e == 0 { return false }; k = e; continue }
+            if x == '[' || x == '{' { d += 1 } else if x == ']' || x == '}' { d -= 1; if d == 0 { k += 1; break } }
+            k += 1
+        }
+    } else if c == '*' {
+        while !p.gap_at(k) && !flow_byte(s[k]) { k += 1 }
+        // `*a: b`: the colon belongs to the name by the book, and to the key for most readers.
+        if s[k - 1] == ':' { k -= 1 }
+    } else {
+        if !p.plain_start(k, false) { return false }
+        return p.plain_line(k, false).1 == ':'
+    }
+    while is_ws(p.c(k)) { k += 1 }
+    p.c(k) == ':' && p.gap_at(k + 1)
+}
+
+/// The end of a quoted string at `i`; 0 when it does not close (on this line, for `one`).
+fn quote_end(s: [u8], i: u64, one: bool) -> u64 {
+    let q = s[i]
+    let k = i + 1
+    while k < s.len() {
+        let c = s[k]
+        if c == q { if q == '\'' && k + 1 < s.len() && s[k + 1] == '\'' { k += 2; continue }; return k + 1 }
+        if c == '\\' && q == '"' { k += 1 }
+        if one && k < s.len() && is_nl(s[k]) { return 0 }
+        k += 1
+    }
+    0
+}
+
+/// Whether a plain scalar may start at `i`.
+fn YamlP.plain_start(p: YamlP, i: u64, flow: bool) -> bool {
+    let c = p.c(i)
+    if c == '-' || c == '?' || c == ':' { return !p.gap_at(i + 1) && !(flow && flow_byte(p.src[i + 1])) }
+    !(i >= p.src.len() || flow_byte(c) || c == '#' || c == '&' || c == '*' || c == '!' || c == '|' || c == '>' || c == '\'' || c == '"' || c == '%' || c == '@' || c == '`' || is_nl(c) || is_ws(c))
+}
+
+/// The end of a plain scalar's part on the line of `i`, and what stopped it: `:`, `#`, a flow
+/// indicator, or 0 for the end of the line.
+fn YamlP.plain_line(p: YamlP, i: u64, flow: bool) -> (u64, u8) {
+    let k = i
+    let e = i
+    let n = p.src.len()
+    while k < n {
+        let c = p.src[k]
+        if is_nl(c) { return (e, 0) }
+        if c == ':' && (p.gap_at(k + 1) || flow && flow_byte(p.src[k + 1])) { return (e, ':') }
+        if c == '#' && k > i && is_ws(p.src[k - 1]) { return (e, '#') }
+        if flow && flow_byte(c) { return (e, c) }
+        k += 1
+        if !is_ws(c) { e = k }
+    }
+    (e, 0)
+}
+
+fn YamlP.put(mut p: YamlP, up: u32, k: YKey, pr: YProps, n: DataNode) -> u32 {
+    let id = p.t.nodes.len().to_u32()
+    p.t.nodes.push(n)
+    p.attach(up, k, pr, id)
+    id
+}
+
+/// Gives node `id` its place, key and properties.
+fn YamlP.attach(mut p: YamlP, up: u32, k: YKey, pr: YProps, id: u32) {
+    let m = p.t.n(id)
+    if k.at != NONE { m.kat = k.at; m.kend = k.end; m.kh = k.h; m.kstyle = k.style; m.flags |= NF_KEY; if k.node { m.flags |= NF_KNODE } }
+    if pr.any {
+        m.flags |= NF_TAG
+        m.tag = pr.tag
+        if pr.mark != NONE { p.t.marks[pr.mark.to_u64()].node = id }
+        if pr.tag.len > 0 && m.kind < N_SEQ {
+            let g = p.src[pr.tag.at.to_u64()..pr.tag.at.to_u64() + pr.tag.len.to_u64()]
+            m.kind = if std.bytes.eq(g, b"!!str") || g.len() == 1 { N_STR } else { N_OPEN }
+        }
+    }
+    m.parent = up
+    p.t.nodes[id.to_u64()] = m
+    if up == NONE { return }
+    let l = p.t.n(up).last
+    if l == NONE { p.t.nodes[up.to_u64()].child = id } else { p.t.nodes[l.to_u64()].next = id }
+    p.t.nodes[up.to_u64()].last = id
+}
+
+fn YamlP.none(mut p: YamlP, up: u32, k: YKey, pr: YProps, at: u64) -> u32 { p.put(up, k, pr, DataNode { kind: N_NULL, at: at.to_u32(), end: at.to_u32() }) }
+
+/// Reads the value that belongs to something at column `c` (-1 for a document).
+fn YamlP.node(mut p: YamlP, up: u32, k: YKey, c: i64, how: u8) -> u32 {
+    let a = p.i
+    if p.depth > 200 { p.t.cut = true; p.i = p.src.len(); return p.none(up, k, YProps {}, a) }
+    p.skip()
+    if !p.belongs(c, how) { return p.none(up, k, YProps {}, a) }
+    let fresh = p.i == p.first
+    // A tab between `-` and what follows cannot indent a collection.
+    let tabbed = if fresh { p.tab } else { a < p.i && std.bytes.find_byte(p.src, a, p.i, '\t') < p.i }
+    let col = (p.i - p.ls).to_i64()
+    let pr = YProps {}
+    let x = p.c(p.i)
+    if x == '&' || x == '!' {
+        let m = p.t.marks.len()
+        pr = p.props(false)
+        if p.lost { return p.none(up, k, pr, p.i) }
+        let e = p.i
+        if p.i < p.src.len() && !is_nl(p.src[p.i]) && p.src[p.i] != '#' {
+            // They stand before a key: it takes them.
+            if p.key_here(p.i) || p.c(p.i) == ':' && p.gap_at(p.i + 1) {
+                p.i = pr.at
+                p.t.marks.truncate(m)
+                if !fresh && (how == YC_VALUE || how == YC_MARK) { p.fail(p.i, line_end(p.src, p.i), "a mapping cannot start on this line"); return p.none(up, k, YProps {}, a) }
+                if tabbed { p.fail(p.ls, p.i, "a tab cannot indent") }
+                return p.nest(up, k, YProps {}, col, false)
+            }
+            let y = p.c(p.i)
+            if (y == '-' || y == '?') && p.gap_at(p.i + 1) { p.fail(pr.at, e, "a collection starts on the line after its anchor or tag"); return p.none(up, k, pr, e) }
+        } else {
+            p.skip()
+            if !p.belongs(c, how) { return p.none(up, k, pr, e) }
+            col = (p.i - p.ls).to_i64()
+            fresh = true
+            tabbed = p.tab
+            let y = p.c(p.i)
+            if y == '&' || y == '!' {
+                let m2 = p.t.marks.len()
+                let b = p.i
+                let more = p.props(false)
+                if p.key_here(p.i) { p.i = b; p.t.marks.truncate(m2); return p.nest(up, k, pr, col, false) }
+                if pr.mark != NONE && more.mark != NONE { p.fail(b, p.i, "a second anchor on one value") }
+                if pr.tag.len > 0 && more.tag.len > 0 { p.fail(b, p.i, "a second tag on one value") }
+                if more.mark != NONE { pr.mark = more.mark }
+                if more.tag.len > 0 { pr.tag = more.tag }
+                let z = p.i
+                if p.i >= p.src.len() || is_nl(p.src[p.i]) { p.skip(); if !p.belongs(c, how) { return p.none(up, k, pr, z) }; col = (p.i - p.ls).to_i64() }
+            }
+        }
+    }
+    let block = fresh || how == YC_DOC || how == YC_ITEM || how == YC_EXPL
+    let y = p.c(p.i)
+    let sign = (y == '-' || y == '?' || y == ':') && p.gap_at(p.i + 1)
+    // `a: *b:` names an anchor `b:`.
+    if sign || (block || y != '*') && p.key_here(p.i) {
+        if tabbed { p.fail(p.i, p.i + 1, "a tab cannot indent"); return p.none(up, k, pr, a) }
+        if !block {
+            let z = if sign { p.i + 1 } else { line_end(p.src, p.i) }
+            p.fail(p.i, z, if y == '-' && sign { "a list starts on a line of its own" } else { "a mapping cannot start on this line" })
+            return p.none(up, k, pr, a)
+        }
+        return p.nest(up, k, pr, col, y == '-' && sign)
+    }
+    p.scalar(up, k, pr, c)
+}
+
+fn YamlP.nest(mut p: YamlP, up: u32, k: YKey, pr: YProps, col: i64, list: bool) -> u32 {
+    p.depth += 1
+    let r = if list { p.list(up, k, pr, col) } else { p.map(up, k, pr, col) }
+    p.depth -= 1
+    r
+}
+
+/// Whether what `skip` came to is still part of something at column `c`.
+fn YamlP.belongs(mut p: YamlP, c: i64, how: u8) -> bool {
+    if p.i >= p.src.len() || p.marker('-') || p.marker('.') { return false }
+    if p.i != p.first || p.ind > c { return true }
+    if p.ind == c && !p.tab && p.src[p.i] == '-' && p.gap_at(p.i + 1) && (how == YC_VALUE || how == YC_EXPL) { return true }
+    if p.tab { p.fail(p.ls + p.ind.to_u64(), p.i, "a tab cannot indent") }
+    false
+}
+
+/// After an entry at column `c`: goes to the next one. False when there is none.
+fn YamlP.next(mut p: YamlP, c: i64) -> bool {
+    loop {
+        if p.lost { p.resync(c) } else {
+            p.skip()
+            if p.i < p.src.len() && p.i != p.first { p.fail(p.i, line_end(p.src, p.i), "unexpected text after the value"); continue }
+        }
+        if p.i >= p.src.len() || p.marker('-') || p.marker('.') { return false }
+        if p.tab { p.fail(p.ls + p.ind.to_u64(), p.i, "a tab cannot indent"); continue }
+        if p.ind > c { p.fail(p.i, line_end(p.src, p.i), "this line is indented too far, or its parent has a value already"); continue }
+        return p.ind == c
+    }
+}
+
+fn YamlP.list(mut p: YamlP, up: u32, k: YKey, pr: YProps, c: i64) -> u32 {
+    let id = p.put(up, k, pr, DataNode { kind: N_SEQ, at: p.i.to_u32(), end: p.i.to_u32() })
+    loop {
+        p.i += 1
+        let item = p.node(id, YKey {}, c, YC_ITEM)
+        p.close(id, item)
+        if !p.next(c) || !(p.src[p.i] == '-' && p.gap_at(p.i + 1)) { return id }
+    }
+}
+
+/// `item` is the last thing in `id` so far.
+fn YamlP.close(mut p: YamlP, id: u32, item: u32) {
+    let m = p.t.n(item)
+    let e = if m.kat != NONE && m.kend > m.end { m.kend } else { m.end }
+    if e > p.t.n(id).end { p.t.nodes[id.to_u64()].end = e }
+}
+
+fn YamlP.map(mut p: YamlP, up: u32, k: YKey, pr: YProps, c: i64) -> u32 {
+    let id = p.put(up, k, pr, DataNode { kind: DT_N_MAP, at: p.i.to_u32(), end: p.i.to_u32() })
+    loop {
+        let y = p.c(p.i)
+        let a = p.i
+        let item = NONE
+        if y == '?' && p.gap_at(a + 1) {
+            p.i += 1
+            let q = p.node(NONE, YKey {}, c, YC_EXPL)
+            let key = p.key_of(q)
+            let e = p.i
+            let ready = p.next(c)
+            if ready && p.src[p.i] == ':' && p.gap_at(p.i + 1) { p.i += 1; item = p.node(id, key, c, YC_EXPL) } else {
+                item = p.none(id, key, YProps {}, if e < p.i { e } else { p.i })
+                p.close(id, item)
+                if ready { continue }
+                return id
+            }
+        } else if y == ':' && p.gap_at(a + 1) {
+            p.i += 1
+            item = p.node(id, YKey { at: a.to_u32(), end: a.to_u32(), h: hash(b"") }, c, YC_VALUE)
+        } else if y == '-' && p.gap_at(a + 1) {
+            p.fail(a, a + 1, "a list item cannot stand among keys")
+        } else {
+            let pk = p.props(false)
+            if pk.any && p.c(p.i) == '*' { p.fail(a, p.i, "an alias takes no anchor or tag") }
+            let key = if pk.any && p.c(p.i) == ':' && p.gap_at(p.i + 1) { YKey { at: p.i.to_u32(), end: p.i.to_u32(), h: hash(b"") } } else { p.key() }
+            if key.at == NONE { p.fail(a, line_end(p.src, a), "a key is expected") }
+            else {
+                while is_ws(p.c(p.i)) { p.i += 1 }
+                if p.c(p.i) == ':' && p.gap_at(p.i + 1) { p.i += 1; item = p.node(id, key, c, YC_VALUE) } else {
+                    p.fail(key.at.to_u64(), key.end.to_u64(), "':' is expected after this key")
+                    item = p.put(id, key, YProps {}, DataNode { kind: N_OPEN, at: key.end, end: key.end })
+                }
+            }
+        }
+        if item != NONE { p.close(id, item) }
+        if !p.next(c) { return id }
+    }
+}
+
+/// A key made of a node that was read already.
+fn YamlP.key_of(p: YamlP, q: u32) -> YKey {
+    let m = p.t.n(q)
+    if m.kind == N_SEQ || m.kind == DT_N_MAP || m.kind == DT_N_ALIAS || m.style == Y_LITERAL || m.style == Y_FOLDED { return YKey { at: m.at, end: m.end, node: true } }
+    YKey { at: m.at, end: m.end, h: hash(std.bytes.of_str(p.t.value(p.src, q))), style: m.style }
+}
+
+/// The key at `i`, on one line.
+fn YamlP.key(mut p: YamlP) -> YKey {
+    let a = p.i
+    let c = p.c(a)
+    let k = YKey { at: a.to_u32() }
+    if c == '"' || c == '\'' {
+        let e = quote_end(p.src, a, true)
+        if e == 0 { p.fail(a, line_end(p.src, a), "this string is not closed on its line"); k.end = line_end(p.src, a).to_u32(); return k }
+        k.style = if c == '"' { Y_DOUBLE } else { Y_SINGLE }
+        if c == '"' { p.escapes(a, e) }
+        p.i = e
+        k.end = e.to_u32()
+        k.h = hash(std.bytes.of_str(scalar_text(.Yaml, p.src[a..e], k.style, 0)))
+        return k
+    }
+    if c == '*' {
+        p.i += 1
+        p.name()
+        if p.src[p.i - 1] == ':' { p.i -= 1 }
+        p.t.marks.push(Mark { h: hash(p.src[a + 1..p.i]), at: a.to_u32(), end: p.i.to_u32(), node: NONE, alias: true, doc: p.doc })
+        k.end = p.i.to_u32()
+        k.node = true
+        return k
+    }
+    if c == '[' || c == '{' {
+        let id = p.flow()
+        k.end = p.t.n(id).end
+        k.node = true
+        return k
+    }
+    if !p.plain_start(a, false) { return YKey {} }
+    let e = p.plain_line(a, false).0
+    p.i = e
+    k.end = e.to_u32()
+    k.h = hash(p.src[a..e])
+    k
+}
+
+fn YamlP.reserved(mut p: YamlP, a: u64) {
+    let c = p.src[a]
+    let say = "a value cannot start with this character: write it in quotes"
+    if c == '@' { say = "a value cannot start with '@': write it in quotes" } else if c == '%' { say = "a value cannot start with '%': write it in quotes" } else if c == '`' { say = "a value cannot start with a backquote: write it in quotes" }
+    p.fail(a, a + 1, say)
+}
+
+/// Anything but a block collection.
+fn YamlP.scalar(mut p: YamlP, up: u32, k: YKey, pr: YProps, c: i64) -> u32 {
+    let a = p.i
+    let x = p.c(a)
+    if x == '[' || x == '{' { let id = p.flow(); p.attach(up, k, pr, id); return id }
+    if x == '|' || x == '>' { return p.block(up, k, pr, c) }
+    if x == '*' {
+        if pr.any { p.fail(pr.at, a, "an alias takes no anchor or tag") }
+        return p.alias(up, k)
+    }
+    if x == '"' || x == '\'' { let m = p.quoted(); return p.put(up, k, pr, m) }
+    if !p.plain_start(a, false) {
+        p.reserved(a)
+        return p.none(up, k, pr, a)
+    }
+    let (e, stop) = p.plain_line(a, false)
+    p.i = e
+    // Lines that go on: indented further than the parent, and no comment between.
+    let end = e
+    while stop == 0 {
+        let j = p.i
+        let ls = p.ls
+        loop {
+            while j < p.src.len() && is_ws(p.src[j]) { j += 1 }
+            if j < p.src.len() && is_nl(p.src[j]) { if p.src[j] == '\r' && p.c(j + 1) == '\n' { j += 1 }; j += 1; ls = j } else { break }
+        }
+        if j >= p.src.len() || ls == p.ls || p.src[j] == '#' || any_marker(p.src, ls) { break }
+        let ind: i64 = 0
+        while p.src[ls + ind.to_u64()] == ' ' { ind += 1 }
+        if ind <= c { break }
+        let (e2, s2) = p.plain_line(j, false)
+        if s2 == ':' {
+            // `word` on a line of its own, then a key: the colon is missing on the first.
+            if up == NONE || p.t.n(up).kind == N_SEQ { p.fail(a, end, "':' is expected after this key") } else { p.fail(j, e2, "a key cannot stand inside a value: the line is indented too far, or the key above it has a value already") }
+            break
+        }
+        p.ls = ls
+        p.first = j
+        p.i = e2
+        end = e2
+        stop = s2
+    }
+    let w = p.src[a..end]
+    p.put(up, k, pr, DataNode { kind: yaml_word(w), at: a.to_u32(), end: end.to_u32() })
+}
+
+fn YamlP.alias(mut p: YamlP, up: u32, k: YKey) -> u32 {
+    let a = p.i
+    p.i += 1
+    p.name()
+    if p.i == a + 1 { p.fail(a, p.i, "an alias needs a name") }
+    let id = p.put(up, k, YProps {}, DataNode { kind: DT_N_ALIAS, at: a.to_u32(), end: p.i.to_u32() })
+    p.t.marks.push(Mark { h: hash(p.src[a + 1..p.i]), at: a.to_u32(), end: p.i.to_u32(), node: id, alias: true, doc: p.doc })
+    id
+}
+
+/// A quoted string, over any number of lines.
+fn YamlP.quoted(mut p: YamlP) -> DataNode {
+    let a = p.i
+    let q = p.src[a]
+    let n = p.src.len()
+    let m = DataNode { kind: N_STR, style: if q == '"' { Y_DOUBLE } else { Y_SINGLE }, at: a.to_u32(), end: a.to_u32() }
+    let k = a + 1
+    loop {
+        if k >= n { p.fail(a, line_end(p.src, a), "this string is not closed"); break }
+        let c = p.src[k]
+        if c == q { if q == '\'' && p.c(k + 1) == '\'' { k += 2; continue }; k += 1; break }
+        if c == '\\' && q == '"' && !is_nl(p.c(k + 1)) { k += 2; continue }
+        if is_nl(c) {
+            if c == '\r' && p.c(k + 1) == '\n' { k += 1 }
+            k += 1
+            p.i = k
+            if any_marker(p.src, k) { p.fail(a, line_end(p.src, a), "this string is not closed"); p.ls = k; p.lead(); m.end = k.to_u32(); return m }
+            p.lead()
+            k = p.i
+            continue
+        }
+        k += 1
+    }
+    p.i = if k > n { n } else { k }
+    m.end = p.i.to_u32()
+    if q == '"' && !p.lost { p.escapes(a, p.i) }
+    m
+}
+
+/// Checks the escapes of a double-quoted string in `[a, e)`.
+fn YamlP.escapes(mut p: YamlP, a: u64, e: u64) {
+    let k = std.bytes.find_byte(p.src, a, e, '\\')
+    while k + 1 < e {
+        let x = p.src[k + 1]
+        let hex: u64 = if x == 'x' { 2 } else if x == 'u' { 4 } else if x == 'U' { 8 } else { 0 }
+        if hex > 0 {
+            for j in 0..hex { if !is_hex(p.c(k + 2 + j)) { p.t.err(k, k + 2, "this escape takes $hex hexadecimal digits"); break } }
+        } else if !(is_ws(x) || is_nl(x) || x == '0' || x == 'a' || x == 'b' || x == 't' || x == 'n' || x == 'v' || x == 'f' || x == 'r' || x == 'e' || x == '"' || x == '/' || x == '\\' || x == 'N' || x == '_' || x == 'L' || x == 'P') {
+            p.t.err(k, k + 2, "unknown escape; in single quotes a backslash stands for itself")
+        }
+        k = if k + 2 < e { std.bytes.find_byte(p.src, k + 2, e, '\\') } else { e }
+    }
+}
+
+/// `|` and `>`.
+fn YamlP.block(mut p: YamlP, up: u32, k: YKey, pr: YProps, c: i64) -> u32 {
+    let a = p.i
+    let n = p.src.len()
+    let m = DataNode { kind: N_STR, style: if p.src[a] == '|' { Y_LITERAL } else { Y_FOLDED }, at: a.to_u32(), end: a.to_u32() }
+    p.i += 1
+    let given: i64 = 0
+    let keep = false
+    let chomp = false
+    loop {
+        let x = p.c(p.i)
+        if x >= '1' && x <= '9' && given == 0 { given = (x - '0').to_i64() } else if (x == '-' || x == '+') && !chomp { chomp = true; keep = x == '+' } else { break }
+        p.i += 1
+    }
+    let tight = !p.gap_at(p.i)
+    while is_ws(p.c(p.i)) { p.i += 1 }
+    if p.i < n && !is_nl(p.src[p.i]) && (tight || p.src[p.i] != '#') { p.fail(p.i, line_end(p.src, p.i), "the text of a block scalar starts on the next line") }
+    p.i = line_end(p.src, p.i)
+    m.end = p.i.to_u32()
+    if p.i >= n { return p.put(up, k, pr, m) }
+    p.eol()
+    let base: i64 = if c < 0 { 0 } else { c }
+    let want: i64 = if given > 0 { base + given } else { -1 }
+    let end = p.i
+    let wide: i64 = 0
+    while p.i < n {
+        let ls = p.i
+        let j = ls
+        while j < n && p.src[j] == ' ' { j += 1 }
+        let ind = (j - ls).to_i64()
+        let e = std.bytes.find_byte(p.src, j, n, '\n')
+        if j >= n || is_nl(p.src[j]) {
+            // Blank, unless it holds more spaces than the indentation.
+            if want < 0 && ind > wide { wide = ind }
+            p.i = if e < n { e + 1 } else { n }
+            if keep || want >= 0 && ind > want { end = p.i }
+            continue
+        }
+        if want < 0 {
+            if ind <= c || any_marker(p.src, ls) {
+                if p.src[j] == '\t' && ind <= c { p.i = j; p.ls = ls; p.fail(j, j + 1, "a tab cannot indent") }
+                break
+            }
+            want = ind
+            if wide > ind { p.t.err(ls, j, "a blank line above has more spaces than this first line of the text") }
+        }
+        if ind < want || any_marker(p.src, ls) && c < 0 { break }
+        p.i = if e < n { e + 1 } else { n }
+        end = p.i
+    }
+    m.ind = if want < 0 { wide.to_u32() } else { want.to_u32() }
+    if end > m.end.to_u64() { m.end = end.to_u32() }
+    if !p.lost { p.i = end; p.ls = end }
+    if p.i >= n { p.first = 0 }
+    p.put(up, k, pr, m)
+}
+
+/// Goes to the next thing between brackets; false at the end of what can belong to them.
+fn YamlP.between(mut p: YamlP, open: u64) -> bool {
+    let was = p.ls
+    p.skip()
+    if p.i >= p.src.len() || p.ls != was && any_marker(p.src, p.ls) { p.fail(open, open + 1, "this bracket is not closed"); return false }
+    true
+}
+
+/// A collection in brackets, not yet part of anything.
+fn YamlP.flow(mut p: YamlP) -> u32 {
+    let a = p.i
+    let map = p.src[a] == '{'
+    let id = p.put(NONE, YKey {}, YProps {}, DataNode { kind: if map { DT_N_MAP } else { N_SEQ }, flags: NF_FLOW, at: a.to_u32(), end: a.to_u32() })
+    if p.depth > 200 { p.t.cut = true; p.lost = true; p.i = p.src.len(); return id }
+    p.depth += 1
+    p.i += 1
+    p.flow_items(id, a, map)
+    p.depth -= 1
+    p.t.nodes[id.to_u64()].end = p.i.to_u32()
+    id
+}
+
+fn YamlP.flow_items(mut p: YamlP, id: u32, a: u64, map: bool) {
+    let shut: u8 = if map { '}' } else { ']' }
+    let some = false
+    loop {
+        if !p.between(a) { return }
+        let c = p.src[p.i]
+        if c == shut { p.i += 1; return }
+        if c == ',' {
+            if !some { p.fail(p.i, p.i + 1, "a value is expected"); return }
+            some = false
+            p.i += 1
+            continue
+        }
+        if some { p.fail(p.i, p.i + 1, if map { "',' or '}' is expected" } else { "',' or ']' is expected" }); return }
+        if c == ']' || c == '}' { p.fail(p.i, p.i + 1, "this bracket closes nothing"); return }
+        some = true
+        let into = id
+        let at = p.i
+        let line = p.ls
+        let expl = c == '?' && p.gap_at(p.i + 1)
+        if expl { p.i += 1; if !p.between(a) { return } }
+        let k = YKey { at: p.i.to_u32(), end: p.i.to_u32(), h: hash(b"") }
+        let pr = YProps {}
+        let q = NONE
+        if !(p.src[p.i] == ':' && (p.gap_at(p.i + 1) || flow_byte(p.src[p.i + 1]))) && !(expl && (p.src[p.i] == ',' || p.src[p.i] == shut)) {
+            pr = p.props(true)
+            if p.lost || pr.any && !p.between(a) { return }
+            if !(pr.any && p.src[p.i] == ':' && p.gap_at(p.i + 1)) {
+                q = p.flow_value()
+                if p.lost { return }
+                k = p.key_of(q)
+            }
+        }
+        let after = p.i
+        if !p.between(a) { return }
+        // `"a":b` needs no space, as JSON has it; `a:b` is a word.
+        let tight = q != NONE && (p.t.n(q).style != Y_PLAIN || p.t.n(q).kind == N_SEQ || p.t.n(q).kind == DT_N_MAP)
+        let colon = p.src[p.i] == ':' && (tight || p.gap_at(p.i + 1) || flow_byte(p.src[p.i + 1]))
+        if !colon {
+            if !map && !expl { if q != NONE { p.attach(id, YKey {}, pr, q) } else { let _ = p.none(id, YKey {}, pr, after) }; continue }
+            if !map { into = p.put(id, YKey {}, YProps {}, DataNode { kind: DT_N_MAP, flags: NF_FLOW, at: at.to_u32(), end: p.i.to_u32() }) }
+            let _ = p.none(into, k, YProps {}, after)
+            continue
+        }
+        if !map {
+            if !expl && p.ls != line { p.fail(p.i, p.i + 1, "a key and its ':' stand on one line"); return }
+            into = p.put(id, YKey {}, YProps {}, DataNode { kind: DT_N_MAP, flags: NF_FLOW, at: at.to_u32(), end: p.i.to_u32() })
+        }
+        p.i += 1
+        let v = p.i
+        if !p.between(a) { return }
+        if p.src[p.i] == ',' || p.src[p.i] == shut { let _ = p.none(into, k, YProps {}, v); continue }
+        let vp = p.props(true)
+        if p.lost || vp.any && !p.between(a) { return }
+        if p.src[p.i] == ',' || p.src[p.i] == shut { let _ = p.none(into, k, vp, p.i); continue }
+        let vq = p.flow_value()
+        p.attach(into, k, vp, vq)
+        if into != id { p.t.nodes[into.to_u64()].end = p.i.to_u32() }
+        if p.lost { return }
+    }
+}
+
+fn YamlP.flow_value(mut p: YamlP) -> u32 {
+    let a = p.i
+    let c = p.src[a]
+    if c == '[' || c == '{' { return p.flow() }
+    if c == '*' { return p.alias(NONE, YKey {}) }
+    if c == '"' || c == '\'' { let m = p.quoted(); return p.put(NONE, YKey {}, YProps {}, m) }
+    if !p.plain_start(a, true) {
+        if c != ',' && c != ']' && c != '}' { p.reserved(a) }
+        return p.none(NONE, YKey {}, YProps {}, a)
+    }
+    let (e, stop) = p.plain_line(a, true)
+    p.i = e
+    while stop == 0 {
+        let i = p.i
+        let ls = p.ls
+        let first = p.first
+        let ind = p.ind
+        let tab = p.tab
+        while p.i < p.src.len() && (is_ws(p.src[p.i]) || is_nl(p.src[p.i])) { if is_nl(p.src[p.i]) { p.eol(); p.lead() } else { p.i += 1 } }
+        let x = p.c(p.i)
+        if p.i >= p.src.len() || x == '#' || flow_byte(x) || x == ':' && (p.gap_at(p.i + 1) || flow_byte(p.src[p.i + 1])) || any_marker(p.src, p.ls) { p.i = i; p.ls = ls; p.first = first; p.ind = ind; p.tab = tab; break }
+        let (e2, s2) = p.plain_line(p.i, true)
+        p.i = e2
+        e = e2
+        stop = s2
+    }
+    p.put(NONE, YKey {}, YProps {}, DataNode { kind: yaml_word(p.src[a..e]), at: a.to_u32(), end: e.to_u32() })
+}
+
+/// What a plain word is. Words that YAML 1.1 and 1.2 read differently are `N_OPEN`.
+fn yaml_word(w: [u8]) -> u8 {
+    let n = w.len()
+    if n == 0 { return N_NULL }
+    let c = w[0]
+    if n <= 5 {
+        let l: [u8; 5] = [0u8; 5]
+        for i in 0..n { l[i] = low(w[i]) }
+        let x = l[0..n]
+        if std.bytes.eq(x, b"~") || std.bytes.eq(x, b"null") { return N_NULL }
+        if std.bytes.eq(x, b"true") || std.bytes.eq(x, b"false") { return N_BOOL }
+        if std.bytes.eq(x, b"yes") || std.bytes.eq(x, b"no") || std.bytes.eq(x, b"on") || std.bytes.eq(x, b"off") || std.bytes.eq(x, b"y") || std.bytes.eq(x, b"n") { return N_OPEN }
+        if std.bytes.eq(x, b".inf") || std.bytes.eq(x, b"-.inf") || std.bytes.eq(x, b"+.inf") || std.bytes.eq(x, b".nan") { return N_FLOAT }
+    }
+    if !(is_digit(c) || c == '-' || c == '+' || c == '.') { return N_STR }
+    let d = w[if c == '-' || c == '+' { 1 } else { 0 }..]
+    if d.len() == 0 || !(is_digit(d[0]) || d[0] == '.' && d.len() > 1 && is_digit(d[1])) { return N_STR }
+    if d.len() > 2 && d[0] == '0' && (d[1] == 'x' || d[1] == 'o') { for b in d[2..] { if !is_hex(b) { return if b == '_' { N_OPEN } else { N_STR } } }; return N_INT }
+    let i: u64 = 0
+    while i < d.len() && is_digit(d[i]) { i += 1 }
+    if i == d.len() { return N_INT }
+    let whole = i
+    if d[i] == '.' { i += 1; while i < d.len() && is_digit(d[i]) { i += 1 } }
+    if i < d.len() && (d[i] | 32) == 'e' {
+        i += 1
+        if i < d.len() && (d[i] == '-' || d[i] == '+') { i += 1 }
+        if i >= d.len() { return N_STR }
+        while i < d.len() && is_digit(d[i]) { i += 1 }
+    }
+    if i == d.len() { return N_FLOAT }
+    // `1_000`, `12:30`, `2001-12-14`: something else to an older reader.
+    if whole > 0 { for b in d { if !(is_digit(b) || b == '_' || b == ':' || b == '-' || b == '.' || b == ' ' || b == 'T' || b == 'Z' || b == '+') { return N_STR } }; return N_OPEN }
+    N_STR
+}

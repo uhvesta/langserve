@@ -7,7 +7,7 @@ def _impl(ctx, text, *, _tool):
 #   ^ type: string
     return len(text)
 
-measure = subrule(implementation = _impl, attrs = {"_tool": attr.label(default = "//:t.txt")})
+measure = subrule(implementation = _impl, attrs = {"_tool": attr.label(default = "//:t.txt", allow_files = True)})
 
 def _uses(ctx):
     v = measure("abc")

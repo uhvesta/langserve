@@ -1,0 +1,314 @@
+/// Which files a script reads with `source`: paths worked out from the text alone.
+namespace langserve
+
+// A path starts with one of these, or with `/`.
+/// The script itself, whose directory is `..` from there.
+const PATH_SELF: u8 = 1
+/// Something only known when it runs: the rest may still tell the file.
+const PATH_SOMEWHERE: u8 = 3
+/// The directory the script is started in.
+const PATH_CWD: u8 = 4
+
+struct ShVal { t: Vec<u8>, sure: bool }
+
+fn ShVal.unknown() -> ShVal { ShVal { t: [PATH_SOMEWHERE], sure: false } }
+fn ShVal.up(mut v: ShVal) { v.t.push('/'); v.t.push('.'); v.t.push('.') }
+
+/// What the word at `[a, b)` comes to at that point of the script.
+fn Sh.value(p: Sh, a: u64, b: u64, depth: u32) -> ShVal {
+    let o = ShVal { t: [], sure: true }
+    if depth > 8 { return ShVal.unknown() }
+    let i = a
+    let dq = false
+    while i < b {
+        let c = p.s[i]
+        if c == '"' { dq = !dq; i += 1; continue }
+        if c == '\'' && !dq { let e = std.bytes.find_byte(p.s, i + 1, b, '\''); for x in p.s[(i + 1)..e] { o.t.push(x) }; i = e + 1; continue }
+        if c == '\\' && i + 1 < b { o.t.push(p.s[i + 1]); i += 2; continue }
+        if c != '$' && c != '`' { if c < ' ' || (c == '*' || c == '?' || c == '~') && !dq { return ShVal.unknown() }; o.t.push(c); i += 1; continue }
+        let e = i + 1
+        let v = ShVal.unknown()
+        let d = if e < b { p.s[e] } else { 0 }
+        if c == '`' || d == '(' {
+            if c == '`' { e = std.bytes.find_byte(p.s, e, b, '`'); v = p.output(i + 1, e, depth + 1) }
+            else { let q = Sh { s: p.s, i: 0, n: b, deep: false }; e = q.closing(i + 2); v = p.output(i + 2, e, depth + 1) }
+            e += 1
+        } else if d == '{' {
+            let z = e + 1
+            let n: u32 = 1
+            while z < b { if p.s[z] == '{' { n += 1 } else if p.s[z] == '}' { n -= 1; if n == 0 { break } }; z += 1 }
+            v = p.expansion(e + 1, z, i, depth + 1)
+            e = z + 1
+        } else {
+            while e < b && sh_part(p.s[e]) { e += 1 }
+            v = p.variable(i + 1, e, i, depth + 1)
+        }
+        if o.t.len() > 0 && v.t.len() > 0 && (v.t[0] < 8 || v.t[0] == '/' && v.t.len() > 1) { v = ShVal.unknown() }
+        for x in v.t { o.t.push(x) }
+        if !v.sure { o.sure = false }
+        if e <= i { break }
+        i = e
+    }
+    o
+}
+
+/// The inside of `${...}`.
+fn Sh.expansion(p: Sh, a: u64, b: u64, at: u64, depth: u32) -> ShVal {
+    let e = a
+    while e < b && sh_part(p.s[e]) { e += 1 }
+    let r = p.s[e..b]
+    if std.bytes.eq(p.s[a..b], b"(%):-%x") { return ShVal { t: [PATH_SELF], sure: true } }
+    let v = p.variable(a, e, at, depth)
+    if std.bytes.eq(p.s[a..e], b"BASH_SOURCE") && r.len >= 3 && r[0] == '[' {
+        if !(r[1] == '0' && r[2] == ']') { return ShVal.unknown() }
+        r = r[3..]
+    }
+    if r.len == 0 { return v }
+    if std.bytes.eq(r, b"%/*") { v.up(); return v }
+    if r.len >= 2 && r[0] == ':' && r[1] == '-' || r[0] == '-' {
+        if v.t.len() > 0 && v.t[0] != PATH_SOMEWHERE { v.sure = false; return v }
+        let d = p.value(b - r.len + (if r[0] == ':' { 2 } else { 1 }), b, depth + 1)
+        d.sure = false
+        return d
+    }
+    if r.len >= 2 && r[0] == ':' && r[1] == '?' { return v }
+    ShVal.unknown()
+}
+
+/// The variable named by `[a, e)` as it stands at `at`.
+fn Sh.variable(p: Sh, a: u64, e: u64, at: u64, depth: u32) -> ShVal {
+    let n = p.s[a..e]
+    if std.bytes.eq(n, b"0") || std.bytes.eq(n, b"BASH_SOURCE") { return ShVal { t: [PATH_SELF], sure: true } }
+    if n.len == 0 || depth > 8 { return ShVal.unknown() }
+    let h = hash(n)
+    let best: Option<ShName> = .None
+    let sure = true
+    for x in p.names {
+        if x.h != h || x.k != SH_SET && x.k != SH_LOCAL || x.at.to_u64() >= at { continue }
+        // The last one that always runs; another shell may have changed it since.
+        if best is .Some(y) && x.fl & SN_COND != 0 && y.fl & SN_COND == 0 { if x.fun == NONE { sure = false }; continue }
+        if best is .Some(_) && x.fl & SN_COND != 0 { sure = false }
+        best = .Some(x)
+    }
+    if best is .Some(x) && x.vb > x.va && x.fl & (SN_READ | SN_ARRAY) == 0 {
+        let v = p.value(x.va.to_u64(), x.vb.to_u64(), depth + 1)
+        if !sure || x.fl & SN_COND != 0 && x.fun == NONE { v.sure = false }
+        return v
+    }
+    ShVal.unknown()
+}
+
+/// What `$(...)` around `[a, b)` gives, for the ways scripts find their own directory.
+fn Sh.output(p: Sh, a: u64, b: u64, depth: u32) -> ShVal {
+    if b <= a || b - a > 400 || depth > 8 { return ShVal.unknown() }
+    let q = Sh { s: p.s[a..b], i: 0, n: b - a, deep: true, quiet: 1 }
+    q.top()
+    let dir = ShVal.unknown()
+    for c in q.cmds {
+        if c.fl & SX_FAR != 0 { continue }
+        if c.fl & SX_PIPED != 0 { return ShVal.unknown() }
+        let k = c.w.to_u64()
+        let last = q.kept[k + c.n.to_u64() - 1]
+        let name = q.raw(q.kept[k])
+        if std.bytes.eq(name, b"pwd") { return dir }
+        if c.n < 2 { return ShVal.unknown() }
+        let v = p.value(a + last.at.to_u64(), a + last.end.to_u64(), depth + 1)
+        if std.bytes.eq(name, b"cd") || std.bytes.eq(name, b"pushd") { dir = v; continue }
+        if std.bytes.eq(name, b"dirname") { v.up(); return v }
+        if std.bytes.eq(name, b"realpath") || std.bytes.eq(name, b"readlink") {
+            // A link may lead elsewhere.
+            v.sure = false
+            return v
+        }
+        if std.bytes.eq(name, b"echo") && c.n == 2 { return v }
+        if std.bytes.eq(name, b"rlocation") {
+            // Bazel: a repository's name, then the path inside of it.
+            if v.t.len() == 0 || v.t[0] < 8 || v.t[0] == '/' { return v }
+            let k = std.bytes.find_byte(v.t, 0, v.t.len(), '/')
+            let w = ShVal.unknown()
+            for x in v.t[k..] { w.t.push(x) }
+            return w
+        }
+        return ShVal.unknown()
+    }
+    ShVal.unknown()
+}
+
+/// The path a `source` reads, in the form above, and whether nothing in it was guessed.
+fn Sh.source_path(p: Sh, i: u64) -> ShVal {
+    let r = p.srcs[i]
+    let v = p.value(r.at.to_u64(), r.end.to_u64(), 0)
+    // Up to what is not known nothing counts.
+    let cut: u64 = 0
+    for k in 0..v.t.len() { if v.t[k] == PATH_SOMEWHERE { cut = k } }
+    if cut > 0 { let w: Vec<u8> = []; for k in cut..v.t.len() { w.push(v.t[k]) }; v.t = w }
+    if v.t.is_empty() { return ShVal.unknown() }
+    if r.kind == SRC_LOAD { if v.t[0] > 8 && v.t[0] != '/' { let w: Vec<u8> = [PATH_SELF, '/', '.', '.', '/']; w.push_bytes(v.t); v.t = w }; return v }
+    if v.t[0] == PATH_SOMEWHERE { if p.told_path(r.at.to_u64()) is .Some(t) { return t } }
+    if v.t[0] < 8 || v.t[0] == '/' { return v }
+    // Relative to where the script went before.
+    let base = ShVal { t: [PATH_CWD], sure: false }
+    for k in 0..i {
+        let c = p.srcs[k]
+        if c.kind != SRC_CD || c.fl & (SX_SUB | SX_FAR) != 0 || c.fun != NONE && c.fun != r.fun { continue }
+        let d = p.value(c.at.to_u64(), c.end.to_u64(), 0)
+        if d.t.is_empty() { d = ShVal.unknown() }
+        if c.fl & SH_SX_COND != 0 { d.sure = false }
+        if d.t[0] > 8 && d.t[0] != '/' { base.t.push('/'); base.t.push_bytes(d.t); base.sure = base.sure && d.sure } else { base = d }
+    }
+    base.t.push('/')
+    base.t.push_bytes(v.t)
+    base.sure = base.sure && v.sure
+    base
+}
+
+/// `# shellcheck source=path` above the line of `at`.
+fn Sh.told_path(p: Sh, at: u64) -> Option<ShVal> {
+    let e = at
+    while e > 0 && p.s[e - 1] != '\n' { e -= 1 }
+    if e < 2 { return .None }
+    let a = e - 1
+    while a > 0 && p.s[a - 1] != '\n' { a -= 1 }
+    let l = p.txt(a, e - 1)
+    if !l.contains("shellcheck") { return .None }
+    let k = std.text.find(l, "source=") ?? return .None
+    let t: Vec<u8> = [PATH_CWD, '/']
+    for c in p.s[(a + k + 7)..(e - 1)] { if c <= ' ' { break }; t.push(c) }
+    if t.len() == 2 || t[2] == '/' { .None } else { .Some(ShVal { t, sure: false }) }
+}
+
+fn sh_stem(path: str) -> u32 { let b = base_of(path); let d = std.text.find_from(b, ".", 1) ?? b.len(); hash(std.bytes.of_str(b[0..d])) }
+
+/// What other files need to know of a script.
+fn shell_parse(src: [u8], deep: bool) -> File {
+    let p = sh_read(src, deep)
+    let f = File.new(.Shell)
+    for x in p.funs {
+        let y = Sym { h: hash(src[x.at.to_u64()..x.nend.to_u64()]), name: sh_intern(mut f, src, x.at, x.nend), at: x.at, start: x.start, head: x.head, end: x.end, kind: K_FUNC }
+        if x.bats { y.flags = S_TEST }
+        f.syms.push(y)
+    }
+    // The first place that sets each variable that is no function's own, one outside functions
+    // before others.
+    let keys: Vec<u64> = []
+    for i in 0..p.names.len() {
+        let x = p.names[i]
+        if x.k != SH_SET || x.fl & SN_FAR != 0 || x.fun != NONE && p.owns(x.fun, x.h) { continue }
+        keys.push((x.h.to_u64() << 32) | (if x.fun == NONE { 0 } else { 2147483648 }) | i)
+    }
+    keys.sort_unstable()
+    let firsts: Vec<u64> = []
+    for i in 0..keys.len() { if i == 0 || keys[i] >> 32 != keys[i - 1] >> 32 { firsts.push(keys[i] & 2147483647) } }
+    firsts.sort_unstable()
+    for i in firsts {
+        let x = p.names[i]
+        let end = if x.vb > x.end { x.vb } else { x.end }
+        let y = Sym { h: x.h, name: sh_intern(mut f, src, x.at, x.end), at: x.at, start: x.at, head: x.end, end, kind: if x.fl & SN_CONST != 0 { K_CONST } else { K_VAR } }
+        f.syms.push(y)
+    }
+    let uses = p.uses.clone()
+    for i in 0..p.srcs.len() {
+        let r = p.srcs[i]
+        if r.kind == SRC_CD { continue }
+        let v = p.source_path(i)
+        let at = f.text.len().to_u32()
+        f.text.push_bytes(v.t)
+        let path = std.text.from_utf8_lossy(v.t)
+        let h = sh_stem(path)
+        uses.push(h)
+        uses.push(hash(std.bytes.of_str(base_of(dir_of(path)))))
+        f.imports.push(Imp { path: Txt { at, len: v.t.len().to_u32() }, alias_h: h, at: r.at, end: r.end, level: if v.sure { 1 } else { 0 }, flags: (if r.fl & SH_SX_COND != 0 || r.fun != NONE { I_SOFT } else { 0 }) | (if r.kind == SRC_LOAD { I_FUNC } else { 0 }) })
+    }
+    uses.sort_unstable()
+    let last: u32 = 0
+    for u in uses { if u != last { f.uses.push(u); last = u } }
+    f
+}
+
+fn sh_intern(mut f: File, src: [u8], a: u32, b: u32) -> Txt {
+    let at = f.text.len().to_u32()
+    f.text.push_bytes(src[a.to_u64()..b.to_u64()])
+    Txt { at, len: b - a }
+}
+
+/// Whether function `f` declares `h` its own.
+fn Sh.owns(p: Sh, f: u32, h: u32) -> bool {
+    for x in p.names { if x.k == SH_LOCAL && x.h == h && x.fun == f { return true } }
+    false
+}
+
+/// Where the file of an import may be, best guess first.
+fn sh_places(path: str, t: [u8], load: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.len == 0 { return out }
+    let k = t[0]
+    let rest = std.text.from_utf8_lossy(t[(if k < 8 { 1 } else { 0 })..])
+    if k == PATH_SELF { out.push(std.path.normalize("$path$rest")) }
+    else if k == '/' { out.push(std.path.normalize(rest)) }
+    else if rest.len() > 1 && rest.starts_with("/") {
+        // Somewhere on the way up.
+        let d = dir_of(path)
+        for _i in 0..12 {
+            out.push(std.path.normalize("$d$rest"))
+            if d.len() <= 1 { break }
+            d = dir_of(d)
+        }
+    }
+    if load { let more: Vec<str> = []; for o in out { more.push("$o.bash") }; out.append_move(move more) }
+    out
+}
+
+/// The indexed file an import reads. With `ask`, one that is certain and not indexed is asked for.
+fn Q.sh_target(mut q: Q, file: u32, m: Imp, ask: bool) -> Option<u32> {
+    let f = q.w.x.files[file.to_u64()].file
+    let load = m.flags & I_FUNC != 0
+    for p in sh_places(q.w.x.path(file), f.bytes(m.path), load) {
+        if q.w.x.find(p) is .Some(t) { return .Some(t) }
+        if ask && (m.level == 1 || load) { q.need(.File(p.clone())) }
+    }
+    .None
+}
+
+/// Files that `file` sources, and those that source it.
+fn Q.sh_out(mut q: Q, file: u32, ask: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in 0..q.w.x.files[file.to_u64()].file.imports.len() { let m = q.w.x.files[file.to_u64()].file.imports[k]; if q.sh_target(file, m, ask) is .Some(t) && !out.contains(t) && q.w.x.files[t.to_u64()].file.lang is .Shell { out.push(t) } }
+    out
+}
+
+fn Q.sh_in(mut q: Q, file: u32) -> Vec<u32> {
+    let h = sh_stem(q.w.x.path(file))
+    let out: Vec<u32> = []
+    for i in 0..q.w.x.files.len() {
+        let n = q.w.x.files[i].file.imports.len()
+        if !(q.w.x.files[i].file.lang is .Shell) || n == 0 || i == file.to_u64() || !q.w.x.files[i].file.mentions(h) { continue }
+        for k in 0..n { let m = q.w.x.files[i].file.imports[k]; if m.alias_h == h && q.sh_target(i.to_u32(), m, false) is .Some(t) && t == file { out.push(i.to_u32()); break } }
+    }
+    out
+}
+
+/// Files that can share the name `h` with `file`: whatever some script sources together with it,
+/// and so on from each of those that mentions the name. `file` comes first.
+fn Q.sh_family(mut q: Q, file: u32, h: u32) -> Vec<u32> {
+    let out: Vec<u32> = [file]
+    let up: Set<u32> = Set.new()
+    let down: Set<u32> = Set.new()
+    let i: u64 = 0
+    while i < out.len() && up.len() < 500 {
+        let todo: Vec<u32> = [out[i]]
+        i += 1
+        while todo.len() > 0 {
+            let f = todo.pop() ?? break
+            if !up.insert(f) || up.len() > 500 { continue }
+            for g in q.sh_in(f) { todo.push(g) }
+            let below: Vec<u32> = [f]
+            while below.len() > 0 {
+                let g = below.pop() ?? break
+                if !down.insert(g) || down.len() > 2000 { continue }
+                if g != file && q.w.x.files[g.to_u64()].file.mentions(h) { out.push(g) }
+                for t in q.sh_out(g, f == file) { below.push(t) }
+            }
+        }
+    }
+    out
+}

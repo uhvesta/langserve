@@ -34,6 +34,21 @@ build/langserve ask failures symbol=Session.send --root ~/src/requests
 `langserve tools` lists every question; `langserve check` prints diagnostics and
 `langserve status` says what was indexed and what the build files gave.
 
+### Dead code
+
+```
+$ langserve dead --root ~/src/hugo
+tpl/internal/go_templates/texttemplate/exec.go:772:1: 107 lines, certain: method state.evalCallOld: private, and nothing uses it
+    with ...
+```
+
+`langserve dead [path]` lists what can be deleted, most lines first: declarations that no entry point,
+test or public interface of a library reaches (rings that only name themselves included), with what
+goes along when they go, and unused imports, variables, parameters, dependencies and statements that
+never run. `certain`: the language lets nobody else use it. `likely`: nothing in the project does, but
+reflection or another repository might. `only tests use it`: what it says. In an editor, the certain
+ones in open files appear faded.
+
 ### Editors
 
 Run `langserve serve` on stdin/stdout. It supports hover, definition, type definition,
@@ -53,6 +68,16 @@ The same server debugs: `debug_launch`, `debug_attach`, breakpoints, stepping, s
 evaluation for Go (delve), Python (debugpy), Rust and native programs (gdb or lldb) and Java (built
 in, needs only a JDK). Each answer says why the program stopped and shows the source, stack and
 locals there. `langserve debug` gives the same tools in a terminal.
+
+- `test` in `debug_launch` runs one test by name: a Go test or subtest, a Rust test (from a Cargo
+  directory or a test binary), a pytest or a JUnit test. It also stops where the test fails.
+- A single `.c`, `.cpp` or `.rs` file is compiled first; a `.jar` is started as it is.
+- A breakpoint with `watch` stops when a variable, field or element is written (gdb, delve, Java,
+  and Python 3.12 or later; not lldb).
+- `debug_run_to` runs to a line once. `debug_why` tells which statement last wrote a value, by
+  running a program started under gdb a second time in the background.
+- `debug_attach` takes a process id, or the port of `dlv --headless`, `debugpy --listen`,
+  `gdbserver` or a JVM with jdwp.
 
 ## Modes
 
@@ -93,6 +118,14 @@ replaces = ["python"]
 
 [format]                        # default: gofmt, rustfmt, ruff or black, google-java-format, buildifier
 python = ["black", "-q", "-"]   # reads standard input; {path} is the file
+
+[schemas]                       # JSON Schemas for YAML, JSON and TOML files, by glob from the root
+"deploy/**/*.yaml" = "schemas/deploy.json"
+
+# What `langserve dead` must take for used, besides what it knows itself.
+[dead_code]
+library = false                 # public names are nobody else's business; default: seen from the build files
+roots = { paths = ["plugins/**"], names = ["handle_*"], annotations = ["Scheduled"] }
 
 [[debugger]]
 name = "my-debugger"

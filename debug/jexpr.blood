@@ -310,7 +310,16 @@ fn Session.jx_primary(mut s: Session, mut x: JExpr) -> JVal needs { std.sys.Host
     if name == "" { fail Fault { msg: if x.src == "" { "the expression is empty" } else { "expected a value ${x.here()}" } } }
     match name {
         "true" => return jbool(true), "false" => return jbool(false), "null" => return J_NULL,
-        "new" => fail Fault { msg: "'new' is not supported in debug expressions" },
+        "new" => {
+            let t = x.word()
+            while x.peek() == '.' { x.at += 1; t.push("."); t.push(x.word()) }
+            if x.peek() == '<' { let e = x.src.find_from("(", x.at) ?? x.src.len(); x.at = e }
+            if x.peek() != '(' { fail Fault { msg: "'new' works for objects, as in new Name(args), not for arrays or anonymous classes" } }
+            let args = s.jx_args(mut x)?
+            if x.dry { return J_NULL }
+            let id = s.jclass_named(x.thread, x.depth, t)? ?? fail Fault { msg: "there is no class '$t' here; write its full name with the package" }
+            return s.jnew(id, t, args)?
+        },
         _ => {},
     }
     if x.peek() == '(' {
@@ -442,7 +451,71 @@ fn Session.jclass_named(mut s: Session, thread: u64, depth: u64, name: str) -> O
     if own.contains("$$") { let d = own.find("$$") ?? 0; tries.push("${own[..d]}$$$name;") }
     if name.contains(".") { tries.push("${own[..if slash == 0 { 1 } else { slash + 1 }]}${name.replace(".", "$$")};") }
     for t in tries { if s.jby_sig(t)? is .Some(id) { return .Some(id) } }
+    s.jload(s.jvm.classes[c].id, c, name, tries)
+}
+
+/// Loads a class that the program has not used yet, found through the imports of the source file.
+fn Session.jload(mut s: Session, from: u64, c: u64, name: str, tries: Vec<str>) -> Option<u64> needs { std.sys.Host } {
+    let last: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' { last = i + 1 } }
+    if s.jvm.event_thread == 0 || last >= name.len() || !(name.byte(last) >= 'A' && name.byte(last) <= 'Z') { return .None }
+    let r = try s.jcall(2, 2, ids([from]))
+    let loader: u64 = match move r { .Ok(x) => x.id(), .Err(_) => 0 }
+    if loader == 0 { return .None }
+    let sigs: Vec<str> = []
+    let src: Vec<u8> = std.sys.Fs.read(s.jsource(c)) ?? []
+    let first = name.split(".")[0].clone()
+    for line in std.text.from_utf8_lossy(src).lines() {
+        let l = line.trim().clone()
+        if !l.starts_with("import ") || l.starts_with("import static ") { continue }
+        let rest = l[7..].clone()
+        let p = rest.replace(";", "")
+        let q = p.trim().replace(".", "/")
+        if q.ends_with("/$first") { let nested = name[first.len()..].clone(); sigs.push("L$q${nested.replace(".", "$$")};") }
+        else if q.ends_with("/*") { sigs.push("L${q[..q.len() - 1]}${name.replace(".", "$$")};") }
+    }
+    for t in tries { sigs.push(t.clone()) }
+    for g in sigs {
+        if g.contains("$$$$") || g.len() < 3 { continue }
+        let bare = g[1..g.len() - 1].clone()
+        let dotted = bare.replace("/", ".")
+        let text: JVal = s.jnew_text(dotted) ?? return .None
+        // Loaded alone it would not be ready for use, so it is initialized as well.
+        let args: Vec<JVal> = [text, jbool(true), JVal { tag: 'l', bits: loader }]
+        let cc: Option<u64> = s.jby_sig("Ljava/lang/Class;") ?? .None
+        let .Some(k) = cc else { return .None }
+        if (try s.jmessage(JVal { tag: J_CLASS, bits: k }, "forName", args)) is .Err(_) { continue }
+        let id: Option<u64> = s.jby_sig(g) ?? .None
+        if id is .Some(_) { return id }
+    }
     .None
+}
+
+/// `new Name(args)`.
+fn Session.jnew(mut s: Session, class: u64, name: str, args: Vec<JVal>) -> JVal needs { std.sys.Host } fails { Fault } {
+    let t = s.jvm.event_thread
+    if t == 0 { fail Fault { msg: "objects can only be made on a thread stopped by a breakpoint, step or exception, not by a pause" } }
+    let m = s.jfind(class, "<init>", args, false)?
+    let .Some(x) = m else { fail Fault { msg: "$name has no constructor that takes ${args.len()} such arguments" } }
+    if x.0 != class { fail Fault { msg: "$name has no constructor that takes ${args.len()} such arguments" } }
+    let given = s.jgiven(x.2, args)?
+    let b = ids([class, t, x.1])
+    b.push_u32_be(given.len().to_u32())
+    for a in given { put_value(mut b, a) }
+    b.push_u32_be(1)
+    s.jvm.invoking = true
+    s.jvm.frames = []
+    let r = try s.jcall(3, 4, b)
+    s.jvm.invoking = false
+    match move r {
+        .Err(e) => fail Fault { msg: e.msg.clone() },
+        .Ok(y) => {
+            let v = y.value()
+            let bad = y.value()
+            if bad.bits != 0 { fail Fault { msg: "it threw ${s.jobject_text(bad, true) ?? "an exception"}" } }
+            v
+        },
+    }
 }
 
 /// `v.name`.
@@ -484,6 +557,19 @@ fn Session.jelement(mut s: Session, v: JVal, i0: JVal) -> JVal needs { std.sys.H
     s.jslice(v.bits, i.to_u64(), 1)?[0]
 }
 
+/// The arguments as a method of that signature takes them: boxed, or converted.
+fn Session.jgiven(mut s: Session, sig: str, args: Vec<JVal>) -> Vec<JVal> needs { std.sys.Host } fails { Fault } {
+    let given: Vec<JVal> = []
+    let ps = param_sigs(sig)
+    for i in 0..args.len() {
+        let p = ps[i].byte(0)
+        if p == 'L' && !args[i].is_ref() { given.push(s.jbox(args[i])?) }
+        else if p != 'L' && p != '[' && !args[i].is_ref() { given.push(jconvert(args[i], p)) }
+        else { given.push(args[i]) }
+    }
+    given
+}
+
 /// `v.name(args)`.
 fn Session.jmessage(mut s: Session, v: JVal, name: str, args: Vec<JVal>) -> JVal needs { std.sys.Host } fails { Fault } {
     if v.is_ref() && v.bits == 0 { fail Fault { msg: "'.$name()' on null" } }
@@ -492,14 +578,7 @@ fn Session.jmessage(mut s: Session, v: JVal, name: str, args: Vec<JVal>) -> JVal
     let id = s.jvm.classes[c].id
     let m = s.jfind(id, name, args, v.tag == J_CLASS)?
     let .Some(x) = m else { fail Fault { msg: "${type_text(s.jvm.classes[c].sig, true)} has no ${if v.tag == J_CLASS { "static " } else { "" }}method '$name' that takes ${args.len()} such arguments" } }
-    let given: Vec<JVal> = []
-    let ps = param_sigs(x.2)
-    for i in 0..args.len() {
-        let p = ps[i].byte(0)
-        if p == 'L' && !args[i].is_ref() { given.push(s.jbox(args[i])?) }
-        else if p != 'L' && p != '[' && !args[i].is_ref() { given.push(jconvert(args[i], p)) }
-        else { given.push(args[i]) }
-    }
+    let given = s.jgiven(x.2, args)?
     if x.3 & 8 != 0 { return s.jinvoke(JVal { tag: J_CLASS, bits: x.0 }, x.0, x.1, given)? }
     s.jinvoke(v, x.0, x.1, given)?
 }
