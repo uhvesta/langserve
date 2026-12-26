@@ -1,0 +1,1166 @@
+/// Reads Rust declarations for the checker: written types become numbers of `RTab`, and
+/// functions, impls, types and their bounds become records, each read once.
+namespace langserve
+
+/// What a path leads to: a declaration, or for a primitive its type in `r.sym`; `used` segments
+/// were followed.
+@derive(Copy)
+pub struct RsHit { pub def: u8 = DEF_NONE, pub r: Ref = NOREF, pub used: u32 = 0 }
+
+/// `ty: tr<args, binds>`.
+pub struct RsPred { pub ty: u32, pub tr: Ref, pub args: Vec<u32> = [], pub binds: Vec<(u32, u32)> = [] }
+
+/// The type parameters of a declaration and what bounds them.
+pub struct RsGen {
+    pub r: Ref
+    pub hs: Vec<u32> = []
+    /// Defaults, `NONE` where there is none.
+    pub defs: Vec<u32> = []
+    pub konst: Vec<bool> = []
+    pub preds: Vec<RsPred> = []
+    /// Parameters said to be `?Sized`.
+    pub unsized: Vec<u32> = []
+    /// Bounds on `Self` of a trait: its supertraits.
+    pub supers: Vec<RsPred> = []
+    /// A bound could not be read.
+    pub odd: bool = false
+}
+
+pub const SELF_NONE: u8 = 0
+pub const SELF_VAL: u8 = 1
+pub const SELF_REF: u8 = 2
+pub const SELF_MUT: u8 = 3
+pub const SELF_TY: u8 = 4
+
+pub struct RsFn {
+    pub r: Ref
+    /// The impl or trait around it.
+    pub owner: Ref = NOREF
+    pub me: u8 = 0
+    /// The receiver's type.
+    pub self_: u32 = T_UNK
+    pub params: Vec<u32> = []
+    pub ret: u32 = T_UNK
+    /// Parameters written as `impl Trait`, which no caller can name.
+    pub anon: u32 = 0
+    pub many: bool = false
+    /// Bounds of each `impl Trait` in the result.
+    pub opaque: Vec<Vec<RsPred>> = []
+}
+
+pub struct RsImpl { pub r: Ref, pub self_: u32 = T_UNK, pub tr: Ref = NOREF, pub args: Vec<u32> = [], pub neg: bool = false, pub odd: bool = false }
+
+@derive(Copy)
+pub struct RsField { pub h: u32, pub ty: u32, pub r: Ref, pub open: bool }
+pub const V_UNIT: u8 = 0
+pub const V_TUPLE: u8 = 1
+pub const V_NAMED: u8 = 2
+pub struct RsVariant { pub r: Ref, pub h: u32, pub shape: u8 = 0, pub fields: Vec<RsField> = [], pub off: bool = false }
+pub struct RsAdt { pub r: Ref, pub enum_: bool = false, pub union_: bool = false, pub vars: Vec<RsVariant> = [], pub derives: Vec<u32> = [], pub open: bool = false }
+
+/// Where written types are read: tokens, their text, and the declaration they stand in.
+pub struct RsCx { pub toks: [Tok], pub src: [u8], pub file: u32, pub owner: u32 }
+
+pub fn Q.rs_word(mut q: Q, h: u32, s: [u8]) { if !q.rs.words.contains(h) { q.rs.words.insert(h, std.text.from_utf8_lossy(s)) } }
+
+// ---- Names
+
+/// The nearest declaration around `owner` that can hold items of its own, or its module: what a
+/// name means does not change below it.
+priv fn Q.rs_base(mut q: Q, file: u32, owner: u32) -> u32 {
+    if owner == NONE { return NONE }
+    let key = Ref { file, sym: owner }
+    if q.rs.bases.lookup(key) is .Some(b) { return b }
+    let y = q.w.x.sym(key)
+    let out = owner
+    if y.kind == K_MODULE { q.rs.bases.insert(key, owner); return owner }
+    let holds = false
+    if rs_body(y.kind) {
+        let f = q.w.x.files[file.to_u64()].file
+        let i = owner.to_u64() + 1
+        while i < f.syms.len() && f.syms[i].start < y.end { if f.syms[i].flags & S_LOCAL != 0 { holds = true; break }; i += 1 }
+        if !holds { for u in f.imports { if u.flags & I_LOCAL != 0 && u.at >= y.start && u.at < y.end { holds = true; break } } }
+    }
+    if !holds { out = q.rs_base(file, y.parent) }
+    q.rs.bases.insert(key, out)
+    out
+}
+
+/// Follows the names `hs` from `owner`, as far as modules go: the last one in `ns`.
+pub fn Q.rs_hit(mut q: Q, file: u32, owner: u32, hs: [u32], ns: u8, rooted: bool) -> RsHit {
+    let base = q.rs_base(file, owner)
+    let kh: u32 = if rooted { 7 } else { 3 }
+    for h in hs { kh = rs_mix(kh, h) }
+    let key = RsKey { file, sym: base, h: kh, ns }
+    if q.rs.hits.lookup(key) is .Some(v) { return v }
+    if file == q.rs.std && hs.len() == 1 {
+        // The full library says `usize` of the type, though it has a module of that name too.
+        for k in 0..RS_PRIMS.len() { if hash(std.bytes.of_str(RS_PRIMS[k])) == hs[0] { let p = RsHit { def: DEF_BUILTIN, used: 1, r: Ref { file: NONE, sym: rs_prim_no(k) } }; q.rs.hits.insert(key, p); return p } }
+    }
+    let scope = q.rust_scope(file, base)
+    let cur = Hit.none()
+    let out = RsHit {}
+    q.fuel = 4000
+    for i in 0..hs.len() {
+        let last = i + 1 == hs.len()
+        let n = if last { ns } else { NS_TYPE }
+        if i == 0 { cur = if rooted { q.rust_extern(file, hs[0]) } else { q.rust_global(file, base, hs[0], n) } }
+        else { cur = q.rust_seg(file, scope, cur, false, hs[i], n, 0) }
+        out.used = (i + 1).to_u32()
+        out.def = cur.def
+        if cur.def == DEF_BUILTIN {
+            for k in 0..RS_PRIMS.len() { if cur.path == RS_PRIMS[k] { out.r = Ref { file: NONE, sym: rs_prim_no(k) } } }
+            break
+        }
+        if cur.def == DEF_FILE && cur.ty.k == TY_PKG { out.r = cur.ty.r; if cur.ty.r.file == NONE { out.def = DEF_NONE; break }; continue }
+        if cur.def != DEF_SYM { break }
+        if q.w.x.sym(cur.r).kind == K_MODULE { out.r = cur.r; continue }
+        out.r = cur.r
+        break
+    }
+    q.fuel = 4000
+    q.rs.hits.insert(key, out)
+    out
+}
+
+@overflow(wrap)
+pub fn rs_mix(a: u32, b: u32) -> u32 { let x = (a ^ b) * 16777619; x ^ (x >> 13) }
+
+/// The type numbered `k` in `RS_PRIMS`.
+priv fn rs_prim_no(k: u64) -> u32 {
+    if k < 12 { T_INT0 + k.to_u32() } else if k == 12 { T_F32 } else if k == 13 { T_F64 } else if k == 14 { T_BOOL } else if k == 15 { T_CH } else { T_STRT }
+}
+
+/// Everything named `h`, what stands inside bodies of the open file included.
+pub fn Q.rs_all_named(q: Q, h: u32) -> Vec<Ref> {
+    let out = q.w.x.named(h)
+    if q.rs.near.lookup(h) is .Some(v) { for r in v { out.push(r) } }
+    out
+}
+
+/// Reads the declarations inside bodies of `file`.
+pub fn Q.rs_near(mut q: Q, file: u32) {
+    q.rs.near = Map.new()
+    q.rs.near_own = Map.new()
+    for i in 0..q.w.x.files[file.to_u64()].file.syms.len() {
+        let y = q.w.x.files[file.to_u64()].file.syms[i]
+        if y.flags & S_LOCAL == 0 { continue }
+        let r = Ref { file, sym: i.to_u32() }
+        if y.kind == K_IMPL { let v = q.rs.near_own.lookup(y.own) ?? []; v.push(r); q.rs.near_own.insert(y.own, v) }
+        else { let v = q.rs.near.lookup(y.h) ?? []; v.push(r); q.rs.near.insert(y.h, v) }
+    }
+}
+
+/// A trait of the library by its name.
+pub fn Q.rs_lang(mut q: Q, name: str) -> Ref {
+    let h = hash(std.bytes.of_str(name))
+    if q.rs.langs.lookup(h) is .Some(r) { return r }
+    let out = NOREF
+    let s = q.rust_std()
+    // Ranges come twice: those `..` makes are in `ops`.
+    let ops = name.starts_with("Range")
+    for r in q.w.x.named(h) {
+        let y = q.w.x.sym(r)
+        if r.file != s || out.file != NONE || y.kind == K_ALIAS || y.kind != K_INTERFACE && !is_type_kind(y.kind) { continue }
+        if ops && (y.parent == NONE || q.w.x.name(Ref { file: s, sym: y.parent }) != "ops") { continue }
+        out = r
+    }
+    q.rs.langs.insert(h, out)
+    out
+}
+
+/// The child of `t` named `h` of a kind that `fits`: 0 anything, 1 a type, 2 no type.
+pub fn Q.rs_child(mut q: Q, t: Ref, h: u32, fits: u8) -> Ref {
+    if t.file == NONE || t.sym == NONE { return NOREF }
+    let key = RsKey { file: t.file, sym: t.sym, h, ns: fits }
+    if q.rs.kids.lookup(key) is .Some(r) { return r }
+    let out = NOREF
+    for r in q.rust_children(t, h) {
+        let y = q.w.x.sym(r)
+        if fits == 1 && y.kind != K_ALIAS || fits == 2 && y.kind == K_ALIAS { continue }
+        if out.file == NONE || q.w.x.sym(out).flags & S_OFF != 0 { out = r }
+    }
+    q.rs.kids.insert(key, out)
+    out
+}
+
+// ---- Parameters
+
+/// Names of the parameters of `r`; `Self` comes first in a trait.
+pub fn Q.rs_hs(mut q: Q, r: Ref) {
+    if q.rs.hsm.contains(r) { return }
+    let y = q.w.x.sym(r)
+    let out: Vec<u32> = []
+    if y.kind == K_INTERFACE { out.push(RS_BIGSELF) }
+    let f = q.w.x.files[r.file.to_u64()].file
+    if y.tparams.len > 0 && y.kind != K_VARIANT && y.kind != K_MODULE {
+        let toks: Vec<Tok> = []
+        let b: Vec<u8> = f.bytes(y.tparams).to_vec()
+        lex(.Rust, b, mut toks)
+        let n = toks.len() - 1
+        let i: u64 = 0
+        let words: Vec<(u32, u64, u64)> = []
+        while i < n && !is_punct(toks[i], SEMI) {
+            let e = rs_part_end(toks, i, n)
+            let s = i
+            if s < e && rs_kw(toks[s], RS_CONST) { s += 1 }
+            while s < e && is_punct(toks[s], HASH) { s = past_group(toks, s + 1) }
+            if s < e && toks[s].kind == T_IDENT { out.push(toks[s].h); words.push((toks[s].h, toks[s].at.to_u64(), toks[s].end.to_u64())) }
+            i = if e < n && is_punct(toks[e], COMMA) { e + 1 } else { e }
+        }
+        for w in words { q.rs_word(w.0, b[w.1..w.2]) }
+    }
+    if y.kind == K_IMPL && r.file == q.rust_std() && out.len() == 0 {
+        // `impl int` is for each integer in turn: which one is its parameter.
+        let st = q.w.x.files[r.file.to_u64()].file.side_text(y).to_vec()
+        if std.bytes.eq(st, b"int") || std.bytes.eq(st, b"float") { out.push(hash(b"int")); q.rs.tab.any.insert(r, true) }
+    }
+    q.rs.hsm.insert(r, out)
+}
+
+/// Past one element of a comma separated list: the index of its comma, `;` or the end.
+fn rs_part_end(toks: [Tok], a: u64, b: u64) -> u64 {
+    let e = a
+    while e < b && !is_punct(toks[e], COMMA) && !is_punct(toks[e], SEMI) { e = if is_punct(toks[e], LT) { past_angles(toks, e) } else if is_open(toks[e]) { past_group(toks, e) } else { e + 1 } }
+    if e > b { b } else { e }
+}
+
+/// The type parameter `h` in force at `owner`, or `NONE`.
+pub fn Q.rs_param(mut q: Q, file: u32, owner: u32, h: u32) -> u32 {
+    let s = owner
+    while s != NONE {
+        let r = Ref { file, sym: s }
+        let y = q.w.x.sym(r)
+        if y.tparams.len > 0 && y.kind != K_VARIANT && y.kind != K_MODULE {
+            q.rs_hs(r)
+            let at = NONE
+            if q.rs.hsm.get_view(r) is .Some(v) { for i in 0..v.len() { if v[i] == h { at = i.to_u32() } } }
+            if at != NONE { let none: Vec<u32> = []; return q.rs.tab.mk(RTy { k: R_PARAM, m: at.to_u8(), h, r }, none) }
+        }
+        s = y.parent
+        if s != NONE && rs_body(q.w.x.sym(Ref { file, sym: s }).kind) { return NONE }
+    }
+    NONE
+}
+
+/// `r`'s own parameters, standing for themselves.
+pub fn Q.rs_own_args(mut q: Q, r: Ref) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if r.file == NONE || r.sym == NONE { return out }
+    q.rs_hs(r)
+    let hs: Vec<u32> = []
+    if q.rs.hsm.lookup(r) is .Some(v) { hs = move v }
+    let none: Vec<u32> = []
+    for i in 0..hs.len() { out.push(q.rs.tab.mk(RTy { k: R_PARAM, m: i.to_u8(), h: hs[i], r }, none)) }
+    out
+}
+
+/// What `Self` is around `owner`.
+pub fn Q.rs_self(mut q: Q, file: u32, owner: u32) -> u32 {
+    if owner == NONE { return T_UNK }
+    let t = enclosing_type(q.w.x.files[file.to_u64()].file, owner)
+    if t == NONE { return T_UNK }
+    let r = Ref { file, sym: t }
+    let k = q.w.x.sym(r).kind
+    if k == K_IMPL { let i = q.rs_impl(r); return q.rs.impl_list[i.to_u64()].self_ }
+    let args = q.rs_own_args(r)
+    if k == K_INTERFACE { return args[0] }
+    q.rs.tab.adt(r, args)
+}
+
+/// Bounds and defaults of `r`'s parameters.
+pub fn Q.rs_gen(mut q: Q, r: Ref) -> u32 {
+    if q.rs.gen_of.lookup(r) is .Some(g) { return g }
+    let g = q.rs.gens.len().to_u32()
+    q.rs.gen_of.insert(r, g)
+    q.rs.gens.push(RsGen { r })
+    let y = q.w.x.sym(r)
+    let args = q.rs_own_args(r)
+    let o = RsGen { r }
+    if q.rs.hsm.lookup(r) is .Some(v) { o.hs = move v }
+    for _h in o.hs { o.defs.push(NONE); o.konst.push(false) }
+    // Before bounds are read, so that one naming the declaration itself finds its parameters.
+    q.rs.gens[g.to_u64()].hs = o.hs.clone()
+    q.rs.gens[g.to_u64()].defs = o.defs.clone()
+    q.rs.gens[g.to_u64()].konst = o.konst.clone()
+    let mode = q.rs.impl_mode
+    let holes = q.rs.holes
+    q.rs.impl_mode = 0
+    q.rs.holes = false
+    if y.tparams.len > 0 && y.kind != K_VARIANT && y.kind != K_MODULE {
+        let src: Vec<u8> = q.w.x.files[r.file.to_u64()].file.bytes(y.tparams).to_vec()
+        let toks: Vec<Tok> = []
+        lex(.Rust, src, mut toks)
+        let cx = RsCx { toks: toks.view_of(), src: src.view_of(), file: r.file, owner: r.sym }
+        let n = toks.len() - 1
+        let i: u64 = 0
+        let k: u64 = if y.kind == K_INTERFACE { 1 } else { 0 }
+        let decl = true
+        while i < n {
+            let e = rs_part_end(toks, i, n)
+            let s = i
+            while s < e && is_punct(toks[s], HASH) { s = past_group(toks, s + 1) }
+            if decl && s < e && toks[s].kind != T_LIFETIME {
+                let konst = rs_kw(toks[s], RS_CONST)
+                if konst { s += 1 }
+                if s < e && toks[s].kind == T_IDENT && k < o.hs.len() {
+                    if konst { o.konst[k] = true }
+                    let eq = rs_find(toks, s + 1, e, EQ)
+                    if s + 1 < e && is_punct(toks[s + 1], COLON) && !konst { q.rs_bounds(cx, s + 2, eq, args[k], mut o) }
+                    if eq < e && !konst { o.defs[k] = q.rs_low(cx, eq + 1, e) }
+                    k += 1
+                }
+            } else if !decl && s < e && toks[s].kind != T_LIFETIME {
+                if rs_kw(toks[s], RS_FOR) && is_punct(toks[s + 1], LT) { s = past_angles(toks, s + 1) }
+                let c = rs_find(toks, s, e, COLON)
+                if c < e { let t = q.rs_low(cx, s, c); q.rs_bounds(cx, c + 1, e, t, mut o) }
+            }
+            if e < n && is_punct(toks[e], SEMI) { decl = false }
+            i = e + 1
+        }
+    }
+    if y.kind == K_INTERFACE && y.ty.len > 0 {
+        let src: Vec<u8> = q.w.x.files[r.file.to_u64()].file.bytes(y.ty).to_vec()
+        let toks: Vec<Tok> = []
+        lex(.Rust, src, mut toks)
+        let cx = RsCx { toks: toks.view_of(), src: src.view_of(), file: r.file, owner: r.sym }
+        let up = RsGen { r }
+        q.rs_bounds(cx, 0, toks.len() - 1, args[0], mut up)
+        o.supers = move up.preds
+        if up.odd { o.odd = true }
+    }
+    if y.kind == K_INTERFACE {
+        // `where Self: Other` is a supertrait too.
+        for p in o.preds { if p.ty == args[0] { o.supers.push(p.clone()) } }
+    }
+    q.rs.impl_mode = mode
+    q.rs.holes = holes
+    q.rs.gens[g.to_u64()] = move o
+    g
+}
+
+/// The first `h` in `[a, b)` outside brackets, or `b`.
+fn rs_find(toks: [Tok], a: u64, b: u64, h: u32) -> u64 {
+    let i = a
+    while i < b && !is_punct(toks[i], h) { i = if is_punct(toks[i], LT) { past_angles(toks, i) } else if is_open(toks[i]) { past_group(toks, i) } else { i + 1 } }
+    if i > b { b } else { i }
+}
+
+/// The bounds in tokens `[a, b)`, as predicates on `ty`.
+priv fn Q.rs_bounds(mut q: Q, cx: RsCx, a: u64, b: u64, ty: u32, mut o: RsGen) {
+    let i = a
+    while i < b {
+        let e = rs_find(cx.toks, i, b, PLUS)
+        let s = i
+        let z = e
+        // `(Bound)`
+        while s < z && is_punct(cx.toks[s], LP) && past_group(cx.toks, s) == z { s += 1; z -= 1 }
+        if s < z && is_punct(cx.toks[s], QUES) { o.unsized.push(ty) }
+        else if s < z && cx.toks[s].kind != T_LIFETIME && !rs_kw(cx.toks[s], RS_USE) {
+            let p = q.rs_trait_ref(cx, s, z, ty)
+            if p.tr.file == NONE { o.odd = true } else { o.preds.push(p) }
+        }
+        i = e + 1
+    }
+}
+
+/// `Trait<A, Item = B>` as a bound on `ty`; without a trait when it could not be found.
+pub fn Q.rs_trait_ref(mut q: Q, cx: RsCx, a: u64, b: u64, ty: u32) -> RsPred {
+    let out = RsPred { ty, tr: NOREF }
+    let i = a
+    while i < b && (is_punct(cx.toks[i], TILDE) || is_punct(cx.toks[i], BANG) || rs_kw(cx.toks[i], RS_CONST) || rs_kw(cx.toks[i], RS_ASYNC) || is_punct(cx.toks[i], LB)) { i = if is_punct(cx.toks[i], LB) { past_group(cx.toks, i) } else { i + 1 } }
+    if i < b && rs_kw(cx.toks[i], RS_FOR) && is_punct(cx.toks[i + 1], LT) { i = past_angles(cx.toks, i + 1) }
+    let hs: Vec<u32> = []
+    let rooted = i < b && is_punct(cx.toks[i], PATHSEP)
+    if rooted { i += 1 }
+    while i < b && cx.toks[i].kind == T_IDENT {
+        hs.push(cx.toks[i].h)
+        if i + 2 < b && is_punct(cx.toks[i + 1], PATHSEP) && cx.toks[i + 2].kind == T_IDENT { i += 2 } else { i += 1; break }
+    }
+    if hs.len() == 0 { return out }
+    let h = q.rs_hit(cx.file, cx.owner, hs, NS_TYPE, rooted)
+    if h.def != DEF_SYM || h.used.to_u64() != hs.len() { return out }
+    let k = q.w.x.sym(h.r).kind
+    if k != K_INTERFACE { return out }
+    out.tr = h.r
+    q.rs_hs(h.r)
+    let want: u64 = 0
+    if q.rs.hsm.get_view(h.r) is .Some(v) { want = v.len() }
+    if i + 1 < b && is_punct(cx.toks[i], PATHSEP) { i += 1 }
+    if i < b && is_punct(cx.toks[i], LP) {
+        let e = past_group(cx.toks, i)
+        let ps = q.rs_low_list(cx, i + 1, e - 1)
+        out.args.push(q.rs.tab.tuple(ps))
+        let ret = T_UNIT
+        if e < b && is_punct(cx.toks[e], ARROW) { ret = q.rs_low(cx, e + 1, b) }
+        out.binds.push((RS_OUTPUT, ret))
+        return out
+    }
+    if i < b && is_punct(cx.toks[i], LT) {
+        let e = past_angles(cx.toks, i)
+        if e > b { e = b }
+        let j = i + 1
+        while j + 1 < e {
+            let z = rs_part_end(cx.toks, j, e - 1)
+            if j < z && cx.toks[j].kind == T_IDENT && j + 1 < z {
+                // `Item = T`, `Item: Bound`, `Item<'a> = T`
+                let m = j + 1
+                if is_punct(cx.toks[m], LT) { let g = past_angles(cx.toks, m); if g < z && (is_punct(cx.toks[g], EQ) || is_punct(cx.toks[g], COLON)) { m = g } }
+                if is_punct(cx.toks[m], EQ) { let t = q.rs_low(cx, m + 1, z); out.binds.push((cx.toks[j].h, t)); j = z + 1; continue }
+                if is_punct(cx.toks[m], COLON) { j = z + 1; continue }
+            }
+            if j < z && cx.toks[j].kind != T_LIFETIME { out.args.push(q.rs_low(cx, j, z)) }
+            j = z + 1
+        }
+    }
+    // Left out arguments take their defaults, mostly `Self`.
+    if out.args.len() + 1 < want {
+        let g = q.rs_gen(h.r).to_u64()
+        while out.args.len() + 1 < want {
+            let d = q.rs.gens[g].defs[out.args.len() + 1]
+            if d == NONE { out.args.push(T_UNK); continue }
+            let all: Vec<u32> = [ty]
+            for x in out.args { all.push(x) }
+            out.args.push(q.rs.tab.sub(d, REnv { o1: h.r, a1: all }))
+        }
+    }
+    out
+}
+
+// ---- Types
+
+/// Each type of a comma separated list.
+pub fn Q.rs_low_list(mut q: Q, cx: RsCx, a: u64, b: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let j = a
+    while j < b {
+        let z = rs_part_end(cx.toks, j, b)
+        if j < z && cx.toks[j].kind != T_LIFETIME { out.push(q.rs_low(cx, j, z)) }
+        j = z + 1
+    }
+    out
+}
+
+priv fn Q.rs_hole(mut q: Q) -> u32 { if q.rs.holes { q.rs.tab.fresh(R_VAR) } else { T_UNK } }
+
+/// The type written in tokens `[a, b)`.
+pub fn Q.rs_low(mut q: Q, cx: RsCx, a: u64, b: u64) -> u32 {
+    if a >= b || q.depth > RS_DEPTH { return T_UNK }
+    q.depth += 1
+    let t = q.rs_low_now(cx, a, b)
+    q.depth -= 1
+    t
+}
+
+priv fn Q.rs_low_now(mut q: Q, cx: RsCx, from: u64, b: u64) -> u32 {
+    let a = from
+    let t = cx.toks[a]
+    if t.kind == T_PUNCT {
+        if t.h == AMP || t.h == pk("&&") {
+            let i = a + 1
+            if i < b && cx.toks[i].kind == T_LIFETIME { i += 1 }
+            let m: u8 = 0
+            if i < b && rs_kw(cx.toks[i], RS_MUT) { m = 1; i += 1 }
+            let x = q.rs_low(cx, i, b)
+            let r = q.rs.tab.ref_to(x, m)
+            return if t.h == AMP { r } else { q.rs.tab.ref_to(r, 0) }
+        }
+        if t.h == STAR && a + 1 < b {
+            let m: u8 = if rs_kw(cx.toks[a + 1], RS_MUT) { 1 } else { 0 }
+            let x = q.rs_low(cx, a + 2, b)
+            return q.rs.tab.one(R_PTR, m, x)
+        }
+        if t.h == BANG && a + 1 == b { return T_NEVER }
+        if t.h == LP {
+            let e = past_group(cx.toks, a)
+            if e > b { return T_UNK }
+            if e < b { return q.rs_low_dyn(cx, a, b) }
+            let v = q.rs_low_list(cx, a + 1, e - 1)
+            if v.len() == 1 && !is_punct(cx.toks[e - 2], COMMA) { return v[0] }
+            return q.rs.tab.tuple(v)
+        }
+        if t.h == LB {
+            let e = past_group(cx.toks, a)
+            if e != b { return T_UNK }
+            let s = rs_find(cx.toks, a + 1, e - 1, SEMI)
+            let x = q.rs_low(cx, a + 1, s)
+            if s >= e - 1 { return q.rs.tab.one(R_SLICE, 0, x) }
+            let n = q.rs_const(cx, s + 1, e - 1)
+            return q.rs.tab.mk(RTy { k: R_ARRAY }, [x, n])
+        }
+        if t.h == LT { return q.rs_low_path(cx, a, b).0 }
+        if t.h != PATHSEP { return T_UNK }
+    }
+    if t.kind == T_LIFETIME { return T_UNK }
+    if t.kind == T_NUM || t.kind == T_CHAR || t.kind == T_STR { return q.rs_const(cx, a, b) }
+    if t.kind == T_IDENT {
+        if t.h == UNDERSCORE && a + 1 == b { return q.rs_hole() }
+        if t.h == RS_TRUE || t.h == RS_FALSE { return q.rs_const(cx, a, b) }
+        if t.h == RS_IMPL { return q.rs_low_impl(cx, a + 1, b) }
+        if t.h == RS_DYN && !(a + 1 < b && is_punct(cx.toks[a + 1], PATHSEP)) { return q.rs_low_dyn(cx, a + 1, b) }
+        if t.h == RS_FOR && a + 1 < b && is_punct(cx.toks[a + 1], LT) { return q.rs_low(cx, past_angles(cx.toks, a + 1), b) }
+        if t.h == RS_UNSAFE || t.h == RS_EXTERN || t.h == RS_FN {
+            let i = a
+            while i < b && !rs_kw(cx.toks[i], RS_FN) { i += 1 }
+            i += 1
+            if i >= b || !is_punct(cx.toks[i], LP) { return T_UNK }
+            let e = past_group(cx.toks, i)
+            let v: Vec<u32> = []
+            let j = i + 1
+            while j + 1 < e {
+                let z = rs_part_end(cx.toks, j, e - 1)
+                // `name: T`
+                let s = j
+                while s < z && is_punct(cx.toks[s], HASH) { s = past_group(cx.toks, s + 1) }
+                if s + 1 < z && cx.toks[s].kind == T_IDENT && is_punct(cx.toks[s + 1], COLON) { s += 2 }
+                if s < z && is_punct(cx.toks[s], ELLIPSIS) { return T_UNK }
+                if s < z { v.push(q.rs_low(cx, s, z)) }
+                j = z + 1
+            }
+            v.push(if e < b && is_punct(cx.toks[e], ARROW) { q.rs_low(cx, e + 1, b) } else { T_UNIT })
+            return q.rs.tab.mk(RTy { k: R_FNPTR }, v)
+        }
+    }
+    // `A + B` without `dyn`, of older editions.
+    if rs_find(cx.toks, a, b, PLUS) < b { return q.rs_low_dyn(cx, a, b) }
+    let r = q.rs_low_path(cx, a, b)
+    if r.1 == b { r.0 } else { T_UNK }
+}
+
+/// `impl A + B`, after the keyword.
+priv fn Q.rs_low_impl(mut q: Q, cx: RsCx, a: u64, b: u64) -> u32 {
+    let mode = q.rs.impl_mode
+    if mode == 0 { return T_UNK }
+    let own = q.rs.impl_own
+    let at = q.rs.impl_preds.len()
+    let none: Vec<RsPred> = []
+    q.rs.impl_preds.push(none)
+    let t = T_UNK
+    if mode == 1 {
+        q.rs_hs(own)
+        let n: u64 = 0
+        if q.rs.hsm.get_view(own) is .Some(v) { n = v.len() }
+        let no: Vec<u32> = []
+        t = q.rs.tab.mk(RTy { k: R_PARAM, m: (n + at).to_u8(), h: rs_mix(own.sym, 77 + at.to_u32()), r: own }, no)
+    } else {
+        // It may depend on every parameter in scope.
+        let args = q.rs_fn_args(own)
+        t = q.rs.tab.mk(RTy { k: R_OPAQUE, h: at.to_u32(), r: own }, args)
+    }
+    let o = RsGen { r: own }
+    q.rs_bounds(cx, a, b, t, mut o)
+    if o.odd { o.preds.push(RsPred { ty: t, tr: NOREF }) }
+    q.rs.impl_preds[at] = move o.preds
+    t
+}
+
+/// The arguments a function's type carries when it stands for itself.
+pub fn Q.rs_fn_args(mut q: Q, r: Ref) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let p = q.w.x.sym(r).parent
+    if p != NONE { let k = q.w.x.sym(Ref { file: r.file, sym: p }).kind; if k == K_IMPL || k == K_INTERFACE { out = q.rs_own_args(Ref { file: r.file, sym: p }) } }
+    for a in q.rs_own_args(r) { out.push(a) }
+    out
+}
+
+priv fn Q.rs_low_dyn(mut q: Q, cx: RsCx, a: u64, b: u64) -> u32 {
+    let o = RsGen { r: NOREF }
+    let i = a
+    if is_punct(cx.toks[a], LP) && past_group(cx.toks, a) == b { return q.rs_low_dyn(cx, a + 1, b - 1) }
+    q.rs_bounds(cx, i, b, T_UNK, mut o)
+    if o.odd { return T_UNK }
+    q.rs_dyn_of(o.preds)
+}
+
+/// The trait object for bounds: the first trait that has members to speak of.
+priv fn Q.rs_dyn_of(mut q: Q, ps: Vec<RsPred>) -> u32 {
+    if ps.len() == 0 { return T_UNK }
+    let at: u64 = 0
+    for i in 0..ps.len() { if !(ps[i].tr.file == q.rust_std() && has(RS_MARKERS, q.w.x.sym(ps[i].tr).h)) { at = i; break } }
+    let p = ps[at]
+    let v = p.args.clone()
+    for x in p.binds { v.push(q.rs.tab.mk(RTy { k: R_BIND, h: x.0 }, [x.1])) }
+    q.rs.tab.mk(RTy { k: R_DYN, m: p.args.len().to_u8(), r: p.tr }, v)
+}
+
+/// The value of a literal integer, underscores and suffix left out.
+pub fn rs_int_value(s: [u8]) -> Option<u64> {
+    let v: u64 = 0
+    let base: u64 = 10
+    let i: u64 = 0
+    if s.len() > 2 && s[0] == '0' { if s[1] == 'x' { base = 16; i = 2 } else if s[1] == 'b' { base = 2; i = 2 } else if s[1] == 'o' { base = 8; i = 2 } }
+    let any = false
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c == '_' { continue }
+        let d: u64 = 99
+        if c >= '0' && c <= '9' { d = (c - '0').to_u64() }
+        else if base == 16 && c >= 'a' && c <= 'f' { d = (c - 'a').to_u64() + 10 }
+        else if base == 16 && c >= 'A' && c <= 'F' { d = (c - 'A').to_u64() + 10 }
+        if d >= base { if (c == 'u' || c == 'i') && any { break }; return .None }
+        if v > 1000000000000000000 / base { return .None }
+        v = v * base + d
+        any = true
+    }
+    if any { .Some(v) } else { .None }
+}
+
+pub fn Q.rs_const_of(mut q: Q, v: u64) -> u32 {
+    let s = "$v"
+    let h = if v < 2147483648 { v.to_u32() } else { hash(std.bytes.of_str(s)) | 2147483648 }
+    q.rs_word(h, std.bytes.of_str(s))
+    let none: Vec<u32> = []
+    q.rs.tab.mk(RTy { k: R_CONST, h }, none)
+}
+
+/// A constant argument or array length.
+fn Q.rs_const(mut q: Q, cx: RsCx, from: u64, b: u64) -> u32 {
+    let a = from
+    let z = b
+    while a < z && is_punct(cx.toks[a], LC) && past_group(cx.toks, a) == z { a += 1; z -= 1 }
+    if a >= z { return T_UNK }
+    let t = cx.toks[a]
+    if a + 1 == z {
+        if t.kind == T_NUM { let v = rs_int_value(cx.src[t.at.to_u64()..t.end.to_u64()]) ?? return T_UNK; return q.rs_const_of(v) }
+        if t.kind == T_IDENT {
+            if t.h == UNDERSCORE { return q.rs_hole() }
+            if t.h == RS_TRUE || t.h == RS_FALSE { q.rs_word(t.h, cx.src[t.at.to_u64()..t.end.to_u64()]); let none: Vec<u32> = []; return q.rs.tab.mk(RTy { k: R_CONST, h: t.h }, none) }
+            let p = q.rs_param(cx.file, cx.owner, t.h)
+            if p != NONE { return p }
+        }
+    }
+    if t.kind == T_IDENT || is_punct(t, PATHSEP) {
+        // A constant whose value is a plain number.
+        let hs: Vec<u32> = []
+        let i = a
+        while i < z && cx.toks[i].kind == T_IDENT { hs.push(cx.toks[i].h); i += 1; if i < z && is_punct(cx.toks[i], PATHSEP) { i += 1 } }
+        if i == z && hs.len() > 0 {
+            let h = q.rs_hit(cx.file, cx.owner, hs, NS_VAL, false)
+            if h.def == DEF_SYM && h.used.to_u64() == hs.len() && q.w.x.sym(h.r).kind == K_CONST { return q.rs_const_item(h.r) }
+        }
+    }
+    T_UNK
+}
+
+/// The value of constant `r` when it is written as a number.
+priv fn Q.rs_const_item(mut q: Q, r: Ref) -> u32 {
+    let y = q.w.x.sym(r)
+    if y.params.len == 0 { return T_UNK }
+    let v = rs_int_value(q.w.x.files[r.file.to_u64()].file.bytes(y.params)) ?? return T_UNK
+    q.rs_const_of(v)
+}
+
+/// The type a path names, and the token after it.
+pub fn Q.rs_low_path(mut q: Q, cx: RsCx, a: u64, b: u64) -> (u32, u64) {
+    let i = a
+    if is_punct(cx.toks[a], LT) {
+        // `<T as Trait>::Name`
+        let e = past_angles(cx.toks, a)
+        if e > b { return (T_UNK, b) }
+        let s = a + 1
+        while s < e - 1 && !rs_kw(cx.toks[s], RS_AS) { s = if is_punct(cx.toks[s], LT) { past_angles(cx.toks, s) } else if is_open(cx.toks[s]) { past_group(cx.toks, s) } else { s + 1 } }
+        let me = q.rs_low(cx, a + 1, if s < e { s } else { e - 1 })
+        let cur = me
+        i = e
+        if s + 1 < e - 1 {
+            let p = q.rs_trait_ref(cx, s + 1, e - 1, me)
+            if p.tr.file == NONE || !(i + 1 < b && is_punct(cx.toks[i], PATHSEP) && cx.toks[i + 1].kind == T_IDENT) { return (T_UNK, rs_path_end(cx.toks, i, b)) }
+            let n = cx.toks[i + 1]
+            q.rs_word(n.h, cx.src[n.at.to_u64()..n.end.to_u64()])
+            i += 2
+            if i < b && is_punct(cx.toks[i], LT) { return (T_UNK, rs_path_end(cx.toks, i, b)) }
+            cur = q.rs_proj_via(p.tr, n.h, me, p.args)
+        }
+        return q.rs_low_assoc(cx, cur, i, b)
+    }
+    let hs: Vec<u32> = []
+    let gs: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let rooted = is_punct(cx.toks[i], PATHSEP)
+    if rooted { i += 1 }
+    while i < b && cx.toks[i].kind == T_IDENT {
+        hs.push(cx.toks[i].h)
+        i += 1
+        let g: u64 = 0
+        if i < b && is_punct(cx.toks[i], LT) { g = i } else if i + 1 < b && is_punct(cx.toks[i], PATHSEP) && is_punct(cx.toks[i + 1], LT) { g = i + 1 }
+        if g > 0 { i = past_angles(cx.toks, g); if i > b { i = b } }
+        else if i < b && is_punct(cx.toks[i], LP) {
+            // `Fn(A) -> B` without `dyn`.
+            return (q.rs_low_dyn(cx, a, b), b)
+        }
+        gs.push(g)
+        ends.push(i)
+        if !(i + 1 < b && is_punct(cx.toks[i], PATHSEP) && cx.toks[i + 1].kind == T_IDENT) { break }
+        i += 1
+    }
+    if hs.len() == 0 { return (T_UNK, b) }
+    let first = a + (if rooted { 1 } else { 0 })
+    if hs[0] == RS_BIGSELF {
+        let me = q.rs_self(cx.file, cx.owner)
+        return q.rs_low_assoc(cx, me, ends[0], b)
+    }
+    if !rooted {
+        let p = q.rs_param(cx.file, cx.owner, hs[0])
+        if p != NONE { return q.rs_low_assoc(cx, p, ends[0], b) }
+    }
+    let _ = first
+    if hs.len() == 1 && cx.file == q.rs.std { let p = q.rs_std_prim(hs[0]); if p != T_UNK { return (p, i) } }
+    let h = q.rs_hit(cx.file, cx.owner, hs, NS_TYPE, rooted)
+    if h.used == 0 { return (T_UNK, i) }
+    let at = (h.used - 1).to_u64()
+    if h.def == DEF_BUILTIN { return q.rs_low_assoc(cx, if h.r.file == NONE && h.r.sym != NONE { h.r.sym } else { T_UNK }, ends[at], b) }
+    if h.def != DEF_SYM { return (T_UNK, i) }
+    let t = q.rs_named(cx, h.r, gs[at])
+    q.rs_low_assoc(cx, t, ends[at], b)
+}
+
+/// Names only the embedded library uses for all integers, all floats.
+priv fn Q.rs_std_prim(q: Q, h: u32) -> u32 {
+    if h == hash(b"int") { return T_ANYI }
+    if h == hash(b"float") { return T_ANYF }
+    if h == hash(b"f16") { return T_F32 + 2 }
+    if h == hash(b"f128") { return T_F32 + 3 }
+    T_UNK
+}
+
+fn rs_path_end(toks: [Tok], a: u64, b: u64) -> u64 {
+    let i = a
+    while i < b {
+        if toks[i].kind == T_IDENT || is_punct(toks[i], PATHSEP) { i += 1 } else if is_punct(toks[i], LT) { i = past_angles(toks, i) } else { break }
+    }
+    if i > b { b } else { i }
+}
+
+/// `::Name::Name` after the type `t`.
+priv fn Q.rs_low_assoc(mut q: Q, cx: RsCx, t: u32, a: u64, b: u64) -> (u32, u64) {
+    let i = a
+    let cur = t
+    while i + 1 < b && is_punct(cx.toks[i], PATHSEP) && cx.toks[i + 1].kind == T_IDENT {
+        let n = cx.toks[i + 1]
+        q.rs_word(n.h, cx.src[n.at.to_u64()..n.end.to_u64()])
+        i += 2
+        let plain = !(i < b && is_punct(cx.toks[i], LT))
+        if !plain { i = past_angles(cx.toks, i) }
+        cur = if plain { q.rs_assoc_ty(cx, cur, n.h) } else { T_UNK }
+    }
+    (cur, if i > b { b } else { i })
+}
+
+/// The type of declaration `r` with the arguments that open at token `g`, or none when it is 0.
+pub fn Q.rs_named(mut q: Q, cx: RsCx, r: Ref, g: u64) -> u32 {
+    let y = q.w.x.sym(r)
+    if y.kind == K_INTERFACE {
+        let p = RsPred { ty: T_UNK, tr: r }
+        if g > 0 { let e = past_angles(cx.toks, g); p.args = q.rs_low_list(cx, g + 1, e - 1) }
+        return q.rs_dyn_of([p])
+    }
+    if !is_type_kind(y.kind) { return T_UNK }
+    q.rs_hs(r)
+    let want: u64 = 0
+    if q.rs.hsm.get_view(r) is .Some(v) { want = v.len() }
+    let args: Vec<u32> = []
+    if g > 0 && want > 0 { let e = past_angles(cx.toks, g); args = q.rs_low_list(cx, g + 1, e - 1); if args.len() > want { args.truncate(want) } }
+    if args.len() < want {
+        let gi = q.rs_gen(r).to_u64()
+        let bare = args.len() == 0 && q.rs.holes
+        while args.len() < want {
+            let d = q.rs.gens[gi].defs[args.len()]
+            // `Vec` in a path of an expression is `Vec<_>`; `HashMap<K, V>` has its default.
+            if d == NONE || bare { args.push(q.rs_hole()); continue }
+            args.push(q.rs.tab.sub(d, REnv { o1: r, a1: args.clone() }))
+        }
+    }
+    if y.kind != K_ALIAS { return q.rs.tab.adt(r, args) }
+    let t = q.rs_alias(r)
+    q.rs.tab.sub(t, REnv { o1: r, a1: args })
+}
+
+/// What an alias, associated type, constant, static or field is declared to be, in terms of the
+/// parameters around it.
+pub fn Q.rs_alias(mut q: Q, r: Ref) -> u32 {
+    if q.rs.ty_of.lookup(r) is .Some(t) { return t }
+    q.rs.ty_of.insert(r, T_UNK)
+    let y = q.w.x.sym(r)
+    let mode = q.rs.impl_mode
+    let holes = q.rs.holes
+    q.rs.impl_mode = 0
+    q.rs.holes = false
+    let t = q.rs_low_text(r.file, r.sym, y.ty)
+    q.rs.impl_mode = mode
+    q.rs.holes = holes
+    q.rs.ty_of.insert(r, t)
+    t
+}
+
+pub fn Q.rs_low_text(mut q: Q, file: u32, owner: u32, t: Txt) -> u32 {
+    if t.len == 0 { return T_UNK }
+    let src: Vec<u8> = q.w.x.files[file.to_u64()].file.bytes(t).to_vec()
+    let toks: Vec<Tok> = []
+    lex(.Rust, src, mut toks)
+    q.rs_low(RsCx { toks: toks.view_of(), src: src.view_of(), file, owner }, 0, toks.len() - 1)
+}
+
+/// `<me as tr<args>>::h`, not worked out yet.
+pub fn Q.rs_proj_of(mut q: Q, tr: Ref, h: u32, me: u32, args: [u32]) -> u32 {
+    if me == T_UNK { return T_UNK }
+    let v: Vec<u32> = [me]
+    for a in args { v.push(a) }
+    q.rs.tab.mk(RTy { k: R_PROJ, h, r: tr }, v)
+}
+
+/// The same, when `h` may be declared by a supertrait of `tr`.
+pub fn Q.rs_proj_via(mut q: Q, tr: Ref, h: u32, me: u32, args: [u32]) -> u32 {
+    if q.rs_child(tr, h, 1).file != NONE { return q.rs_proj_of(tr, h, me, args) }
+    let ps: Vec<RsPred> = [RsPred { ty: me, tr, args: args.to_vec() }]
+    q.rs_supers(mut ps)
+    for p in ps { if q.rs_child(p.tr, h, 1).file != NONE { return q.rs_proj_of(p.tr, h, me, p.args) } }
+    T_UNK
+}
+
+/// Adds the supertraits of each predicate, theirs too, carrying bindings along.
+pub fn Q.rs_supers(mut q: Q, mut ps: Vec<RsPred>) {
+    let i: u64 = 0
+    while i < ps.len() && ps.len() < 80 {
+        let p = ps[i].clone()
+        i += 1
+        if p.tr.file == NONE { continue }
+        let g = q.rs_gen(p.tr).to_u64()
+        let ups: Vec<RsPred> = []
+        for u in q.rs.gens[g].supers { ups.push(u.clone()) }
+        if ups.len() == 0 { continue }
+        let all: Vec<u32> = [p.ty]
+        for a in p.args { all.push(a) }
+        let e = REnv { o1: p.tr, a1: all }
+        for u in ups {
+            let n = RsPred { ty: q.rs.tab.sub(u.ty, e), tr: u.tr, args: [], binds: [] }
+            for a in u.args { n.args.push(q.rs.tab.sub(a, e)) }
+            for b in u.binds { n.binds.push((b.0, q.rs.tab.sub(b.1, e))) }
+            for b in p.binds { n.binds.push(b) }
+            let seen = false
+            for o in ps { if o.tr == n.tr && o.ty == n.ty && same_u32(o.args, n.args) { seen = true; break } }
+            if !seen { ps.push(n) }
+        }
+    }
+}
+
+fn same_u32(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// `T::h` for a type parameter, `Self::h`, or `Type::h`.
+fn Q.rs_assoc_ty(mut q: Q, cx: RsCx, t: u32, h: u32) -> u32 {
+    let y = q.rs.tab.at(q.rs.tab.res(t))
+    if y.k == R_UNK { return T_UNK }
+    // In an impl, what the impl itself declares.
+    let own = if cx.owner == NONE { NONE } else { enclosing_type(q.w.x.files[cx.file.to_u64()].file, cx.owner) }
+    if own != NONE {
+        let r = Ref { file: cx.file, sym: own }
+        let k = q.w.x.sym(r).kind
+        if k == K_IMPL {
+            let i = q.rs_impl(r).to_u64()
+            if q.rs.impl_list[i].self_ == t {
+                let c = q.rs_child(r, h, 1)
+                if c.file != NONE { return q.rs_alias(c) }
+                let tr = q.rs.impl_list[i].tr
+                if tr.file != NONE { let args = q.rs.impl_list[i].args.clone(); let p = q.rs_proj_via(tr, h, t, args); if p != T_UNK { return p } }
+            }
+        }
+    }
+    if y.k == R_PARAM {
+        if y.h == RS_BIGSELF {
+            let args = q.rs_own_args(y.r)
+            return q.rs_proj_via(y.r, h, t, args[1..])
+        }
+        let p = q.rs_bound_with(cx, t, y.h, h)
+        if p.tr.file != NONE { return q.rs_proj_of(p.tr, h, t, p.args) }
+        return T_UNK
+    }
+    if y.k == R_PROJ || y.k == R_OPAQUE {
+        // Whatever trait declares it; more than one leaves it open.
+        let found = NOREF
+        for tr in q.rs_traits_with(h) { if q.rs_child(tr, h, 1).file != NONE { if found.file != NONE { return T_UNK }; found = tr } }
+        if found.file == NONE { return T_UNK }
+        q.rs_hs(found)
+        let n: u64 = 0
+        if q.rs.hsm.get_view(found) is .Some(v) { n = v.len() }
+        return if n == 1 { q.rs_proj_of(found, h, t, []) } else { T_UNK }
+    }
+    for tr in q.rs_traits_with(h) {
+        if q.rs_child(tr, h, 1).file == NONE { continue }
+        let args: Vec<u32> = []
+        q.rs_hs(tr)
+        let n: u64 = 0
+        if q.rs.hsm.get_view(tr) is .Some(v) { n = v.len() }
+        for _i in 1..n { args.push(T_UNK) }
+        let s = q.rs_select(tr, t, args, 0)
+        if s.k == 1 { return q.rs_proj_of(tr, h, t, args) }
+    }
+    T_UNK
+}
+
+/// Traits that declare something named `h`.
+pub fn Q.rs_traits_with(mut q: Q, h: u32) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    let old = q.w.x.find(RS_STUB) ?? NONE
+    for r in q.rust_traits_with(h) { if r.file != old && !out.contains(r) { out.push(r) } }
+    if q.rs.near.lookup(h) is .Some(v) { for r in v { let p = q.w.x.sym(r).parent; if p != NONE && q.w.x.sym(Ref { file: r.file, sym: p }).kind == K_INTERFACE { out.push(Ref { file: r.file, sym: p }) } } }
+    out
+}
+
+/// The bound of parameter `ph` in force at the context's owner whose trait declares type `h`.
+/// Reads bounds as text, as the bounds that ask may still be under way.
+priv fn Q.rs_bound_with(mut q: Q, cx: RsCx, t: u32, ph: u32, h: u32) -> RsPred {
+    let s = cx.owner
+    while s != NONE {
+        let r = Ref { file: cx.file, sym: s }
+        let y = q.w.x.sym(r)
+        if y.tparams.len > 0 && y.kind != K_VARIANT && y.kind != K_MODULE {
+            let src: Vec<u8> = q.w.x.files[r.file.to_u64()].file.bytes(y.tparams).to_vec()
+            let toks: Vec<Tok> = []
+            lex(.Rust, src, mut toks)
+            let c2 = RsCx { toks: toks.view_of(), src: src.view_of(), file: r.file, owner: s }
+            let n = toks.len() - 1
+            let i: u64 = 0
+            while i < n {
+                let e = rs_part_end(toks, i, n)
+                if i + 2 < e && toks[i].kind == T_IDENT && toks[i].h == ph && is_punct(toks[i + 1], COLON) {
+                    let z = rs_find(toks, i + 2, e, EQ)
+                    let j = i + 2
+                    while j < z {
+                        let m = rs_find(toks, j, z, PLUS)
+                        if toks[j].kind == T_IDENT || is_punct(toks[j], PATHSEP) {
+                            let p = q.rs_trait_ref(c2, j, m, t)
+                            if p.tr.file != NONE {
+                                let ps: Vec<RsPred> = [p]
+                                q.rs_supers(mut ps)
+                                for x in ps { if q.rs_child(x.tr, h, 1).file != NONE { return x.clone() } }
+                            }
+                        }
+                        j = m + 1
+                    }
+                }
+                i = e + 1
+            }
+        }
+        s = y.parent
+    }
+    // A bound from elsewhere: the body's own.
+    for i in 0..q.rs.penv.len() { if q.rs.penv[i].ty == t { let tr = q.rs.penv[i].tr; if q.rs_child(tr, h, 1).file != NONE { return q.rs.penv[i].clone() } } }
+    RsPred { ty: t, tr: NOREF }
+}
+
+// ---- Declarations
+
+pub fn Q.rs_impl(mut q: Q, r: Ref) -> u32 {
+    if q.rs.impl_of.lookup(r) is .Some(i) { return i }
+    let n = q.rs.impl_list.len().to_u32()
+    q.rs.impl_of.insert(r, n)
+    q.rs.impl_list.push(RsImpl { r, odd: true })
+    let mode = q.rs.impl_mode
+    let holes = q.rs.holes
+    q.rs.impl_mode = 0
+    q.rs.holes = false
+    let y = q.w.x.sym(r)
+    let o = RsImpl { r }
+    let src: Vec<u8> = q.w.x.files[r.file.to_u64()].file.side_text(y).to_vec()
+    let toks: Vec<Tok> = []
+    lex(.Rust, src, mut toks)
+    o.self_ = q.rs_low(RsCx { toks: toks.view_of(), src: src.view_of(), file: r.file, owner: r.sym }, 0, toks.len() - 1)
+    q.rs.impl_list[n.to_u64()].self_ = o.self_
+    if y.ty.len > 0 {
+        let s2: Vec<u8> = q.w.x.files[r.file.to_u64()].file.bytes(y.ty).to_vec()
+        lex(.Rust, s2, mut toks)
+        o.neg = is_punct(toks[0], BANG)
+        let p = q.rs_trait_ref(RsCx { toks: toks.view_of(), src: s2.view_of(), file: r.file, owner: r.sym }, 0, toks.len() - 1, o.self_)
+        o.tr = p.tr
+        o.args = p.args.clone()
+        o.odd = p.tr.file == NONE
+    }
+    q.rs.impl_mode = mode
+    q.rs.holes = holes
+    q.rs.impl_list[n.to_u64()] = move o
+    n
+}
+
+/// The signature of function `r`.
+pub fn Q.rs_fn(mut q: Q, r: Ref) -> u32 {
+    if q.rs.fn_of.lookup(r) is .Some(i) { return i }
+    let n = q.rs.fns.len().to_u32()
+    q.rs.fn_of.insert(r, n)
+    q.rs.fns.push(RsFn { r })
+    let y = q.w.x.sym(r)
+    let o = RsFn { r }
+    if y.parent != NONE { let k = q.w.x.sym(Ref { file: r.file, sym: y.parent }).kind; if k == K_IMPL || k == K_INTERFACE { o.owner = Ref { file: r.file, sym: y.parent } } }
+    let gi = q.rs_gen(r).to_u64()
+    let mode = q.rs.impl_mode
+    let own = q.rs.impl_own
+    let holes = q.rs.holes
+    q.rs.holes = false
+    let saved: Vec<Vec<RsPred>> = []
+    std.mem.swap(mut saved, mut q.rs.impl_preds)
+    q.rs.impl_own = r
+    q.rs.impl_mode = 1
+    let src: Vec<u8> = q.w.x.files[r.file.to_u64()].file.side_text(y).to_vec()
+    let toks: Vec<Tok> = []
+    lex(.Rust, src, mut toks)
+    let cx = RsCx { toks: toks.view_of(), src: src.view_of(), file: r.file, owner: r.sym }
+    if is_punct(toks[0], LP) {
+        let e = past_group(toks, 0)
+        let j: u64 = 1
+        let first = true
+        while j + 1 < e {
+            let z = rs_part_end(toks, j, e - 1)
+            let s = j
+            while s < z && is_punct(toks[s], HASH) { s = past_group(toks, s + 1) }
+            j = z + 1
+            if s >= z { continue }
+            if first {
+                first = false
+                // `self`, `&self`, `&'a mut self`, `mut self`, `self: T`
+                let k = s
+                let by: u8 = SELF_VAL
+                if is_punct(toks[k], AMP) { by = SELF_REF; k += 1; if toks[k].kind == T_LIFETIME { k += 1 } }
+                if k < z && rs_kw(toks[k], RS_MUT) { if by == SELF_REF { by = SELF_MUT }; k += 1 }
+                if k < z && rs_kw(toks[k], RS_SELF) {
+                    let me = q.rs_self(r.file, r.sym)
+                    o.me = by
+                    if k + 1 < z && is_punct(toks[k + 1], COLON) { o.self_ = q.rs_low(cx, k + 2, z); o.me = SELF_TY; if o.self_ == me { o.me = SELF_VAL } }
+                    else { o.self_ = if by == SELF_VAL { me } else { q.rs.tab.ref_to(me, if by == SELF_MUT { 1 } else { 0 }) } }
+                    continue
+                }
+            }
+            if is_punct(toks[s], ELLIPSIS) { o.many = true; continue }
+            let c = rs_find_colon(toks, s, z)
+            if c >= z { o.params.push(q.rs_low(cx, s, z)); continue }
+            if is_punct(toks[c + 1], ELLIPSIS) { o.many = true; continue }
+            o.params.push(q.rs_low(cx, c + 1, z))
+        }
+        let anon: Vec<Vec<RsPred>> = []
+        std.mem.swap(mut anon, mut q.rs.impl_preds)
+        o.anon = anon.len().to_u32()
+        for i in 0..anon.len() {
+            let h = rs_mix(r.sym, 77 + i.to_u32())
+            q.rs_word(h, b"impl Trait")
+            q.rs.gens[gi].hs.push(h)
+            q.rs.gens[gi].defs.push(NONE)
+            q.rs.gens[gi].konst.push(false)
+            for p in anon[i] { if p.tr.file == NONE { q.rs.gens[gi].odd = true } else { q.rs.gens[gi].preds.push(p.clone()) } }
+        }
+        o.ret = T_UNIT
+        if is_punct(toks[e], ARROW) {
+            q.rs.impl_mode = 2
+            let w = e + 1
+            while w < toks.len() - 1 && !rs_kw(toks[w], RS_WHERE) { w += 1 }
+            o.ret = q.rs_low(cx, e + 1, w)
+        }
+        std.mem.swap(mut o.opaque, mut q.rs.impl_preds)
+        if y.flags & S_ASYNC != 0 { o.ret = q.rs.tab.one(R_ASYNC, 0, o.ret) }
+    }
+    q.rs.holes = holes
+    q.rs.impl_mode = mode
+    q.rs.impl_own = own
+    q.rs.impl_preds = move saved
+    q.rs.fns[n.to_u64()] = move o
+    n
+}
+
+/// The `:` between a parameter's pattern and its type.
+fn rs_find_colon(toks: [Tok], a: u64, b: u64) -> u64 {
+    let i = a
+    while i < b && !is_punct(toks[i], COLON) { i = if is_open(toks[i]) { past_group(toks, i) } else { i + 1 } }
+    if i > b { b } else { i }
+}
+
+/// The fields and variants of `r`.
+pub fn Q.rs_adt(mut q: Q, r: Ref) -> u32 {
+    if q.rs.adt_of.lookup(r) is .Some(i) { return i }
+    let n = q.rs.adts.len().to_u32()
+    q.rs.adt_of.insert(r, n)
+    q.rs.adts.push(RsAdt { r, open: true })
+    let mode = q.rs.impl_mode
+    let holes = q.rs.holes
+    q.rs.impl_mode = 0
+    q.rs.holes = false
+    let y = q.w.x.sym(r)
+    let o = RsAdt { r, enum_: y.kind == K_ENUM, union_: y.flags & S_OPAQUE != 0 }
+    if y.params.len > 0 {
+        let toks: Vec<Tok> = []
+        lex(.Rust, q.w.x.files[r.file.to_u64()].file.bytes(y.params), mut toks)
+        let i: u64 = 0
+        while i + 2 < toks.len() {
+            if is_punct(toks[i], HASH) && is_punct(toks[i + 1], LB) {
+                let e = past_group(toks, i + 1)
+                if rs_kw(toks[i + 2], hash(b"derive")) { for j in i + 3..e { if toks[j].kind == T_IDENT && !is_punct(toks[j + 1], PATHSEP) { o.derives.push(toks[j].h) } } }
+                else if !has(RS_TAME, toks[i + 2].h) || rs_kw(toks[i + 2], hash(b"cfg_attr")) { o.open = true }
+                i = e
+            } else { i += 1 }
+        }
+    }
+    if !o.enum_ { o.vars.push(q.rs_variant(r, y)) }
+    else {
+        let i = r.sym.to_u64() + 1
+        loop {
+            if i >= q.w.x.files[r.file.to_u64()].file.syms.len() { break }
+            let v = q.w.x.files[r.file.to_u64()].file.syms[i]
+            if v.start >= y.end { break }
+            if v.kind == K_VARIANT && v.parent == r.sym { o.vars.push(q.rs_variant(Ref { file: r.file, sym: i.to_u32() }, v)) }
+            i += 1
+        }
+    }
+    q.rs.impl_mode = mode
+    q.rs.holes = holes
+    q.rs.adts[n.to_u64()] = move o
+    n
+}
+
+priv fn Q.rs_variant(mut q: Q, r: Ref, y: Sym) -> RsVariant {
+    let o = RsVariant { r, h: y.h, off: y.flags & (S_OFF | S_CFG) != 0 }
+    let tuple = if y.kind == K_VARIANT { y.tparams } else { y.ty }
+    if tuple.len > 0 {
+        o.shape = V_TUPLE
+        let src: Vec<u8> = q.w.x.files[r.file.to_u64()].file.bytes(tuple).to_vec()
+        let toks: Vec<Tok> = []
+        lex(.Rust, src, mut toks)
+        let cx = RsCx { toks: toks.view_of(), src: src.view_of(), file: r.file, owner: r.sym }
+        let e = toks.len() - 1
+        if e < 2 { return o }
+        let j: u64 = 1
+        let k: u64 = 0
+        while j + 1 < e {
+            let z = rs_part_end(toks, j, e - 1)
+            let s = j
+            j = z + 1
+            while s < z && is_punct(toks[s], HASH) { s = past_group(toks, s + 1) }
+            if s >= z { continue }
+            let open = y.kind == K_VARIANT
+            if rs_kw(toks[s], RS_PUB) { open = true; s += 1; if s < z && is_punct(toks[s], LP) && rs_kw(toks[s + 1], RS_CRATE) || s < z && is_punct(toks[s], LP) && (rs_kw(toks[s + 1], RS_SUPER) || rs_kw(toks[s + 1], RS_IN) || rs_kw(toks[s + 1], RS_SELF)) { s = past_group(toks, s) } }
+            else if rs_kw(toks[s], RS_CRATE) && s + 1 < z && !is_punct(toks[s + 1], PATHSEP) { open = true; s += 1 }
+            let t = q.rs_low(cx, s, z)
+            let nm = "$k"
+            let h = hash(std.bytes.of_str(nm))
+            q.rs_word(h, std.bytes.of_str(nm))
+            o.fields.push(RsField { h, ty: t, r, open })
+            k += 1
+        }
+        return o
+    }
+    let named = y.flags & S_PROPERTY != 0
+    let i = r.sym.to_u64() + 1
+    loop {
+        if i >= q.w.x.files[r.file.to_u64()].file.syms.len() { break }
+        let f = q.w.x.files[r.file.to_u64()].file.syms[i]
+        if f.start >= y.end { break }
+        if f.kind == K_FIELD && f.parent == r.sym {
+            named = true
+            let fr = Ref { file: r.file, sym: i.to_u32() }
+            let t = q.rs_alias(fr)
+            o.fields.push(RsField { h: f.h, ty: t, r: fr, open: f.flags & S_PRIVATE == 0 || y.kind == K_VARIANT })
+        }
+        i += 1
+    }
+    if named { o.shape = V_NAMED }
+    o
+}
