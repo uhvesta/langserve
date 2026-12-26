@@ -24,12 +24,21 @@ pub fn find_local(cx: Cx, h: u32, pos: u32) -> u32 {
     }
     let before = NONE
     let after = NONE
+    // Python scopes hold a name for their whole length, so the innermost one wins outright.
+    let inner: u32 = 0
+    let py = cx.lang is .Python
     while lo < cx.order.len() {
         let i = cx.order[lo]
         let l = cx.locals[i.to_u64()]
         if l.h != h { break }
         if l.at == pos { return i }
         if l.from <= pos && pos < l.to {
+            if py && l.from > inner {
+                inner = l.from
+                before = NONE
+                after = NONE
+            }
+            if py && l.from < inner { lo += 1; continue }
             if l.at < pos { before = i } else if after == NONE { after = i }
         }
         lo += 1
@@ -136,6 +145,7 @@ pub fn Q.sym_ty(mut q: Q, r: Ref, args: Vec<Ty>) -> Ty {
     }
     if y.kind == K_MODULE { return q.rust_mod_ty(r) }
     if y.kind == K_FIELD || y.kind == K_VAR || y.kind == K_CONST {
+        if q.is_py(r.file) { return q.py_value(r, args) }
         let env = q.env_for(r, args)
         return q.eval_text(r.file, if y.parent == NONE { r.sym } else { y.parent }, move env, y.ty)
     }
@@ -147,9 +157,21 @@ pub fn Q.sym_hit(mut q: Q, r: Ref, args: Vec<Ty>) -> Hit {
     Hit { def: DEF_SYM, r, ty }
 }
 
-/// Members of a predeclared type, from the embedded stubs.
-priv fn Q.stub_member(mut q: Q, t: Ty, h: u32) -> Hit {
-    let n = match t.name { "map" => "dict", "slice" => "list", "tuple" => "tuple", _ => t.name.clone() }
+/// Members of a predeclared type, from the embedded stubs. `py` when Python asks, whose lists
+/// are complete for the common types.
+pub fn Q.stub_member(mut q: Q, t: Ty, h: u32, py: bool) -> Hit {
+    if py {
+        let n = match t.name { "Sequence" => "list", "Mapping" => "dict", _ => t.name.clone() }
+        let f = q.w.x.find(PY_STUB) ?? return Hit.none()
+        for c in q.w.x.within(f, hash(std.bytes.of_str(n))) {
+            if q.w.x.sym(c).parent != NONE { continue }
+            for r in q.w.x.kids_of(c, h) { return q.sym_hit(r, t.args) }
+        }
+        if n == "bool" { return q.stub_member(Ty.builtin("int"), h, true) }
+        for e in PY_EXACT { if e == t.name { return Hit.absent() } }
+        return Hit.none()
+    }
+    let n = match t.name { "map" => "dict", "slice" => "list", _ => t.name.clone() }
     for path in [PY_STUB, RS_STUB] {
         if q.w.x.find(path) is .Some(f) {
             for r in q.w.x.named(h) {
@@ -176,7 +198,9 @@ pub fn Q.call(mut q: Q, f: Ty) -> Ty {
     let y = q.w.x.sym(f.r)
     if y.kind == K_VARIANT { return Ty { k: TY_INST, r: Ref { file: f.r.file, sym: y.parent } } }
     if y.kind == K_CTOR { return Ty { k: TY_INST, r: Ref { file: f.r.file, sym: y.parent }, args: f.args.clone() } }
+    if q.trace && y.flags & S_MANY != 0 { q.doubt = true }
     if y.kind == K_MACRO || y.flags & S_OPAQUE != 0 { return Ty {} }
+    if q.is_py(f.r.file) { return q.py_result(f) }
     let env = q.env_for(f.r, f.args)
     q.eval_text(f.r.file, f.r.sym, move env, y.ty)
 }
@@ -184,6 +208,7 @@ pub fn Q.call(mut q: Q, f: Ty) -> Ty {
 /// The type of local `i` of `cx`.
 pub fn Q.local_ty(mut q: Q, cx: Cx, i: u32) -> Ty {
     if q.depth > 24 || q.burn() { return Ty {} }
+    if cx.lang is .Python { return q.py_local(cx, i) }
     if cx.lang is .Go { return q.go_local(cx, i) }
     q.depth += 1
     let r = q.local_ty_at(cx, i)
@@ -191,12 +216,19 @@ pub fn Q.local_ty(mut q: Q, cx: Cx, i: u32) -> Ty {
     r
 }
 
-priv fn Q.local_ty_at(mut q: Q, cx: Cx, i: u32) -> Ty {
+pub fn Q.local_ty_at(mut q: Q, cx: Cx, i: u32) -> Ty {
     let l = cx.locals[i.to_u64()]
     if l.how == L_OPAQUE || l.how == L_TPARAM || l.how == L_TYPESWITCH { return Ty {} }
     if l.how == L_SELF {
         if l.ty_b > l.ty_a { return q.type_at(cx, l.ty_a.to_u64(), l.ty_b.to_u64()) }
-        return q.self_ty(cx.file, enclosing(q.w.x.files[cx.file.to_u64()].file, l.at))
+        let o = enclosing(q.w.x.files[cx.file.to_u64()].file, l.at)
+        let me = q.self_ty(cx.file, o)
+        // A class method's receiver is the class.
+        if cx.lang is .Python && o != NONE {
+            let y = q.w.x.files[cx.file.to_u64()].file.syms[o.to_u64()]
+            if y.flags & S_CLSM != 0 || y.h == H_NEW || y.h == hash(b"__init_subclass__") || y.h == hash(b"__class_getitem__") { return me.as_type() }
+        }
+        return me
     }
     if l.ty_b > l.ty_a { return q.type_at(cx, l.ty_a.to_u64(), l.ty_b.to_u64()) }
     if l.in_b <= l.in_a { return Ty {} }
@@ -209,6 +241,16 @@ priv fn Q.local_ty_at(mut q: Q, cx: Cx, i: u32) -> Ty {
     }
     if l.how == L_UNWRAP { return if t.is_b("Option") || t.is_b("Result") { t.arg(0) } else { Ty {} } }
     if l.how == L_WITH {
+        if t.is_b("ctx") {
+            let v = t.arg(0)
+            return if l.of <= 1 { v } else if v.is_b("tuple") { v.arg(l.nth.to_u64()) } else { Ty {} }
+        }
+        if cx.lang is .Python {
+            let e = q.member(t, hash(b"__enter__"), cx.file)
+            if e.def != DEF_SYM { e = q.member(t, hash(b"__aenter__"), cx.file) }
+            let v = if e.def == DEF_SYM { q.py_invoke(t, e.ty) } else { Ty {} }
+            return if l.of <= 1 { v } else if v.is_b("tuple") { v.arg(l.nth.to_u64()) } else { Ty {} }
+        }
         let m = q.member(t, hash(b"__enter__"), 0)
         if m.def != DEF_SYM { return Ty {} }
         return q.call(m.ty)
@@ -226,15 +268,17 @@ priv fn Q.local_ty_at(mut q: Q, cx: Cx, i: u32) -> Ty {
 pub fn Q.element(mut q: Q, cx: Cx, t: Ty) -> Ty {
     if t.k == TY_BUILTIN {
         if t.name == "map" { return t.arg(if cx.lang is .Go { 1 } else { 0 }) }
-        if t.name == "slice" || t.name == "array" || t.name == "list" || t.name == "set" || t.name == "iter" || t.name == "Vec" || t.name == "chan" { return t.arg(0) }
+        if t.name == "slice" || t.name == "array" || t.name == "list" || t.name == "set" || t.name == "iter" || t.name == "Vec" || t.name == "chan" || t.name == "Sequence" || t.name == "dict" || t.name == "Mapping" { return t.arg(0) }
         if t.name == "str" || t.name == "bytes" { return if t.name == "str" { Ty.builtin("str") } else { Ty.builtin("int") } }
         if t.name == "string" && cx.lang is .Go { return Ty.builtin("rune") }
         return Ty {}
     }
+    if t.k == TY_TYPE && cx.lang is .Python { return if q.py_is_enum(t, 0) { t.instance() } else { Ty {} } }
     if t.k != TY_INST { return Ty {} }
     if cx.lang is .Go { return q.element(cx, q.go_underlying(t)) }
-    if cx.lang is .Java || cx.lang is .Python {
-        let m = q.member(t, if cx.lang is .Java { hash(b"iterator") } else { hash(b"__iter__") }, 0)
+    if cx.lang is .Python { return q.py_element(t) }
+    if cx.lang is .Java {
+        let m = q.member(t, hash(b"iterator"), 0)
         if m.def == DEF_SYM {
             let it = q.call(m.ty)
             return it.arg(0)
@@ -286,11 +330,12 @@ pub fn Q.name(mut q: Q, cx: Cx, h: u32, pos: u32) -> Hit {
 
 pub fn Q.global(mut q: Q, cx: Cx, h: u32, pos: u32) -> Hit {
     if cx.env.get(h) is .Some(t) { return Hit { def: DEF_BUILTIN, ty: t.as_type() } }
+    if cx.doc && cx.lang is .Python && !q.py_inner(cx.file, h) { return q.py_name(cx.file, h) }
     let owner = if !cx.doc { cx.owner } else { enclosing(q.w.x.files[cx.file.to_u64()].file, pos) }
     match cx.lang {
         .Go => q.go_name(cx.file, h)
         .Java => q.java_name(cx.file, owner, h)
-        .Python => q.py_name(cx.file, h)
+        .Python => q.py_scoped(cx, owner, h, pos)
         .Rust => q.rust_name(cx.file, owner, h)
         .Starlark => q.star_name(cx.file, h)
     }
@@ -299,7 +344,7 @@ pub fn Q.global(mut q: Q, cx: Cx, h: u32, pos: u32) -> Hit {
 /// Member `h` of a value or type. `from` is the file asking, for relative paths.
 pub fn Q.member(mut q: Q, t: Ty, h: u32, from: u32) -> Hit {
     if t.k == TY_UNKNOWN || q.burn() { return Hit.none() }
-    if t.k == TY_BUILTIN || t.k == TY_BUILTIN_TYPE { return q.stub_member(t, h) }
+    if t.k == TY_BUILTIN || t.k == TY_BUILTIN_TYPE { return q.stub_member(t, h, from != NONE && q.w.x.files.len() > from.to_u64() && q.is_py(from)) }
     if t.k == TY_PKG { return q.pkg_member(t, h, from) }
     if t.k == TY_INST || t.k == TY_TYPE {
         let lang = q.w.x.files[t.r.file.to_u64()].file.lang
