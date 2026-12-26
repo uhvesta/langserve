@@ -1,0 +1,2 @@
+# peer module
+WORD = "w"

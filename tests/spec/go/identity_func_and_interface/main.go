@@ -27,14 +27,14 @@ var t [3]int
 func use() {
 	f = g
 	f = h // ERROR variadic differs
-	i = j
-	j = i
+	i = j // ERROR M is a named type
+	j = i // ERROR M is a named type
 	i = k
 	l = m
 	n = o
 	q = r
 	s = t
-	var x *[]func(M) = new([]func(interface {
+	var x *[]func(M) = new([]func(interface { // ERROR M is not the literal
 		A()
 		B()
 	}))

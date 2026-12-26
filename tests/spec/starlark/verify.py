@@ -156,7 +156,7 @@ class Runner:
                 m = re.search(r'@T(\d+)@ (\S+)', b)
                 if m:
                     seen_types[int(m.group(1))] = m.group(2)
-            if not b.startswith('ERROR: '):
+            if not b.startswith('ERROR: ') or b.rstrip().endswith('previously declared here'):
                 continue
             at = self.where(b)
             if at:
