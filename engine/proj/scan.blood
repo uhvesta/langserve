@@ -304,6 +304,91 @@ fn xml_tag(s: str, tag: str) -> str {
     s[a + tag.len() + 2..b].trim()
 }
 
+/// Locates a Maven coordinate jar in the local Maven repository or Gradle module cache.
+fn find_java_jar(m2: str, gradle_cache: str, g: str, a: str, v: str) -> str needs { std.sys.Fs } {
+    let jar = "$m2/${g.replace(".", "/")}/$a/$v/$a-$v.jar"
+    if is_there(jar) { return jar }
+    let gdir = "$gradle_cache/$g/$a/$v"
+    for h in names_in(gdir) {
+        let gj = "$gdir/$h/$a-$v.jar"
+        if is_there(gj) { return gj }
+    }
+    ""
+}
+
+/// Adds a Maven coordinate jar (or its `-jvm` KMP variant) to `p.classpath` if present locally.
+fn add_java_jar(mut p: Project, m2: str, gradle_cache: str, g: str, a: str, v: str) -> bool needs { std.sys.Fs } {
+    if g == "" || a == "" || v == "" || g.contains("$$") || v.contains("$$") || v.contains("[") || v.contains(",") { return false }
+    let jar = find_java_jar(m2, gradle_cache, g, a, v)
+    if jar == "" && !a.ends_with("-jvm") { jar = find_java_jar(m2, gradle_cache, g, "$a-jvm", v) }
+    if jar == "" { return false }
+    if !p.classpath.contains(jar) { p.classpath.push(jar) }
+    true
+}
+
+/// Resolves a version string from a TOML value (either `"1.2.3"` or `{ ref = "..." }` / `{ prefer = "..." }`).
+fn gradle_ver(v: toml.Value, vers: Map<str, str>) -> str {
+    if v is .Str(s) { return s.clone() }
+    let r = ts(v, "ref")
+    if r != "" { return vers.lookup_str(r) ?? "" }
+    let pref = ts(v, "prefer")
+    if pref != "" { return pref }
+    let strict = ts(v, "strictly")
+    if strict != "" { return strict }
+    ts(v, "require")
+}
+
+/// Reads dependencies declared in a Gradle version catalog (`gradle/libs.versions.toml`).
+fn scan_gradle_catalog(cat_path: str, m2: str, gradle_cache: str, mut p: Project) -> (u64, u64) needs { std.sys.Fs } {
+    let doc = toml.parse(slurp(cat_path) ?? return (0, 0)) ?? return (0, 0)
+    let vers: Map<str, str> = Map.new()
+    if doc.get("versions") is .Some(vt) {
+        for e in table_entries(vt) {
+            if e.value is .Str(s) { vers.insert(e.key.clone(), s.clone()) }
+        }
+    }
+    let found: u64 = 0
+    let miss: u64 = 0
+    if doc.get("libraries") is .Some(lt) {
+        for e in table_entries(lt) {
+            let g = ""
+            let a = ""
+            let v = ""
+            if e.value is .Str(s) {
+                let parts = std.text.split(s, ":")
+                if parts.len() >= 3 { g = parts[0].clone(); a = parts[1].clone(); v = parts[2].clone() }
+            } else {
+                let m = ts(e.value, "module")
+                if m != "" {
+                    let parts = std.text.split(m, ":")
+                    if parts.len() >= 2 { g = parts[0].clone(); a = parts[1].clone() }
+                } else {
+                    g = ts(e.value, "group")
+                    a = ts(e.value, "name")
+                }
+                if e.value.get("version") is .Some(vx) { v = gradle_ver(vx, vers) }
+            }
+            if g == "" || a == "" || v == "" || v.contains("[") || v.contains(",") { continue }
+            if add_java_jar(mut p, m2, gradle_cache, g, a, v) { found += 1 } else { miss += 1 }
+        }
+    }
+    if doc.get("plugins") is .Some(pt) {
+        for e in table_entries(pt) {
+            let pid = ts(e.value, "id")
+            if pid == "org.jetbrains.kotlin.jvm" || pid == "kotlin" {
+                if e.value.get("version") is .Some(vx) {
+                    let kv = gradle_ver(vx, vers)
+                    if kv != "" {
+                        let _ = add_java_jar(mut p, m2, gradle_cache, "org.jetbrains.kotlin", "kotlin-stdlib", kv)
+                        let _ = add_java_jar(mut p, m2, gradle_cache, "org.jetbrains.kotlin", "kotlin-reflect", kv)
+                    }
+                }
+            }
+        }
+    }
+    (found, miss)
+}
+
 fn scan_java(root: str, manifests: Vec<str>, _x: Index, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
     let h = env("JAVA_HOME")
     if h == "" || !is_there("$h/jmods") {
@@ -313,10 +398,21 @@ fn scan_java(root: str, manifests: Vec<str>, _x: Index, mut p: Project) needs { 
     }
     if is_there("$h/jmods/java.base.jmod") { p.java_home = h }
     let m2 = "${env("HOME")}/.m2/repository"
+    let gradle_home = env("GRADLE_USER_HOME")
+    if gradle_home == "" { gradle_home = "${env("HOME")}/.gradle" }
+    let gradle_cache = "$gradle_home/caches/modules-2/files-2.1"
     let miss: u64 = 0
     let poms: u64 = 0
+    let cats: Vec<str> = []
+    let root_cat = "$root/gradle/libs.versions.toml"
+    if is_there(root_cat) { cats.push(root_cat) }
     for f in manifests {
-        if base_of(f) != "pom.xml" { continue }
+        let b = base_of(f)
+        if b == "settings.gradle" || b == "settings.gradle.kts" || b == "build.gradle" || b == "build.gradle.kts" {
+            let c = "${dir_of(f)}/gradle/libs.versions.toml"
+            if is_there(c) && !cats.contains(c) { cats.push(c) }
+        }
+        if b != "pom.xml" { continue }
         poms += 1
         let s = slurp(f) ?? continue
         for part in std.text.split(s, "<dependency>")[1..] {
@@ -325,10 +421,17 @@ fn scan_java(root: str, manifests: Vec<str>, _x: Index, mut p: Project) needs { 
             let v = xml_tag(part, "version")
             if v.starts_with("$${") { v = xml_tag(s, v[2..v.len() - 1]) }
             if g == "" || a == "" || v == "" || g.contains("$$") { continue }
-            let jar = "$m2/${g.replace(".", "/")}/$a/$v/$a-$v.jar"
-            if is_there(jar) { if !p.classpath.contains(jar) { p.classpath.push(jar) } } else { miss += 1 }
+            if !add_java_jar(mut p, m2, gradle_cache, g, a, v) { miss += 1 }
         }
     }
+    let gfound: u64 = 0
+    let gmiss: u64 = 0
+    for c in cats {
+        let r = scan_gradle_catalog(c, m2, gradle_cache, mut p)
+        gfound += r.0
+        gmiss += r.1
+    }
     if poms > 0 { p.status.push(Status { adapter: "maven", dir: root.clone(), ok: miss == 0, detail: if miss == 0 { "$poms modules" } else { "$miss dependencies are not in $m2" } }) }
+    if cats.len() > 0 { p.status.push(Status { adapter: "gradle", dir: root.clone(), ok: gmiss == 0, detail: "$gfound jars from ${cats.len()} version catalogs ($gmiss not cached)" }) }
     if p.java_home != "" { p.status.push(Status { adapter: "jdk", dir: p.java_home.clone(), ok: true, detail: "class files from jmods" }) }
 }
