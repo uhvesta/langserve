@@ -1,0 +1,523 @@
+/// One debugged program: the conversation with its debugger and what is known about its state.
+namespace debugger
+
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Being set up; the program has not run yet.
+    Starting
+    Running
+    Stopped
+    /// The program, or the debugger, is gone.
+    Ended
+}
+
+pub struct Reply { pub seq: i64, pub ok: bool, pub msg: str, pub body: std.json.Value }
+
+/// A breakpoint as asked for, and what the debugger made of it.
+pub struct Break {
+    pub id: u64
+    /// Absolute path, or "" for a function breakpoint.
+    pub file: str = ""
+    pub line: i64 = 0
+    pub function: str = ""
+    pub condition: str = ""
+    /// Stop only from this hit on, in the debugger's own notation.
+    pub hit: str = ""
+    /// Print this instead of stopping; `{expr}` is evaluated.
+    pub log: str = ""
+    pub verified: bool = false
+    /// The line it really is on.
+    pub at: i64 = 0
+    pub note: str = ""
+    remote: i64 = -1
+    /// Set by us, not by the user.
+    pub hidden: bool = false
+}
+
+pub struct Frame { pub id: i64, pub name: str, pub file: str, pub line: i64, pub subtle: bool = false, pub readable: bool = false }
+
+/// Program output kept for reading, bounded.
+pub struct Output { pub log: str = "", unread: u64 = 0, last: str = "", pub dropped: u64 = 0 }
+
+const OUTPUT_MAX: u64 = 400_000
+
+pub fn Output.add(mut o: Output, stream: str, t: str) {
+    if t == "" { return }
+    let clean = if t.contains("\r") { t.replace("\r\n", "\n") } else { t.clone() }
+    if stream != o.last && o.log.len() > 0 && !o.log.ends_with("\n") && (stream == "stderr" || o.last == "stderr") { o.log.push("\n") }
+    o.last = stream.clone()
+    o.log.push(clean)
+    if o.log.len() > OUTPUT_MAX {
+        let keep = tail(o.log, OUTPUT_MAX / 2)
+        let cut = o.log.len() - keep.len()
+        o.dropped += cut
+        o.unread = if o.unread > cut { o.unread - cut } else { 0 }
+        o.log = keep
+    }
+}
+/// What was printed since the last call.
+pub fn Output.take(mut o: Output) -> str {
+    let at = o.unread
+    o.unread = o.log.len()
+    o.log[at..].clone()
+}
+pub fn Output.pending(o: Output) -> bool { o.unread < o.log.len() }
+
+pub struct Session {
+    pub id: str
+    pub adapter: Adapter
+    pub program: str = ""
+    pub cwd: str = ""
+    link: Link
+    jvm: Jvm
+    seq: i64 = 0
+    replies: Vec<Reply> = []
+    caps: std.json.Value = .Null
+    pub phase: Phase = .Starting
+    pub attached: bool = false
+    /// Why it stopped: `breakpoint`, `step`, `exception`, `signal`, `pause`, `entry`...
+    pub reason: str = ""
+    pub detail: str = ""
+    pub thread: i64 = 0
+    hits: Vec<i64> = []
+    /// Counts stops, to tell a new one from an old one.
+    stops: u64 = 0
+    pub exit_code: Option<i64> = .None
+    /// Why the session ended, when it was not the program's own exit.
+    pub ended: str = ""
+    initialized: bool = false
+    terminated: bool = false
+    closed: bool = false
+    /// The program is over and the debugger told to go; what it still prints is its own.
+    leaving: bool = false
+    pub breaks: Vec<Break> = []
+    next_break: u64 = 1
+    pub filters: Vec<str> = []
+    pub out: Output = Output {}
+    /// What the debugger itself said.
+    console: str = ""
+    pub frames: Vec<Frame> = []
+    /// The frame that evaluation uses: an index into `frames`.
+    pub focus: u64 = 0
+    total_frames: u64 = 0
+    scratch: str = ""
+    pub pid: i64 = 0
+    /// The pid the link was last told to watch.
+    watched: i64 = 0
+    /// The debug server to talk to instead of starting a debugger.
+    server: Option<(str, u16)> = .None
+}
+
+pub fn Session.new(id: str, a: Adapter) -> Session {
+    Session { id: id.clone(), adapter: a.clone(), link: Link.empty(), jvm: Jvm {} }
+}
+
+const ASK_NS: u64 = 20_000_000_000
+
+fn Session.can(s: Session, cap: str) -> bool { bool_of(s.caps, cap) }
+
+/// Sends a request and answers its number, to be passed to `reply`.
+pub fn Session.send(mut s: Session, command: str, move args: std.json.Value) -> i64 needs { std.sys.Host } fails { Fault } {
+    s.seq += 1
+    let n = s.seq
+    if s.closed { fail Fault { msg: s.gone_text() } }
+    if s.adapter.transport == "jdwp" {
+        let r = try s.java(command, args)
+        match move r {
+            .Ok(body) => s.replies.push(Reply { seq: n, ok: true, msg: "", body }),
+            .Err(e) => s.replies.push(Reply { seq: n, ok: false, msg: e.msg.clone(), body: .Null }),
+        }
+        return n
+    }
+    let o = Obj.new()
+    o.n("seq", n)
+    o.s("type", "request")
+    o.s("command", command)
+    if !args.is_null() { o.v("arguments", args) }
+    s.link.send(frame(o.done().encode()))?
+    n
+}
+
+fn Session.gone_text(s: Session) -> str { if s.ended != "" { s.ended.clone() } else { "session ${s.id} is over" } }
+
+/// Waits for the answer to request `n`.
+pub fn Session.reply(mut s: Session, n: i64, wait: u64) -> std.json.Value needs { std.sys.Host } fails { Fault } {
+    let until = std.sys.Clock.now() + wait
+    loop {
+        let at: u64 = s.replies.len()
+        for i in 0..s.replies.len() { if s.replies[i].seq == n { at = i } }
+        if at < s.replies.len() {
+            let r = s.replies.swap_remove(at) ?? Reply { seq: n, ok: false, msg: "", body: .Null }
+            if r.ok { return r.body }
+            fail Fault { msg: if r.msg == "" { "${s.adapter.name} refused the request without a reason" } else { r.msg.trim().clone() } }
+        }
+        if s.closed { fail Fault { msg: s.gone_text() } }
+        let now = std.sys.Clock.now()
+        if now >= until { fail Fault { msg: "${s.adapter.name} did not answer within ${wait / 1_000_000_000} s" } }
+        s.pump(until - now)
+    }
+}
+
+pub fn Session.ask(mut s: Session, command: str, move args: std.json.Value) -> std.json.Value needs { std.sys.Host } fails { Fault } {
+    let n = s.send(command, move args)?
+    s.reply(n, ASK_NS)?
+}
+
+/// Takes in what the debugger sends within `wait`, answering its own requests.
+pub fn Session.pump(mut s: Session, wait: u64) needs { std.sys.Host } {
+    if s.closed { return }
+    if s.adapter.transport == "jdwp" { s.java_pump(wait); s.take_side(); return }
+    let got = s.link.fill(wait)
+    s.take_side()
+    loop {
+        match unframe(s.link.buf.view_of()) {
+            .More => break,
+            .Message { body, used } => {
+                s.link.buf.consume(used)
+                let v: Option<std.json.Value> = try std.json.Value.parse_bytes(body)
+                if v is .Some(m) { s.receive(m) }
+            },
+            .Garbage(why) => { s.lose("${s.adapter.name} sent something that is not the debug protocol: $why"); return },
+        }
+    }
+    if got is .Closed && !s.closed {
+        s.link.drain(50_000_000)
+        s.take_side()
+        let how = s.link.exit_text()
+        if s.phase is .Ended || s.terminated { s.shut() }
+        else { s.lose("the debugger (${s.adapter.name}) went away: $how${s.link.err_text()}") }
+    }
+}
+
+fn Session.take_side(mut s: Session) {
+    if s.link.side.len() == 0 { return }
+    let side = std.mem.replace(mut s.link.side, [])
+    for x in side {
+        if s.adapter.transport == "jdwp" && x.stream == "stderr" && x.text.contains("Picked up ") {
+            // The JVM remarks on options from its environment.
+            let kept = [l.clone() for l in x.text.split("\n") if !(l.starts_with("Picked up ") && l.contains("_OPTIONS: "))]
+            s.out.add(x.stream, std.text.join(kept, "\n"))
+        } else { s.out.add(x.stream, x.text) }
+    }
+}
+
+/// Ends the session because the debugger failed.
+pub fn Session.lose(mut s: Session, why: str) needs { std.sys.Host } {
+    s.phase = .Ended
+    s.ended = why.clone()
+    s.shut()
+}
+
+/// Closes everything the session holds open. It can still be asked about its output and end.
+pub fn Session.shut(mut s: Session) needs { std.sys.Host } {
+    if s.closed { return }
+    s.closed = true
+    s.phase = .Ended
+    s.link.drain(0)
+    s.take_side()
+    s.link.close()
+    if s.scratch != "" { std.sys.Fs.remove_tree(s.scratch) ?? (); s.scratch = "" }
+}
+
+fn error_text(m: std.json.Value) -> str {
+    let msg = text_of(m, "message")
+    if m.get_view("body") is .Some(b) && b.get_view("error") is .Some(e) {
+        let f = text_of(e, "format")
+        if e.get_view("variables") is .Some(vs) && vs is .Object { keys, .. } {
+            for i in 0..keys.len() { f = f.replace("{${keys.get(i)}}", text_of(vs, keys.get(i))) }
+        }
+        if f != "" { return f }
+    }
+    if msg == "notStopped" { "the program is running; pause it first" } else { msg }
+}
+
+fn Session.receive(mut s: Session, m: std.json.Value) needs { std.sys.Host } {
+    let kind = text_of(m, "type")
+    if kind == "response" {
+        let ok = bool_of(m, "success")
+        let body: std.json.Value = if m.get_view("body") is .Some(b) { b.to_owned() } else { .Null }
+        s.replies.push(Reply { seq: int_of(m, "request_seq"), ok, msg: if ok { "" } else { error_text(m) }, body })
+        // Nobody waits for answers this old.
+        if s.replies.len() > 256 { let _ = s.replies.remove(0) ?? Reply { seq: 0, ok: false, msg: "", body: .Null } }
+    } else if kind == "event" {
+        let body: std.json.Value = if m.get_view("body") is .Some(b) { b.to_owned() } else { .Null }
+        s.absorb(text_of(m, "event"), body)
+        if s.pid != s.watched && s.pid > 0 && !s.attached { s.watched = s.pid; s.link.watch(s.pid.to_u32()) }
+    } else if kind == "request" { s.reverse(m) }
+}
+
+/// Answers a request made by the debugger.
+fn Session.reverse(mut s: Session, m: std.json.Value) needs { std.sys.Host } {
+    let cmd = text_of(m, "command")
+    let why = match cmd {
+        "runInTerminal" => "this client has no terminal; run the program on the debugger's own console",
+        "startDebugging" => "this client debugs one process per session; start another session for it",
+        _ => "unknown request '$cmd'",
+    }
+    s.seq += 1
+    let o = Obj.new()
+    o.n("seq", s.seq)
+    o.s("type", "response")
+    o.n("request_seq", int_of(m, "seq"))
+    o.b("success", false)
+    o.s("command", cmd)
+    o.s("message", why)
+    s.link.send(frame(o.done().encode())) ?? ()
+    s.console.push("the debugger asked for '$cmd', which was refused: $why\n")
+}
+
+/// What gdb reports of its own doings as if the program had printed it.
+fn gdb_chatter(t: str) -> bool {
+    (t.starts_with("Breakpoint ") && t.contains(" at 0x")) || t.starts_with("Reading symbols from ") || (t.starts_with("Function \"") && t.contains("not defined.")) || t.starts_with("No source file named ") || t.starts_with("Make breakpoint pending")
+}
+
+pub fn Session.absorb(mut s: Session, event: str, body: std.json.Value) {
+    match event {
+        "initialized" => s.initialized = true,
+        "stopped" => {
+            s.phase = .Stopped
+            s.stops += 1
+            s.reason = text_of(body, "reason")
+            s.detail = text_of(body, "description")
+            let t = text_of(body, "text")
+            if t != "" && !s.detail.contains(t) { s.detail = if s.detail == "" { t } else { "$t: ${s.detail}" } }
+            if int_at(body, "threadId") is .Some(n) { s.thread = n }
+            s.hits = []
+            for i in 0..count_of(body, "hitBreakpointIds") { if item_of(body, "hitBreakpointIds", i).as_i64() is .Some(n) { s.hits.push(n) } }
+        },
+        "continued" => if s.phase is .Stopped { s.phase = .Running },
+        "exited" => {
+            s.exit_code = int_at(body, "exitCode")
+            s.phase = .Ended
+            // gdb says 0 for a program that a signal killed, lldb the signal's number.
+            if (s.adapter.eager && s.reason == "signal" && s.exit_code == .Some(0)) || (s.reason == "exception" && s.detail.starts_with("signal ")) { s.exit_code = .None; s.ended = "the program ended after ${if s.detail == "" { "a signal" } else { s.detail }}" }
+        },
+        "terminated" => { s.terminated = true; s.phase = .Ended },
+        "output" => {
+            if s.leaving { return }
+            let cat = text_of(body, "category")
+            let t = text_of(body, "output")
+            match cat {
+                "stdout" | "stderr" if !(s.adapter.eager && (s.phase is .Starting || gdb_chatter(t))) => s.out.add(cat, t),
+                "telemetry" => {},
+                _ => {
+                    if s.breaks.any({ b => b.log != "" }) && (s.phase is .Running) { s.out.add("log", t) }
+                    s.console.push(t)
+                    if s.console.len() > 65536 { s.console = tail(s.console, 32768) }
+                },
+            }
+        },
+        "thread" => if s.thread == 0 && text_of(body, "reason") == "started" { s.thread = int_of(body, "threadId") },
+        "process" => s.pid = int_of(body, "systemProcessId"),
+        "breakpoint" => if body.get_view("breakpoint") is .Some(b) {
+            let id = int_at(b, "id") ?? 0 - 1
+            for i in 0..s.breaks.len() { if s.breaks[i].remote == id && id >= 0 { s.learn(i, b) } }
+        },
+        _ => {},
+    }
+}
+
+/// Records what the debugger says about breakpoint `i`.
+fn Session.learn(mut s: Session, i: u64, b: std.json.Value) {
+    if int_at(b, "id") is .Some(n) { s.breaks[i].remote = n }
+    s.breaks[i].verified = bool_of(b, "verified")
+    if int_at(b, "line") is .Some(n) && n > 0 { s.breaks[i].at = n }
+    s.breaks[i].note = text_of(b, "message")
+}
+
+/// Waits until the program stops or ends; false on timeout.
+pub fn Session.settle(mut s: Session, wait: u64) -> bool needs { std.sys.Host } {
+    let until = std.sys.Clock.now().saturating_add(wait)
+    while s.phase is .Running || s.phase is .Starting {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        s.pump(until - now)
+    }
+    if s.phase is .Ended { s.finish() }
+    true
+}
+
+/// After the program ended: collects its last output and lets the debugger go.
+fn Session.finish(mut s: Session) needs { std.sys.Host } {
+    if s.closed { return }
+    let until = std.sys.Clock.now() + 1_500_000_000
+    let asked = false
+    while !s.closed && std.sys.Clock.now() < until {
+        if (s.terminated || s.exit_code is .Some(_)) && !asked {
+            // `exited` and `terminated` come close together, in either order.
+            s.pump(30_000_000)
+            asked = true
+            s.leaving = true
+            let o = Obj.new()
+            o.b("terminateDebuggee", !s.attached)
+            let _ = try s.send("disconnect", o.done())
+            if s.adapter.transport == "jdwp" { break }
+        }
+        s.pump(100_000_000)
+    }
+    s.shut()
+}
+
+/// Sends the breakpoints of one file; the protocol always wants all of them.
+pub fn Session.sync_file(mut s: Session, file: str) needs { std.sys.Host } fails { Fault } {
+    let idx: Vec<u64> = []
+    let list: Vec<std.json.Value> = []
+    for i in 0..s.breaks.len() {
+        if s.breaks[i].file != file { continue }
+        let b = Obj.new()
+        b.n("line", s.breaks[i].line)
+        s.break_options(i, mut b)
+        list.push(b.done())
+        idx.push(i)
+    }
+    let src = Obj.new()
+    src.s("path", file)
+    src.s("name", base_name(file))
+    let o = Obj.new()
+    o.v("source", src.done())
+    o.v("breakpoints", jlist(list))
+    let r = s.ask_still("setBreakpoints", o.done())?
+    for k in 0..idx.len() { if k < count_of(r, "breakpoints") { s.learn(idx[k], item_of(r, "breakpoints", k)) } }
+}
+
+pub fn Session.sync_functions(mut s: Session) needs { std.sys.Host } fails { Fault } {
+    let idx: Vec<u64> = []
+    let list: Vec<std.json.Value> = []
+    for i in 0..s.breaks.len() {
+        if s.breaks[i].function == "" { continue }
+        let b = Obj.new()
+        b.s("name", s.breaks[i].function)
+        s.break_options(i, mut b)
+        list.push(b.done())
+        idx.push(i)
+    }
+    if !s.can("supportsFunctionBreakpoints") {
+        for i in idx { s.breaks[i].note = "${s.adapter.name} has no function breakpoints; use a line" }
+        return
+    }
+    let o = Obj.new()
+    o.v("breakpoints", jlist(list))
+    let r = s.ask_still("setFunctionBreakpoints", o.done())?
+    for k in 0..idx.len() { if k < count_of(r, "breakpoints") { s.learn(idx[k], item_of(r, "breakpoints", k)) } }
+}
+
+fn Session.break_options(s: Session, i: u64, mut b: Obj) {
+    if s.breaks[i].condition != "" { b.s("condition", s.breaks[i].condition) }
+    if s.breaks[i].hit != "" { b.s("hitCondition", s.breaks[i].hit) }
+    if s.breaks[i].log != "" { b.s("logMessage", if s.breaks[i].log.ends_with("\n") || s.adapter.name != "gdb" && s.adapter.name != "rust-gdb" { s.breaks[i].log.clone() } else { "${s.breaks[i].log}\n" }) }
+}
+
+pub fn Session.sync_filters(mut s: Session) needs { std.sys.Host } fails { Fault } {
+    if count_of(s.caps, "exceptionBreakpointFilters") == 0 { return }
+    let o = Obj.new()
+    o.v("filters", jstrs(s.filters))
+    let _ = s.ask_still("setExceptionBreakpoints", o.done())?
+}
+
+/// Picks the exception filters for `uncaught`, `all`, `none`, or names of the debugger's own.
+pub fn Session.choose_filters(mut s: Session, want: Vec<str>) fails { Fault } {
+    let have: Vec<str> = []
+    let by_default: Vec<str> = []
+    for i in 0..count_of(s.caps, "exceptionBreakpointFilters") {
+        let f = item_of(s.caps, "exceptionBreakpointFilters", i)
+        have.push(text_of(f, "filter"))
+        if bool_of(f, "default") { by_default.push(text_of(f, "filter")) }
+    }
+    let out: Vec<str> = []
+    for w in want {
+        let pick = match w {
+            "none" | "" => [],
+            "uncaught" => if s.adapter.uncaught.len() > 0 { s.adapter.uncaught.clone() } else { by_default.clone() },
+            "all" => if s.adapter.raised.len() > 0 { s.adapter.raised.clone() } else { have.clone() },
+            _ => { if !have.contains(w) { fail Fault { msg: "${s.adapter.name} has no exception filter '$w'; use uncaught, all, none or one of: ${std.text.join(have, ", ")}" } }; let one: Vec<str> = [w.clone()]; one },
+        }
+        for p in pick { if have.contains(p) && !out.contains(p) { out.push(p.clone()) } }
+    }
+    s.filters = out
+}
+
+/// Asks something some debuggers only take while the program is stopped, stopping it for a moment
+/// when they refuse.
+fn Session.ask_still(mut s: Session, command: str, move args: std.json.Value) -> std.json.Value needs { std.sys.Host } fails { Fault } {
+    if !(s.phase is .Running) || !s.adapter.eager { return s.ask(command, move args)? }
+    s.halt(5_000_000_000)?
+    if !(s.phase is .Stopped) { fail Fault { msg: s.over_text() } }
+    let r = try s.ask(command, move args)
+    if s.reason == "pause" || s.reason == "signal" { s.go("continue", s.thread)? }
+    match move r { .Ok(v) => v.clone(), .Err(e) => fail Fault { msg: e.msg.clone() } }
+}
+
+fn Session.over_text(s: Session) -> str {
+    if s.ended != "" { return s.ended.clone() }
+    if s.exit_code is .Some(c) { "the program in session ${s.id} has exited with code $c" } else { "the program in session ${s.id} has ended" }
+}
+
+/// Stops a running program.
+pub fn Session.halt(mut s: Session, wait: u64) needs { std.sys.Host } fails { Fault } {
+    if s.phase is .Running && s.thread == 0 && !s.adapter.eager {
+        let r: Option<std.json.Value> = try s.ask("threads", .Null)
+        if r is .Some(v) { if count_of(v, "threads") > 0 { s.thread = int_of(item_of(v, "threads", 0), "id") } }
+    }
+    if !(s.phase is .Running) { return }
+    let until = std.sys.Clock.now() + wait
+    while s.phase is .Running {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Fault { msg: "the program did not stop within ${wait / 1_000_000_000} s of being paused" } }
+        let o = Obj.new()
+        o.n("threadId", if s.thread == 0 { 1 } else { s.thread })
+        let n = s.send("pause", o.done())?
+        if s.adapter.eager {
+            // gdb 15 sleeps through some pause requests until its program does something, so
+            // nudge the program with the signal that gdb itself would send.
+            if !s.settle(200_000_000) && s.pid > 0 { std.sys.Process.kill(s.pid.to_u64(), 2) ?? () }
+        } else {
+            let r = try s.reply(n, ASK_NS)
+            if r is .Err(e) && s.phase is .Running { fail Fault { msg: "could not pause: ${e.msg}" } }
+        }
+        let _ = s.settle(if until - now > 2_000_000_000 { 2_000_000_000 } else { until - now })
+    }
+    // Whatever gdb still has queued must run before the program goes on.
+    if s.adapter.eager && s.phase is .Stopped { let _ = s.ask("threads", .Null)? }
+    if s.phase is .Stopped && s.reason != "breakpoint" { s.reason = "pause"; s.detail = "" }
+    if s.phase is .Ended { s.finish() }
+}
+
+/// Lets a stopped program go on with `command` and returns at once.
+pub fn Session.go(mut s: Session, command: str, thread: i64) needs { std.sys.Host } fails { Fault } {
+    let o = Obj.new()
+    o.n("threadId", thread)
+    s.phase = .Running
+    s.frames = []
+    s.hits = []
+    let before = s.stops
+    let n = s.send(command, o.done())?
+    let r = try s.reply(n, ASK_NS)
+    if r is .Err(e) {
+        // The program may have stopped or ended before the answer.
+        if s.phase is .Ended || s.stops > before { return }
+        s.phase = .Stopped
+        fail Fault { msg: "$command failed: ${e.msg}" }
+    }
+}
+
+/// Ends the program (or lets an attached one run on) and the debugger.
+pub fn Session.end(mut s: Session, kill: bool) needs { std.sys.Host } {
+    if s.closed { return }
+    if !(s.phase is .Ended) {
+        let o = Obj.new()
+        o.b("terminateDebuggee", kill)
+        // gdb 15 only listens to this while the program stands still.
+        if s.adapter.eager && s.phase is .Running { s.halt(2_000_000_000) ?? () }
+        let n: Option<i64> = try s.send("disconnect", o.done())
+        if n is .Some(k) { let _ = try s.reply(k, 2_000_000_000) }
+        s.link.spare = !kill
+        s.ended = if kill { "the program was terminated" } else { "the debugger was detached" }
+    }
+    s.shut()
+}
+
+pub fn Session.drop(move s: Session) needs { std.sys.Host } {
+    s.end(!s.attached)
+    let Session { link, .. } = move s
+    link.drop()
+}

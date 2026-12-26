@@ -1,0 +1,175 @@
+/// What BUILD files say about other languages: import paths, source roots and crates of the rules
+/// that compile them. Nothing is run, so only literal attributes count.
+namespace langserve
+
+/// The strings of attribute `a` in a call's arguments, as written.
+fn attr_strs(d: Doc, ks: Vec<Kw>, a: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in ks {
+        if d.tok_text(k.t) != a { continue }
+        let i = k.a
+        while i < k.b {
+            if d.toks[i].kind == T_IDENT && is_punct(d.toks[i + 1], LP) && d.toks[i].h != hash(b"select") { i = past_group(d.toks, i + 1); continue }
+            if d.toks[i].kind == T_STR { out.push(d.str_at(i)) }
+            i += 1
+        }
+    }
+    out
+}
+
+fn attr_one(d: Doc, ks: Vec<Kw>, a: str) -> str { let v = attr_strs(d, ks, a); if v.len() == 1 { v[0].clone() } else { "" } }
+
+/// Adds Go packages by import path, Python roots by `imports`, and Rust crates.
+pub fn scan_rules(x: Index, langs: u8, mut p: Project) needs { std.sys.Fs } {
+    let go = on(langs, .Go)
+    let py = on(langs, .Python)
+    let rs = on(langs, .Rust)
+    // Directories with their own go.mod or Cargo.toml are described by it already.
+    let crates: Map<str, Module> = Map.new()
+    let order: Vec<str> = []
+    let wants: Vec<(str, Vec<str>)> = []
+    let seen: Set<str> = Set.new()
+    let made: Vec<Module> = []
+    let twice: Set<str> = Set.new()
+    for f in 0..x.files.len() {
+        let e = x.files[f]
+        if e.external || !(e.file.lang is .Starlark) || !is_build(base_of(e.path)) { continue }
+        let any = go && e.file.mentions(hash(b"importpath")) || py && e.file.mentions(hash(b"imports")) || rs && (e.file.mentions(hash(b"rust_library")) || e.file.mentions(hash(b"rust_proc_macro")) || e.file.mentions(hash(b"rust_binary")) || e.file.mentions(hash(b"rust_test")))
+        if !any { continue }
+        let dir = dir_of(e.path)
+        let ws = ""
+        for m in p.mods { if m.lang is .Starlark && !m.external && m.dir.len() > ws.len() && under(dir, m.dir) { ws = m.dir.clone() } }
+        let src: Vec<u8> = std.bytes.of_str(slurp(e.path) ?? continue)
+        let d = Doc.open(f.to_u32(), .Starlark, move src)
+        // A directory can hold several packages only as far as rules split it, which paths cannot say.
+        let libs: u64 = 0
+        for t in d.toks { if t.kind == T_IDENT && (t.h == hash(b"go_library") || t.h == hash(b"go_proto_library") || t.h == hash(b"go_tool_library")) { libs += 1 } }
+        for i in 0..d.toks.len() - 1 {
+            if d.toks[i].kind != T_IDENT || !is_punct(d.toks[i + 1], LP) { continue }
+            let rule = d.tok_text(i)
+            let r_go = go && (rule == "go_library" || rule == "go_tool_library")
+            let r_py = py && (rule == "py_library" || rule == "py_binary" || rule == "py_test")
+            let r_rs = rs && rule.starts_with("rust_") && (rule.contains("library") || rule == "rust_binary" || rule == "rust_test" || rule == "rust_proc_macro")
+            if !r_go && !r_py && !r_rs { continue }
+            let ks = kwargs(d.toks, i + 1).0
+            if r_go {
+                let path = attr_one(d, ks, "importpath")
+                if path == "" { continue }
+                // Two rules may claim one path; which is meant depends on who asks.
+                if seen.contains(path) { twice.insert(path); continue }
+                seen.insert(path.clone())
+                if go_mapped(p, path, dir) { continue }
+                let srcs = attr_strs(d, ks, "srcs")
+                let here = libs == 1 && srcs.len() > 0 && attr_strs(d, ks, "embed").len() == 0
+                for s in srcs { if s.contains("/") || s.starts_with(":") || s.ends_with(".go") && x.find("$dir/$s") is .None { here = false } }
+                if !here { continue }
+                made.push(Module { lang: .Go, name: path, dir: dir.clone(), external: false })
+            } else if r_py {
+                for s in attr_strs(d, ks, "imports") {
+                    let at = normal("$dir/$s")
+                    if s.contains("$") || !under(at, ws) || seen.contains("py $at") { continue }
+                    seen.insert("py $at")
+                    made.push(Module { lang: .Python, name: "", dir: at })
+                }
+            } else {
+                let name = attr_one(d, ks, "name")
+                if name == "" { continue }
+                let id = "$dir:$name"
+                let srcs = attr_strs(d, ks, "srcs")
+                let root = attr_one(d, ks, "crate_root")
+                for s in srcs { if root == "" && (srcs.len() == 1 || base_of(s) == "lib.rs" || base_of(s) == "main.rs") { root = s.clone() } }
+                if root == "" { for g in ["src/lib.rs", "lib.rs", "src/main.rs", "main.rs"] { if root == "" && x.find("$dir/$g") is .Some(_) { root = g.clone() } } }
+                if root == "" || !root.ends_with(".rs") { continue }
+                if root.starts_with(":") { root = root[1..].clone() }
+                let at = "$dir/$root"
+                // Cargo described this crate.
+                if x.find(at) is .None || p.mods.any({ m => m.lang is .Rust && m.root == at }) { continue }
+                let crate = attr_one(d, ks, "crate_name")
+                if crate == "" { crate = name.replace("-", "_").replace("/", "_") }
+                let deps: Vec<str> = []
+                for a in ["deps", "proc_macro_deps", "crate"] { for s in attr_strs(d, ks, a) {
+                    if s.starts_with("//") {
+                        let t = s[2..].clone()
+                        let c = std.text.find(t, ":") ?? t.len()
+                        deps.push(if c < t.len() { "$ws/${t[0..c]}:${t[c + 1..]}" } else { "$ws/$t:${base_of(t)}" })
+                    } else if s.starts_with(":") { deps.push("$dir$s") }
+                } }
+                if !crates.contains_str(id) { order.push(id.clone()) }
+                crates.insert(id.clone(), Module { lang: .Rust, name: crate, dir: dir_of(at), root: at })
+                wants.push((id, deps))
+            }
+        }
+    }
+    let n = made.len() + order.len()
+    for id in order {
+        let m = crates.lookup_str(id) ?? continue
+        for w in wants { if w.0 == id { for t in w.1 {
+            let to = t.replace("//", "/")
+            if crates.lookup_str(to) is .Some(c) { m.deps.push(Alias { name: c.name.clone(), to: c.name.clone() }) }
+        } } }
+        made.push(m)
+    }
+    for m in move made { if !(m.lang is .Go && twice.contains(m.name)) { p.mods.push(m) } }
+    if n > 0 { p.status.push(Status { adapter: "bazel", dir: "", ok: true, detail: "$n packages, source roots and crates taken from BUILD rules" }) }
+}
+
+/// Whether a go.mod already puts import path `path` at `dir`.
+fn go_mapped(p: Project, path: str, dir: str) -> bool {
+    for m in p.mods {
+        if !(m.lang is .Go) || m.name == "" { continue }
+        if m.name == path { return true }
+        if path.starts_with("${m.name}/") && dir == "${m.dir}/${path[m.name.len() + 1..]}" { return true }
+    }
+    false
+}
+
+/// A package-level Go name that this directory's files lack: the rules that compile `file` may add
+/// sources from an embedded library elsewhere, or generated ones nobody can read yet.
+pub fn Q.bazel_go(mut q: Q, file: u32, h: u32) -> Hit {
+    let path = q.w.x.path(file)
+    let dir = dir_of(path)
+    let own = q.star_owner(path)
+    let root = if own is .Some(i) && q.w.proj.mods[i].dir != "" { q.w.proj.mods[i].dir.clone() } else { return Hit.absent() }
+    let at = dir
+    let build = NONE
+    while build == NONE && under(at, root) && at.len() > 0 {
+        for n in ["BUILD.bazel", "BUILD"] { if build == NONE && q.w.x.find("$at/$n") is .Some(f) { build = f } }
+        if build != NONE || at == root { break }
+        at = dir_of(at)
+    }
+    if build == NONE { return Hit.absent() }
+    let me = path[at.len() + 1..].clone()
+    let todo: Vec<(u32, str)> = [(build, "")]
+    let k: u64 = 0
+    let cloudy = false
+    while k < todo.len() && k < 30 {
+        let (f, target) = todo[k].clone()
+        k += 1
+        let near = q.near.clone()
+        let d = q.doc(f) ?? return Hit.none()
+        q.near = near
+        for i in 0..d.toks.len() - 1 {
+            if d.toks[i].kind != T_IDENT || !is_punct(d.toks[i + 1], LP) || d.toks[i].h == PY_LOAD || is_keyword(.Starlark, d.toks[i].h) { continue }
+            let ks = kwargs(d.toks, i + 1).0
+            let srcs = attr_strs(d, ks, "srcs")
+            let mine = false
+            if target == "" { for s in srcs { if s == me || s == ":$me" { mine = true } } } else { mine = attr_one(d, ks, "name") == target }
+            if !mine { continue }
+            // A rule that embeds something other than Go sources generates them.
+            if target != "" && !srcs.any({ s => s.ends_with(".go") }) { cloudy = true }
+            for a in ["srcs", "embed", "library"] { for s in attr_strs(d, ks, a) {
+                let l = q.label(f, s)
+                if l.path == "" { cloudy = true; continue }
+                if a == "srcs" && s.ends_with(".go") && q.w.x.find(l.path) is .Some(g) {
+                    for r in q.w.x.within(g, h) { if q.w.x.sym(r).own == 0 && q.w.x.sym(r).parent == NONE { return q.sym_hit(r, []) } }
+                    continue
+                }
+                // Not in the sources: something makes it.
+                if a == "srcs" && s.ends_with(".go") { cloudy = true; continue }
+                if a == "srcs" && !s.starts_with(":") && !s.starts_with("//") && !s.ends_with(".go") { continue }
+                if q.build_file(l) is .Some(g) && a != "srcs" { todo.push((g, l.name.clone())) } else { cloudy = true }
+            } }
+        }
+    }
+    if cloudy { Hit.none() } else { Hit.absent() }
+}

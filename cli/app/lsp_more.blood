@@ -1,0 +1,114 @@
+/// Semantic tokens, folding, selection, code actions and formatting.
+namespace app
+
+pub const LEGEND: str = "{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"interface\",\"struct\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"enumMember\",\"function\",\"method\",\"macro\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"static\",\"defaultLibrary\"]}"
+
+/// The indexed file a request is about, with its text and lines.
+fn Server.document(s: Server, p: std.json.Value) -> Option<(u32, Vec<u8>, Lines)> needs { std.sys.Fs } {
+    let path = path_of(jstr(p, "textDocument.uri"))
+    let f = s.t.ws.w.x.find(path) ?? return .None
+    let src = s.t.ws.text(path) ?? return .None
+    let ls = Lines.new(src)
+    .Some((f, src, ls))
+}
+
+fn Server.semantic(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
+    let (f, src, ls) = s.document(p) ?? { s.reply(id, "null"); return }
+    let from: u32 = 0
+    let to = src.len().to_u32()
+    if !jget(p, "range").is_null() {
+        from = ls.offset(src, jnum(p, "range.start.line") ?? 0, jnum(p, "range.start.character") ?? 0, s.utf8)
+        to = ls.offset(src, jnum(p, "range.end.line") ?? 0, jnum(p, "range.end.character") ?? 0, s.utf8)
+    }
+    let o = "{\"data\":["
+    let line: u32 = 0
+    let col: u32 = 0
+    let first = true
+    for t in s.t.ws.settle({ q => q.semantic(f, from, to) }) {
+        let a = ls.point(src, t.at, s.utf8)
+        let b = ls.point(src, t.at + t.len, s.utf8)
+        // Relative to the token before.
+        if !first { o.push(",") }
+        o.push("${a.0 - line},${if a.0 == line { a.1 - col } else { a.1 }},${b.1 - a.1},${t.kind},${t.mods}")
+        first = false
+        line = a.0
+        col = a.1
+    }
+    o.push("]}")
+    s.reply(id, o)
+}
+
+fn Server.folding(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
+    let (f, src, ls) = s.document(p) ?? { s.reply(id, "[]"); return }
+    let d = langserve.Doc.open(f, s.t.ws.w.x.files[f.to_u64()].file.lang, src)
+    let o = "["
+    let seen: Set<u32> = Set.new()
+    for r in d.folds() {
+        let a = ls.at(r.0).0
+        let b = ls.at(r.1).0
+        // A closing bracket's line stays visible.
+        if !r.2 && b > a && (r.1.to_u64() < d.src.len()) && langserve.is_close_byte(d.src[r.1.to_u64()]) { b -= 1 }
+        if b <= a || seen.contains(a) { continue }
+        seen.insert(a)
+        if o.len() > 1 { o.push(",") }
+        o.push("{\"startLine\":$a,\"endLine\":$b${if r.2 { ",\"kind\":\"imports\"" } else { "" }}}")
+    }
+    o.push("]")
+    s.reply(id, o)
+}
+
+fn Server.selection(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
+    let (f, src, ls) = s.document(p) ?? { s.reply(id, "null"); return }
+    let d = langserve.Doc.open(f, s.t.ws.w.x.files[f.to_u64()].file.lang, src)
+    let o = "["
+    for x in jlist(p, "positions") {
+        let rs = d.widen(ls.offset(d.src, jnum(x, "line") ?? 0, jnum(x, "character") ?? 0, s.utf8))
+        // Written from the outside in.
+        let t = ""
+        let i = rs.len()
+        while i > 0 {
+            i -= 1
+            t = "{\"range\":${s.span(d.src, ls, rs[i].0, rs[i].1)}${if t == "" { "" } else { ",\"parent\":$t" }}}"
+        }
+        if o.len() > 1 { o.push(",") }
+        o.push(t)
+    }
+    o.push("]")
+    s.reply(id, o)
+}
+
+fn Server.code_action(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
+    let (f, src, ls) = s.document(p) ?? { s.reply(id, "[]"); return }
+    let a = ls.offset(src, jnum(p, "range.start.line") ?? 0, jnum(p, "range.start.character") ?? 0, s.utf8)
+    let b = ls.offset(src, jnum(p, "range.end.line") ?? 0, jnum(p, "range.end.character") ?? 0, s.utf8)
+    let path = s.t.ws.w.x.path(f).clone()
+    let ds = s.t.ws.check(path)
+    let o = "["
+    for x in s.t.ws.settle({ q => q.fixes(f, a, b, ds) }) {
+        let g = ds[x.0]
+        if o.len() > 1 { o.push(",") }
+        o.push("{\"title\":${std.json.encode(x.1.title)},\"kind\":\"quickfix\",\"diagnostics\":[{\"range\":${s.span(src, ls, g.at, g.end)},\"severity\":${g.sev},\"code\":\"${g.code}\",\"source\":\"langserve\",\"message\":${std.json.encode(g.msg)}}],\"edit\":{\"changes\":{${std.json.encode(uri_of(path))}:[{\"range\":${s.span(src, ls, x.1.edit.at, x.1.edit.end)},\"newText\":${std.json.encode(x.1.edit.text)}}]}}}")
+    }
+    o.push("]")
+    s.reply(id, o)
+}
+
+fn Server.formatting(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let (f, src, ls) = s.document(p) ?? { s.reply(id, "null"); return }
+    let e = s.t.ws.w.x.files[f.to_u64()].file.lang
+    match adapters.format(s.t.conf, e, s.t.ws.w.x.path(f), src) {
+        .Err(why) => s.refuse(id, -32803, why),
+        .Ok(out) => {
+            if out == src { s.reply(id, "[]"); return }
+            // Only what differs, so that cursors and folds elsewhere stay put.
+            let a: u64 = 0
+            while a < src.len() && a < out.len() && src[a] == out[a] { a += 1 }
+            while a > 0 && src[a - 1] != '\n' { a -= 1 }
+            let x = src.len()
+            let y = out.len()
+            while x > a && y > a && src[x - 1] == out[y - 1] { x -= 1; y -= 1 }
+            while x < src.len() && src[x - 1] != '\n' { x += 1; y += 1 }
+            s.reply(id, "[{\"range\":${s.span(src, ls, a.to_u32(), x.to_u32())},\"newText\":${std.json.encode(std.text.from_utf8_lossy(out[a..y]))}}]")
+        },
+    }
+}
