@@ -1,0 +1,147 @@
+/// Build systems langserve has never heard of, driven by `[[build]]` tables.
+namespace adapters
+
+
+
+fn js(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) && x.as_str() is .Some(s) { s } else { "" } }
+
+fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(a) && a.is_array() { for i in 0..a.len() { if a.at_view(i) is .Some(x) { out.push(x.to_owned()) } } }
+    out
+}
+
+pub fn lang_of(s: str) -> Option<langserve.Lang> {
+    match s {
+        "go" => .Some(.Go), "java" => .Some(.Java), "python" | "py" => .Some(.Python), "rust" => .Some(.Rust),
+        "starlark" | "bazel" => .Some(.Starlark), _ => .None,
+    }
+}
+
+/// `p` made absolute against `dir`, without `.` and `..`.
+pub fn join(dir: str, p: str) -> str { if p.starts_with("/") { langserve.normal(p) } else if p == "" { dir.clone() } else { langserve.normal("$dir/$p") } }
+
+/// The directories a custom adapter runs in.
+pub fn custom_dirs(c: Custom, root: str, manifests: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    if c.detect.len() == 0 { return [root.clone()] }
+    let out: Vec<str> = []
+    for d in c.detect {
+        if (std.sys.Fs.exists("$root/$d") ?? false) && !out.contains(root) { out.push(root.clone()) }
+        for m in manifests { if langserve.base_of(m) == d { let p = langserve.dir_of(m); if !out.contains(p) { out.push(p) } } }
+    }
+    out
+}
+
+pub fn run_custom(c: Custom, dir: str) -> Outcome needs { std.sys.Process, std.sys.Fs } {
+    let args: Vec<str> = []
+    for a in c.command { args.push(a.replace("{root}", dir)) }
+    // A script beside the configuration need not be on PATH.
+    if args[0].contains("/") { args[0] = join(dir, args[0]) }
+    let r = tool(args, dir, c.timeout_ns)
+    let o = Outcome { status: langserve.Status { adapter: c.name.clone(), dir: dir.clone(), ok: r.ok, detail: "" } }
+    if c.format == "paths" {
+        let lang = lang_of(c.language) ?? .Python
+        for l in std.text.split(r.out, "\n") {
+            let p = l.trim()
+            if p == "" { continue }
+            let full = join(dir, p)
+            o.mods.push(langserve.Module { lang, name: "", dir: full.clone(), external: !langserve.under(full, dir) })
+        }
+        o.status.detail = "${o.mods.len()} source roots"
+    } else {
+        // Output before the model, such as a tool's banner, is skipped.
+        let from = std.text.find(r.out, "{") ?? 0
+        let body = r.out[from..].clone()
+        let v: Option<std.json.Value> = try std.json.Value.parse(body)
+        if v is .Some(m) { read_model(m, dir, mut o) } else { o.status.ok = false; if r.ok { o.status.detail = "printed no project model (expected a JSON object)" } }
+    }
+    if !r.ok {
+        let why = if r.timed_out { "timed out after ${c.timeout_ns / 1000000000} s" } else { last_lines(r.err, 3) }
+        let had = if o.mods.len() + o.classpath.len() > 0 { "partial: ${o.status.detail}; " } else { "" }
+        o.status.detail = "$had$why"
+    }
+    o
+}
+
+/// The last `n` non-empty lines, which is where tools put the reason.
+pub fn last_lines(s: str, n: u64) -> str {
+    let keep: Vec<str> = []
+    for l in std.text.split(s, "\n") { let t = l.trim(); if t != "" { keep.push(t) } }
+    let from = if keep.len() > n { keep.len() - n } else { 0 }
+    std.text.join(keep[from..].to_vec(), "; ")
+}
+
+/// Reads the project model documented in the README; unknown keys and bad entries are skipped.
+pub fn read_model(m: std.json.Value, dir: str, mut o: Outcome) {
+    let skipped: u64 = 0
+    for x in items(m, "source_roots") {
+        if lang_of(js(x, "language")) is .Some(lang) {
+            let d = join(dir, js(x, "dir"))
+            o.mods.push(langserve.Module { lang, name: "", dir: d.clone(), external: truth(x, "external") || !langserve.under(d, dir) })
+        } else { skipped += 1 }
+    }
+    for x in items(m, "modules") {
+        if lang_of(js(x, "language")) is .Some(lang) {
+            let deps: Vec<langserve.Alias> = []
+            if x.get_view("deps") is .Some(d) {
+                if d is .Object { keys, .. } { for i in 0..keys.len() { let k = keys[i].clone(); if js(d, k) != "" { deps.push(langserve.Alias { to: js(d, k), name: k }) } } }
+                else { for i in 0..d.len() { if d.at_view(i) is .Some(e) && e.as_str() is .Some(s) { deps.push(langserve.Alias { name: s.clone(), to: s }) } } }
+            }
+            let main = js(x, "root")
+            o.mods.push(langserve.Module { lang, name: js(x, "name"), dir: join(dir, js(x, "dir")), root: if main == "" { "" } else { join(dir, main) }, version: js(x, "version"), external: truth(x, "external"), deps })
+        } else { skipped += 1 }
+    }
+    if m.get_view("classpath") is .Some(a) { for i in 0..a.len() { if a.at_view(i) is .Some(e) && e.as_str() is .Some(s) { o.classpath.push(join(dir, s)) } } }
+    if m.get_view("complete") is .Some(a) { for i in 0..a.len() { if a.at_view(i) is .Some(e) && e.as_str() is .Some(s) && lang_of(s) is .Some(l) { o.sure |= 1 << l.id() } } }
+    for x in items(m, "diagnostics") {
+        let sev: u8 = match js(x, "severity") { "warning" => langserve.D_WARN, "info" => langserve.D_INFO, "hint" => langserve.D_HINT, _ => langserve.D_ERROR }
+        // Line and column until the text is at hand; see `place`.
+        o.problems.push(langserve.Problem { path: join(dir, js(x, "path")), at: num(x, "line"), end: num(x, "column"), sev: sev | UNPLACED, msg: js(x, "message") })
+    }
+    let bad = items(m, "errors")
+    let said: Vec<str> = []
+    for e in bad { if e.as_str() is .Some(s) { said.push(s) } }
+    o.status.detail = "${o.mods.len()} modules, ${o.classpath.len()} jars"
+    if skipped > 0 { o.status.detail = "${o.status.detail}, $skipped entries with an unknown language skipped" }
+    if said.len() > 0 { o.status.ok = false; o.status.detail = "${o.status.detail}; ${std.text.join(said, "; ")}" }
+}
+
+/// Marks a problem whose `at` and `end` are a 1-based line and column.
+pub const UNPLACED: u8 = 128
+
+fn truth(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+fn num(v: std.json.Value, key: str) -> u32 { if v.get_view(key) is .Some(x) && x.as_u64() is .Some(n) && n < 100000000 { n.to_u32() } else { 0 } }
+
+/// Turns lines and columns into byte ranges by reading the files they are in.
+pub fn place(mut ps: Vec<langserve.Problem>) needs { std.sys.Fs } {
+    let texts: Map<str, Vec<u8>> = Map.new()
+    for i in 0..ps.len() {
+        if ps[i].sev & UNPLACED == 0 { continue }
+        let path = ps[i].path.clone()
+        if !texts.contains_str(path) { texts.insert(path.clone(), std.sys.Fs.read(path) ?? []) }
+        let src = texts.lookup_str(path) ?? []
+        let (at, end) = span_at(src, ps[i].at, ps[i].end)
+        ps[i].at = at
+        ps[i].end = end
+        ps[i].sev = ps[i].sev & 127
+    }
+}
+
+/// The word at a 1-based line and byte column, or the line's text when the column is 0.
+pub fn span_at(src: [u8], line: u32, col: u32) -> (u32, u32) {
+    let i: u64 = 0
+    let l: u32 = 1
+    while i < src.len && l < line { if src[i] == '\n' { l += 1 }; i += 1 }
+    let e = i
+    while e < src.len && src[e] != '\n' && src[e] != '\r' { e += 1 }
+    if col == 0 {
+        while i < e && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+        return (i.to_u32(), e.to_u32())
+    }
+    let a = i + col.to_u64() - 1
+    if a > e { a = e }
+    let b = a
+    while b < e && langserve.ident_byte(src[b]) { b += 1 }
+    if b == a && a < e { b += 1 }
+    (a.to_u32(), b.to_u32())
+}
