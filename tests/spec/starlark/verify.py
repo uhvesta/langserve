@@ -30,7 +30,7 @@ BOILERPLATE = re.compile(
 
 # summaries Bazel prints next to an error it has already located
 SUMMARY = re.compile(r'^ERROR: (package contains errors|error loading package \'[^\']*\': malformed load statements|'
-                     r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping |'
+                     r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping |Error computing the main repository mapping: error executing MODULE|error evaluating module extension |'
                      r'error loading package \'[^\']*\': file \S+ contains \.bzl load visibility violations|/\S+/BUILD(\.bazel)?: no such target |no such package )')
 
 
@@ -110,6 +110,7 @@ class Runner:
     def __init__(self, tmp):
         self.tmp = os.path.realpath(tmp)
         self.ws = os.path.join(self.tmp, 'ws')
+        self.run_id = os.urandom(6).hex()
         # Registries are served over HTTP: Bazel 9.1 crashes (URI.getHost() is null) when a read
         # from a file:// registry is slow enough to report progress, as on a busy machine.
         self.url = None
@@ -162,7 +163,7 @@ class Runner:
         # a different trailing comment per case, so no cached evaluation is reused between cases
         for rel in sources(self.ws):
             with open(os.path.join(self.ws, rel), 'a', encoding='utf-8') as f:
-                f.write('\n# %s\n' % nonce)
+                f.write('\n# %s %s\n' % (nonce, self.run_id))
 
     def locate(self, path, line):
         p = os.path.realpath(path)
@@ -194,7 +195,8 @@ class Runner:
             frames.pop()
         if frames:
             return frames[-1]
-        for f, n in re.findall(r'(/[^\s:"\']+):(\d+):\d+', block):
+        # "... is attempted at FILE" names the use; an earlier position in the text is the definition
+        for f, n in re.findall(r' at (/[^\s:"\']+):(\d+):\d+', block)[::-1] + re.findall(r'(/[^\s:"\']+):(\d+):\d+', block):
             at = self.locate(f, n)
             if at:
                 return at
@@ -213,6 +215,8 @@ class Runner:
                 m = re.search(r'@T(\d+)@ (\S+)', b)
                 if m:
                     seen_types[int(m.group(1))] = m.group(2)
+            # some errors of an analysis only come as the detail of a warning
+            b = re.sub(r'^WARNING: errors encountered while analyzing target .*\n(?=\S)', 'ERROR: ', b)
             if not b.startswith('ERROR: ') or re.search(r'previously declared[\w -]* here$', b.rstrip()):
                 continue
             if BOILERPLATE.match(re.sub(r'^ERROR: /\S+:\d+:\d+: ', 'ERROR: ', b)):
