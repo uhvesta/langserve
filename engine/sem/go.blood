@@ -18,28 +18,251 @@ priv fn go_funcs() -> [u32; 22] {
 }
 const GO_FUNCS: [u32; 22] = go_funcs()
 
-/// Whether a file name's suffix ties it to another platform than Linux on amd64.
-pub fn go_other_os(path: str) -> bool {
-    let b = base_of(path)
-    for s in ["_windows", "_darwin", "_freebsd", "_openbsd", "_netbsd", "_plan9", "_js", "_wasm", "_solaris", "_aix", "_arm64", "_arm", "_386", "_dragonfly", "_android", "_ios", "_wasip1", "_illumos", "_s390x", "_ppc64le", "_ppc64", "_riscv64", "_mips", "_loong64", "_zos", "_others", "_other", "_unsupported", "_stub", "_notlinux"] {
-        if b.contains(s) && (b.ends_with("$s.go") || b.contains("${s}_")) { return true }
+/// Reads the raw tokens of a document once: what each bracket pairs with, and what surrounds each
+/// token. Types nest deeply in Go, and rescanning them is quadratic.
+pub struct GoDoc {
+    /// A bracket's partner. An opener that never closes pairs with the last token.
+    pub mate: Vec<u32>
+    /// The innermost opener around a token, or `NONE`.
+    pub up: Vec<u32>
+    /// Offsets of names that declare inside type literals, in order.
+    pub names: Vec<u32>
+    /// Tokens of the `{` that open statement blocks.
+    pub blocks: Vec<u32>
+}
+
+pub fn GoDoc.empty() -> GoDoc { GoDoc { mate: [], up: [], names: [], blocks: [] } }
+
+pub fn GoDoc.new(toks: [Tok], blocks: Vec<u32>) -> GoDoc {
+    let n = toks.len()
+    let mate: Vec<u32> = Vec.filled<u32>(n, if n >= 2 { (n - 2).to_u32() } else { 0 })
+    let up: Vec<u32> = Vec.filled<u32>(n, NONE)
+    let open: Vec<u32> = []
+    for i in 0..n {
+        let t = toks[i]
+        if is_close(t) {
+            let k = open.len()
+            if k > 0 {
+                let o = open[k - 1]
+                open.truncate(k - 1)
+                mate[o.to_u64()] = i.to_u32()
+                mate[i] = o
+            } else { mate[i] = i.to_u32() }
+        }
+        if open.len() > 0 { up[i] = open[open.len() - 1] }
+        if is_open(t) { open.push(i.to_u32()) }
+    }
+    let names = go_type_names(toks)
+    let sorted: Vec<u32> = []
+    for a in names.items_view() { sorted.push(a) }
+    sorted.sort_unstable()
+    let b = blocks.clone()
+    b.sort_unstable()
+    GoDoc { mate, up, names: sorted, blocks: b }
+}
+
+pub fn holds(v: [u32], x: u32) -> bool {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if v[m] == x { return true }
+        if v[m] < x { lo = m + 1 } else { hi = m }
     }
     false
 }
 
-/// The directory a Go import path names, or `None` with a want or a certain miss.
+/// Past the group that opens at `i`.
+pub fn Cx.past(cx: Cx, i: u64) -> u64 { if cx.go is .Some(g) { g.mate[i].to_u64() + 1 } else { past_group(cx.toks, i) } }
+
+/// Index of the token that starts at byte `at`, or of the one after it.
+pub fn tok_index(toks: [Tok], at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = toks.len() - 1
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if toks[m].at < at { lo = m + 1 } else { hi = m }
+    }
+    lo
+}
+
+/// What one question worked out already. The index does not change while a `Q` lives.
+pub struct GoMemo {
+    pub names: Map<u64, Hit>
+    pub locals: Map<u64, Ty>
+    pub syms: Map<Ref, Ty>
+    pub rets: Map<Ref, Ty>
+    pub lits: Map<u64, Ty>
+    pub pkgs: Map<str, str>
+    pub cfg: GoCfg
+    /// The file `cfg` was worked out for.
+    pub at: str
+}
+pub fn GoMemo.new() -> GoMemo { GoMemo { names: Map.new(), locals: Map.new(), syms: Map.new(), rets: Map.new(), lits: Map.new(), pkgs: Map.new(), cfg: GoCfg { os: "linux", arch: "amd64", tags: [], cgo: true }, at: "" } }
+
+fn pair(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+
+// ---- Build constraints
+
+/// The platform and tags a question is asked under: those the asking file builds with.
+pub struct GoCfg { pub os: str, pub arch: str, pub tags: Vec<str>, pub cgo: bool }
+
+const GO_OSES: [str; 17] = ["linux", "windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "aix", "android", "ios", "js", "wasip1", "plan9", "zos", "hurd"]
+const GO_ARCHES: [str; 21] = ["amd64", "arm64", "386", "arm", "s390x", "ppc64", "ppc64le", "riscv64", "loong64", "mips", "mipsle", "mips64", "mips64le", "wasm", "sparc64", "ppc", "riscv", "armbe", "arm64be", "s390", "sparc"]
+
+fn listed(v: [str], s: str) -> bool {
+    for x in v { if x == s { return true } }
+    false
+}
+
+fn cfg_tag(c: GoCfg, t: str) -> bool {
+    if t == c.os || t == c.arch { return true }
+    if t == "unix" { return !(c.os == "windows" || c.os == "plan9" || c.os == "js" || c.os == "wasip1") }
+    if t == "linux" { return c.os == "android" }
+    if t == "darwin" { return c.os == "ios" }
+    if t == "solaris" { return c.os == "illumos" }
+    if t == "cgo" { return c.cgo }
+    if t == "gc" { return true }
+    if t.starts_with("go1.") { return (std.text.parse_u64(t[4..]) ?? 99) <= 27 }
+    listed(c.tags, t)
+}
+
+/// `a && (b || !c)`. Returns the value and the byte after it.
+priv fn cond_or(s: str, from: u64, c: GoCfg, depth: u32) -> (bool, u64) {
+    let l = cond_and(s, from, c, depth)
+    while l.1 + 1 < s.len() && s.byte(l.1) == '|' {
+        let r = cond_and(s, l.1 + 2, c, depth)
+        l = (l.0 || r.0, r.1)
+    }
+    l
+}
+priv fn cond_and(s: str, from: u64, c: GoCfg, depth: u32) -> (bool, u64) {
+    let l = cond_not(s, from, c, depth)
+    while l.1 + 1 < s.len() && s.byte(l.1) == '&' {
+        let r = cond_not(s, l.1 + 2, c, depth)
+        l = (l.0 && r.0, r.1)
+    }
+    l
+}
+priv fn cond_not(s: str, from: u64, c: GoCfg, depth: u32) -> (bool, u64) {
+    let i = blanks(s, from)
+    if i >= s.len() || depth > 40 { return (true, s.len()) }
+    if s.byte(i) == '!' {
+        let r = cond_not(s, i + 1, c, depth + 1)
+        return (!r.0, r.1)
+    }
+    if s.byte(i) == '(' {
+        let r = cond_or(s, i + 1, c, depth + 1)
+        return (r.0, blanks(s, if r.1 < s.len() { r.1 + 1 } else { r.1 }))
+    }
+    let e = i
+    while e < s.len() && (ident_byte(s.byte(e)) || s.byte(e) == '.') { e += 1 }
+    if e == i { return (true, s.len()) }
+    (cfg_tag(c, s[i..e]), blanks(s, e))
+}
+priv fn blanks(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r') { i += 1 }
+    i
+}
+
+/// The platform a file name's suffix ties it to: `x_linux_arm64.go`.
+priv fn name_platform(path: str) -> (str, str) {
+    let e = path.len()
+    if path.ends_with("_test.go") { e -= 8 } else if path.ends_with(".go") { e -= 3 }
+    let b = e
+    while b > 0 && path.byte(b - 1) != '/' && path.byte(b - 1) != '_' { b -= 1 }
+    if b == 0 || path.byte(b - 1) == '/' { return ("", "") }
+    let last: str = path[b..e].clone()
+    if listed(GO_OSES, last) { return (last, "") }
+    if !listed(GO_ARCHES, last) { return ("", "") }
+    let a = b - 1
+    while a > 0 && path.byte(a - 1) != '/' && path.byte(a - 1) != '_' { a -= 1 }
+    if a == 0 || path.byte(a - 1) == '/' { return ("", last) }
+    let os: str = path[a..b - 1].clone()
+    if listed(GO_OSES, os) { (os, last) } else { ("", last) }
+}
+
+pub fn go_builds(path: str, cond: str, c: GoCfg) -> bool {
+    let p = name_platform(path)
+    if p.0 != "" && !cfg_tag(c, p.0) || p.1 != "" && !cfg_tag(c, p.1) { return false }
+    cond == "" || cond_or(cond, 0, c, 0).0
+}
+
+/// A platform and tags under which the file builds: this one if it can, else what it asks for.
+pub fn go_config(path: str, cond: str) -> GoCfg {
+    let p = name_platform(path)
+    let first = GoCfg { os: "linux", arch: "amd64", tags: [], cgo: true }
+    if cond == "" && p.0 == "" && p.1 == "" { return first }
+    let oses: Vec<str> = ["linux"]
+    let arches: Vec<str> = ["amd64"]
+    let words: Vec<str> = []
+    if p.0 != "" { oses.push(p.0.clone()) }
+    if p.1 != "" { arches.push(p.1.clone()) }
+    let i: u64 = 0
+    while i < cond.len() {
+        let e = i
+        while e < cond.len() && (ident_byte(cond.byte(e)) || cond.byte(e) == '.') { e += 1 }
+        if e == i { i += 1; continue }
+        let w: str = cond[i..e].clone()
+        if listed(GO_OSES, w) { oses.push(w) } else if listed(GO_ARCHES, w) { arches.push(w) }
+        else if w != "cgo" && w != "unix" && w != "gc" && !w.starts_with("go1.") { words.push(w) }
+        i = e
+    }
+    for x in ["windows", "darwin", "js"] { oses.push(x.clone()) }
+    for x in ["arm64", "386", "s390x", "ppc64", "wasm"] { arches.push(x.clone()) }
+    let sets: Vec<Vec<str>> = [[], words.clone()]
+    if words.len() > 1 { for w in words { if sets.len() < 12 { sets.push([w.clone()]) } } }
+    for tags in sets { for cgo in [true, false] { for os in oses { for arch in arches {
+        let c = GoCfg { os: os.clone(), arch: arch.clone(), tags: tags.clone(), cgo }
+        if go_builds(path, cond, c) { return c }
+    } } } }
+    first
+}
+
+/// Whether file `f` is part of the build the asking file is in.
+pub fn Q.go_live(mut q: Q, f: u32) -> bool {
+    if q.go.at != q.near {
+        let near = q.near.clone()
+        q.go.at = near
+        let c = ""
+        if q.w.x.find(q.near) is .Some(n) { c = q.w.x.str_of(n, q.w.x.files[n.to_u64()].file.cond) }
+        q.go.cfg = go_config(q.near, c)
+        q.go.names.clear()
+        q.go.syms.clear()
+        q.go.rets.clear()
+        q.go.locals.clear()
+        q.go.lits.clear()
+    }
+    let w = q.w
+    let e = w.x.files[f.to_u64()]
+    if e.path == q.near { return true }
+    go_builds(e.path, if e.file.cond.len == 0 { "" } else { e.file.str_of(e.file.cond) }, q.go.cfg)
+}
+
+// ---- Packages
+
+/// The directories an import path may name.
 pub fn Q.go_import_dir(q: Q, from: str, path: str) -> Vec<str> {
     let out: Vec<str> = []
     let p = q.w.proj
     if p.owner(.Go, from) is .Some(o) {
         if !p.mods[o].external { out.push("${p.mods[o].dir}/vendor/$path") }
     }
+    // A `go.work` vendors at its root, above the modules it uses.
+    let up = dir_of(from)
+    while up.len() > 1 {
+        let d = "$up/vendor/$path"
+        if q.w.x.dir_id(d) is .Some(_) && !out.contains(d) { out.push(d) }
+        let n = dir_of(up)
+        if n.len() >= up.len() { break }
+        up = n
+    }
     let best: Option<u64> = .None
     for i in 0..p.mods.len() {
         if !(p.mods[i].lang is .Go) || p.mods[i].name.len() == 0 { continue }
-        let n = p.mods[i].name
-        if path.starts_with(n) && (path.len() == n.len() || path.byte(n.len()) == '/') {
-            if best is .Some(j) && p.mods[j].name.len() >= n.len() { continue }
+        if path.starts_with(p.mods[i].name) && (path.len() == p.mods[i].name.len() || path.byte(p.mods[i].name.len()) == '/') {
+            if best is .Some(j) && p.mods[j].name.len() >= p.mods[i].name.len() { continue }
             best = .Some(i)
         }
     }
@@ -47,7 +270,7 @@ pub fn Q.go_import_dir(q: Q, from: str, path: str) -> Vec<str> {
     let slash: u64 = 0
     while slash < path.len() && path.byte(slash) != '/' { slash += 1 }
     if !path[0..slash].contains(".") && p.goroot.len() > 0 { out.push("${p.goroot}/src/$path") }
-    if under(from, p.goroot) && p.goroot.len() > 0 { out.push("${p.goroot}/src/vendor/$path") }
+    if p.goroot.len() > 0 && under(from, p.goroot) { out.push("${p.goroot}/src/vendor/$path") }
     out
 }
 
@@ -61,10 +284,18 @@ pub fn Q.go_dir(mut q: Q, file: u32, path: str) -> Option<str> {
 }
 
 /// The package name in a directory, ignoring test files and the odd `package main` generator.
-pub fn Q.go_pkg_name(q: Q, dir: str) -> str {
+pub fn Q.go_pkg_name(mut q: Q, dir: str) -> str {
+    if q.go.pkgs.lookup_str(dir) is .Some(n) { return n }
+    let n = q.go_pkg_name_at(dir)
+    q.go.pkgs.insert(dir.clone(), n.clone())
+    n
+}
+
+priv fn Q.go_pkg_name_at(q: Q, dir: str) -> str {
+    let w = q.w
     let main = false
     for f in q.w.x.dir_files(dir) {
-        let e = q.w.x.files[f.to_u64()].file
+        let e = w.x.files[f.to_u64()].file
         if e.lang is .Go && e.pkg.len > 0 && !q.w.x.files[f.to_u64()].path.ends_with("_test.go") {
             let n = e.str_of(e.pkg)
             if n != "main" && n != "documentation" { return n }
@@ -74,108 +305,193 @@ pub fn Q.go_pkg_name(q: Q, dir: str) -> str {
     if main { "main" } else { "" }
 }
 
-/// A package-level declaration of `h` in directory number `dir`, preferring this platform.
-priv fn Q.go_in_dir(q: Q, dir: u32, h: u32, pkg: [u8], tests: bool) -> (Ref, Vec<Ref>) {
+priv fn candidate(x: Index, r: Ref, own: u32, pkg: str, tests: bool) -> bool {
+    let e = x.files[r.file.to_u64()]
+    let y = e.file.syms[r.sym.to_u64()]
+    if y.parent != NONE || (y.kind == K_METHOD) != (own != 0) { return false }
+    if !tests && e.path.ends_with("_test.go") { return false }
+    pkg.len() == 0 || std.bytes.eq(e.file.bytes(e.file.pkg), pkg)
+}
+
+/// The declaration of `h` under `own` in directory number `dir` that the asking file builds with,
+/// and the others.
+pub fn Q.go_pick(mut q: Q, dir: u32, own: u32, h: u32, pkg: str, tests: bool, from: u32) -> (Ref, Vec<Ref>) {
+    let w = q.w
     let best = Ref { file: NONE, sym: NONE }
     let more: Vec<Ref> = []
-    for r in q.w.x.named(h) {
-        let e = q.w.x.files[r.file.to_u64()]
-        if e.dir != dir || !(e.file.lang is .Go) { continue }
-        let y = e.file.syms[r.sym.to_u64()]
-        if y.parent != NONE || y.kind == K_METHOD { continue }
-        if !tests && e.path.ends_with("_test.go") { continue }
-        if pkg.len > 0 && !std.bytes.eq(e.file.bytes(e.file.pkg), pkg) { continue }
-        if best.file == NONE { best = r }
-        else if go_other_os(q.w.x.files[best.file.to_u64()].path) && !go_other_os(e.path) {
-            more.push(best)
+    let live = false
+    for r in w.x.scoped_in(dir, own, h) {
+        if !candidate(w.x, r, own, pkg, tests) { continue }
+        let l = q.go_live(r.file)
+        if best.file == NONE || l && !live || r.file == from && best.file != from && l == live {
+            if best.file != NONE { more.push(best) }
             best = r
+            live = l
         } else { more.push(r) }
     }
     (best, more)
 }
 
 /// A type named `h` in the same package as `file`.
-pub fn Q.go_type_in_dir(q: Q, file: u32, h: u32) -> Ref {
-    let e = q.w.x.files[file.to_u64()]
-    let r = q.go_in_dir(e.dir, h, e.file.bytes(e.file.pkg), true)
+pub fn Q.go_type_in_dir(mut q: Q, file: u32, h: u32) -> Ref {
+    let pkg = q.w.x.str_of(file, q.w.x.files[file.to_u64()].file.pkg)
+    let r = q.go_pick(q.w.x.files[file.to_u64()].dir, 0, h, pkg, true, file)
     if r.0.file != NONE && is_type_kind(q.w.x.sym(r.0).kind) { r.0 } else { Ref { file: NONE, sym: NONE } }
 }
 
+/// `h` at the package or file level, or predeclared.
 pub fn Q.go_name(mut q: Q, file: u32, h: u32) -> Hit {
-    let imports = q.w.x.files[file.to_u64()].file.imports.clone()
-    let dir = q.w.x.files[file.to_u64()].dir
-    let pkg: Vec<u8> = q.w.x.files[file.to_u64()].file.bytes(q.w.x.files[file.to_u64()].file.pkg).to_vec()
-    let missing = false
+    let _ = q.go_live(file)
+    let key = pair(file, h)
+    if q.go.names.lookup(key) is .Some(x) { return x }
+    let x = q.go_name_at(file, h)
+    q.go.names.insert(key, x.clone())
+    x
+}
+
+fn pkg_hit(dir: str) -> Hit { Hit { def: DEF_FILE, path: dir.clone(), ty: Ty { k: TY_PKG, name: "go:$dir" } } }
+
+priv fn Q.go_name_at(mut q: Q, file: u32, h: u32) -> Hit {
+    let n = q.w.x.files[file.to_u64()].file.imports.len()
     // Imports first: by explicit or guessed name, then by the real package clause.
-    for m in imports {
+    for i in 0..n {
+        let m = q.w.x.files[file.to_u64()].file.imports[i]
         if m.alias_h == h && m.flags & I_STAR == 0 {
             let path = q.w.x.str_of(file, m.path)
             if path == "C" { return Hit.builtin("C", Ty {}) }
             if q.go_dir(file, path) is .Some(d) {
                 if m.alias.len == 0 && hash(q.go_pkg_name(d)) != h { continue }
-                return Hit { def: DEF_FILE, path: d.clone(), ty: Ty { k: TY_PKG, name: "go:$d" } }
+                return pkg_hit(d)
             }
             return Hit { def: DEF_FILE, path: "", ty: Ty {} }
         }
     }
-    let r = q.go_in_dir(dir, h, pkg, true)
+    let pkg = q.w.x.str_of(file, q.w.x.files[file.to_u64()].file.pkg)
+    let r = q.go_pick(q.w.x.files[file.to_u64()].dir, 0, h, pkg, true, file)
     if r.0.file != NONE {
         let hit = q.sym_hit(r.0, [])
         hit.more = r.1
         return hit
     }
-    for i in 0..22u64 { if GO_TYPES[i] == h { return Hit.builtin(GO_TYPE_NAMES[i], Ty { k: TY_BUILTIN_TYPE, name: GO_TYPE_NAMES[i].clone() }) } }
-    if has(GO_FUNCS, h) { return Hit.builtin("builtin", Ty {}) }
-    for m in imports {
+    let missing = false
+    for i in 0..n {
+        let m = q.w.x.files[file.to_u64()].file.imports[i]
         if m.alias.len > 0 && m.flags & I_STAR == 0 { continue }
         let path = q.w.x.str_of(file, m.path)
         if path == "C" { continue }
         if q.go_dir(file, path) is .Some(d) {
             if m.flags & I_STAR != 0 {
                 if q.w.x.dir_id(d) is .Some(di) {
-                    let s = q.go_in_dir(di, h, b"", false)
+                    let own = dir_of(q.w.x.path(file)) == d
+                    let s = q.go_pick(di, 0, h, q.go_pkg_name(d), own, file)
                     if s.0.file != NONE { return q.sym_hit(s.0, []) }
                 }
-            } else if hash(q.go_pkg_name(d)) == h { return Hit { def: DEF_FILE, path: d.clone(), ty: Ty { k: TY_PKG, name: "go:$d" } } }
+            } else if hash(q.go_pkg_name(d)) == h { return pkg_hit(d) }
         } else { missing = true }
+    }
+    for i in 0..22u64 { if GO_TYPES[i] == h { return Hit.builtin(GO_TYPE_NAMES[i], Ty { k: TY_BUILTIN_TYPE, name: GO_TYPE_NAMES[i].clone() }) } }
+    if has(GO_FUNCS, h) {
+        let ty = if h == KW_NIL { Ty.builtin("untyped nil") } else if h == KW_TRUE || h == KW_FALSE { Ty.builtin("untyped bool") } else if h == hash(b"iota") { Ty.builtin("untyped int") } else { Ty {} }
+        return Hit.builtin("builtin", ty)
     }
     if missing { Hit.none() } else { Hit.absent() }
 }
 
 pub fn Q.go_pkg_member(mut q: Q, dir: str, h: u32) -> Hit {
-    q.go_pkg_member2(dir, h)
+    if dir == "${q.w.proj.goroot}/src/unsafe" {
+        // The compiler's own; the source only documents it.
+        if h == hash(b"Pointer") { return Hit.builtin("unsafe.Pointer", Ty { k: TY_BUILTIN_TYPE, name: "unsafe.Pointer" }) }
+        return Hit.builtin("unsafe", Ty.of("func", [Ty.builtin("uintptr")]))
+    }
+    let d = q.w.x.dir_id(dir) ?? return Hit.none()
+    let own = q.near.ends_with("_test.go") && dir_of(q.near) == dir
+    // `package x_test` sees what x's own test files declare.
+    let r = q.go_pick(d, 0, h, q.go_pkg_name(dir), own, NONE)
+    if r.0.file != NONE {
+        let hit = q.sym_hit(r.0, [])
+        hit.more = r.1
+        return hit
+    }
+    Hit.absent()
 }
 
-priv fn Q.go_pkg_member2(mut q: Q, dir: str, h: u32) -> Hit {
-    if q.w.x.dir_id(dir) is .Some(d) {
-        let r = q.go_in_dir(d, h, b"", false)
-        if r.0.file == NONE && q.near.ends_with("_test.go") && dir_of(q.near) == dir {
-            // `package x_test` sees what x's own test files declare.
-            let own: Vec<u8> = std.bytes.of_str(q.go_pkg_name(dir))
-            r = q.go_in_dir(d, h, own, true)
-        }
-        if r.0.file != NONE {
-            let hit = q.sym_hit(r.0, [])
-            hit.more = r.1
-            return hit
-        }
-        return Hit.absent()
-    }
-    Hit.none()
+// ---- Types of declarations
+
+/// Whether symbol `s` has members of its own: an anonymous struct or interface behind a field,
+/// variable or alias.
+priv fn has_kids(f: File, s: u32) -> bool { s != NONE && s.to_u64() + 1 < f.syms.len() && f.syms[s.to_u64() + 1].parent == s }
+
+/// Evaluates type text, or an initialiser after `=`, written in `file` for symbol `sym`.
+pub fn Q.go_eval(mut q: Q, file: u32, sym: u32, move env: Env, t: Txt) -> Ty {
+    let w = q.w
+    if t.len == 0 || q.depth > 24 || q.burn() { return Ty {} }
+    let bytes = w.x.files[file.to_u64()].file.bytes(t)
+    let init = bytes[0] == '='
+    q.go_text(file, sym, env, if init { bytes[1..] } else { bytes }, init)
 }
 
-/// The structure behind a named type: `type A []B` is a slice.
-pub fn Q.go_underlying(mut q: Q, t: Ty) -> Ty {
-    let c = t.clone()
-    for _i in 0..8 {
-        if c.k != TY_INST { return c }
-        let y = q.w.x.sym(c.r)
-        if y.kind != K_ALIAS || y.ty.len == 0 { return c }
-        let env = q.env_for(c.r, c.args)
-        env = q.type_env(c)
-        c = q.eval_text(c.r.file, c.r.sym, move env, y.ty)
+pub fn Q.go_text(mut q: Q, file: u32, sym: u32, move env: Env, src: [u8], init: bool) -> Ty {
+    let toks: Vec<Tok> = []
+    lex(.Go, src, mut toks)
+    let n = toks.len() - 1
+    if n == 0 || q.depth > 24 { return Ty {} }
+    let none: Vec<Local> = []
+    let ord: Vec<u32> = []
+    let anon: Vec<Anon> = []
+    let cx = Cx { src, toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file, lang: .Go, owner: sym, env, anon: anon.view_of() }
+    q.depth += 1
+    let r = if init { q.go_expr(cx, 0, n) } else { q.go_type(cx, 0, n) }
+    q.depth -= 1
+    r
+}
+
+/// The three parts of a callable's `tparams`: receiver names, own parameters, value parameters.
+priv fn generic_parts(f: File, t: Txt) -> [Txt; 3] {
+    let b = f.bytes(t)
+    let out: [Txt; 3] = [Txt {}, Txt {}, Txt {}]
+    let s: u64 = 0
+    let k: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == ';' && k < 2 || i + 1 == b.len() {
+            out[k] = Txt { at: t.at + s.to_u32(), len: (i - s).to_u32() }
+            k += 1
+            s = i + 1
+        }
     }
-    c
+    out
+}
+
+/// `K, V any` as names and the text of each one's constraint.
+pub struct GoParam { pub h: u32, pub at: u64, pub end: u64 }
+pub fn go_params_of(src: [u8]) -> Vec<GoParam> {
+    let out: Vec<GoParam> = []
+    if src.len() == 0 { return out }
+    let toks: Vec<Tok> = []
+    lex(.Go, src, mut toks)
+    let parts = split_commas(toks, 0, toks.len() - 1)
+    let k = parts.len() - 1
+    let c = (0u64, 0u64)
+    while k > 0 {
+        k -= 1
+        let s = parts[k]
+        let e = parts[k + 1] - 1
+        if s >= e { continue }
+        if s + 1 < e { c = (toks[s + 1].at.to_u64(), toks[e - 1].end.to_u64()) }
+        out.push(GoParam { h: toks[s].h, at: c.0, end: c.1 })
+    }
+    out.reverse()
+    out
+}
+
+/// Binds the names of `src` to `args`; missing ones are unknown.
+priv fn bind(mut e: Env, src: [u8], args: [Ty], from: u64) -> u64 {
+    let n = from
+    for p in go_params_of(src) {
+        e.hs.push(p.h)
+        e.ts.push(if n < args.len() { args[n].clone() } else { Ty {} })
+        n += 1
+    }
+    n
 }
 
 /// Binds a generic type's own parameters to its arguments.
@@ -189,96 +505,375 @@ pub fn Q.type_env(q: Q, t: Ty) -> Env {
     e
 }
 
-pub fn Q.go_member(mut q: Q, t: Ty, h: u32, depth: u64) -> Hit {
-    if depth > 6 { return Hit.none() }
-    let y = q.w.x.sym(t.r)
-    let e = q.w.x.files[t.r.file.to_u64()]
-    // Direct fields, methods and interface methods.
-    let embeds: Vec<Ref> = []
-    for r in q.w.x.named(h) {
-        let z = q.w.x.sym(r)
-        if z.own != y.h || q.w.x.files[r.file.to_u64()].dir != e.dir { continue }
-        if z.parent != NONE && !(z.parent == t.r.sym && r.file == t.r.file) { continue }
-        if z.parent == NONE && z.kind != K_METHOD { continue }
-        let args = t.args.clone()
-        let hit = Hit { def: DEF_SYM, r }
-        hit.ty = q.go_member_ty(r, t, args)
-        return hit
+/// Type arguments in force inside the type `t` is an instance of.
+priv fn Q.go_type_env(q: Q, t: Ty) -> Env {
+    let w = q.w
+    let e = Env {}
+    let f = w.x.files[t.r.file.to_u64()].file
+    let y = f.syms[t.r.sym.to_u64()]
+    if y.tparams.len > 0 { let _ = bind(mut e, f.bytes(y.tparams), t.args, 0) }
+    e
+}
+
+/// Type arguments in force in the signature of callable `r`: its receiver's, then its own.
+pub fn Q.go_fn_env(q: Q, r: Ref, args: [Ty]) -> Env {
+    let w = q.w
+    let e = Env {}
+    let f = w.x.files[r.file.to_u64()].file
+    let y = f.syms[r.sym.to_u64()]
+    if y.tparams.len > 0 {
+        let g = generic_parts(f, y.tparams)
+        let n = bind(mut e, f.bytes(g[0]), args, 0)
+        let _ = bind(mut e, f.bytes(g[1]), args, n)
+    } else if y.parent != NONE {
+        // An interface's method sees the interface's parameters.
+        let o = f.syms[y.parent.to_u64()]
+        if o.tparams.len > 0 { let _ = bind(mut e, f.bytes(o.tparams), args, 0) }
     }
-    for i in t.r.sym.to_u64() + 1..e.file.syms.len() {
-        let z = e.file.syms[i]
-        if z.parent == t.r.sym && z.flags & S_EMBED != 0 { embeds.push(Ref { file: t.r.file, sym: i.to_u32() }) }
-        else if z.parent == NONE { break }
+    e
+}
+
+pub fn Q.go_sym_ty(mut q: Q, r: Ref, args: Vec<Ty>) -> Ty {
+    let w = q.w
+    let f = w.x.files[r.file.to_u64()].file
+    let y = f.syms[r.sym.to_u64()]
+    if is_type_kind(y.kind) { return Ty { k: TY_TYPE, r } }
+    if is_callable(y.kind) { return Ty { k: TY_FUNC, r, args: args.clone() } }
+    if q.go.syms.lookup(r) is .Some(t) { return t }
+    let s = r.sym
+    if y.kind == K_CONST && y.ty.len == 0 {
+        // `B` alone in a const group repeats the spec above.
+        while s > 0 && f.syms[s.to_u64()].ty.len == 0 && f.syms[s.to_u64() - 1].kind == K_CONST { s -= 1 }
     }
+    let t = q.go_eval(r.file, s, Env {}, f.syms[s.to_u64()].ty)
+    if y.pmin > 0 || t.is_b("tuple") { t = if t.is_b("tuple") && y.pmin > 0 { t.arg(y.pmin.to_u64() - 1) } else { Ty {} } }
+    if y.kind != K_CONST { t = settled(t) }
+    if t.known() { q.go.syms.insert(r, t.clone()) }
+    t
+}
+
+/// An untyped constant's default type.
+pub fn settled(t: Ty) -> Ty {
+    if t.k != TY_BUILTIN || !t.name.starts_with("untyped ") { return t.clone() }
+    match t.name { "untyped int" => Ty.builtin("int"), "untyped float" => Ty.builtin("float64"), "untyped rune" => Ty.builtin("rune"), "untyped string" => Ty.builtin("string"), "untyped bool" => Ty.builtin("bool"), "untyped complex" => Ty.builtin("complex128"), _ => Ty {} }
+}
+
+/// What a declared function yields when its type arguments are all in `f.args`.
+pub fn Q.go_ret(mut q: Q, f: Ty) -> Ty {
+    let y = q.w.x.sym(f.r)
+    if f.args.len() == 0 && q.go.rets.lookup(f.r) is .Some(t) { return t }
+    if y.ty.len == 0 { return Ty.of("tuple", []) }
+    let env = q.go_fn_env(f.r, f.args)
+    let t = q.go_eval(f.r.file, f.r.sym, move env, y.ty)
+    if f.args.len() == 0 && t.known() { q.go.rets.insert(f.r, t.clone()) }
+    t
+}
+
+/// The type behind a name, with no document at hand.
+pub fn Q.go_underlying(mut q: Q, t: Ty) -> Ty {
+    let c = t.clone()
+    for _i in 0..8 {
+        if c.k != TY_INST && c.k != TY_TYPE || c.name == "anon" { return c }
+        let y = q.w.x.sym(c.r)
+        if y.kind != K_ALIAS || y.ty.len == 0 { return c }
+        let env = q.go_type_env(c)
+        let n = q.go_eval(c.r.file, c.r.sym, move env, y.ty)
+        n.ptr += c.ptr
+        c = n.instance()
+    }
+    c
+}
+
+/// The same for types of a document's bodies, whose parameters stand for their constraint's core.
+pub fn Q.go_core(mut q: Q, cx: Cx, t: Ty) -> Ty {
+    let c = t.instance()
+    for _i in 0..8 {
+        if c.k == TY_LOCAL {
+            let n = q.go_local_def(cx, c)
+            n.ptr += c.ptr
+            c = n
+        } else if c.k == TY_TPARAM {
+            let n = q.go_bound(cx, c, true)
+            if !n.known() || n.k == TY_TPARAM && n.r == c.r { return Ty {} }
+            n.ptr += c.ptr
+            c = n
+        } else { return if c.k == TY_INST { q.go_underlying(c) } else { c } }
+    }
+    Ty {}
+}
+
+/// The local a body type names, by the offset it is declared at.
+priv fn body_local(cx: Cx, t: Ty) -> u32 {
+    if !cx.doc || t.r.file != cx.file { return NONE }
+    let i = find_local(cx, hash(std.bytes.of_str(t.name)), t.r.sym)
+    if i != NONE && cx.locals[i.to_u64()].at == t.r.sym { i } else { NONE }
+}
+
+pub fn Q.go_local_def(mut q: Q, cx: Cx, t: Ty) -> Ty {
+    let i = body_local(cx, t)
+    if i == NONE || q.burn() { return Ty {} }
+    let l = cx.locals[i.to_u64()]
+    q.go_type(cx, l.ty_a.to_u64(), l.ty_b.to_u64())
+}
+
+/// A type parameter's constraint; with `core`, only one that fixes the underlying type: `~[]E`.
+pub fn Q.go_bound(mut q: Q, cx: Cx, t: Ty, core: bool) -> Ty {
+    let w = q.w
+    let i = body_local(cx, t)
+    if i == NONE || q.burn() { return Ty {} }
+    let l = cx.locals[i.to_u64()]
+    if l.ty_b > l.ty_a {
+        let a = l.ty_a.to_u64()
+        let tilde = is_punct(cx.toks[a], TILDE)
+        for k in a..l.ty_b.to_u64() { if is_punct(cx.toks[k], PIPE) { return Ty {} } }
+        if tilde { return q.go_type(cx, a + 1, l.ty_b.to_u64()) }
+        let b = q.go_type(cx, a, l.ty_b.to_u64())
+        // An ordinary interface has no core type, but a set of one type written bare does.
+        return if core && (b.k == TY_INST || b.k == TY_LIT || b.is_b("any") || b.is_b("comparable")) { Ty {} } else { b }
+    }
+    // A receiver's parameter: the constraint is the type declaration's.
+    let f = w.x.files[cx.file.to_u64()].file
+    let o = enclosing(f, l.at)
+    if o == NONE { return Ty {} }
+    let own = q.go_type_in_dir(cx.file, f.syms[o.to_u64()].own)
+    if own.file == NONE { return Ty {} }
+    let g = w.x.files[own.file.to_u64()].file
+    let src = g.bytes(g.syms[own.sym.to_u64()].tparams)
+    let ps = go_params_of(src)
+    if l.nth.to_u64() >= ps.len() { return Ty {} }
+    let p = ps[l.nth.to_u64()]
+    if p.end <= p.at { return Ty {} }
+    let text = src[p.at..p.end]
+    let tilde = text[0] == '~'
+    for c in text { if c == '|' { return Ty {} } }
+    let e = Env {}
+    let _ = bind(mut e, src, [], 0)
+    let b = q.go_text(own.file, own.sym, move e, if tilde { text[1..] } else { text }, false)
+    if core && !tilde { Ty {} } else { b }
+}
+
+// ---- Members
+
+/// Member `h` of `t`, shallowest embedding first, as the language has it.
+pub fn Q.go_member(mut q: Q, t: Ty, h: u32, _depth: u64) -> Hit {
+    let none: Vec<Tok> = [Tok { at: 0, end: 0, h: 0, kind: T_EOF, flags: 0 }]
+    let ls: Vec<Local> = []
+    let ord: Vec<u32> = []
+    let anon: Vec<Anon> = []
+    let src: Vec<u8> = []
+    let cx = Cx { src, toks: none.view_of(), locals: ls.view_of(), order: ord.view_of(), file: if t.r.file == NONE { 0 } else { t.r.file }, lang: .Go, owner: NONE, env: Env {}, anon: anon.view_of() }
+    q.go_sel(cx, t, h)
+}
+
+pub fn Q.go_sel(mut q: Q, cx: Cx, t: Ty, h: u32) -> Hit {
+    let w = q.w
+    if t.k == TY_PKG { let dir: str = t.name[3..].clone(); return q.go_pkg_member(dir, h) }
     let sure = true
-    if y.kind == K_ALIAS {
-        let env = q.type_env(t)
-        let u = q.eval_text(t.r.file, t.r.sym, move env, y.ty)
-        if u.k == TY_INST {
-            let m = q.go_member(u, h, depth + 1)
-            if m.def != DEF_ABSENT { return m }
-        } else if u.k == TY_UNKNOWN { sure = false }
-    }
-    for r in embeds {
-        let env = q.type_env(t)
-        let z = q.w.x.sym(r)
-        let u = q.eval_text(r.file, t.r.sym, move env, z.ty)
-        if u.k == TY_INST {
-            let m = q.go_member(u, h, depth + 1)
-            if m.found() { return m }
-            if m.def == DEF_NONE { sure = false }
-        } else if u.is_b("error") && h == hash(b"Error") { return Hit.builtin("Error", Ty.of("func", [Ty.builtin("string")])) }
-        else if u.k == TY_UNKNOWN { sure = false }
+    let level: Vec<Ty> = [t.instance()]
+    let seen: Vec<Ref> = []
+    for _depth in 0..8 {
+        let next: Vec<Ty> = []
+        let i: u64 = 0
+        while i < level.len() && i < 64 {
+            if q.burn() { return Hit.none() }
+            let c = level[i].clone()
+            i += 1
+            if c.k == TY_INST {
+                if c.name != "anon" {
+                    if seen.contains(c.r) { continue }
+                    seen.push(c.r)
+                }
+                let m = q.go_direct(c, h)
+                if m.found() { return m }
+                let f = w.x.files[c.r.file.to_u64()].file
+                let y = f.syms[c.r.sym.to_u64()]
+                if y.kind == K_ALIAS && c.name != "anon" {
+                    let env = q.go_type_env(c)
+                    let u = q.go_eval(c.r.file, c.r.sym, move env, y.ty)
+                    level.push(u)
+                    continue
+                }
+                for k in c.r.sym.to_u64() + 1..f.syms.len() {
+                    let z = f.syms[k]
+                    if z.parent == c.r.sym && z.flags & S_EMBED != 0 {
+                        let env = q.go_type_env(c)
+                        next.push(q.go_eval(c.r.file, k.to_u32(), move env, z.ty))
+                    } else if z.parent == NONE { break }
+                }
+            } else if c.k == TY_LOCAL { level.push(q.go_local_def(cx, c)) }
+            else if c.k == TY_TPARAM { level.push(q.go_bound(cx, c, false)) }
+            else if c.k == TY_LIT {
+                let m = q.go_lit_member(cx, c, h, mut next)
+                if m.found() { return m }
+                if m.def == DEF_NONE { sure = false }
+            } else if c.k == TY_BUILTIN {
+                if c.name == "error" {
+                    if h == hash(b"Error") { return Hit.builtin("error.Error", Ty.of("func", [Ty.builtin("string")])) }
+                } else if c.name == "struct" || c.name == "interface" || c.name == "untyped nil" { sure = false }
+            } else { sure = false }
+        }
+        if next.len() == 0 { break }
+        level = next
     }
     if sure { Hit.absent() } else { Hit.none() }
 }
 
-priv fn Q.go_member_ty(mut q: Q, r: Ref, t: Ty, args: Vec<Ty>) -> Ty {
-    let z = q.w.x.sym(r)
-    if z.kind == K_FIELD {
-        let env = q.type_env(t)
-        return q.eval_text(r.file, t.r.sym, move env, z.ty)
+/// A field or method declared on the named type `t` itself.
+priv fn Q.go_direct(mut q: Q, t: Ty, h: u32) -> Hit {
+    let w = q.w
+    let f = w.x.files[t.r.file.to_u64()].file
+    let y = f.syms[t.r.sym.to_u64()]
+    let dir = q.w.x.files[t.r.file.to_u64()].dir
+    let best = Ref { file: NONE, sym: NONE }
+    let more: Vec<Ref> = []
+    let live = false
+    let anon = t.name == "anon"
+    for r in q.w.x.scoped_in(dir, y.h, h) {
+        let z = q.w.x.sym(r)
+        if z.parent != NONE {
+            if z.parent != t.r.sym || r.file != t.r.file || y.kind == K_ALIAS && !anon { continue }
+        } else if anon || z.kind != K_METHOD { continue }
+        else {
+            let g = w.x.files[r.file.to_u64()]
+            if r.file != t.r.file && !std.bytes.eq(g.file.bytes(g.file.pkg), f.bytes(f.pkg)) { continue }
+        }
+        let l = r.file == t.r.file || q.go_live(r.file)
+        if best.file == NONE || l && !live {
+            if best.file != NONE { more.push(best) }
+            best = r
+            live = l
+        } else { more.push(r) }
     }
-    Ty { k: TY_FUNC, r, args: args.clone() }
+    if best.file == NONE { return Hit.absent() }
+    let z = q.w.x.sym(best)
+    let hit = Hit { def: DEF_SYM, r: best, more }
+    if z.kind == K_FIELD {
+        if t.args.len() == 0 { hit.ty = q.go_sym_ty(best, []) }
+        else {
+            let env = q.go_type_env(t)
+            hit.ty = q.go_eval(best.file, best.sym, move env, z.ty)
+        }
+    } else { hit.ty = Ty { k: TY_FUNC, r: best, args: t.args.clone() } }
+    hit
 }
 
+/// Walks the members of the `struct` or `interface` literal at token `o`, up to its `{`. Calls
+/// `f(name, type start, type end, embedded)`; a method's type starts at its `(`.
+pub fn each_member(cx: Cx, o: u64, f: |u64, u64, u64, bool| -> ()) {
+    if o + 1 >= cx.toks.len() || !is_punct(cx.toks[o + 1], LC) { return }
+    let e = cx.past(o + 1) - 1
+    let iface = cx.toks[o].h == GO_INTERFACE
+    let j = o + 2
+    while j < e {
+        // To the end of the line.
+        let z = j
+        while z < e && !(z > j && cx.toks[z].flags & F_BOL != 0) && !is_punct(cx.toks[z], SEMI) { z = if is_open(cx.toks[z]) { cx.past(z) } else { z + 1 } }
+        if z > e { z = e }
+        let stop = if z > j + 1 && cx.toks[z - 1].kind == T_STR { z - 1 } else { z }
+        if cx.toks[j].kind == T_IDENT && iface && j + 1 < z && is_punct(cx.toks[j + 1], LP) { f(j, j + 1, stop, false) }
+        else if !iface && cx.toks[j].kind == T_IDENT && holds_name(cx, cx.toks[j].at) {
+            let k = j
+            while k + 2 < stop && is_punct(cx.toks[k + 1], COMMA) { k += 2 }
+            let m = j
+            while m <= k { if cx.toks[m].kind == T_IDENT { f(m, k + 1, stop, false) }; m += 2 }
+        } else if stop > j {
+            let n = j
+            for k in j..stop { if is_punct(cx.toks[k], LB) { break }; if cx.toks[k].kind == T_IDENT { n = k } }
+            f(n, j, stop, true)
+        }
+        j = if z > j { z } else { j + 1 }
+        while j < e && is_punct(cx.toks[j], SEMI) { j += 1 }
+    }
+}
+
+priv fn holds_name(cx: Cx, at: u32) -> bool { if cx.go is .Some(g) { holds(g.names, at) } else { false } }
+
+pub fn Q.go_lit_member(mut q: Q, cx: Cx, t: Ty, h: u32, mut next: Vec<Ty>) -> Hit {
+    if !cx.doc || t.r.file != cx.file { return Hit.none() }
+    let o = tok_index(cx.toks, t.r.sym)
+    if cx.toks[o].at != t.r.sym { return Hit.none() }
+    let got: Vec<(u64, u64, u64)> = []
+    let embeds: Vec<(u64, u64)> = []
+    each_member(cx, o, { n, a, b, e =>
+        if cx.toks[n].h == h { got.push((n, a, b)) }
+        if e { embeds.push((a, b)) }
+    })
+    if got.len() > 0 {
+        let g = got[0]
+        let ty = if is_punct(cx.toks[g.1], LP) && cx.toks[o].h == GO_INTERFACE { q.go_sig(cx, g.1, g.2).0 } else { q.go_type(cx, g.1, g.2) }
+        return Hit { def: DEF_AT, r: Ref { file: cx.file, sym: cx.toks[g.0].at }, ty }
+    }
+    for e in embeds { next.push(q.go_type(cx, e.0, e.1)) }
+    Hit.absent()
+}
+
+// ---- Type expressions
+
+/// `(params) results` at `i`: a `func` type of the result and each parameter, and its end.
+pub fn Q.go_sig(mut q: Q, cx: Cx, i: u64, b: u64) -> (Ty, u64) {
+    let e = cx.past(i)
+    if e > b { e = b }
+    let args: Vec<Ty> = []
+    let end = e
+    if e < b && cx.toks[e].flags & F_BOL == 0 && !is_punct(cx.toks[e], LC) { end = go_type_end(cx.toks, e, b) }
+    args.push(if end > e { q.go_type(cx, e, end) } else { Ty.of("tuple", []) })
+    if e > i + 1 { q.go_list(cx, i + 1, e - 1, mut args) }
+    (Ty.of("func", move args), end)
+}
+
+/// The types of a parameter or result list between its parentheses.
+priv fn Q.go_list(mut q: Q, cx: Cx, a: u64, b: u64, mut out: Vec<Ty>) {
+    let parts = split_commas(cx.toks, a, b)
+    let named = false
+    for k in 0..parts.len() - 1 {
+        let s = parts[k]
+        let z = parts[k + 1] - 1
+        if s + 1 < z && cx.toks[s].kind == T_IDENT && !go_type_start(cx.toks[s]) && !is_punct(cx.toks[s + 1], DOT) && !(is_punct(cx.toks[s + 1], LB) && cx.past(s + 1) >= z) { named = true }
+    }
+    let rev: Vec<Ty> = []
+    let k = parts.len() - 1
+    let last = Ty {}
+    while k > 0 {
+        k -= 1
+        let s = parts[k]
+        let z = parts[k + 1] - 1
+        if named {
+            if s + 1 < z { last = q.go_type(cx, s + 1, z) }
+            if s < z { rev.push(last.clone()) }
+        } else if s < z { rev.push(q.go_type(cx, s, z)) }
+    }
+    rev.reverse()
+    out.append_move(move rev)
+}
+
+/// The type written at `[a, b)`, as an instance.
 pub fn Q.go_type(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
-    if a >= b || q.burn() { return Ty {} }
+    if a >= b || q.depth > 40 || q.burn() { return Ty {} }
+    q.depth += 1
+    let t = q.go_type_in(cx, a, b)
+    q.depth -= 1
+    t
+}
+
+priv fn Q.go_type_in(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
     let t = cx.toks[a]
     if t.kind == T_PUNCT {
-        if t.h == STAR {
+        if t.h == STAR || t.h == AMP {
             let r = q.go_type(cx, a + 1, b)
-            r.ptr += 1
+            if r.known() && r.ptr < 200 { r.ptr += 1 }
             return r
         }
         if t.h == ELLIPSIS { return Ty.of("slice", [q.go_type(cx, a + 1, b)]) }
         if t.h == CHANOP { return q.go_type(cx, a + 1, b) }
         if t.h == LB {
-            let e = past_group(cx.toks, a)
+            let e = cx.past(a)
             return Ty.of(if e == a + 2 { "slice" } else { "array" }, [q.go_type(cx, e, b)])
         }
         if t.h == LP {
-            let e = past_group(cx.toks, a)
-            let parts = split_commas(cx.toks, a + 1, e - 1)
+            let e = cx.past(a)
+            if e > b { e = b }
             let args: Vec<Ty> = []
-            let named = false
-            for k in 0..parts.len() - 1 {
-                let s = parts[k]
-                let z = parts[k + 1] - 1
-                if s + 1 < z && cx.toks[s].kind == T_IDENT && !go_type_start(cx.toks[s]) && !is_punct(cx.toks[s + 1], DOT) && !(is_punct(cx.toks[s + 1], LB) && past_group(cx.toks, s + 1) >= z) { named = true }
-            }
-            let k = parts.len() - 1
-            let last = Ty {}
-            while k > 0 {
-                k -= 1
-                let s = parts[k]
-                let z = parts[k + 1] - 1
-                if named {
-                    if s + 1 < z { last = q.go_type(cx, s + 1, z) }
-                    args.push(last.clone())
-                } else if s < z { args.push(q.go_type(cx, s, z)) }
-            }
-            args.reverse()
+            if e > a + 1 { q.go_list(cx, a + 1, e - 1, mut args) }
             if args.len() == 1 { return args[0].clone() }
             return Ty.of("tuple", move args)
         }
@@ -286,32 +881,97 @@ pub fn Q.go_type(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
     }
     if t.kind != T_IDENT { return Ty {} }
     if t.h == GO_MAP && a + 1 < b {
-        let e = past_group(cx.toks, a + 1)
+        let e = cx.past(a + 1)
         return Ty.of("map", [q.go_type(cx, a + 2, e - 1), q.go_type(cx, e, b)])
     }
     if t.h == GO_CHAN { return Ty.of("chan", [q.go_type(cx, if a + 1 < b && is_punct(cx.toks[a + 1], CHANOP) { a + 2 } else { a + 1 }, b)]) }
-    if t.h == GO_FUNC {
-        let e = if a + 1 < b { past_group(cx.toks, a + 1) } else { b }
-        return Ty.of("func", [if e < b { q.go_type(cx, e, go_type_end(cx.toks, e, b)) } else { Ty.of("tuple", []) }])
+    if t.h == GO_FUNC { return if a + 1 < b && is_punct(cx.toks[a + 1], LP) { q.go_sig(cx, a + 1, b).0 } else { Ty {} } }
+    if t.h == GO_STRUCT || t.h == GO_INTERFACE {
+        if a + 2 < b && is_punct(cx.toks[a + 1], LC) && is_punct(cx.toks[a + 2], RC) { return Ty.builtin(if t.h == GO_STRUCT { "struct{}" } else { "any" }) }
+        if cx.doc { return Ty { k: TY_LIT, r: Ref { file: cx.file, sym: t.at }, name: if t.h == GO_STRUCT { "struct" } else { "interface" } } }
+        if has_kids(q.w.x.files[cx.file.to_u64()].file, cx.owner) { return Ty { k: TY_INST, r: Ref { file: cx.file, sym: cx.owner }, name: "anon" } }
+        return Ty.builtin(if t.h == GO_STRUCT { "struct" } else { "interface" })
     }
-    if t.h == GO_STRUCT { return Ty.builtin("struct") }
-    if t.h == GO_INTERFACE { return Ty.builtin("interface") }
-    let hit = q.name(cx, t.h, t.at)
+    let hit = q.go_ident(cx, t.h, t.at)
     let i = a + 1
     let ty = hit.ty
     if i + 1 < b && is_punct(cx.toks[i], DOT) {
-        ty = q.member(ty, cx.toks[i + 1].h, cx.file).ty
+        ty = q.go_sel(cx, ty, cx.toks[i + 1].h).ty
         i += 2
     }
+    if ty.k == TY_BUILTIN || ty.k == TY_INST { return Ty {} }
     ty = ty.instance()
     if i < b && is_punct(cx.toks[i], LB) && ty.k == TY_INST {
-        let e = past_group(cx.toks, i)
-        let parts = split_commas(cx.toks, i + 1, e - 1)
-        let args: Vec<Ty> = []
-        for k in 0..parts.len() - 1 { args.push(q.go_type(cx, parts[k], parts[k + 1] - 1)) }
-        ty.args = args
+        let e = cx.past(i)
+        ty.args = q.go_targs(cx, i, if e > b { b } else { e })
     }
     ty
+}
+
+/// Type arguments in the brackets `[i, e)`.
+pub fn Q.go_targs(mut q: Q, cx: Cx, i: u64, e: u64) -> Vec<Ty> {
+    let args: Vec<Ty> = []
+    if e < i + 2 { return args }
+    let parts = split_commas(cx.toks, i + 1, e - 1)
+    for k in 0..parts.len() - 1 { if parts[k] < parts[k + 1] - 1 { args.push(q.go_type(cx, parts[k], parts[k + 1] - 1)) } }
+    args
+}
+
+/// A name with no receiver.
+pub fn Q.go_ident(mut q: Q, cx: Cx, h: u32, pos: u32) -> Hit {
+    if cx.doc {
+        let l = find_local(cx, h, pos)
+        if l != NONE { return Hit { def: DEF_LOCAL, local: l, ty: q.go_local(cx, l) } }
+    } else if cx.env.get(h) is .Some(t) { return Hit { def: DEF_BUILTIN, ty: t.as_type() } }
+    q.go_name(cx.file, h)
+}
+
+/// The type of local `i`; types and type parameters stand for themselves.
+pub fn Q.go_local(mut q: Q, cx: Cx, i: u32) -> Ty {
+    let l = cx.locals[i.to_u64()]
+    if l.how == L_TYPE || l.how == L_TPARAM {
+        let n = std.text.from_utf8_lossy(cx.src[l.at.to_u64()..l.nend.to_u64()])
+        return Ty { k: if l.how == L_TYPE { TY_LOCAL + 1 } else { TY_TPARAM + 1 }, r: Ref { file: cx.file, sym: l.at }, name: n }
+    }
+    let _ = q.go_live(cx.file)
+    let key = pair(cx.file, i)
+    if q.go.locals.lookup(key) is .Some(t) { return t }
+    if q.depth > 24 || q.burn() { return Ty {} }
+    q.depth += 1
+    let t = q.go_local_at(cx, l)
+    q.depth -= 1
+    if t.known() { q.go.locals.insert(key, t.clone()) }
+    t
+}
+
+priv fn Q.go_local_at(mut q: Q, cx: Cx, l: Local) -> Ty {
+    if l.ty_b > l.ty_a { return q.go_type(cx, l.ty_a.to_u64(), l.ty_b.to_u64()) }
+    if l.in_b <= l.in_a || l.how == L_OPAQUE { return Ty {} }
+    let t = q.go_expr(cx, l.in_a.to_u64(), l.in_b.to_u64())
+    if l.how == L_KEY || l.how == L_ITER { return q.go_range(cx, t, l.how == L_KEY) }
+    if l.of <= 1 { return if t.is_b("tuple") { Ty {} } else { settled(t) } }
+    if t.is_b("tuple") { return t.arg(l.nth.to_u64()) }
+    // `v, ok := m[k]`, `x.(T)`, `<-ch`.
+    if l.of == 2 && t.known() { return if l.nth == 0 { t } else { Ty.builtin("bool") } }
+    Ty {}
+}
+
+/// What `range` over `t` yields first or second.
+pub fn Q.go_range(mut q: Q, cx: Cx, t: Ty, key: bool) -> Ty {
+    let u = q.go_core(cx, t)
+    if u.k != TY_BUILTIN { return Ty {} }
+    match u.name {
+        "map" => u.arg(if key { 0 } else { 1 })
+        "slice" | "array" => if key { Ty.builtin("int") } else { u.arg(0) }
+        "string" | "untyped string" => Ty.builtin(if key { "int" } else { "rune" })
+        "chan" => if key { u.arg(0) } else { Ty {} }
+        "func" => {
+            let y = q.go_core(cx, u.arg(1))
+            if y.is_b("func") { y.arg(if key { 1 } else { 2 }) } else { Ty {} }
+        }
+        "untyped int" => Ty.builtin("int")
+        _ => if key { settled(t) } else { Ty {} }
+    }
 }
 
 /// Positions of names that declare rather than refer, inside type literals: struct fields,
