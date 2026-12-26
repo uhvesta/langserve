@@ -101,8 +101,18 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u8) -> Workspace needs { std
         let _ = ws.w.x.put(path, move file, false, .None, 0, key)
     }
     ws.manifests = manifests
-    ws.stats.index_ns = std.perf.now_ns() - t2
+    let t3 = std.perf.now_ns()
+    ws.stats.index_ns = t3 - t2
+    if mode != .Index { ws.rescan() }
+    ws.stats.project_ns = std.perf.now_ns() - t3
     ws
+}
+
+/// Reads the build files again.
+pub fn Workspace.rescan(mut ws: Workspace) needs { std.sys.Fs, std.sys.Env } {
+    let p = scan_project(ws.root, ws.manifests, ws.w.x, ws.langs)
+    ws.w.proj = p
+    ws.w.tried.clear()
 }
 
 priv fn Workspace.external(ws: Workspace, path: str) -> bool { !under(path, ws.root) }
@@ -200,4 +210,88 @@ pub fn Workspace.refresh(mut ws: Workspace, path: str) needs { std.sys.Fs } {
     let _ = ws.w.x.put(path, move f, ext, .None, 0, 0)
     // Something that was missing may exist now.
     ws.w.tried.clear()
+}
+
+/// Every use of what is at `pos`, resolved in parallel over the files that mention its name.
+/// Uses that could not be resolved come back with `sure: false`.
+pub fn Workspace.references(mut ws: Workspace, path: str, pos: u32) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } {
+    let file = ws.w.x.find(path) ?? return []
+    let got = ws.settle({ q => q.use_target(file, pos) })
+    let target = got.0
+    if target.file == NONE { return got.1 }
+    ws.uses_of(target)
+}
+
+/// What the cursor names, with its uses when it is a local, which never leaves the file.
+pub fn Q.use_target(mut q: Q, file: u32, pos: u32) -> (Ref, Vec<Use>) {
+    let none = Ref { file: NONE, sym: NONE }
+    let out: Vec<Use> = []
+    let d = q.doc(file) ?? return (none, out)
+    let h = q.at(d, d.tok_at(pos))
+    if h.def == DEF_LOCAL {
+        let l = d.f.locals[h.local.to_u64()]
+        for t in d.toks { if t.kind == T_IDENT && t.h == l.h && find_local(d.cx(), t.h, t.at) == h.local { out.push(Use { loc: Loc { path: q.w.x.path(file), at: t.at, end: t.end }, sure: true }) } }
+    }
+    (h.r, out)
+}
+
+pub fn Workspace.uses_of(mut ws: Workspace, target: Ref) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } {
+    let h = ws.w.x.sym(target).h
+    let todo = ws.w.x.mentioning(h, false)
+    let kind = ws.w.x.sym(target).kind
+    if kind == K_TARGET {
+        // Labels are strings, which the postings do not cover.
+        todo = []
+        for i in 0..ws.w.x.files.len() { if ws.w.x.files[i].file.lang is .Starlark && !ws.w.x.files[i].external { todo.push(i.to_u32()) } }
+    }
+    let out: Vec<Use> = []
+    for _round in 0..8 {
+        let w: World = ws.w
+        let parts = std.tasks.par_map_dynamic(todo.view_of(), 1, { f =>
+            let q = Q.new(w)
+            let uses: Vec<Use> = []
+            let e = w.x.files[f.to_u64()]
+            let src: Vec<u8> = []
+            if e.text is .Some(t) { src = t.clone() } else {
+                let b = std.bytes.Bytes.new()
+                let _ = try std.sys.Fs.read_into(e.path, mut b)
+                src = b.view_of().to_vec()
+            }
+            let d = Doc.open(f, e.file.lang, move src)
+            q.uses_in(d, target, h, mut uses)
+            (f, uses, q.want.clone())
+        })
+        todo = []
+        let want: Vec<Want> = []
+        for p in move parts {
+            let (f, uses, missing) = move p
+            if missing.len() > 0 {
+                todo.push(f)
+                for n in missing { if !want.contains(n) { want.push(n.clone()) } }
+            } else { out.append_move(move uses) }
+        }
+        if todo.len() == 0 { break }
+        ws.load(want)
+    }
+    out.sort_by { a, b => if a.loc.path != b.loc.path { a.loc.path.cmp(b.loc.path) } else { a.loc.at.cmp(b.loc.at) } }
+    out
+}
+
+pub fn Workspace.definition(mut ws: Workspace, path: str, pos: u32) -> Vec<Loc> needs { std.sys.Fs } {
+    let f = ws.w.x.find(path) ?? return []
+    ws.settle({ q => q.definition(f, pos) })
+}
+
+pub fn Workspace.hover(mut ws: Workspace, path: str, pos: u32) -> Option<Hover> needs { std.sys.Fs } {
+    let f = ws.w.x.find(path) ?? return .None
+    ws.settle({ q => q.hover(f, pos) })
+}
+
+/// Diagnostics for one file, compiler findings from the build included.
+pub fn Workspace.check(mut ws: Workspace, path: str) -> Vec<Diag> needs { std.sys.Fs } {
+    if ws.mode is .Index { return [] }
+    let f = ws.w.x.find(path) ?? return []
+    let out = ws.settle({ q => if q.doc(f) is .Some(d) { q.check(d) } else { [] } })
+    for p in ws.w.proj.problems { if p.path == path { out.push(Diag { at: p.at, end: p.end, sev: p.sev, code: "build", msg: p.msg.clone() }) } }
+    out
 }

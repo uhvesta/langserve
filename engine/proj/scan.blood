@@ -1,0 +1,478 @@
+/// Project models read straight from build files, with no build tool run: enough to resolve
+/// imports across modules and into whatever dependencies this machine already has.
+namespace langserve
+
+fn slurp(path: str) -> Option<str> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(path) ?? return .None
+    .Some(std.text.from_utf8_lossy(b))
+}
+fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let o: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { o.push(e.name.clone()) }
+    o
+}
+
+/// The directory of the first `prog` on `PATH`, links followed.
+pub fn which(prog: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    for d in std.text.split(env("PATH"), ":") {
+        let p = "$d/$prog"
+        if d.len() > 0 && is_there(p) { return std.sys.Fs.resolve(p) ?? p }
+    }
+    ""
+}
+
+fn on(langs: u8, l: Lang) -> bool { (langs >> l.id()) & 1 == 1 }
+
+/// Fills `p` from the build files found by discovery.
+pub fn scan_project(root: str, manifests: Vec<str>, x: Index, langs: u8) -> Project needs { std.sys.Fs, std.sys.Env } {
+    let p = Project.new()
+    if on(langs, .Go) { scan_go(root, manifests, mut p) }
+    if on(langs, .Rust) { scan_rust(root, manifests, mut p) }
+    if on(langs, .Python) { scan_python(root, manifests, mut p) }
+    if on(langs, .Java) { scan_java(root, manifests, x, mut p) }
+    if on(langs, .Starlark) { scan_bazel(root, x, mut p, .None) }
+    p
+}
+
+// ---- Go
+
+/// `!x` escapes capitals in the module cache.
+pub fn go_escape(path: str) -> str {
+    let o = ""
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c >= 'A' && c <= 'Z' { o.push("!"); o.push(std.text.from_scalar((c + 32).to_u32())) } else { o.push(path[i..i + 1]) }
+    }
+    o
+}
+
+pub struct GoMod { pub module: str, pub needed: Vec<(str, str)>, pub replaces: Vec<(str, str, str)> }
+
+fn prepend(a: str, w: Vec<str>) -> Vec<str> {
+    let o: Vec<str> = [a.clone()]
+    for x in w { o.push(x.clone()) }
+    o
+}
+
+pub fn read_go_mod(src: str) -> GoMod {
+    let m = GoMod { module: "", needed: [], replaces: [] }
+    let block = ""
+    for raw in std.text.split(src, "\n") {
+        let l = raw.trim()
+        let c = std.text.find(l, "//") ?? l.len()
+        l = l[0..c].trim()
+        if l == "" { continue }
+        if l == ")" { block = ""; continue }
+        let w: Vec<str> = []
+        for t in std.text.split(l.replace("\t", " "), " ") { if t != "" { w.push(t.replace("\"", "")) } }
+        if w.len() == 2 && w[1] == "(" { block = w[0].clone(); continue }
+        if block != "" { w = prepend(block, w) }
+        if w[0] == "module" && w.len() > 1 { m.module = w[1].clone() }
+        else if w[0] == "require" && w.len() > 2 { m.needed.push((w[1].clone(), w[2].clone())) }
+        else if w[0] == "replace" {
+            for i in 1..w.len() { if w[i] == "=>" && i + 1 < w.len() { m.replaces.push((w[1].clone(), w[i + 1].clone(), if i + 2 < w.len() { w[i + 2].clone() } else { "" })) } }
+        }
+    }
+    m
+}
+
+fn scan_go(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
+    p.goroot = env("GOROOT")
+    if p.goroot == "" {
+        let g = which("go")
+        if g != "" { p.goroot = dir_of(dir_of(g)) }
+        if !is_there("${p.goroot}/src/fmt") && is_there("/usr/lib/go/src/fmt") { p.goroot = "/usr/lib/go" }
+    }
+    if !is_there("${p.goroot}/src/fmt") { p.goroot = "" }
+    let cache = env("GOMODCACHE")
+    if cache == "" {
+        let gp = env("GOPATH")
+        cache = if gp != "" { "$gp/pkg/mod" } else { "${env("HOME")}/go/pkg/mod" }
+    }
+    let all = true
+    let any = false
+    for f in manifests {
+        if base_of(f) != "go.mod" { continue }
+        any = true
+        let dir = dir_of(f)
+        let m = read_go_mod(slurp(f) ?? continue)
+        p.mods.push(Module { lang: .Go, name: m.module.clone(), dir: dir.clone() })
+        let vendored = is_there("$dir/vendor/modules.txt")
+        let miss: u64 = 0
+        for r in m.needed {
+            let path = r.0.clone()
+            let ver = r.1.clone()
+            let at = ""
+            for s in m.replaces { if s.0 == r.0 {
+                if s.1.starts_with(".") || s.1.starts_with("/") { at = if s.1.starts_with("/") { s.1.clone() } else { normal("$dir/${s.1}") } }
+                else { path = s.1.clone(); ver = s.2.clone() }
+            } }
+            if at == "" { at = "$cache/${go_escape(path)}@${go_escape(ver)}" }
+            if is_there(at) { if p.module(.Go, r.0) is .None { p.mods.push(Module { lang: .Go, name: r.0.clone(), dir: at.clone(), version: ver, external: !under(at, root) }) } }
+            else if !vendored { miss += 1 }
+        }
+        if miss > 0 { all = false }
+        p.status.push(Status { adapter: "go", dir, ok: miss == 0, detail: if miss == 0 { "${m.needed.len()} dependencies" } else { "$miss of ${m.needed.len()} dependencies are not downloaded (go mod download)" } })
+    }
+    if any && all && p.goroot != "" { p.sure |= 1 << Lang.Go.id() }
+}
+
+/// Resolves `.` and `..` in a path.
+pub fn normal(path: str) -> str {
+    let out: Vec<str> = []
+    for s in std.text.split(path, "/") {
+        if s == "." || (s == "" && out.len() > 0) { continue }
+        if s == ".." && out.len() > 1 { let _ = out.try_pop() } else { out.push(s.clone()) }
+    }
+    std.text.join(out, "/")
+}
+
+// ---- Rust
+
+fn tv(v: toml.Value, key: str) -> Option<toml.Value> { v.get(key) }
+fn ts(v: toml.Value, key: str) -> str { if v.get(key) is .Some(x) && x is .Str(s) { s.clone() } else { "" } }
+
+fn table_entries(v: toml.Value) -> Vec<toml.Entry> { if v is .Table(es) { es.clone() } else { [] } }
+
+/// The workspace table's value when a member says `key.workspace = true`.
+fn inherited(v: toml.Value, ws: Option<toml.Value>, key: str) -> str {
+    let s = ts(v, key)
+    if s != "" { return s }
+    if ws is .Some(w) && w.get("package") is .Some(p) { return ts(p, key) }
+    ""
+}
+
+/// What is between the first two double quotes.
+fn in_quotes(l: str) -> str { let w = std.text.split(l, "\""); if w.len() > 2 { w[1].clone() } else { "" } }
+
+fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
+    // Name to locked versions, from the nearest lock file.
+    let lock: Map<str, Vec<str>> = Map.new()
+    let docs: Vec<(str, toml.Value)> = []
+    let ws: Option<toml.Value> = .None
+    for f in manifests {
+        if base_of(f) != "Cargo.toml" { continue }
+        let v = toml.parse(slurp(f) ?? continue) ?? continue
+        if v.get("workspace") is .Some(w) && ws is .None { ws = .Some(w.clone()) }
+        docs.push((dir_of(f), v))
+        if move slurp("${dir_of(f)}/Cargo.lock") is .Some(t) {
+            let name = ""
+            for l in std.text.split(t, "\n") {
+                if l.starts_with("name = ") { name = in_quotes(l) }
+                if l.starts_with("version = ") && name != "" { lock.push_entry(name.clone(), in_quotes(l)); name = "" }
+            }
+        }
+    }
+    if docs.len() == 0 { return }
+    let home = env("CARGO_HOME")
+    if home == "" { home = "${env("HOME")}/.cargo" }
+    let regs: Vec<str> = []
+    for n in names_in("$home/registry/src") { regs.push("$home/registry/src/$n") }
+    let local: Map<str, str> = Map.new()
+    for d in docs { if d.1.get("package") is .Some(k) { local.insert(ts(k, "name"), d.0.clone()) } }
+    let miss: Set<str> = Set.new()
+    let done: Set<str> = Set.new()
+    let i: u64 = 0
+    let first = docs.len()
+    while i < docs.len() && i < 5000 {
+        let dir = docs[i].0.clone()
+        let v = docs[i].1.clone()
+        let outside = i >= first
+        i += 1
+        let pk = v.get("package") ?? continue
+        let name = ts(pk, "name")
+        let deps: Vec<Alias> = []
+        let tables: Vec<toml.Value> = []
+        for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if k != "dependencies" && outside { continue }
+            if v.get(k) is .Some(t) { tables.push(t) }
+        }
+        if v.get("target") is .Some(t) { for e in table_entries(t) { if e.value.get("dependencies") is .Some(x) { tables.push(x) } } }
+        for t in tables {
+            for e in table_entries(t) {
+                let real = e.key.clone()
+                let path = ""
+                let ver = ""
+                let spec = e.value.clone()
+                if e.value.get_bool("workspace") is .Some(b) && b && ws is .Some(w) && w.get("dependencies") is .Some(wd) && wd.get(e.key) is .Some(x) { spec = x }
+                if spec is .Str(s) { ver = s.clone() } else {
+                    if ts(spec, "package") != "" { real = ts(spec, "package") }
+                    path = ts(spec, "path")
+                    ver = ts(spec, "version")
+                }
+                let alias = e.key.replace("-", "_")
+                deps.push(Alias { name: alias, to: real.clone() })
+                if local.contains_str(real) || done.contains(real) { continue }
+                done.insert(real.clone())
+                if path != "" && is_there("$dir/$path/Cargo.toml") {
+                    local.insert(real.clone(), normal("$dir/$path"))
+                    docs.push((normal("$dir/$path"), toml.parse(slurp("$dir/$path/Cargo.toml") ?? "") ?? continue))
+                    continue
+                }
+                let at = ""
+                for r in regs {
+                    for lv in lock.lookup_str(real) ?? [] { if is_there("$r/$real-$lv") { at = "$r/$real-$lv" } }
+                    if at == "" {
+                        let want = ver.replace("^", "").replace("=", "").replace("~", "").trim()
+                        for n in names_in(r) { if n.starts_with("$real-$want") && n.len() > real.len() + 1 && n.byte(real.len() + 1) <= '9' && n > base_of(at) { at = "$r/$n" } }
+                    }
+                }
+                if at != "" { docs.push((at.clone(), toml.parse(slurp("$at/Cargo.toml") ?? "") ?? continue)) }
+                else if !outside { miss.insert(real) }
+            }
+        }
+        let lib = if v.get("lib") is .Some(l) { ts(l, "path") } else { "" }
+        let rootf = ""
+        for c in [if lib != "" { "$dir/$lib" } else { "$dir/src/lib.rs" }, "$dir/src/main.rs"] { if rootf == "" && is_there(c) { rootf = c.clone() } }
+        p.mods.push(Module { lang: .Rust, name, dir: dir.clone(), root: rootf, version: inherited(pk, ws, "version"), external: !under(dir, root), deps })
+    }
+    // The standard library's sources, when the component is installed.
+    let tc = "$home/../.rustup/toolchains"
+    for n in names_in(normal(tc)) {
+        let lib = "${normal(tc)}/$n/lib/rustlib/src/rust/library"
+        if is_there(lib) && p.module(.Rust, "std") is .None { for c in ["std", "core", "alloc"] { p.mods.push(Module { lang: .Rust, name: c.clone(), dir: "$lib/$c", root: "$lib/$c/src/lib.rs", external: true }) } }
+    }
+    p.status.push(Status { adapter: "cargo", dir: root.clone(), ok: miss.len() == 0, detail: if miss.len() == 0 { "$first manifests" } else { "${miss.len()} dependencies are not downloaded (cargo fetch)" } })
+}
+
+// ---- Python
+
+fn add_py(mut p: Project, d: str, external: bool) { p.mods.push(Module { lang: .Python, name: "", dir: d.clone(), external }) }
+
+fn scan_python(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = [root.clone()]
+    for f in manifests {
+        let b = base_of(f)
+        if b == "pyproject.toml" || b == "setup.py" || b == "setup.cfg" { let d = dir_of(f); if !dirs.contains(d) { dirs.push(d) } }
+    }
+    for d in dirs {
+        for s in ["$d/src", "$d/lib"] { if is_there(s) && !is_there("$s/__init__.py") { add_py(mut p, s, false) } }
+        add_py(mut p, d, false)
+    }
+    let envs: Vec<str> = []
+    for e in [env("VIRTUAL_ENV"), "$root/.venv", "$root/venv", "$root/env"] { if e != "" && is_there("$e/pyvenv.cfg") { envs.push(e.clone()) } }
+    let py = which("python3")
+    for e in envs { for n in names_in("$e/lib") { if n.starts_with("python3") { add_py(mut p, "$e/lib/$n/site-packages", true) } } }
+    let found = false
+    if py != "" {
+        let lib = "${dir_of(dir_of(py))}/lib"
+        for l in [lib, "/usr/lib"] {
+            for n in names_in(l) {
+                if found || !n.starts_with("python3.") || !is_there("$l/$n/os.py") { continue }
+                // Several versions may be installed; the interpreter's own name says which it is.
+                if base_of(py).contains(".") && base_of(py) != n { continue }
+                found = true
+                add_py(mut p, "$l/$n", true)
+                if envs.len() == 0 { for s in ["$l/$n/site-packages", "$l/$n/dist-packages", "/usr/lib/python3/dist-packages"] { if is_there(s) { add_py(mut p, s, true) } } }
+            }
+        }
+    }
+    p.status.push(Status { adapter: "python", dir: root.clone(), ok: found, detail: if envs.len() > 0 { "environment ${envs[0]}" } else if found { "system interpreter $py" } else { "no Python installation found" } })
+}
+
+// ---- Java
+
+/// The text of the first `<tag>` in `s`.
+fn xml_tag(s: str, tag: str) -> str {
+    let a = std.text.find(s, "<$tag>") ?? return ""
+    let b = std.text.find_from(s, "</$tag>", a) ?? return ""
+    s[a + tag.len() + 2..b].trim()
+}
+
+fn scan_java(root: str, manifests: Vec<str>, _x: Index, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
+    let h = env("JAVA_HOME")
+    if h == "" || !is_there("$h/jmods") {
+        let j = which("javac")
+        if j == "" { j = which("java") }
+        if j != "" { h = dir_of(dir_of(j)) }
+    }
+    if is_there("$h/jmods/java.base.jmod") { p.java_home = h }
+    let m2 = "${env("HOME")}/.m2/repository"
+    let miss: u64 = 0
+    let poms: u64 = 0
+    for f in manifests {
+        if base_of(f) != "pom.xml" { continue }
+        poms += 1
+        let s = slurp(f) ?? continue
+        for part in std.text.split(s, "<dependency>")[1..] {
+            let g = xml_tag(part, "groupId")
+            let a = xml_tag(part, "artifactId")
+            let v = xml_tag(part, "version")
+            if v.starts_with("$${") { v = xml_tag(s, v[2..v.len() - 1]) }
+            if g == "" || a == "" || v == "" || g.contains("$$") { continue }
+            let jar = "$m2/${g.replace(".", "/")}/$a/$v/$a-$v.jar"
+            if is_there(jar) { if !p.classpath.contains(jar) { p.classpath.push(jar) } } else { miss += 1 }
+        }
+    }
+    if poms > 0 { p.status.push(Status { adapter: "maven", dir: root.clone(), ok: miss == 0, detail: if miss == 0 { "$poms modules" } else { "$miss dependencies are not in $m2" } }) }
+    if p.java_home != "" { p.status.push(Status { adapter: "jdk", dir: p.java_home.clone(), ok: true, detail: "class files from jmods" }) }
+}
+
+// ---- Bazel
+
+struct Rc { registries: Vec<str>, vendor: str, external: str }
+
+fn read_rc(dir: str) -> Rc needs { std.sys.Fs } {
+    let rc = Rc { registries: [], vendor: "", external: "" }
+    let files: Vec<str> = ["$dir/.bazelrc"]
+    let i: u64 = 0
+    while i < files.len() && i < 20 {
+        let t = slurp(files[i]) ?? ""
+        i += 1
+        for l in std.text.split(t, "\n") {
+            let s = l.trim()
+            if s.starts_with("#") { continue }
+            if s.starts_with("import ") || s.starts_with("try-import ") { files.push(last_word(s).replace("%workspace%", dir)); continue }
+            for w in std.text.split(s, " ") {
+                if w.starts_with("--registry=") { let v = w[11..].clone(); rc.registries.push(v.replace("%workspace%", dir)) }
+                if w.starts_with("--vendor_dir=") { let v = w[13..].clone(); rc.vendor = v.replace("%workspace%", dir) }
+            }
+        }
+    }
+    if rc.vendor != "" && !rc.vendor.starts_with("/") { rc.vendor = "$dir/${rc.vendor}" }
+    if rc.registries.len() == 0 { rc.registries.push("https://bcr.bazel.build") }
+    // `bazel-out` leads into the output base, beside `external`.
+    if move (try std.sys.Fs.read_link("$dir/bazel-out")).ok() is .Some(t) {
+        let at = std.text.find(t, "/execroot/") ?? 0
+        if at > 0 { rc.external = "${t[0..at]}/external" }
+    }
+    rc
+}
+
+fn last_word(s: str) -> str { let w = std.text.split(s, " "); w[w.len() - 1].clone() }
+
+/// Where downloads made by a build-mode run, or a user's mirror, keep registry files.
+pub fn cache_root() -> str needs { std.sys.Env } {
+    let c = env("LANGSERVE_CACHE")
+    if c != "" { return c }
+    let x = env("XDG_CACHE_HOME")
+    if x != "" { "$x/langserve" } else { "${env("HOME")}/.cache/langserve" }
+}
+
+pub fn registry_file(url: str) -> str needs { std.sys.Env } {
+    let tail = url.clone()
+    for p in ["https://", "http://"] { if tail.starts_with(p) { tail = tail[p.len()..].clone() } }
+    "${cache_root()}/registry/$tail"
+}
+
+/// Contents of a registry file from disk: a `file://` registry, our own downloads, or Bazel's
+/// repository cache through the hashes in `MODULE.bazel.lock`. The flag says the answer is final.
+fn registry_read(url: str, lock: Map<str, str>) -> (Option<Vec<u8>>, bool) needs { std.sys.Fs, std.sys.Env } {
+    if url.starts_with("file://") { return ((try std.sys.Fs.read(url[7..])).ok(), true) }
+    if !url.starts_with("http") { return ((try std.sys.Fs.read(url)).ok(), true) }
+    let mine = registry_file(url)
+    if (try std.sys.Fs.read(mine)).ok() is .Some(b) { return (.Some(b), true) }
+    if is_there("$mine.404") { return (.None, true) }
+    if lock.lookup_str(url) is .Some(h) {
+        let home = env("HOME")
+        let user = env("USER")
+        for d in ["$home/.cache/bazel/_bazel_$user/cache/repos/v1", "$home/.cache/bazel-repo"] {
+            if (try std.sys.Fs.read("$d/content_addressable/sha256/$h/file")).ok() is .Some(b) { return (.Some(b), true) }
+        }
+    }
+    (.None, false)
+}
+
+/// Resolves every Bazel workspace in the index. `unfetched` collects registry URLs that only the
+/// network has.
+pub fn scan_bazel(root: str, x: Index, mut p: Project, unfetched: Option<bool>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let need: Vec<str> = []
+    let _ = unfetched
+    let complete = true
+    let any = false
+    for e in 0..x.files.len() {
+        let b = base_of(x.files[e].path)
+        if x.files[e].external { continue }
+        let dir = dir_of(x.files[e].path)
+        if b == "MODULE.bazel" {
+            any = true
+            let rc = read_rc(dir)
+            let lock: Map<str, str> = Map.new()
+            if slurp("$dir/MODULE.bazel.lock") is .Some(t) {
+                for l in std.text.split(t, "\n") {
+                    let w = std.text.split(l, "\"")
+                    if w.len() >= 5 && w[1].starts_with("http") { lock.insert(w[1].clone(), w[3].clone()) }
+                }
+            }
+            let z = Bzl.new(dir, rc.registries)
+            z.online = true
+            let g = z.solve()
+            for _r in 0..64 {
+                if z.want.len() == 0 { break }
+                for f in z.want.clone() {
+                    let r = registry_read(f, lock)
+                    if !r.1 { z.online = false; need.push(f.clone()) }
+                    if r.0 is .Some(src) { z.give(f, .Some(src.view_of())) } else { z.give(f, .None) }
+                }
+                g = z.solve()
+            }
+            let ms = z.modules(g)
+            let have: u64 = 0
+            let names: Set<str> = Set.new()
+            for m in ms { names.insert(m.name.clone()) }
+            // Extension repositories that were fetched.
+            let extra: Vec<Module> = []
+            for m in ms { for a in m.deps { if !names.contains(a.to) {
+                names.insert(a.to.clone())
+                extra.push(Module { lang: .Starlark, name: a.to.clone(), dir: locate(rc, a.to), external: true })
+            } } }
+            let total = ms.len() - 1
+            for m in move ms {
+                let k = m
+                if k.dir == "" { k.dir = locate(rc, k.name) }
+                if k.dir != "" { have += 1 }
+                p.mods.push(k)
+            }
+            for m in move extra { p.mods.push(m) }
+            for q in g.problems { p.problems.push(Problem { path: q.path.clone(), at: q.at, end: q.end, sev: q.sev, msg: q.msg.clone() }) }
+            if !g.complete { complete = false }
+            p.status.push(Status { adapter: "bazel", dir: dir.clone(), ok: g.complete, detail: "$total modules resolved, ${have - 1} with sources on disk${if g.complete { "" } else { "; graph incomplete" }}" })
+        } else if b == "WORKSPACE" || b == "WORKSPACE.bazel" {
+            if x.find("$dir/MODULE.bazel") is .Some(_) { continue }
+            any = true
+            // Macros add repositories nobody can enumerate without running them.
+            complete = false
+            let rc = read_rc(dir)
+            let deps: Vec<Alias> = []
+            let f = x.files[e].file
+            for y in f.syms {
+                if y.kind != K_TARGET { continue }
+                let n = f.str_of(y.name)
+                let rule = f.str_of(y.ty)
+                if rule == "workspace" { deps.push(Alias { name: n, to: "" }); continue }
+                deps.push(Alias { name: n.clone(), to: n.clone() })
+                let at = ""
+                if rule == "local_repository" || rule == "new_local_repository" {
+                    let text = slurp(x.files[e].path) ?? ""
+                    let body = text[clip(text, y.start)..clip(text, y.end)].clone()
+                    let q = std.text.split(body, "path = \"")
+                    if q.len() > 1 { at = normal("$dir/${std.text.split(q[1], "\"")[0]}") }
+                }
+                if at == "" { at = locate(rc, n) }
+                p.mods.push(Module { lang: .Starlark, name: n, dir: at, external: true })
+            }
+            p.mods.push(Module { lang: .Starlark, name: "", dir: dir.clone(), deps })
+            p.status.push(Status { adapter: "bazel", dir: dir.clone(), ok: true, detail: "WORKSPACE, read without running its macros" })
+        }
+    }
+    if !any && root != "" { p.mods.push(Module { lang: .Starlark, name: "", dir: root.clone() }) }
+    if any && complete { p.sure |= 1 << Lang.Starlark.id() }
+    need
+}
+
+fn clip(s: str, at: u32) -> u64 { if at.to_u64() < s.len() { at.to_u64() } else { s.len() } }
+
+/// A repository's directory: vendored, or in the output base under this or an older separator.
+fn locate(rc: Rc, name: str) -> str needs { std.sys.Fs } {
+    if name == "" { return "" }
+    for d in [rc.vendor.clone(), rc.external.clone()] {
+        if d == "" { continue }
+        for n in [name.clone(), name.replace("+", "~")] {
+            if is_there("$d/$n") { return "$d/$n" }
+            if n.ends_with("~") && is_there("$d/${n[0..n.len() - 1]}") { return "$d/${n[0..n.len() - 1]}" }
+        }
+    }
+    ""
+}
