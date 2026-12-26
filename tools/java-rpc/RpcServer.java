@@ -337,7 +337,7 @@ public class RpcServer {
                     for (IdeaSourceDirectory td : cr.getTestDirectories()) {
                         File d = td.getDirectory();
                         if (d != null && d.isDirectory()) {
-                            appendFact(sb, "root", name, d.getPath(), "test");
+                            appendFact(sb, "root", name, d.getPath(), td.isGenerated() ? "generated" : "test");
                         }
                     }
                 }

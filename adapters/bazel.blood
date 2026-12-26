@@ -117,7 +117,7 @@ fn write_aspect(p: langserve.Project, major: u64, mods: bool, all: bool) -> str 
     files.push(("go.bzl", if go != "" { ASPECT_GO.replace("GO_LABEL", "$go//go:def.bzl") } else { no_facts("go") }))
     files.push(("rust.bzl", if rs != "" { ASPECT_RUST.replace("RUST_LABEL", "$rs//rust:rust_common.bzl") } else { no_facts("rust") }))
     // JavaInfo is built in until Bazel 8, PyInfo until 7.
-    files.push(("java.bzl", if major < 9 { ASPECT_JAVA.clone() } else if jv != "" { "load(\"$jv//java/common:java_info.bzl\", \"JavaInfo\")\n\n$ASPECT_JAVA" } else { no_facts("java") }))
+    files.push(("java.bzl", if major >= 8 && all && jv != "" { "load(\"$jv//java:defs.bzl\", \"JavaInfo\")\n\n$ASPECT_JAVA" } else if major < 9 { ASPECT_JAVA.clone() } else { no_facts("java") }))
     files.push(("python.bzl", if py != "" { ASPECT_PYTHON.replace("PY_LABEL", "$py//python:py_info.bzl") } else if major < 8 { ASPECT_PYTHON.replace("load(\"PY_LABEL\", \"PyInfo\")\n", "") } else { no_facts("python") }))
     let sum: Vec<u8> = []
     for f in files { sum.push_bytes(std.bytes.of_str(f.0)); sum.push_bytes(std.bytes.of_str(f.1)) }
@@ -128,8 +128,8 @@ fn write_aspect(p: langserve.Project, major: u64, mods: bool, all: bool) -> str 
     dir
 }
 
-/// One set of the event stream: its files and the sets it includes.
-pub struct FileSet { pub files: Vec<str>, pub sets: Vec<str> }
+/// One set of the event stream: its files, any relative pathPrefix+name entries, and the sets it includes.
+pub struct FileSet { pub files: Vec<str>, pub rel_files: Vec<str> = [], pub sets: Vec<str> }
 
 /// What a build has reported so far, from its event stream.
 pub struct Bep {
@@ -148,6 +148,19 @@ pub fn Bep.new() -> Bep { Bep { sets: Map.new(), seen: Set.new(), wanted: Set.ne
 
 fn child(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
 
+/// Extracts a file path from a BEP File entry (`uri` with `file://` or `file://localhost/`, else `pathPrefix` + `name`).
+/// Returns `(path, is_relative)`.
+fn bep_file_entry(f: std.json.Value) -> (str, bool) {
+    let u = js(f, "uri")
+    if u.starts_with("file://localhost/") { return (unescape(u[16..].clone()), false) }
+    if u.starts_with("file://") { return (unescape(u[7..].clone()), false) }
+    let name = js(f, "name")
+    if name == "" { return ("", false) }
+    let parts = texts(f, "pathPrefix")
+    parts.push(name)
+    (std.text.join(parts, "/"), true)
+}
+
 /// Takes in one event. New files of our output group are added to `out`.
 pub fn Bep.event(mut b: Bep, line: str, mut out: Vec<str>) {
     if line.trim() == "" { return }
@@ -161,9 +174,13 @@ pub fn Bep.event(mut b: Bep, line: str, mut out: Vec<str>) {
         for c in items(e, "children") { let l = js(child(c, "targetConfigured"), "label"); if l != "" { b.wanted.insert(l) } }
     } else if id.get_view("workspace") is .Some(_) { b.exec_root = js(child(e, "workspaceInfo"), "localExecRoot") }
     else if id.get_view("namedSet") is .Some(_) {
-        let s = FileSet { files: [], sets: [] }
+        let s = FileSet { files: [], rel_files: [], sets: [] }
         let n = child(e, "namedSetOfFiles")
-        for f in items(n, "files") { let u = js(f, "uri"); if u.starts_with("file://") { let w = u[7..].clone(); s.files.push(unescape(w)) } }
+        for f in items(n, "files") {
+            let (p, is_rel) = bep_file_entry(f)
+            if p == "" { continue }
+            if is_rel { s.rel_files.push(p) } else { s.files.push(p) }
+        }
         for t in items(n, "fileSets") { s.sets.push(js(t, "id")) }
         b.sets.insert(js(child(id, "namedSet"), "id"), s)
     } else if id.get_view("targetCompleted") is .Some(_) {
@@ -173,7 +190,12 @@ pub fn Bep.event(mut b: Bep, line: str, mut out: Vec<str>) {
         b.done.insert(label.clone())
         if !truth(c, "success") && !b.failed.contains(label) { b.failed.push(label) }
         // A failed target may still have its facts.
-        for g in items(c, "outputGroup") { if js(g, "name") == "langserve_facts" { for s in items(g, "fileSets") { b.waiting.push(js(s, "id")) } } }
+        for g in items(c, "outputGroup") {
+            let gname = js(g, "name")
+            if gname == "langserve_facts" || gname == "langserve_java_info" {
+                for s in items(g, "fileSets") { b.waiting.push(js(s, "id")) }
+            }
+        }
     }
     let todo = b.waiting.clone()
     b.waiting = []
@@ -183,7 +205,15 @@ pub fn Bep.event(mut b: Bep, line: str, mut out: Vec<str>) {
         i += 1
         if b.seen.contains_str("set $s") { continue }
         if b.sets.lookup_str(s) is .Some(x) {
+            if x.rel_files.len() > 0 && b.exec_root == "" {
+                b.waiting.push(s)
+                continue
+            }
             for f in x.files { if !b.seen.contains_str(f) { b.seen.insert(f.clone()); out.push(f.clone()) } }
+            for rf in x.rel_files {
+                let full = if b.exec_root != "" { "${b.exec_root}/$rf" } else { rf.clone() }
+                if !b.seen.contains_str(full) { b.seen.insert(full.clone()); out.push(full) }
+            }
             for m in x.sets { todo.push(m.clone()) }
             b.seen.insert("set $s")
         } else { b.waiting.push(s) }
@@ -204,6 +234,17 @@ fn hex(c: u8) -> u8 { if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 } }
 
 struct Link { from: u64, name: str, root: str }
 
+struct JavaTarget {
+    label: str
+    kind: str
+    pkg: str
+    build: str
+    is_test: bool
+    ap_enabled: bool
+    has_gen_src: bool
+    srcs: Vec<(str, bool)>
+}
+
 /// Facts of targets, gathered into modules and class paths.
 pub struct Facts {
     dir: str
@@ -214,6 +255,8 @@ pub struct Facts {
     /// Rust crates by root file.
     crates: Map<str, u64>
     links: Vec<Link> = []
+    /// Java targets for source-set emission.
+    java_targets: Vec<JavaTarget> = []
     /// Jars made from this workspace's own sources, which those sources describe better.
     own: Set<str>
     jars: Vec<str> = []
@@ -247,12 +290,69 @@ fn Facts.add(mut f: Facts, move m: langserve.Module) {
     f.mods.push(m)
 }
 
+/// Reads the `package a.b.c;` declaration in the first 4 KB of a Java source file, skipping comments.
+fn java_pkg_header(bytes: [u8]) -> str {
+    let n = if bytes.len < 4096 { bytes.len } else { 4096 }
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { i += 1; continue }
+        if c == '/' && i + 1 < n && bytes[i + 1] == '/' {
+            i += 2
+            while i < n && bytes[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && bytes[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(bytes[i] == '*' && bytes[i + 1] == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        if i + 7 < n && std.bytes.eq(bytes[i..i + 7], b"package") {
+            let after = bytes[i + 7]
+            if after == ' ' || after == '\t' || after == '\r' || after == '\n' {
+                let s = i + 8
+                while s < n && (bytes[s] == ' ' || bytes[s] == '\t' || bytes[s] == '\r' || bytes[s] == '\n') { s += 1 }
+                let e = s
+                while e < n && bytes[e] != ';' && bytes[e] != '\n' && bytes[e] != '\r' { e += 1 }
+                if e < n && bytes[e] == ';' && e > s {
+                    let raw = std.text.from_utf8_lossy(bytes[s..e]).trim()
+                    if raw != "" { return raw.replace(" ", "").replace("\t", "") }
+                }
+            }
+        }
+        break
+    }
+    ""
+}
+
+/// Infers the Java source root for `path` via package header stripping, conventional markers, or `pkg_dir`.
+fn java_source_root(path: str, pkg_dir: str, _ws_dir: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.read(path)).ok() is .Some(b) {
+        let pkg = java_pkg_header(b.view_of())
+        if pkg != "" {
+            let slash = pkg.replace(".", "/")
+            let d = langserve.dir_of(path)
+            if d == slash { return "." }
+            let suffix = "/$slash"
+            if d.ends_with(suffix) {
+                return langserve.normal(d[0..d.len() - suffix.len()].clone())
+            }
+        }
+    }
+    for mark in ["/src/main/java/", "/src/test/java/", "/src/intTest/java/", "/src/integrationTest/java/", "/src/testFixtures/java/", "/javatests/", "/java/"] {
+        let idx = std.text.find(path, mark) ?? continue
+        return path[0..idx + mark.len() - 1].clone()
+    }
+    if pkg_dir != "" { pkg_dir } else { langserve.dir_of(path) }
+}
+
 /// Reads one target's file: a line of facts, then its transitive lists.
 pub fn Facts.read(mut f: Facts, text: str) {
     for l in std.text.split(text, "\n") {
         if l.trim() == "" { continue }
         let v = std.json.Value.parse(l) ?? continue
-        for k in ["compile", "runtime"] { for p in texts(v, k) { let j = f.path(p); if !f.seen.contains_str(j) { f.seen.insert(j.clone()); f.jars.push(j) } } }
+        for k in ["compile", "direct_compile", "runtime"] { for p in texts(v, k) { let j = f.path(p); if !f.seen.contains_str(j) { f.seen.insert(j.clone()); f.jars.push(j) } } }
         let label = js(v, "label")
         if label == "" { continue }
         f.targets += 1
@@ -266,10 +366,27 @@ pub fn Facts.read(mut f: Facts, text: str) {
 
 fn Facts.java(mut f: Facts, v: std.json.Value, mine: bool) {
     let j = child(v, "java")
-    if !mine || !j.is_object() || texts(j, "generated").len() > 0 { return }
-    // Classes made from generated sources exist only in the jar.
-    for s in items(v, "srcs") { if truth(s, "gen") { return } }
-    for k in ["jars", "headers"] { for p in texts(j, k) { f.own.insert(f.path(p)) } }
+    if !mine || !j.is_object() { return }
+    let raw_label = js(v, "label")
+    let label = if raw_label.starts_with("@@//") { raw_label[2..].clone() } else if raw_label.starts_with("@//") { raw_label[1..].clone() } else { raw_label }
+    let kind = js(v, "kind")
+    let build = js(v, "build")
+    let pkg = js(j, "pkg")
+    let is_test = truth(j, "test") || kind.ends_with("_test")
+    let has_ap_field = j.get_view("ap_enabled") is .Some(_)
+    let ap_enabled = if has_ap_field { truth(j, "ap_enabled") } else { texts(j, "generated").len() > 0 }
+    let has_gen_src = false
+    let srcs: Vec<(str, bool)> = []
+    for s in items(v, "srcs") {
+        let gen = truth(s, "gen")
+        if gen { has_gen_src = true }
+        let sp = js(s, "path")
+        if sp.ends_with(".java") { srcs.push((f.path(sp), gen)) }
+    }
+    f.java_targets.push(JavaTarget { label, kind, pkg, build, is_test, ap_enabled, has_gen_src, srcs })
+    // Classes made by annotation processing or generated sources exist only in the jar.
+    if ap_enabled || has_gen_src { return }
+    for k in ["jars", "headers", "ijars", "full_compile_jars"] { for p in texts(j, k) { f.own.insert(f.path(p)) } }
 }
 
 fn Facts.go(mut f: Facts, v: std.json.Value) {
@@ -318,6 +435,18 @@ pub fn Facts.outcome(f: Facts, move status: langserve.Status) -> Outcome needs {
     let o = Outcome { status }
     for m in f.mods { o.mods.push(m.clone()) }
     for l in f.links { if f.crates.lookup_str(l.root) is .Some(i) { o.mods[l.from].deps.push(langserve.Alias { name: l.name.clone(), to: f.mods[i].name.clone() }) } }
+    let seen_java: Set<str> = Set.new()
+    for jt in f.java_targets {
+        let pkg_dir = if jt.pkg != "" { f.path(jt.pkg) } else if jt.build != "" { langserve.dir_of(f.path(jt.build)) } else { "" }
+        for (src_path, gen) in jt.srcs {
+            let root_dir = java_source_root(src_path, if gen { "" } else { pkg_dir }, f.dir)
+            let kind = if gen { "generated" } else if jt.is_test || src_path.contains("/src/test/") || src_path.contains("/javatests/") { "test" } else { "main" }
+            let key = "$root_dir\t$kind"
+            if seen_java.contains_str(key) { continue }
+            seen_java.insert(key)
+            o.mods.push(langserve.Module { lang: .Java, name: jt.label.clone(), dir: root_dir, root: kind, external: false, sure: !jt.ap_enabled && !jt.has_gen_src })
+        }
+    }
     let have: Set<str> = Set.new()
     for j in f.jars { if !f.own.contains_str(j) && !is_interface(j) && (std.sys.Fs.exists(j) ?? false) { have.insert(j.clone()); o.classpath.push(j.clone()) } }
     for j in f.jars {
@@ -468,9 +597,11 @@ fn aspect_build(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, a
     let args: Vec<str> = if shared { [] } else { ["--output_base=$base", "--max_idle_secs=300"] }
     // From Bazel 8 a repository can be added; before, one that nobody declared is seen only by its canonical name.
     let (add, at) = if t.major >= 8 && mods { ("inject", "@") } else { ("override", if mods { "@@" } else { "@" }) }
+    let build_files = std.sys.Env.var_non_empty("LANGSERVE_BAZEL_BUILD_FILES") is .Some(_)
+    let groups = if ask.diagnose { "default,langserve_facts,langserve_java_deps,langserve_files" } else if build_files { "langserve_facts,langserve_java_deps,langserve_files" } else { "langserve_facts,langserve_java_deps" }
     for a in ["build", "--keep_going", "--color=no", "--curses=no", "--norun_validations", "--experimental_convenience_symlinks=ignore",
         "--${add}_repository=langserve_aspects=$repo", "--aspects=${at}langserve_aspects//:aspects.bzl%langserve",
-        "--output_groups=${if ask.diagnose { "default," } else { "" }}langserve_facts,langserve_files", "--build_event_json_file=$bep"] { args.push(a.clone()) }
+        "--output_groups=$groups", "--build_event_json_file=$bep"] { args.push(a.clone()) }
     // Never write into a workspace that is only being looked at.
     if mods { args.push("--lockfile_mode=off") }
     if ask.offline { args.push("--repository_disable_download") }

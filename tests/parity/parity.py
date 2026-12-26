@@ -571,6 +571,9 @@ def plain_python(t):
     t = re.sub(r"Literal\[((?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^\]\[])*)\]", literal, t.strip())
     t = re.sub(r" = (?:\"[^\"]*\"|'[^']*'|[^,()]|\([^)]*\))+", "", t)
     for a, b in ((r"\bLiteralString\b", "str"), (r"\bAny\b", "Unknown"), (r"@[\w.]+", ""), (r"\*(?=\w)", ""), (r"\bCoroutineType\b", "Coroutine"), (r"\bNoReturn\b", "Never")): t = re.sub(a, b, t)
+    # `typing.List[int]` is `list[int]`, whatever name it was written by.
+    t = re.sub(r"\b(List|Dict|Set|Tuple|Type)\[", lambda m: m[0].lower(), t)
+    t = re.sub(r"\b(FrozenSet|DefaultDict|Deque)\[", lambda m: m[0].lower(), t)
     # A parameter without a type is told as `a` here and as `a: Unknown` there.
     t = re.sub(r"(\w): Unknown\b", r"\1", re.sub(r"\bSelf\[[^\]]*\]", "Self", t))
     return re.sub(r"\btype\[Unknown\]", "type", re.sub(r"\s+", "", ordered(t)))

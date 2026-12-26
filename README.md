@@ -104,6 +104,7 @@ Every setting is optional, and a mistake in one table is reported without losing
 
 ```toml
 mode = "auto"
+performance = "balanced"        # or "efficient", "instant"
 languages = ["go", "python"]    # default: all
 disable = ["gradle"]            # built-in adapters not to run
 offline = true                  # do not let build tools download

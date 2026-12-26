@@ -43,6 +43,7 @@ const RS_OK: u32 = hash(b"Ok")
 const RS_DYN: u32 = hash(b"dyn")
 const RS_SAFE: u32 = hash(b"safe")
 const RS_CFG: u32 = hash(b"cfg")
+const RS_PROC_DERIVE: u32 = hash(b"proc_macro_derive")
 /// The hash that glob imports in bodies are filed under; no identifier has it.
 pub const RS_GLOB: u32 = 1
 const RS_ITEM_KW: [u32; 13] = [RS_FN, RS_STRUCT, RS_ENUM, RS_UNION, RS_TRAIT, RS_MOD, RS_USE, RS_TYPE, RS_CONST, RS_STATIC, RS_MACRO_RULES, RS_LET, RS_EXTERN]
@@ -51,6 +52,8 @@ const RS_NOT_BOUND: [u32; 10] = [RS_MUT, RS_REF, RS_BOX, RS_TRUE, RS_FALSE, UNDE
 priv fn rust_file(mut p: P) {
     while !p.eof() {
         let t = p.tok()
+        // `#![doc = ..]` belongs to the file, which may have nothing else.
+        if p.at_p(HASH) && is_punct(p.peek(1), BANG) && is_punct(p.peek(2), LB) { p.bump(); p.bump(); p.skip_group(); continue }
         if !rust_item(mut p, NONE) {
             if t.flags & F_BOL != 0 && p.f.diags.len() == 0 && !is_open(t) && !is_punct(t, SEMI) { p.diag(t.at, t.end, "syntax", "expected an item") }
             if is_open(t) { p.skip_group() } else { p.bump() }
@@ -157,6 +160,50 @@ priv fn rust_cfg(p: P, i: u64, b: u64, depth: u32) -> u8 {
     0
 }
 
+/// `thread_local!` and `task_local!`: what they declare, from symbol `before` on, are not the values
+/// themselves but the keys to them.
+priv fn rust_keyed(mut p: P, before: u64, parent: u32, task: bool) {
+    for j in before..p.f.syms.len() {
+        let y = p.f.syms[j]
+        if y.kind != K_VAR || y.parent != parent || y.ty.len == 0 { continue }
+        let t = std.text.from_utf8_lossy(p.f.bytes(y.ty))
+        let at = p.f.text.len().to_u32()
+        p.f.text.push_str(if task { "tokio::task::LocalKey<" } else { "std::thread::LocalKey<" })
+        p.f.text.push_str(t)
+        p.f.text.push_str(">")
+        p.f.syms[j].ty = Txt { at, len: p.f.text.len().to_u32() - at }
+    }
+}
+
+/// The body of `cfg_if!`, up to `end`: of `if #[cfg(a)] { .. } else if #[cfg(b)] { .. } else { .. }`
+/// what an ordinary build leaves out is marked so.
+priv fn rust_branches(mut p: P, parent: u32, end: u64) {
+    let taken = false
+    while p.i + 1 < end {
+        let on: u8 = 1
+        while p.i + 1 < end && !p.at_p(LC) {
+            if p.tok().h == RS_CFG && is_punct(p.peek(1), LP) { on = rust_cfg(p, p.i + 2, past_group(p.toks, p.i + 1), 0) }
+            p.bump()
+        }
+        if !p.at_p(LC) { break }
+        let stop = past_group(p.toks, p.i)
+        let syms = p.f.syms.len()
+        let imps = p.f.imports.len()
+        p.bump()
+        while p.i + 1 < stop {
+            let b = p.i
+            if !rust_item(mut p, parent) { if is_open(p.tok()) && !p.at_p(LC) { p.skip_group() } else { p.bump() } }
+            if p.i == b { p.bump() }
+        }
+        p.i = stop
+        if taken || on == 0 {
+            for j in syms..p.f.syms.len() { p.f.syms[j].flags |= S_OFF }
+            for j in imps..p.f.imports.len() { if p.f.imports[j].flags & I_MACRO == 0 { p.f.imports[j].flags |= I_OFF } }
+        }
+        if on == 1 { taken = true }
+    }
+}
+
 priv fn rust_marker(mut p: P, t: Tok) {
     let path = p.intern(t.at.to_u64(), t.end.to_u64())
     p.f.imports.push(Imp { path, alias_h: 0, at: t.at, end: t.end, flags: I_MACRO | I_STAR | (if p.func != NONE { I_LOCAL } else { 0 }) })
@@ -187,6 +234,8 @@ priv fn rust_item(mut p: P, parent: u32) -> bool {
         if p.at_p(LP) { p.skip_group() }
     }
     if !vis { fl |= S_PRIVATE }
+    // `pub impl(crate) trait T`: who may implement it.
+    if p.at_kw(RS_IMPL) && is_punct(p.peek(1), LP) { let was = p.i; p.bump(); p.skip_group(); if !p.at_kw(RS_TRAIT) && !p.at_kw(RS_UNSAFE) && !p.at_kw(RS_AUTO) { p.i = was } }
     loop {
         let t = p.tok()
         if t.kind != T_IDENT { return false }
@@ -227,7 +276,7 @@ priv fn rust_item(mut p: P, parent: u32) -> bool {
             }
             continue
         }
-        if t.h == RS_FN && n.kind == T_IDENT { rust_fn(mut p, parent, start, fl); return true }
+        if t.h == RS_FN && n.kind == T_IDENT { if parent == NONE { rust_derive_name(mut p, first, p.i) }; rust_fn(mut p, parent, start, fl); return true }
         if (t.h == RS_STRUCT || (t.h == RS_UNION && n.kind == T_IDENT)) && n.kind == T_IDENT { rust_struct(mut p, parent, start, if t.h == RS_UNION { fl | S_OPAQUE } else { fl }); return true }
         if t.h == RS_ENUM && n.kind == T_IDENT { rust_enum(mut p, parent, start, fl); return true }
         if t.h == RS_TRAIT && n.kind == T_IDENT { rust_trait(mut p, parent, start, fl); return true }
@@ -320,6 +369,7 @@ priv fn rust_item(mut p: P, parent: u32) -> bool {
                 if p.toks[j].kind != T_IDENT { continue }
                 if has(RS_ITEM_KW, p.toks[j].h) { fl |= S_OPAQUE }
                 if p.toks[j].h == RS_IMPL { fl |= S_PROPERTY }
+                if p.toks[j].h == RS_NEW_UNCHECKED && rust_pins(p, a, j) { fl |= S_PINS }
                 // `cfg_x! { .. }`: what it puts on every item.
                 if !seen && p.toks[j].h == RS_CFG && is_punct(p.toks[j - 1], LB) && is_punct(p.toks[j + 1], LP) { seen = true; if rust_cfg(p, j + 2, p.i, 0) == 0 { fl |= S_OFF } }
             }
@@ -334,6 +384,8 @@ priv fn rust_item(mut p: P, parent: u32) -> bool {
             if !p.eat_p(BANG) { return false }
             let c4 = p.txt(nm)
             let gate = c4.len > 4 && std.bytes.eq(c4[0..4], b"cfg_")
+            let task = nm.h == hash(b"task_local")
+            let keyed = c4.len >= 12 && std.bytes.eq(c4[c4.len() - 12..], b"thread_local")
             if !has(RS_TAME_MACROS, nm.h) && !gate { rust_marker(mut p, nm) }
             // `include!("file.rs")`: the items of that file stand here.
             if nm.h == hash(b"include") && is_open(p.tok()) && p.peek(1).kind == T_STR && is_close(p.peek(2)) {
@@ -351,7 +403,9 @@ priv fn rust_item(mut p: P, parent: u32) -> bool {
                     p.f.imports.push(Imp { path, alias_h: 0, at: nm.at, end: p.toks[end - 1].end, flags: I_MACRO | I_STAR | I_SOFT })
                 }
                 p.bump()
-                while p.i + 1 < end {
+                let branches = nm.h == hash(b"cfg_if") && p.at_kw(RS_IF)
+                if branches { rust_branches(mut p, parent, end) }
+                while !branches && p.i + 1 < end {
                     let b = p.i
                     // `cfg_variant! { stable: { fn f() {} } }`: braces nest, other groups are passed over.
                     if !rust_item(mut p, parent) { if is_open(p.tok()) && !p.at_p(LC) { p.skip_group() } else { p.bump() } }
@@ -359,6 +413,7 @@ priv fn rust_item(mut p: P, parent: u32) -> bool {
                 }
                 p.i = end
                 for j in before..p.f.syms.len() { p.f.syms[j].flags |= S_CFG }
+                if keyed || task { rust_keyed(mut p, before, parent, task) }
             } else if is_open(p.tok()) {
                 // `rgtest!(name, |dir: Dir| { .. });`
                 let a = p.i + 1
@@ -372,6 +427,23 @@ priv fn rust_item(mut p: P, parent: u32) -> bool {
         }
         return false
     }
+}
+
+const DOLLAR: u32 = 36
+const RS_NEW_UNCHECKED: u32 = hash(b"new_unchecked")
+
+/// Whether `Pin::new_unchecked` at `j` of a macro body from `a` on makes the new value of what the
+/// macro was given: `let mut $x = unsafe { Pin::new_unchecked(&mut $x) };`
+fn rust_pins(p: P, a: u64, j: u64) -> bool {
+    if j < a + 12 || j + 5 >= p.i || p.toks[j - 2].h != hash(b"Pin") { return false }
+    if !is_punct(p.toks[j + 1], LP) || !is_punct(p.toks[j + 2], AMP) || p.toks[j + 3].h != hash(b"mut") || !is_punct(p.toks[j + 4], DOLLAR) { return false }
+    let x = p.toks[j + 5].h
+    let i = j
+    while i > a + 5 && !is_punct(p.toks[i], SEMI) {
+        i -= 1
+        if p.toks[i].h == RS_LET && p.toks[i + 1].h == hash(b"mut") && is_punct(p.toks[i + 2], DOLLAR) && p.toks[i + 3].h == x && is_punct(p.toks[i + 4], EQ) { return true }
+    }
+    false
 }
 
 priv fn rust_done(mut p: P, s: u32, fl: u16) {
@@ -471,6 +543,16 @@ priv fn rust_type(mut p: P) {
 priv fn rust_where(mut p: P) {
     if !p.at_kw(RS_WHERE) { return }
     while !p.eof() && !p.at_p(LC) && !p.at_p(SEMI) { if is_open(p.tok()) { p.skip_group() } else { p.bump() } }
+}
+
+/// `#[proc_macro_derive(Name, ..)]` on a function: the macro `Name`.
+priv fn rust_derive_name(mut p: P, a: u64, b: u64) {
+    for j in a..b {
+        if p.toks[j].kind != T_IDENT || p.toks[j].h != RS_PROC_DERIVE || !is_punct(p.toks[j + 1], LP) || p.toks[j + 2].kind != T_IDENT { continue }
+        let t = p.toks[j + 2]
+        let _ = p.sym(t, K_MACRO, NONE, t.at)
+        return
+    }
 }
 
 priv fn rust_fn(mut p: P, parent: u32, start: u32, fl: u16) {
@@ -907,8 +989,12 @@ priv fn rust_body_items(mut p: P, a: u64, b: u64, owner: u32) {
     // Deep walks bind the locals of these later; here only the declarations count.
     p.deep = false
     let i = a
+    // Up to where the statics are those of a `thread_local!`.
+    let keys: u64 = 0
+    let task = false
     while i + 1 < b {
         let t = p.toks[i]
+        if t.kind == T_IDENT && (t.h == hash(b"thread_local") || t.h == hash(b"task_local")) && is_punct(p.toks[i + 1], BANG) && i + 2 < b && is_open(p.toks[i + 2]) { keys = past_group(p.toks, i + 2); task = t.h == hash(b"task_local") }
         let start = t.kind == T_IDENT || is_punct(t, HASH)
         if start && i > a {
             let q = p.toks[i - 1]
@@ -919,7 +1005,9 @@ priv fn rust_body_items(mut p: P, a: u64, b: u64, owner: u32) {
             rust_skip_attrs(mut p, b)
             if rust_is_item(p) {
                 p.i = i
+                let before = p.f.syms.len()
                 let _ = rust_item(mut p, owner)
+                if i < keys { rust_keyed(mut p, before, owner, task) }
                 i = if p.i > i { p.i } else { i + 1 }
                 continue
             }

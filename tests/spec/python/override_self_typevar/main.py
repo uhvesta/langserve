@@ -1,0 +1,13 @@
+from typing import TypeVar
+
+P = TypeVar("P", bound="Base")
+class Base:
+    def clone(self: P) -> P: ...
+    @classmethod
+    def make(cls: type[P]) -> P: ...
+class Node(Base):
+    def clone(self) -> "Node": ...
+    @classmethod
+    def make(cls) -> "Node": ...
+class Bad(Base):
+    def clone(self) -> int: ...  # ERROR
