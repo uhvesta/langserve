@@ -33,7 +33,6 @@ pub struct Workspace {
     pub langs: u8
     pub manifests: Vec<str>
     jars: Vec<Jar>
-    jars_open: bool
     pub stats: Stats
     /// Names whose declarations changed since `take_changes`, when `track` is on.
     pub track: bool = false
@@ -49,7 +48,7 @@ pub fn Workspace.new() -> Workspace {
     let w = World.new()
     w.closed = true
     add_stubs(mut w.x)
-    Workspace { root: "", mode: .Source, w, langs: 31, manifests: [], jars: [], jars_open: true, stats: Stats {} }
+    Workspace { root: "", mode: .Source, w, langs: 31, manifests: [], jars: [], stats: Stats {} }
 }
 
 /// Adds or replaces a source held in memory. The language comes from the name.
@@ -70,6 +69,7 @@ pub fn Workspace.put_bytes(mut ws: Workspace, path: str, move text: Vec<u8>, ver
         } else { ws.note_file(path); ws.note(names_of(f), false) }
     }
     let _ = ws.w.x.put(path, move f, false, .Some(text), version, 0)
+    ws.w.unlink()
     true
 }
 
@@ -173,7 +173,6 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u8, use_cache: bool = false)
     ws.root = root.clone()
     ws.mode = mode
     ws.langs = langs
-    ws.jars_open = false
     let t0 = std.perf.now_ns()
     let found = discover(root, langs)
     let t1 = std.perf.now_ns()
@@ -237,7 +236,7 @@ pub fn Workspace.sync(mut ws: Workspace) -> u64 needs { std.sys.Fs, std.sys.Env,
         let _ = ws.w.x.put(path, move file, false, .None, stamp, key)
     }
     for p in gone { ws.w.x.remove(p) }
-    if n > 0 { ws.w.tried.clear() }
+    if n > 0 { ws.w.tried.clear(); ws.w.unlink() }
     ws.manifests = manifests
     if builds && !(ws.mode is .Index) { ws.rescan() }
     n
@@ -249,6 +248,24 @@ pub fn Workspace.rescan(mut ws: Workspace) needs { std.sys.Fs, std.sys.Env } {
     ws.w.proj = p
     ws.w.lists = Map.new()
     ws.w.tried.clear()
+    ws.w.unlink()
+    ws.jars = []
+    ws.w.jar_classes.clear()
+    ws.w.jars_known = false
+}
+
+/// The Java sources below `dir`.
+priv fn java_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [dir.clone()]
+    while todo.len() > 0 {
+        let d = todo.pop() ?? break
+        for e in std.sys.Fs.list(d) ?? [] {
+            if e.name.ends_with(".java") { out.push("$d/${e.name}") } else if e.kind is .Dir { todo.push("$d/${e.name}") }
+        }
+        if out.len() > 100000 || todo.len() > 100000 { break }
+    }
+    out
 }
 
 priv fn Workspace.external(ws: Workspace, path: str) -> bool { !under(path, ws.root) }
@@ -281,7 +298,11 @@ priv fn Workspace.load_many(mut ws: Workspace, wants: Vec<Want>) needs { std.sys
         let ext = ws.external(path)
         let _ = ws.w.x.put(path, move file, ext, .None, 0, 0)
     }
-    for p in paths { ws.w.tried.insert(.File(p.clone())) }
+    for p in paths {
+        ws.w.tried.insert(.File(p.clone()))
+        // There, but in no language: a label may name it.
+        if ws.w.x.find(p) is .None && (std.sys.Fs.exists(p) ?? false) { ws.w.here.insert(p.clone()) } else { let _ = ws.w.here.remove(p) }
+    }
     ws.load(rest)
 }
 
@@ -319,12 +340,11 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
         match n {
             .File(p) => { if !ws.load_file(p) && (std.sys.Fs.exists(p) ?? false) { ws.w.here.insert(p.clone()) } else { let _ = ws.w.here.remove(p) } }
             .Dir(d) => {
-                if d.starts_with("java:") { ws.load_package(d[5..]) } else {
-                    let es = std.sys.Fs.list(d) ?? []
-                    for e in es { if e.name.ends_with(".go") && !e.name.ends_with("_test.go") { let _ = ws.load_file("$d/${e.name}") } }
-                }
+                let es = std.sys.Fs.list(d) ?? []
+                for e in es { if e.name.ends_with(".go") && !e.name.ends_with("_test.go") { let _ = ws.load_file("$d/${e.name}") } }
             }
-            .Class(c) => ws.load_class(c)
+            .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { ws.put_class(read_class(ws.jars, at)) } }
+            .Jars => { for p in jar_paths(ws.w.proj) { ws.add_jar(Jar.open(p)) }; ws.w.jars_known = true }
             .List(d) => {
                 let names: Vec<str> = []
                 for e in std.sys.Fs.list(d) ?? [] { names.push(e.name.clone()) }
@@ -340,43 +360,102 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
     }
 }
 
-priv fn Workspace.open_jars(mut ws: Workspace) needs { std.sys.Fs } {
-    if ws.jars_open { return }
-    ws.jars_open = true
-    let home = ws.w.proj.java_home.clone()
-    let paths = ws.w.proj.classpath.clone()
-    if home.len() > 0 {
-        for m in ["java.base", "java.logging", "java.sql", "java.xml", "java.net.http", "java.desktop", "java.compiler", "java.management", "java.naming", "java.instrument", "java.prefs", "java.rmi", "java.scripting", "java.security.jgss", "java.security.sasl", "java.sql.rowset", "java.transaction.xa", "java.xml.crypto", "java.datatransfer", "jdk.unsupported", "jdk.compiler", "jdk.httpserver", "jdk.management", "jdk.net", "jdk.jfr", "jdk.javadoc", "jdk.jartool", "jdk.attach", "jdk.jdi"] { paths.push("$home/jmods/$m.jmod") }
+/// `load`, with class files and jar directories read on every core.
+priv fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let rest: Vec<Want> = []
+    let at: Vec<u64> = []
+    for n in wants {
+        if n is .Class(k) {
+            if !ws.w.tried.contains(n) && ws.w.jar_classes.lookup(k) is .Some(a) { at.push(a) }
+            ws.w.tried.insert(n.clone())
+        } else if n is .Jars {
+            let paths = jar_paths(ws.w.proj)
+            let js = std.tasks.par_map_dynamic(paths.view_of(), 1, { p => Jar.open(p) })
+            for j in move js { ws.add_jar(move j) }
+            ws.w.jars_known = true
+            ws.w.tried.insert(n.clone())
+        } else { rest.push(n.clone()) }
     }
-    for p in paths { if Jar.open(p) is .Some(j) { ws.jars.push(j) } }
+    if at.len() > 0 {
+        let cs = std.tasks.par_map_dynamic(at.view_of(), 4, { a => read_class(ws.jars, a) })
+        for c in move cs { ws.put_class(move c) }
+    }
+    ws.load_many(rest)
 }
 
-priv fn Workspace.load_class(mut ws: Workspace, dotted: str) needs { std.sys.Fs } {
-    ws.open_jars()
-    // `a.b.Outer.Inner` lives in the file of `a.b.Outer`; the resolver asks for that separately.
-    for i in 0..ws.jars.len() {
-        if ws.jars[i].source(dotted) is .Some(src) {
-            let path = "langserve:/jar/${base_of(ws.jars[i].path)}/${dotted.replace(".", "/")}.java"
-            if ws.w.x.find(path) is .Some(_) { return }
-            let b: Vec<u8> = std.bytes.of_str(src)
-            let sc = Scratch.new()
-            let f = parse(.Java, b, false, mut sc)
-            let _ = ws.w.x.put(path, move f, true, .Some(b), 0, 0)
-            return
-        }
+/// The class path, then the JDK's modules.
+priv fn jar_paths(p: Project) -> Vec<str> {
+    let paths = p.classpath.clone()
+    if p.java_home.len() > 0 {
+        for m in ["java.base", "java.logging", "java.sql", "java.xml", "java.net.http", "java.desktop", "java.compiler", "java.management", "java.naming", "java.instrument", "java.prefs", "java.rmi", "java.scripting", "java.security.jgss", "java.security.sasl", "java.sql.rowset", "java.transaction.xa", "java.xml.crypto", "java.datatransfer", "jdk.unsupported", "jdk.compiler", "jdk.httpserver", "jdk.management", "jdk.net", "jdk.jfr", "jdk.javadoc", "jdk.jartool", "jdk.attach", "jdk.jdi"] { paths.push("${p.java_home}/jmods/$m.jmod") }
+    }
+    paths
+}
+
+priv fn Workspace.add_jar(mut ws: Workspace, move j: Option<Jar>) {
+    if move j is .Some(x) {
+        let n = ws.jars.len()
+        for t in x.tops { if !ws.w.jar_classes.contains(t.0) { ws.w.jar_classes.insert(t.0, (n << 32) | t.1.to_u64()) } }
+        ws.jars.push(x)
     }
 }
 
-priv fn Workspace.load_package(mut ws: Workspace, pkg: str) needs { std.sys.Fs } {
-    ws.open_jars()
-    let names: Vec<str> = []
-    for j in ws.jars { for n in j.pkgs.lookup_str(pkg) ?? [] { names.push(n.clone()) } }
-    for n in names {
-        let c = "$pkg.$n"
-        if !ws.w.tried.contains(.Class(c.clone())) {
-            ws.load_class(c)
-            ws.w.tried.insert(.Class(c))
+priv struct Class { path: str, src: Vec<u8>, file: File }
+
+priv fn read_class(jars: Vec<Jar>, at: u64) -> Class needs { std.sys.Fs } {
+    let j = jars[at >> 32]
+    let (name, text) = j.source((at & 0xFFFFFFFF).to_u32())
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let sc = Scratch.new()
+    let file = parse(.Java, src, false, mut sc)
+    Class { path: "langserve:/jar/${base_of(j.path)}/$name.java", src, file }
+}
+
+priv fn Workspace.put_class(mut ws: Workspace, move c: Class) {
+    let Class { path, src, file } = move c
+    if ws.w.x.find(path) is .Some(_) { return }
+    let _ = ws.w.x.put(path, move file, true, .Some(src), 0, 0)
+}
+
+/// Works out every class's supertypes and loads what the imports name, so that checking many
+/// files finds most of what it needs in place.
+priv fn Workspace.link_java(mut ws: Workspace) needs { std.sys.Fs, std.tasks.Tasks } {
+    let todo: Vec<u32> = []
+    let known: u64 = 0
+    for _round in 0..12 {
+        while known < ws.w.x.files.len() {
+            if ws.w.x.files[known].file.lang is .Java { todo.push(known.to_u32()) }
+            known += 1
         }
+        if todo.len() == 0 { return }
+        let groups: Vec<Vec<u32>> = []
+        for f in todo {
+            if groups.len() == 0 || groups[groups.len() - 1].len() >= 32 { groups.push([]) }
+            groups[groups.len() - 1].push(f)
+        }
+        let w: World = ws.w
+        let parts = std.tasks.par_map_dynamic(groups.view_of(), 1, { fs =>
+            let q = Q.new(w)
+            let again: Vec<u32> = []
+            for f in fs { if q.link_file(f) { again.push(f) } }
+            (again, q.want.clone(), q.finished_lines())
+        })
+        todo = []
+        let want: Vec<Want> = []
+        let seen: Set<Want> = Set.new()
+        for p in move parts {
+            let (again, missing, lines) = move p
+            todo.append_move(move again)
+            for n in missing { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
+            for l in move lines {
+                let (r, line) = move l
+                if ws.w.line_of.contains(r) { continue }
+                ws.w.line_of.insert(r, ws.w.lines.len().to_u32())
+                ws.w.lines.push(line)
+            }
+        }
+        if want.len() == 0 { return }
+        ws.load_all(want)
     }
 }
 
@@ -393,7 +472,7 @@ pub fn Workspace.refresh(mut ws: Workspace, path: str) needs { std.sys.Fs } {
     let b = std.bytes.Bytes.new()
     if ws.track { ws.note_file(path) }
     if ws.w.x.find(path) is .Some(f) { let _ = ws.w.texts.remove(f) }
-    if (try std.sys.Fs.read_into(path, mut b)).is_err() || b.len() > MAX_FILE { ws.w.x.remove(path); return }
+    if (try std.sys.Fs.read_into(path, mut b)).is_err() || b.len() > MAX_FILE { ws.w.x.remove(path); ws.w.unlink(); return }
     let sc = Scratch.new()
     let f = parse(lang, b, false, mut sc)
     let ext = ws.external(path)
@@ -402,6 +481,7 @@ pub fn Workspace.refresh(mut ws: Workspace, path: str) needs { std.sys.Fs } {
     // Something that was missing may exist now.
     ws.w.lists = Map.new()
     ws.w.tried.clear()
+    ws.w.unlink()
 }
 
 /// Every use of what is at `pos`, resolved in parallel over the files that mention its name.
@@ -477,7 +557,7 @@ pub fn Workspace.uses_of(mut ws: Workspace, target: Ref) -> Vec<Use> needs { std
             } else { out.append_move(move uses) }
         }
         if todo.len() == 0 { break }
-        ws.load(want)
+        ws.load_all(want)
     }
     out.sort_by { a, b => if a.loc.path != b.loc.path { a.loc.path.cmp(b.loc.path) } else { a.loc.at.cmp(b.loc.at) } }
     out
@@ -506,30 +586,53 @@ pub fn Workspace.check(mut ws: Workspace, path: str) -> Vec<Diag> needs { std.sy
 pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<Diag>)> needs { std.sys.Fs, std.tasks.Tasks } {
     let out: Vec<(str, Vec<Diag>)> = []
     if ws.mode is .Index { return out }
-    let todo: Vec<u32> = []
-    for p in paths { if ws.w.x.find(p) is .Some(f) { todo.push(f) } }
-    ws.py_prepare(todo)
+    let todo: Vec<Todo> = []
+    let java = false
+    for p in paths { if ws.w.x.find(p) is .Some(f) {
+        todo.push(Todo { file: f })
+        if ws.w.x.files[f.to_u64()].file.lang is .Java { java = true }
+    } }
+    if java { ws.link_java() }
+    let ids: Vec<u32> = []
+    for t in todo { ids.push(t.file) }
+    ws.py_prepare(ids)
+    let found: Map<u32, Vec<Diag>> = Map.new()
     for round in 0..16 {
         let w: World = ws.w
-        let parts = std.tasks.par_map_dynamic(todo.view_of(), 1, { f =>
+        let parts = std.tasks.par_map_dynamic(todo.view_of(), 1, { t =>
             let q = Q.new(w)
-            q.near = w.x.path(f)
+            q.near = w.x.path(t.file)
+            let left = t.clone()
             let ds: Vec<Diag> = []
-            if ws_read(w, f) is .Some(src) { ds = q.check(Doc.open(f, w.x.files[f.to_u64()].file.lang, move src)) }
-            (f, ds, q.want.clone())
+            if ws_read(w, t.file) is .Some(src) { 
+                let lang = w.x.files[t.file.to_u64()].file.lang
+                let d = Doc.open(t.file, lang, move src)
+                if lang is .Java { ds = q.check_part(d, mut left) } else {
+                    // Anything missing means the whole file again.
+                    ds = q.check(d)
+                    left.imports = q.want.len() > 0 && round < 15
+                    if left.imports { ds.clear() }
+                }
+            }
+            (left, ds, q.want.clone())
         })
         todo = []
         let want: Vec<Want> = []
         let seen: Set<Want> = Set.new()
         for p in move parts {
-            let (f, ds, missing) = move p
-            if missing.len() > 0 && round < 15 {
-                todo.push(f)
-                for n in missing { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
-            } else if ds.len() > 0 { out.push((ws.w.x.path(f), move ds)) }
+            let (left, ds, missing) = move p
+            for d in move ds { found.push_entry(left.file, d) }
+            if left.toks.len() == 0 && !left.imports { continue }
+            for n in missing { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
+            todo.push(left)
         }
         if todo.len() == 0 { break }
-        ws.load_many(want)
+        ws.load_all(want)
+    }
+    for e in move found.into_entries() {
+        let (f, ds) = move e
+        ds.sort_by { a, b => a.at.cmp(b.at) }
+        out.push((ws.w.x.path(f), move ds))
     }
     for p in ws.w.proj.problems {
         if !paths.contains(p.path) { continue }
@@ -573,10 +676,16 @@ pub fn Workspace.symbol_at(mut ws: Workspace, path: str, pos: u32) -> Option<Ref
 
 /// Forgets what was looked for and not found, and reopens the class path, after the project model
 /// changed.
-pub fn Workspace.reset_paths(mut ws: Workspace) {
+pub fn Workspace.reset_paths(mut ws: Workspace) needs { std.sys.Fs } {
+    // Generated sources are usually ignored by version control, and so were not found before.
+    let more: Vec<str> = []
+    for m in ws.w.proj.mods { if m.lang is .Java && m.root == "generated" { for f in java_files(m.dir) { more.push(f.clone()) } } }
+    for f in more { let _ = ws.load_file(f) }
     ws.w.tried.clear()
-    ws.jars.clear()
-    ws.jars_open = false
+    ws.w.unlink()
+    ws.jars = []
+    ws.w.jar_classes.clear()
+    ws.w.jars_known = false
 }
 
 /// Uses of the name at `pos` within its own file.

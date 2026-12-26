@@ -1,0 +1,403 @@
+/// Maven: a small extension reads the projects with Maven's own model builder and resolver, so
+/// that profiles, parents, properties and mirrors mean what they mean in a build.
+namespace adapters
+
+/// The projects under `ask.root`: source roots, class path, and what is wrong with the POMs. With
+/// `diagnose`, also what the compiler says.
+pub fn run_maven(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let o = Outcome { status: langserve.Status { adapter: "maven", dir: ask.root.clone(), ok: false, detail: "" } }
+    let poms = tops(ask.manifests, ["pom.xml"], ask.root)
+    if poms.len() == 0 { o.status.ok = true; o.status.detail = "no pom.xml"; return o }
+    let dir = langserve.dir_of(poms[0])
+    let mvn = "mvn"
+    let v = tool([mvn.clone(), "--version"], dir, 60000000000)
+    if (v.missing || !v.ok) && (std.sys.Fs.exists("$dir/mvnw") ?? false) {
+        mvn = "$dir/mvnw"
+        v = tool([mvn.clone(), "--version"], dir, if ask.offline { 60000000000 } else { ask.timeout_ns })
+    }
+    if !v.ok {
+        o.status.detail = if v.missing { "mvn is not on PATH" } else { "mvn --version failed: ${last_lines("${v.out}\n${v.err}", 3)}" }
+        return o
+    }
+    let home = ""
+    let jdk = ""
+    for l in std.text.split(v.out, "\n") {
+        if l.contains("Maven home: ") { home = l[(std.text.find(l, "Maven home: ") ?? 0) + 12..].trim() }
+        if l.contains("runtime: ") { jdk = l[(std.text.find(l, "runtime: ") ?? 0) + 9..].trim() }
+    }
+    let (ext, why) = maven_extension(home, jdk)
+    if ext == "" { o.status.detail = why; return o }
+    let run = run_dir()
+    let list = "$run/poms"
+    let facts = "$run/facts"
+    let _ = put_file(list, "${std.text.join(poms, "\n")}\n")
+    let args: Vec<str> = [mvn.clone(), "-B", "-q", "-Dmaven.ext.class.path=$ext", "-Dlangserve.out=$facts", "-Dlangserve.poms=$list"]
+    if ask.offline { args.push("-o") }
+    args.push("validate")
+    let r = tool(args, dir, ask.timeout_ns)
+    let (done, shaky) = read_facts(std.text.from_utf8_lossy(std.sys.Fs.read(facts) ?? []), mut o)
+    let _ = try std.sys.Fs.remove(list)
+    let _ = try std.sys.Fs.remove(facts)
+    let _ = try std.sys.Fs.remove(run)
+    place(mut o.problems)
+    o.status.ok = done && shaky == 0
+    if !done {
+        let said = if r.timed_out { "timed out after ${ask.timeout_ns / 1000000000} s" } else { last_lines("${r.out}\n${r.err}", 3) }
+        o.status.detail = "partial: ${o.status.detail}; $said"
+    }
+    if ask.diagnose && !r.timed_out {
+        // `-fae` goes on with the modules that do not need a failed one.
+        for p in maven_roots(poms) {
+            let c: Vec<str> = [mvn.clone(), "-B", "-fae", "-f", p.clone(), "-Dstyle.color=never"]
+            if ask.offline { c.push("-o") }
+            c.push("test-compile")
+            let b = tool(c, langserve.dir_of(p), ask.timeout_ns)
+            let n = add_javac(b.out, true, mut o)
+            if !b.ok && n == 0 { o.status.ok = false; o.status.detail = "${o.status.detail}; compiling $p: ${if b.timed_out { "timed out" } else { maven_failure(b.out) }}" }
+        }
+    }
+    o
+}
+
+/// The POMs that no other lists as a module.
+priv fn maven_roots(poms: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let below: Set<str> = Set.new()
+    for p in poms {
+        let s = std.text.from_utf8_lossy(std.sys.Fs.read(p) ?? [])
+        for part in std.text.split(s, "<module>")[1..] {
+            let m = part[0..std.text.find(part, "</module>") ?? 0].trim()
+            if m == "" { continue }
+            let full = join(langserve.dir_of(p), m)
+            below.insert(if full.ends_with(".xml") { full } else { "$full/pom.xml" })
+        }
+    }
+    let out: Vec<str> = []
+    for p in poms { if !below.contains(p) { out.push(p.clone()) } }
+    out
+}
+
+/// Why a build failed, without Maven's advice.
+priv fn maven_failure(s: str) -> str {
+    for l in std.text.split(s, "\n") { if l.starts_with("[ERROR] ") && l.len() > 12 { return l[8..].trim() } }
+    last_lines(s, 2)
+}
+
+/// The directory of the extension compiled for this Maven, or what went wrong.
+priv fn maven_extension(home: str, jdk: str) -> (str, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let key = langserve.hash(std.bytes.of_str("$home $jdk $MAVEN_MODEL"))
+    let dir = "${langserve.cache_root()}/maven/$key"
+    if std.sys.Fs.exists("$dir/ok") ?? false { return (dir, "") }
+    let src = "$dir/src/langserve/Model.java"
+    if !put_file(src, MAVEN_MODEL) { return ("", "cannot write to $dir") }
+    let javac = "$jdk/bin/javac"
+    if jdk == "" || !(std.sys.Fs.exists(javac) ?? false) { javac = "javac" }
+    let r = tool([javac, "-nowarn", "-proc:none", "-cp", "$home/lib/*", "-d", dir.clone(), src], dir, 120000000000)
+    if !r.ok { return ("", if r.missing { "reading Maven projects needs a JDK, and there is no javac" } else { "the Maven extension does not compile with this version: ${last_lines(r.err, 3)}" }) }
+    let _ = put_file("$dir/META-INF/plexus/components.xml", MAVEN_COMPONENTS)
+    let _ = put_file("$dir/ok", "ok")
+    (dir, "")
+}
+
+const MAVEN_COMPONENTS: str = r#"<component-set><components><component>
+<role>org.apache.maven.AbstractMavenLifecycleParticipant</role><role-hint>langserve</role-hint>
+<implementation>langserve.Model</implementation>
+</component></components></component-set>
+"#
+
+const MAVEN_MODEL: str = r#"package langserve;
+
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.regex.*;
+import org.apache.maven.AbstractMavenLifecycleParticipant;
+import org.apache.maven.execution.MavenSession;
+import org.apache.maven.model.*;
+import org.apache.maven.model.building.*;
+import org.apache.maven.project.*;
+import org.codehaus.plexus.util.xml.Xpp3Dom;
+import org.eclipse.aether.DefaultRepositorySystemSession;
+import org.eclipse.aether.artifact.Artifact;
+import org.eclipse.aether.graph.DependencyFilter;
+import org.eclipse.aether.repository.*;
+
+/** Prints what Maven knows about each project, one tab-separated fact per line, and stops. */
+public class Model extends AbstractMavenLifecycleParticipant {
+    static final Pattern GENERATES = Pattern.compile(
+        "proto|antlr|jaxb|xjc|openapi|swagger|avro|thrift|jooq|wsdl|cxf|axis|javacc|jflex|modello|templat|generat|codegen|graphql|smithy|wire|hibernate|querydsl|aspectj|xmlbeans|jsonschema|apt-");
+    static final Pattern FOREIGN = Pattern.compile("kotlin|groovy|scala|gmaven|eclipse-compiler");
+    /** Annotation processors that only check, or write no classes that sources refer to. */
+    static final Pattern CHECKS = Pattern.compile("error_?prone|nullaway|checker|auto-service|auto-common|log4j|lombok|configuration-processor|autoconfigure-processor|jmh");
+    PrintWriter out;
+
+    void say(Object... parts) {
+        StringBuilder b = new StringBuilder();
+        for (Object p : parts) {
+            if (b.length() > 0) b.append('\t');
+            b.append(String.valueOf(p).replaceAll("[\\t\\r\\n]+", " "));
+        }
+        out.println(b);
+        out.flush();
+    }
+
+    @Override
+    public void afterSessionStart(MavenSession session) {
+        String to = System.getProperty("langserve.out");
+        if (to == null) return;
+        try {
+            out = new PrintWriter(new OutputStreamWriter(new FileOutputStream(to), StandardCharsets.UTF_8));
+            run(session);
+            say("done");
+        } catch (Throwable t) {
+            say("note", "Maven: " + t);
+        } finally {
+            if (out != null) out.close();
+        }
+        System.exit(0);
+    }
+
+    static String key(String g, String a) { return g + ":" + a; }
+
+    void run(MavenSession session) throws Exception {
+        ProjectBuilder builder = session.getContainer().lookup(ProjectBuilder.class);
+        ProjectDependenciesResolver resolver = session.getContainer().lookup(ProjectDependenciesResolver.class);
+        List<File> poms = new ArrayList<>();
+        for (String l : Files.readAllLines(Paths.get(System.getProperty("langserve.poms")), StandardCharsets.UTF_8)) {
+            if (!l.isEmpty()) poms.add(new File(l).getCanonicalFile());
+        }
+        Map<String, MavenProject> all = new LinkedHashMap<>();
+        Map<String, File> pomOf = new HashMap<>();
+        DefaultRepositorySystemSession repo = new DefaultRepositorySystemSession(session.getRepositorySession());
+        repo.setWorkspaceReader(new WorkspaceReader() {
+            final WorkspaceRepository me = new WorkspaceRepository("langserve");
+            public WorkspaceRepository getRepository() { return me; }
+            public File findArtifact(Artifact a) {
+                return "pom".equals(a.getExtension()) ? pomOf.get(key(a.getGroupId(), a.getArtifactId()) + ":" + a.getBaseVersion()) : null;
+            }
+            public List<String> findVersions(Artifact a) {
+                MavenProject p = all.get(key(a.getGroupId(), a.getArtifactId()));
+                return p == null ? Collections.emptyList() : Collections.singletonList(p.getVersion());
+            }
+        });
+        DefaultProjectBuildingRequest req = new DefaultProjectBuildingRequest(session.getProjectBuildingRequest());
+        req.setRepositorySession(repo);
+        // Plugins contribute nothing to the model that is read here, and may not be available.
+        req.setProcessPlugins(false);
+        Properties sys = new Properties();
+        sys.putAll(req.getSystemProperties());
+        String os = System.getProperty("os.name").toLowerCase(Locale.ROOT);
+        String name = os.contains("linux") ? "linux" : os.contains("mac") ? "osx" : "windows";
+        String arch = System.getProperty("os.arch").replace("amd64", "x86_64").replace("aarch64", "aarch_64");
+        sys.putIfAbsent("os.detected.name", name);
+        sys.putIfAbsent("os.detected.arch", arch);
+        sys.putIfAbsent("os.detected.classifier", name + "-" + arch);
+        req.setSystemProperties(sys);
+
+        Set<File> seen = new HashSet<>();
+        Set<String> told = new HashSet<>();
+        List<MavenProject> projects = new ArrayList<>();
+        for (File pom : poms) {
+            if (seen.contains(pom)) continue;
+            List<ProjectBuildingResult> results;
+            try {
+                results = builder.build(Collections.singletonList(pom), true, req);
+            } catch (ProjectBuildingException e) {
+                results = e.getResults();
+                if (results == null || results.isEmpty()) {
+                    seen.add(pom);
+                    lenient(builder, req, pom, projects, told, e);
+                    continue;
+                }
+            }
+            for (ProjectBuildingResult r : results) {
+                File f = r.getPomFile() == null ? pom : r.getPomFile().getCanonicalFile();
+                if (!seen.add(f)) continue;
+                for (ModelProblem p : r.getProblems()) problem(p, f, told);
+                if (r.getProject() != null && r.getProject().getFile() != null) projects.add(r.getProject());
+                else lenient(builder, req, f, projects, told, null);
+            }
+            seen.add(pom);
+        }
+        for (MavenProject p : projects) {
+            all.putIfAbsent(key(p.getGroupId(), p.getArtifactId()), p);
+            pomOf.put(key(p.getGroupId(), p.getArtifactId()) + ":" + p.getVersion(), p.getFile());
+        }
+        Set<String> jars = new HashSet<>();
+        for (MavenProject p : projects) {
+            try {
+                describe(p, resolver, repo, all, jars);
+            } catch (Throwable t) {
+                say("note", p.getArtifactId() + ": " + t);
+            }
+        }
+    }
+
+    /** One project on its own, forgiving what Maven would refuse to build. */
+    void lenient(ProjectBuilder builder, DefaultProjectBuildingRequest req, File pom, List<MavenProject> projects, Set<String> told, ProjectBuildingException why) {
+        DefaultProjectBuildingRequest easy = new DefaultProjectBuildingRequest(req);
+        easy.setValidationLevel(ModelBuildingRequest.VALIDATION_LEVEL_MINIMAL);
+        try {
+            ProjectBuildingResult r = builder.build(pom, easy);
+            for (ModelProblem p : r.getProblems()) problem(p, pom, told);
+            if (r.getProject() != null) { projects.add(r.getProject()); return; }
+        } catch (ProjectBuildingException e) {
+            Throwable c = e.getCause();
+            if (c instanceof ModelBuildingException) for (ModelProblem p : ((ModelBuildingException) c).getProblems()) problem(p, pom, told);
+            else say("problem", "error", pom, 1, 0, e.getMessage());
+            List<ProjectBuildingResult> rs = e.getResults();
+            if (rs != null) for (ProjectBuildingResult r : rs) if (r.getProject() != null) { projects.add(r.getProject()); return; }
+        } catch (RuntimeException e) {
+            say("problem", "error", pom, 1, 0, e.toString());
+        }
+        // Not even that: the standard layout.
+        File dir = pom.getParentFile();
+        say("module", dir.getName(), dir, "", false);
+        for (String s : new String[] {"src/main/java", "src/test/java"}) if (new File(dir, s).isDirectory()) say("root", dir.getName(), new File(dir, s), s.contains("test") ? "test" : "main");
+    }
+
+    void problem(ModelProblem p, File pom, Set<String> told) {
+        String src = p.getSource() == null ? "" : p.getSource();
+        // `group:artifact:version (path)` or a path.
+        Matcher m = Pattern.compile("(/[^()]*|[A-Za-z]:\\\\[^()]*)").matcher(src);
+        String path = m.find() && new File(m.group(1).trim()).isFile() ? m.group(1).trim() : pom.getPath();
+        String text = p.getMessage();
+        int line = p.getLineNumber() > 0 ? p.getLineNumber() : 1, col = Math.max(p.getColumnNumber(), 0);
+        Matcher at = Pattern.compile("@.*?line (\\d+), column (\\d+)").matcher(text);
+        if (p.getLineNumber() <= 0 && at.find()) line = Integer.parseInt(at.group(1));
+        if (!told.add(path + line + text)) return;
+        say("problem", p.getSeverity() == ModelProblem.Severity.WARNING ? "warning" : "error", path, line, 0, text);
+    }
+
+    void describe(MavenProject p, ProjectDependenciesResolver resolver, DefaultRepositorySystemSession repo, Map<String, MavenProject> all, Set<String> jars) throws IOException {
+        String name = p.getArtifactId();
+        boolean sure = true;
+        Set<String> roots = new LinkedHashSet<>();
+        for (String s : p.getCompileSourceRoots()) if (roots.add(s) && new File(s).isDirectory()) say("root", name, s, "main");
+        for (String s : p.getTestCompileSourceRoots()) if (roots.add(s) && new File(s).isDirectory()) say("root", name, s, "test");
+        String generates = null;
+        boolean foreign = false;
+        for (Plugin g : p.getBuildPlugins()) {
+            String id = g.getArtifactId();
+            if (id.equals("build-helper-maven-plugin")) {
+                for (PluginExecution x : g.getExecutions()) {
+                    for (String goal : x.getGoals()) {
+                        if (!goal.equals("add-source") && !goal.equals("add-test-source") || !(x.getConfiguration() instanceof Xpp3Dom)) continue;
+                        Xpp3Dom list = ((Xpp3Dom) x.getConfiguration()).getChild("sources");
+                        if (list == null) continue;
+                        for (Xpp3Dom c : list.getChildren()) {
+                            if (c.getValue() == null) continue;
+                            File f = new File(c.getValue());
+                            if (!f.isAbsolute()) f = new File(p.getBasedir(), c.getValue());
+                            if (!f.isDirectory()) generates = c.getValue();
+                            else if (roots.add(f.getPath())) say("root", name, f, goal.contains("test") ? "test" : "main");
+                        }
+                    }
+                }
+                continue;
+            }
+            if (FOREIGN.matcher(id).find()) foreign = true;
+            if (GENERATES.matcher(id).find()) generates = id;
+            if (id.equals("maven-compiler-plugin")) {
+                List<Object> conf = new ArrayList<>();
+                conf.add(g.getConfiguration());
+                for (PluginExecution x : g.getExecutions()) conf.add(x.getConfiguration());
+                for (Object c : conf) {
+                    Xpp3Dom paths = c instanceof Xpp3Dom ? ((Xpp3Dom) c).getChild("annotationProcessorPaths") : null;
+                    if (paths == null) continue;
+                    for (Xpp3Dom path : paths.getChildren()) {
+                        Xpp3Dom a = path.getChild("artifactId");
+                        if (a != null && a.getValue() != null && !CHECKS.matcher(a.getValue()).find()) generates = a.getValue();
+                    }
+                }
+            }
+        }
+        DependencyFilter outside = (node, parents) -> node.getDependency() == null || !all.containsKey(key(node.getArtifact().getGroupId(), node.getArtifact().getArtifactId()));
+        DependencyResolutionResult res;
+        String failure = null;
+        try {
+            res = resolver.resolve(new DefaultDependencyResolutionRequest(p, repo).setResolutionFilter(outside));
+        } catch (DependencyResolutionException e) {
+            res = e.getResult();
+            failure = e.getMessage();
+        }
+        for (org.eclipse.aether.graph.Dependency d : res.getDependencies()) {
+            File f = d.getArtifact().getFile();
+            if (f == null) continue;
+            String path = f.getPath();
+            if (jars.add(path)) say("jar", path);
+            if (path.endsWith(".jar") && generates == null && !CHECKS.matcher(f.getName()).find() && processes(f)) generates = f.getName();
+        }
+        Set<String> missing = new LinkedHashSet<>();
+        for (org.eclipse.aether.graph.Dependency d : res.getUnresolvedDependencies()) {
+            Artifact a = d.getArtifact();
+            if (all.containsKey(key(a.getGroupId(), a.getArtifactId())) || a.getFile() != null) continue;
+            missing.add(key(a.getGroupId(), a.getArtifactId()) + ":" + a.getVersion());
+            List<Exception> why = res.getResolutionErrors(d);
+            unresolved(p, a, why.isEmpty() ? "" : why.get(0).getMessage());
+        }
+        if (!res.getCollectionErrors().isEmpty()) {
+            sure = false;
+            for (Exception e : res.getCollectionErrors()) say("problem", "error", p.getFile(), 1, 0, e.getMessage());
+        } else if (failure != null && missing.isEmpty()) {
+            sure = false;
+            say("problem", "error", p.getFile(), 1, 0, failure);
+        }
+        if (!missing.isEmpty()) sure = false;
+        boolean made = false;
+        for (String d : new String[] {"generated-sources", "generated-test-sources"}) {
+            for (String r : packages(new File(p.getBuild().getDirectory(), d))) {
+                made = true;
+                if (roots.add(r)) say("root", name, r, "generated");
+            }
+        }
+        if (generates != null && !made) say("note", name + ": sources from " + generates + " are missing until it is built");
+        say("module", name, p.getBasedir(), p.getVersion(), sure && !foreign && (made || generates == null));
+    }
+
+    void unresolved(MavenProject p, Artifact a, String why) {
+        for (Dependency d : p.getDependencies()) {
+            if (!d.getGroupId().equals(a.getGroupId()) || !d.getArtifactId().equals(a.getArtifactId())) continue;
+            InputLocation at = d.getLocation("artifactId");
+            if (at == null) at = d.getLocation("");
+            if (at == null) break;
+            String src = at.getSource() == null || at.getSource().getLocation() == null ? "" : at.getSource().getLocation();
+            say("problem", "error", new File(src).isFile() ? src : p.getFile(), at.getLineNumber(), 0, "cannot resolve " + a + (why.isEmpty() ? "" : ": " + why));
+            return;
+        }
+        say("problem", "error", p.getFile(), 1, 0, "cannot resolve " + a + ", needed by a dependency" + (why.isEmpty() ? "" : ": " + why));
+    }
+
+    static final Map<File, Boolean> PROCESSORS = new HashMap<>();
+
+    /** Whether a jar brings annotation processors. */
+    static boolean processes(File jar) {
+        return PROCESSORS.computeIfAbsent(jar, f -> {
+            try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(f)) {
+                return z.getEntry("META-INF/services/javax.annotation.processing.Processor") != null;
+            } catch (IOException e) {
+                return false;
+            }
+        });
+    }
+
+    /** The source roots below `dir`, judged by the package each directory's files name. */
+    static Set<String> packages(File dir) throws IOException {
+        Set<String> out = new LinkedHashSet<>();
+        if (!dir.isDirectory()) return out;
+        Set<Path> done = new HashSet<>();
+        List<Path> files;
+        try (java.util.stream.Stream<Path> s = Files.walk(dir.toPath())) {
+            files = s.filter(f -> f.toString().endsWith(".java")).collect(java.util.stream.Collectors.toList());
+        }
+        for (Path f : files) {
+            Path d = f.getParent();
+            if (!done.add(d)) continue;
+            Matcher m = Pattern.compile("(?m)^\\s*package\\s+([\\w.]+)\\s*;").matcher(new String(Files.readAllBytes(f), StandardCharsets.UTF_8));
+            if (m.find() && d.endsWith(m.group(1).replace('.', '/'))) for (int i = m.group(1).split("\\.").length; i > 0; i--) d = d.getParent();
+            out.add(d.toString());
+        }
+        return out;
+    }
+}
+"#
