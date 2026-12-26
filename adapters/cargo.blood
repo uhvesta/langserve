@@ -1,0 +1,446 @@
+/// Cargo: `cargo metadata` for the crates and where each name a crate uses leads, `cargo check` for
+/// what the compiler says. Cargo gives up on a workspace when one manifest in it is wrong, so then
+/// it is asked again about a copy of the manifests in the cache, with what it objects to taken out.
+namespace adapters
+
+@derive(std.Json)
+struct CgDep { name: str, rename: Option<str> = .None }
+@derive(std.Json)
+struct CgTarget { kind: Vec<str> = [], name: str = "", src_path: str = "", edition: str = "" }
+@derive(std.Json)
+struct CgPackage { name: str, version: str = "", id: str, source: Option<str> = .None, dependencies: Vec<CgDep> = [], targets: Vec<CgTarget> = [], manifest_path: str = "", edition: str = "" }
+@derive(std.Json)
+struct CgEdge { name: str, pkg: str }
+@derive(std.Json)
+struct CgNode { id: str, deps: Vec<CgEdge> = [] }
+@derive(std.Json)
+struct CgResolve { nodes: Vec<CgNode> = [] }
+@derive(std.Json)
+struct CgMeta { packages: Vec<CgPackage> = [], workspace_members: Vec<str> = [], resolve: Option<CgResolve> = .None, workspace_root: str = "" }
+
+@derive(std.Json)
+struct CgSpan { file_name: str = "", byte_start: u64 = 0, byte_end: u64 = 0, is_primary: bool = false, label: Option<str> = .None, expansion: Option<std.json.Value> = .None }
+@derive(std.Json)
+struct CgCode { code: str = "" }
+@derive(std.Json)
+struct CgNote { level: str = "", message: str = "" }
+@derive(std.Json)
+struct CgText { level: str = "", message: str = "", spans: Vec<CgSpan> = [], children: Vec<CgNote> = [], code: Option<CgCode> = .None }
+@derive(std.Json)
+struct CgMessage { reason: str = "", message: Option<CgText> = .None, manifest_path: str = "", package_id: str = "", out_dir: str = "" }
+
+/// How this cargo is to be run.
+struct CgHow { vars: Vec<str>, minor: u64 }
+
+/// What was found so far, over all workspaces.
+struct CgAll {
+    /// Package id to the name its module has.
+    names: Map<str, str>
+    taken: Set<str>
+    covered: Set<str>
+    crates: u64 = 0
+    broken: u64 = 0
+    full: bool = true
+}
+
+pub fn run_cargo(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let o = Outcome.of("cargo", ask.root)
+    let how = CgHow { vars: ["CARGO_TERM_COLOR=never", "CARGO_TERM_PROGRESS_WHEN=never"], minor: 0 }
+    // A toolchain the project names is not installed behind the user's back.
+    if ask.offline { how.vars.push("RUSTUP_AUTO_INSTALL=0"); how.vars.push("CARGO_NET_OFFLINE=true") }
+    let v = tool_env(["cargo", "--version"], ask.root, 60000000000, how.vars)
+    if v.missing { o.fault("cargo is not on PATH"); return o }
+    if !v.ok {
+        o.note("the project's toolchain is not installed, using the default one (${first_line(v.err)})")
+        let d = tool_env(["rustup", "default"], "/", 60000000000, how.vars)
+        how.vars.push("RUSTUP_TOOLCHAIN=${std.text.split(d.out.trim(), " ")[0]}")
+        v = tool_env(["cargo", "--version"], ask.root, 60000000000, how.vars)
+        if !v.ok { o.fault("cargo does not run: ${last_lines(v.err, 2)}"); return o }
+    }
+    let ver: Option<u64> = try std.text.find(v.out, "cargo 1.")
+    if ver is .Some(i) { how.minor = number(v.out, i + 8).0 }
+    let all = CgAll { names: Map.new(), taken: Set.new(), covered: Set.new() }
+    let runs: u64 = 0
+    for m in tops(ask.manifests, ["Cargo.toml"], ask.root) {
+        if all.covered.contains_str(m) || runs >= 40 { continue }
+        let tail = m[ask.root.len()..].clone()
+        // Manifests of test data are often wrong on purpose.
+        if runs > 0 && (tail.contains("/tests/") || tail.contains("/testdata/") || tail.contains("/test_data/") || tail.contains("/fixtures/")) { continue }
+        runs += 1
+        cargo_one(m, ask, how, mut o, mut all)
+    }
+    let had = o.status.detail.clone()
+    let named: u64 = 0
+    for m in o.mods { if m.name != "" { named += 1 } }
+    o.status.detail = "${all.crates} crates, $named with their dependencies"
+    if had != "" { o.note(had) }
+    if all.broken > 0 { o.fault("${all.broken} crates do not compile") }
+    if all.full { o.owns = 1 << langserve.Lang.Rust.id() }
+    o
+}
+
+/// The workspace or package at `manifest`.
+priv fn cargo_one(manifest: str, ask: Ask, how: CgHow, mut o: Outcome, mut all: CgAll) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let dir = langserve.dir_of(manifest)
+    let home = "${langserve.cache_root()}/cargo/${langserve.hash(std.bytes.of_str(dir))}"
+    let _ = try std.sys.Fs.make_dir_all("$home/lock")
+    all.covered.insert(manifest.clone())
+    // A lock file of our own, so that the user's is neither made nor changed.
+    let real = "$dir/Cargo.lock"
+    let locked = std.sys.Fs.exists(real) ?? false
+    let safe: Vec<str> = []
+    if how.minor >= 100 {
+        if locked { let _ = put_file("$home/lock/Cargo.lock", std.text.from_utf8_lossy(std.sys.Fs.read(real) ?? [])) }
+        safe = ["--config", "resolver.lockfile-path=\"$home/lock/Cargo.lock\""]
+    } else if locked { safe = ["--locked"] }
+    let can = how.minor >= 100 || locked
+    let from = manifest.clone()
+    let tree = ""
+    // Manifests in the copy that lost something.
+    let hurt: Map<str, u64> = Map.new()
+    let r = Ran { ok: false, out: "", err: "" }
+    let absent = false
+    let note = ""
+    if can { r = cargo_meta(from, dir, safe, ask, how) }
+    for i in 0..14 {
+        if r.ok || r.timed_out || !can { break }
+        absent = not_downloaded(r.err)
+        if i == 0 { note = cargo_reason(r.err) }
+        if absent { break }
+        let first = tree == ""
+        if first { tree = "$home/tree"; mirror(ask.root, tree, ask.manifests); from = "$tree${manifest[ask.root.len()..]}" }
+        let c = cargo_blames(r.err, dir, ask.root, tree)
+        if c.path == "" { break }
+        // What a registry does not have may only be missing here.
+        if c.line > 0 || !c.registry || !ask.offline {
+            let at = "${ask.root}${c.path[tree.len()..]}"
+            let line = c.line
+            if line == 0 { line = line_with(at, c.name) }
+            if !o.problems.any({ p => p.path == at && p.msg == c.msg }) { o.problems.push(langserve.Problem { path: at, at: line.to_u32(), end: c.col.to_u32(), sev: langserve.D_ERROR | UNPLACED, msg: c.msg.replace(tree, ask.root) }) }
+        }
+        let n = (hurt.lookup_str(c.path) ?? 0) + 1
+        // One without sources needs some.
+        if c.bare && n < 4 { n = 4 }
+        if n > 5 { break }
+        hurt.insert(c.path.clone(), n)
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(c.path) ?? [])
+        if !put_file(c.path, repaired(text, c, n)) { break }
+        if n >= 4 { let _ = put_file("${langserve.dir_of(c.path)}/langserve_stub.rs", "") }
+        r = cargo_meta(from, dir, safe, ask, how)
+    }
+    if note != "" { o.fault("${shorter(dir, ask.root)}: $note") }
+    if !r.ok {
+        all.full = false
+        if r.timed_out { o.fault("${shorter(dir, ask.root)}: timed out after ${ask.timeout_ns / 1000000000} s") }
+        // Members and targets need no dependencies.
+        let args: Vec<str> = ["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline", "--manifest-path", from.clone()]
+        r = tool_env(args, dir, ask.timeout_ns, how.vars)
+    }
+    if hurt.len() > 0 { all.full = false }
+    let got: Option<CgMeta> = try std.json.decode<CgMeta>(r.out)
+    let Some(meta) = move got else { return }
+    if meta.resolve is .None { all.full = false }
+    for m in ask.manifests { if meta.packages.any({ p => p.source is .None && back(p.manifest_path, tree, ask.root) == m }) { all.covered.insert(m.clone()) } }
+    all.crates += meta.workspace_members.len()
+    cargo_modules(meta, tree, ask.root, hurt, mut o, mut all)
+    if ask.diagnose && meta.resolve is .Some(_) { cargo_check(from, dir, tree, home, safe, hurt, ask, how, mut o, mut all) }
+}
+
+/// The user's path of one in the copy.
+priv fn back(p: str, tree: str, dir: str) -> str { if tree != "" && langserve.under(p, tree) { "$dir${p[tree.len()..]}" } else { p.clone() } }
+
+priv fn cargo_meta(manifest: str, dir: str, safe: Vec<str>, ask: Ask, how: CgHow) -> Ran needs { std.sys.Process, std.sys.Env } {
+    let r = Ran { ok: false, out: "", err: "" }
+    // First without the network whatever is allowed, which answers at once when all is there; then
+    // for this machine only, since other platforms' crates are not downloaded by building.
+    for i in 0..4 {
+        if i >= 2 && ask.offline { break }
+        let args: Vec<str> = ["cargo", "metadata", "--format-version", "1", "--manifest-path", manifest.clone()]
+        for s in safe { args.push(s.clone()) }
+        if i < 2 { args.push("--offline") }
+        if i % 2 == 1 {
+            let h = tool_env(["rustc", "-vV"], dir, 60000000000, how.vars)
+            for l in std.text.split(h.out, "\n") { if l.starts_with("host: ") { args.push("--filter-platform"); args.push(l[6..].trim()) } }
+        }
+        r = tool_env(args, dir, ask.timeout_ns, how.vars)
+        if r.ok || r.timed_out || i < 2 && !not_downloaded(r.err) { break }
+    }
+    r
+}
+
+priv fn not_downloaded(err: str) -> bool { err.contains("but --offline was specified") || err.contains("--offline` was specified") || err.contains("net.offline") || err.contains("can't be updated in offline mode") || err.contains("in offline mode") && err.contains("unable to update") }
+
+/// The line that says the most, without cargo's advice.
+priv fn cargo_reason(err: str) -> str {
+    if not_downloaded(err) { return "dependencies are not downloaded (cargo fetch)" }
+    for l in std.text.split(err, "\n") { let t = l.trim(); if t.starts_with("error: ") { return t[7..].clone() } }
+    last_lines(err, 1)
+}
+
+/// What cargo objects to: a manifest in the copy, maybe a line, and a dependency.
+struct Blame { path: str = "", line: u64 = 0, col: u64 = 0, name: str = "", msg: str = "", registry: bool = false, bare: bool = false }
+
+/// The text between the first pair of backquotes after `key`.
+priv fn ticked(s: str, key: str) -> str {
+    let i = std.text.find(s, "$key`") ?? return ""
+    let a = i + key.len() + 1
+    s[a..std.text.find_from(s, "`", a) ?? s.len()].clone()
+}
+
+priv fn cargo_blames(err: str, cwd: str, dir: str, tree: str) -> Blame {
+    let b = Blame { msg: cargo_reason(err) }
+    let ls = std.text.split(err, "\n")
+    // The innermost cause is said last.
+    let cause = false
+    for l0 in ls {
+        let l = l0.trim()
+        if l.starts_with("--> ") && l.contains("Cargo.toml:") {
+            let k = (std.text.find(l, "Cargo.toml:") ?? 0) + 10
+            // Relative to where cargo ran, which is the user's directory.
+            let shown = l[4..k].clone()
+            b.path = join(cwd, shown)
+            let (line, e) = number(l, k + 1)
+            b.line = line
+            b.col = number(l, e + 1).0
+            break
+        }
+        for w in ["manifest at `", "workspace member `", "required by package `", "read `"] {
+            let i = std.text.find(l, w) ?? continue
+            let p = l[i + w.len()..].clone()
+            p = p[0..std.text.find(p, "`") ?? p.len()].clone()
+            if w == "required by package `" { let q = std.text.split(p, "("); p = if q.len() > 1 { q[q.len() - 1].replace(")", "") } else { "" } }
+            // A file that is not there is the fault of whoever asks for it.
+            if w == "read `" { continue }
+            if p != "" { b.path = if p.ends_with(".toml") { p } else { "$p/Cargo.toml" } }
+        }
+        for w in ["manifest for dependency ", "no matching package named ", "select a version for the requirement ", "select a version for ", "error inheriting ", "find a package `", "includes `dep:"] {
+            let n = if w.ends_with("`") || w.ends_with(":") { let i = std.text.find(l, w) ?? continue; let t = l[i + w.len()..].clone(); t[0..std.text.find(t, "`") ?? t.len()].clone() } else { ticked(l, w) }
+            if n == "" { continue }
+            // `a` needs `b` which needs the missing one: only the last is to blame.
+            if w == "manifest for dependency " && b.name != "" { if b.path != "" || true { let up = join("${langserve.dir_of(b.path)}", "../${b.name}/Cargo.toml"); if up.starts_with(tree) || up.starts_with(dir) { b.path = up } } }
+            b.name = std.text.split(n, " ")[0].clone()
+            if w == "no matching package named " || w.starts_with("select") { b.registry = true }
+        }
+        // The first line of the last cause.
+        if l == "Caused by:" { cause = true; continue }
+        if cause && l != "" && !l.starts_with("No such file") { b.msg = l.clone(); cause = false; if l.starts_with("no targets") { b.bare = true } }
+    }
+    if b.line > 0 { b.msg = cargo_reason(err) }
+    if b.path != "" { b.path = langserve.normal(b.path) }
+    if b.path != "" && !langserve.under(b.path, tree) { b.path = if langserve.under(b.path, dir) { "$tree${b.path[dir.len()..]}" } else { "" } }
+    b
+}
+
+/// The 1-based line of a manifest that has the dependency `name`, else the first.
+priv fn line_with(path: str, name: str) -> u64 needs { std.sys.Fs } {
+    if name == "" { return 1 }
+    let ls = std.text.split(std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []), "\n")
+    for i in 0..ls.len() { let l = ls[i].trim().replace("\"", ""); if l.starts_with(name) && !(l.len() > name.len() && (langserve.ident_byte(l.byte(name.len())) || l.byte(name.len()) == '-')) || l.ends_with("dependencies.$name]") { return i + 1 } }
+    1
+}
+
+priv fn without(text: str, path: str) -> str {
+    let r: Option<str> = try toml.delete_path(text, path)
+    r ?? text.clone()
+}
+
+/// A manifest without what is wrong with it; each time round takes more.
+fn repaired(text: str, b: Blame, round: u64) -> str {
+    let t = readable(text)
+    if t != text { return t }
+    let doc: Option<toml.Value> = try toml.parse(t)
+    let Some(v) = move doc else { return stub_manifest(text) }
+    if round >= 4 { return stub_manifest(t) }
+    let cut = t.clone()
+    if b.name != "" && round < 3 {
+        for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            cut = without(cut, "$k.${toml.format_toml_string(b.name)}")
+            if v.get("target") is .Some(ts) && ts is .Table(es) { for e in es { cut = without(cut, "target.${toml.format_toml_string(e.key)}.$k.${toml.format_toml_string(b.name)}") } }
+        }
+    }
+    if cut == t && b.line > 0 {
+        // The line that was pointed at.
+        let ls = std.text.split(text, "\n")
+        if b.line <= ls.len() { ls[b.line - 1] = "" }
+        let less = readable(std.text.join(ls, "\n"))
+        if less != t { cut = less }
+    }
+    if cut == t || round >= 2 {
+        for k in ["features", "lints", "target", "dev-dependencies", "build-dependencies", "bench", "example", "test"] { cut = without(cut, k) }
+        if round >= 3 { cut = without(cut, "dependencies") }
+    }
+    // Features may name what was dropped, and others may ask for them.
+    let r: Option<toml.Value> = try toml.parse(cut)
+    if r is .Some(_) && v.get("features") is .Some(fs) && fs is .Table(es) && !v.get("workspace").is_some() {
+        cut = "${without(cut, "features")}\n[features]\n"
+        for e in es { cut = "$cut${toml.format_toml_string(e.key)} = []\n" }
+    }
+    cut
+}
+
+/// `text` as TOML that can be read, by leaving out the lines that cannot.
+pub fn readable(text: str) -> str {
+    let ls = std.text.split(text, "\n")
+    for i in 0..ls.len() {
+        // `[dependencies` without its end.
+        let t = ls[i].trim()
+        if t.starts_with("[") && !t.contains("]") && !t.contains("=") && !t.contains("\"") && !t.contains(",") && t.len() > 1 { ls[i] = if t.starts_with("[[") { "$t]]" } else { "$t]" } }
+    }
+    for _i in 0..20 {
+        let s = std.text.join(ls, "\n")
+        let r = try toml.parse(s)
+        match r { .Ok(_) => return s, .Err(e) => { if e.line == 0 || e.line > ls.len() { return s }; let k = e.line - 1; while k > 0 && ls[k] == "" { k -= 1 }; ls[k] = "" } }
+    }
+    std.text.join(ls, "\n")
+}
+
+/// The least that is a package, so that those that depend on it can go on.
+priv fn stub_manifest(text: str) -> str {
+    let name = ""
+    let version = ""
+    for l in std.text.split(text, "\n") {
+        let q = std.text.split(l, "\"")
+        if q.len() < 3 { continue }
+        if name == "" && l.trim().starts_with("name") { name = q[1].clone() }
+        if version == "" && l.trim().starts_with("version") { version = q[1].clone() }
+    }
+    if std.text.split(version, ".").len() < 3 { version = "0.0.0" }
+    "[package]\nname = \"${if name == "" { "langserve-stub" } else { name }}\"\nversion = \"$version\"\nedition = \"2021\"\n[lib]\npath = \"langserve_stub.rs\"\n"
+}
+
+/// Copies the manifests below `dir` to `tree`, with links to all that is beside them.
+priv fn mirror(dir: str, tree: str, manifests: Vec<str>) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(tree)
+    let dirs: Set<str> = Set.new()
+    for m in manifests {
+        if langserve.base_of(m) != "Cargo.toml" || !langserve.under(m, dir) { continue }
+        let d = langserve.dir_of(m)
+        while langserve.under(d, dir) && dirs.insert(d.clone()) && d != dir { d = langserve.dir_of(d) }
+    }
+    for d in dirs.items_view() {
+        let to = "$tree${d[dir.len()..]}"
+        let _ = try std.sys.Fs.make_dir_all(to)
+        for e in std.sys.Fs.list(d) ?? [] {
+            let n = e.name.clone()
+            if dirs.contains_str("$d/$n") || n == "target" || n == ".git" || n == "Cargo.lock" { continue }
+            if n == "Cargo.toml" { let _ = put_file("$to/$n", std.text.from_utf8_lossy(std.sys.Fs.read("$d/$n") ?? [])) }
+            else { let _ = try std.sys.Fs.symlink("$d/$n", "$to/$n") }
+        }
+    }
+}
+
+priv fn cargo_modules(meta: CgMeta, tree: str, dir: str, hurt: Map<str, u64>, mut o: Outcome, mut all: CgAll) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..meta.packages.len() { at.insert(meta.packages[i].id.clone(), i) }
+    let edges: Map<str, u64> = Map.new()
+    let nodes: Vec<CgNode> = if meta.resolve is .Some(r) { r.nodes.clone() } else { [] }
+    for i in 0..nodes.len() { edges.insert(nodes[i].id.clone(), i) }
+    // Of several versions of a crate, the plain name goes to our own, then to the one we use.
+    let order: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for m in meta.workspace_members { if seen.insert(m.clone()) { order.push(m.clone()) } }
+    for m in meta.workspace_members { if edges.lookup_str(m) is .Some(n) { for e in nodes[n].deps { if seen.insert(e.pkg.clone()) { order.push(e.pkg.clone()) } } } }
+    for p in meta.packages { if seen.insert(p.id.clone()) { order.push(p.id.clone()) } }
+    let fresh: Set<str> = Set.new()
+    for id in order {
+        let i = at.lookup_str(id) ?? continue
+        // The same package may be spelled by a path in the copy.
+        let key = id.replace(tree, dir)
+        if tree == "" { key = id.clone() }
+        if all.names.contains_str(key) { continue }
+        let name = meta.packages[i].name.clone()
+        if !all.taken.insert(name.clone()) { name = "$name@${meta.packages[i].version}"; if !all.taken.insert(name.clone()) { continue } }
+        all.names.insert(key, name)
+        fresh.insert(id.clone())
+    }
+    for id in order {
+        let i = at.lookup_str(id) ?? continue
+        if !fresh.contains_str(id) { continue }
+        let p = meta.packages[i]
+        // A stub says less than reading the manifest did.
+        if (hurt.lookup_str(p.manifest_path) ?? 0) >= 4 { continue }
+        let mine = back(langserve.dir_of(p.manifest_path), tree, dir)
+        let deps: Vec<langserve.Alias> = []
+        if edges.lookup_str(id) is .Some(n) { for e in nodes[n].deps {
+            let to = all.names.lookup_str(if tree == "" { e.pkg.clone() } else { e.pkg.replace(tree, dir) }) ?? continue
+            deps.push(langserve.Alias { name: e.name.clone(), to })
+        } }
+        // Optional ones and those of other platforms are not resolved, but the source may name them.
+        for d in p.dependencies {
+            let alias = (d.rename ?? d.name.clone()).replace("-", "_")
+            if !deps.any({ x => x.name == alias || x.to == d.name }) { deps.push(langserve.Alias { name: alias, to: d.name.clone() }) }
+        }
+        let root = ""
+        let own = ""
+        for t in p.targets { if t.kind.contains("lib") || t.kind.contains("proc-macro") || t.kind.contains("rlib") || t.kind.contains("dylib") || t.kind.contains("cdylib") || t.kind.contains("staticlib") { root = t.src_path.clone(); own = t.name.replace("-", "_") } }
+        let main = root == ""
+        if main { for t in p.targets { if t.kind.contains("bin") && (root == "" || t.src_path.ends_with("/main.rs")) { root = t.src_path.clone() } } }
+        let name = all.names.lookup_str(if tree == "" { id.clone() } else { id.replace(tree, dir) }) ?? continue
+        if own != "" && own != p.name.replace("-", "_") { deps.push(langserve.Alias { name: own, to: name.clone() }) }
+        let edition = std.text.parse_u64(p.edition) ?? 0
+        let ours = p.source is .None
+        o.mods.push(langserve.Module { lang: .Rust, name, dir: mine.clone(), root: back(root, tree, dir), version: p.version.clone(), edition, external: !ours, deps })
+        if !ours { continue }
+        // Other roots, where the directory does not already say that they are.
+        for t in p.targets {
+            let src = back(t.src_path, tree, dir)
+            let d = langserve.dir_of(src)
+            if t.src_path == root || d.ends_with("/tests") || d.ends_with("/examples") || d.ends_with("/benches") || d.ends_with("/src/bin") { continue }
+            o.mods.push(langserve.Module { lang: .Rust, name: "", dir: mine.clone(), root: src, edition, external: false })
+        }
+    }
+}
+
+priv fn cargo_check(manifest: str, dir: str, tree: str, home: str, safe: Vec<str>, hurt: Map<str, u64>, ask: Ask, how: CgHow, mut o: Outcome, mut all: CgAll) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let args: Vec<str> = ["cargo", "check", "--workspace", "--all-targets", "--keep-going", "--message-format=json", "--manifest-path", manifest.clone(), "--target-dir", "$home/target"]
+    for s in safe { args.push(s.clone()) }
+    if ask.offline { args.push("--offline") }
+    let r = tool_env(args, dir, ask.timeout_ns, how.vars)
+    let said: Set<str> = Set.new()
+    let bad: Set<str> = Set.new()
+    let lost = ""
+    for l in std.text.split(r.out, "\n") {
+        if !l.starts_with("{\"reason\":\"compiler-message\"") { continue }
+        let got: Option<CgMessage> = try std.json.decode<CgMessage>(l)
+        let Some(m) = move got else { continue }
+        // What a repaired manifest no longer brings in would be reported as missing.
+        if hurt.contains_str(m.manifest_path) { continue }
+        let Some(t) = m.message else { continue }
+        let sev = match t.level { "error" => langserve.D_ERROR, "warning" => langserve.D_WARN, _ => continue }
+        // `#![feature]` on a stable compiler: meant for another toolchain, not a mistake.
+        if t.code is .Some(c) && c.code == "E0554" { continue }
+        if sev == langserve.D_ERROR { bad.insert(m.manifest_path.clone()) }
+        let placed = false
+        for s in t.spans {
+            if !s.is_primary { continue }
+            let (path, a, b) = ours_of(s, dir, ask.root, tree)
+            if path == "" { continue }
+            placed = true
+            let msg = t.message.clone()
+            if t.code is .Some(c) && c.code.starts_with("E") { msg = "$msg [${c.code}]" }
+            if s.label is .Some(x) && x != "" && !msg.contains(x) { msg = "$msg; $x" }
+            for n in t.children { if n.level == "help" && n.message.len() < 200 { msg = "$msg; ${n.message}"; break } }
+            if said.insert("$path:$a:$msg") { o.problems.push(langserve.Problem { path, at: a.to_u32(), end: b.to_u32(), sev, msg }) }
+        }
+        // Such as a full disk, or a crate that could not be loaded.
+        if !placed && sev == langserve.D_ERROR && !t.message.starts_with("aborting due to") { if lost == "" { lost = t.message.clone() } }
+    }
+    if lost != "" { o.fault("cargo check: $lost") }
+    all.broken += bad.len()
+    if r.timed_out { o.fault("cargo check timed out after ${ask.timeout_ns / 1000000000} s") }
+    else if !r.ok && said.len() == 0 && hurt.len() == 0 { o.fault("cargo check: ${if not_downloaded(r.err) { "dependencies are not downloaded (cargo fetch)" } else { cargo_reason(r.err) }}") }
+}
+
+/// The part of a span in the project's own files: where a macro was used, when it points into one
+/// from elsewhere.
+priv fn ours_of(s0: CgSpan, cwd: str, dir: str, tree: str) -> (str, u64, u64) {
+    let s = s0.clone()
+    for _i in 0..32 {
+        let p = back(join(if tree == "" { cwd.clone() } else { "$tree${cwd[dir.len()..]}" }, s.file_name), tree, dir)
+        if langserve.under(p, dir) && !p.contains("/target/") { return (p, s.byte_start, s.byte_end) }
+        let Some(e) = s.expansion else { break }
+        let up = e.get("span") ?? break
+        s = CgSpan { file_name: js(up, "file_name"), byte_start: num(up, "byte_start").to_u64(), byte_end: num(up, "byte_end").to_u64(), expansion: try up.get("expansion") }
+    }
+    ("", 0, 0)
+}

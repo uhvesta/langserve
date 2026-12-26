@@ -2,5 +2,4 @@
 load(":a.bzl", "bump")
 load(":b.bzl", "extend")
 
-extend()
 bump()

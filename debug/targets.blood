@@ -1,0 +1,243 @@
+/// From what the caller names to what a debugger can start: single source files are compiled, and
+/// one test is picked by its name.
+namespace debugger
+
+/// What to start instead of the program that was named.
+pub struct Target {
+    pub program: str
+    pub args: Vec<str> = []
+    /// For Go: `exec`, `debug` or `test`.
+    pub mode: str = "exec"
+    /// Members laid over the launch request.
+    pub extra: str = ""
+    /// Where the test expects to run, if not where the caller is.
+    pub cwd: str = ""
+    /// A directory made for it, to be deleted with the session.
+    pub scratch: str = ""
+}
+
+fn run_in(cwd: str, argv: Vec<str>, wait: u64) -> std.sys.Output needs { std.sys.Host } fails { Fault } {
+    let exe = std.sys.which(argv[0], .BinaryOnly) ?? fail Fault { msg: "${argv[0]} is not installed" }
+    let c = std.sys.command(exe)
+    for i in 1..argv.len() { c.args.push(argv[i].clone()) }
+    c.cwd = cwd.clone()
+    c.timeout_ns = wait
+    match run_text(c) { .Ok(o) => o.clone(), .Err(e) => fail Fault { msg: "${std.text.join(argv, " ")}: ${clip(e, 2000)}" } }
+}
+
+/// Compiles one C, C++ or Rust file with debug information into `scratch`.
+fn compile_one(path: str, scratch: str, cwd: str) -> str needs { std.sys.Host } fails { Fault } {
+    let out = "$scratch/${base_name(path).replace(".", "_")}"
+    let argv: Vec<str> = if path.ends_with(".rs") { ["rustc", "-g", "-C", "opt-level=0", "--edition", "2021", "-o", out.clone(), path.clone()] }
+        else if path.ends_with(".c") { ["gcc", "-g", "-O0", "-o", out.clone(), path.clone(), "-lm", "-lpthread"] }
+        else { ["g++", "-g", "-O0", "-o", out.clone(), path.clone(), "-lpthread"] }
+    let o = run_in(cwd, argv, LAUNCH_NS)?
+    if !(o.status is .Code { code: 0 }) { fail Fault { msg: "${argv[0]} failed on ${base_name(path)}; for a program of several files, build it with debug information and launch the binary\n${clip(o.stderr, 3000)}" } }
+    out
+}
+
+/// The nearest directory from `dir` upwards that holds `name`; "" for none.
+fn above(dir: str, name: str) -> str needs { std.sys.Host } {
+    let d = dir.clone()
+    for _ in 0..40 {
+        if std.sys.Fs.exists("$d/$name") ?? false { return d }
+        if d == "/" || d == "." || d == "" { return "" }
+        d = dir_name(d)
+    }
+    ""
+}
+
+const JUNIT5: str = r#"import org.junit.platform.engine.discovery.DiscoverySelectors;
+import org.junit.platform.launcher.core.*;
+import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
+public class LangserveTest {
+    public static void main(String[] a) {
+        var b = LauncherDiscoveryRequestBuilder.request();
+        if (a[0].indexOf('#') >= 0) b.selectors(DiscoverySelectors.selectMethod(a[0])); else b.selectors(DiscoverySelectors.selectClass(a[0]));
+        var l = new SummaryGeneratingListener();
+        LauncherFactory.create().execute(b.build(), l);
+        var s = l.getSummary();
+        for (var f : s.getFailures()) System.out.println("FAILED " + f.getTestIdentifier().getDisplayName() + ": " + f.getException());
+        System.out.println(s.getTestsSucceededCount() + " passed, " + s.getTotalFailureCount() + " failed");
+        System.exit(s.getTotalFailureCount() > 0 || s.getTestsFoundCount() == 0 ? 1 : 0);
+    }
+}
+"#
+const JUNIT4: str = r#"import org.junit.runner.*;
+public class LangserveTest {
+    public static void main(String[] a) throws Exception {
+        String[] p = a[0].split("[#]");
+        Class<?> c = Class.forName(p[0]);
+        Result r = new JUnitCore().run(p.length > 1 ? Request.method(c, p[1]) : Request.aClass(c));
+        for (var f : r.getFailures()) System.out.println("FAILED " + f.getTestHeader() + ": " + f.getException());
+        System.out.println((r.getRunCount() - r.getFailureCount()) + " passed, " + r.getFailureCount() + " failed");
+        System.exit(r.wasSuccessful() ? 0 : 1);
+    }
+}
+"#
+
+/// `^TestA$/^sub$`, which runs exactly that test or subtest.
+fn go_filter(only: str) -> str { std.text.join(["^${p.replace(" ", "_")}$$" for p in only.split("/")], "/") }
+
+/// The tests of a Rust test binary that `name` can mean.
+fn rust_tests(bin: str, cwd: str, name: str) -> Vec<str> needs { std.sys.Host } {
+    let argv: Vec<str> = [bin.clone(), "--list"]
+    let o: std.sys.Output = run_in(cwd, argv, 20_000_000_000) ?? return []
+    let near: Vec<str> = []
+    for l in o.stdout.lines() {
+        if !l.ends_with(": test") { continue }
+        let t = l[..l.len() - 6].clone()
+        if t == name { let one: Vec<str> = [t]; return one }
+        if t.ends_with("::$name") || (name.len() > 3 && t.contains(name)) { near.push(t) }
+    }
+    let exact = [t.clone() for t in near if t.ends_with("::$name")]
+    if exact.len() > 0 { exact } else { near }
+}
+
+/// The test binaries of a Cargo package, built if they are not.
+fn cargo_tests(dir: str) -> Vec<str> needs { std.sys.Host } fails { Fault } {
+    let last = ""
+    // Without the network first: most often everything is there.
+    for offline in [true, false] {
+        let argv: Vec<str> = ["cargo", "test", "--no-run", "--message-format=json"]
+        if offline { argv.push("--offline") }
+        let o = run_in(dir, argv, LAUNCH_NS * 5)?
+        if !(o.status is .Code { code: 0 }) {
+            last = o.stderr.clone()
+            for l in o.stdout.lines() { if l.contains("\"level\":\"error\"") { let v: Option<std.json.Value> = try std.json.Value.parse(l); if v is .Some(m) && m.get_view("message") is .Some(x) { last = "${text_of(x, "rendered")}$last" } } }
+            if !last.contains("offline") { break }
+            continue
+        }
+        let out: Vec<str> = []
+        for l in o.stdout.lines() {
+            if !l.contains("\"executable\":\"") { continue }
+            let v: std.json.Value = std.json.Value.parse(l) ?? continue
+            let is_test = if v.get_view("profile") is .Some(p) { bool_of(p, "test") } else { false }
+            if is_test { out.push(text_of(v, "executable")) }
+        }
+        return out
+    }
+    fail Fault { msg: "cargo test --no-run failed in $dir\n${tail(last, 3000)}" }
+}
+
+/// `path::Class::test` for a test function of a file, found by its name alone.
+fn pytest_node(path: str, only: str) -> str needs { std.sys.Host } {
+    let want = only.clone()
+    let param = ""
+    if (try only.find("[")) is .Ok(i) { want = only[..i].clone(); param = only[i..].clone() }
+    if want.contains("::") || want.contains(".") { return "$path::${want.replace(".", "::")}$param" }
+    let b: Vec<u8> = std.sys.Fs.read(path) ?? []
+    let class = ""
+    for l in std.text.from_utf8_lossy(b).lines() {
+        let t = l.trim().clone()
+        if l.starts_with("class ") { let rest = l[6..].clone(); class = rest.replace("(", ":").split(":")[0].trim().clone() }
+        else if (t.starts_with("def $want(") || t.starts_with("async def $want(")) {
+            return if l.starts_with(" ") && class != "" { "$path::$class::$only" } else { "$path::$only" }
+        }
+        else if l != "" && l.byte(0) > ' ' && !l.starts_with("#") && !l.starts_with("@") && !l.starts_with(")") { class = "" }
+    }
+    "$path::$only"
+}
+
+/// Turns "this test of that program" into what to start. `path` is the program as a path.
+fn test_target(spec: Launch, language: str, path: str, there: bool, cwd: str) -> Target needs { std.sys.Host } fails { Fault } {
+    let only = spec.only.trim().clone()
+    match language {
+        "go" => {
+            let t = Target { program: if path.ends_with(".go") { dir_name(path) } else { path.clone() }, mode: if there && !is_dir(path) && !path.ends_with(".go") { "exec" } else { "test" } }
+            t.args = ["-test.run", go_filter(only), "-test.v"]
+            for a in spec.args { t.args.push(a.clone()) }
+            t.cwd = if is_dir(t.program) { t.program.clone() } else { dir_name(path) }
+            t
+        },
+        "python" => {
+            let node = if only.contains(".py") { only.clone() } else if only == "" { path.clone() } else if is_dir(path) { "" } else { pytest_node(path, only) }
+            let args: Vec<str> = if node == "" { [path.clone(), "-k", only.clone()] } else { [node] }
+            for a in ["-q", "--no-header", "-p", "no:cacheprovider"] { args.push(a.clone()) }
+            for a in spec.args { args.push(a.clone()) }
+            Target { program: "", args, extra: "{\"module\":\"pytest\"}" }
+        },
+        "rust" | "native" | "c" | "cpp" => {
+            let bins: Vec<str> = [path.clone()]
+            let dir = if is_dir(path) { path.clone() } else { dir_name(path) }
+            if is_dir(path) || path.ends_with(".rs") || path.ends_with(".toml") {
+                let root = above(dir, "Cargo.toml")
+                if root == "" { fail Fault { msg: "there is no Cargo.toml at or above $dir; name a Cargo package or a test binary" } }
+                dir = root.clone()
+                bins = cargo_tests(root)?
+            }
+            if language != "rust" && !path.ends_with(".rs") && !is_dir(path) { fail Fault { msg: "tests by name work for Go, Rust, Python (pytest) and Java (JUnit); for this program, pass what selects the test in args, such as --gtest_filter=Suite.Name" } }
+            let some: Vec<str> = []
+            for b in bins {
+                let found = rust_tests(b, dir, only)
+                if found.len() == 0 { continue }
+                if found.len() == 1 || found[0] == only {
+                    let args: Vec<str> = [found[0].clone(), "--exact", "--nocapture", "--test-threads=1"]
+                    for a in spec.args { args.push(a.clone()) }
+                    let home = above(dir, "Cargo.toml")
+                    return Target { program: b.clone(), args, cwd: home }
+                }
+                for f in found { some.push(f.clone()) }
+            }
+            fail Fault { msg: if some.len() > 0 { "several tests match '$only'; pass one of: ${clip(std.text.join(some, ", "), 2000)}" } else { "no test '$only' in ${if bins.len() == 1 { bins[0].clone() } else { "the ${bins.len()} test binaries of $dir" }}" } }
+        },
+        "java" => {
+            let class = spec.program.clone()
+            let method = only.clone()
+            if (try only.find("#")) is .Ok(i) { class = only[..i].clone(); method = only[i + 1..].clone() }
+            if class == "." || class == "" { class = method.clone(); method = "" }
+            if class.ends_with(".java") { let (pkg, _) = java_outline(path); class = "${if pkg == "" { "" } else { "$pkg." }}${base_name(class).replace(".java", "")}" }
+            let all = std.text.join(spec.classpath, ":")
+            // A runner of our own names the method, which JUnit 4 cannot from outside, and is compiled in no time.
+            let runner = if all.contains("junit-platform-launcher") || all.contains("console-standalone") { JUNIT5 } else if all.contains("junit-4") || all.contains("junit/junit") || all.contains("junit4") || all.contains("junit.jar") { JUNIT4 } else {
+                fail Fault { msg: "to run a JUnit test, classpath must hold the compiled classes, their dependencies, and junit-platform-console-standalone-*.jar or junit-platform-launcher-*.jar (JUnit 5), or junit-4*.jar with hamcrest (JUnit 4)" }
+            }
+            let dir = new_scratch()
+            std.sys.Fs.write("$dir/LangserveTest.java", std.bytes.of_str(runner)) ?? ()
+            Target { program: "$dir/LangserveTest.java", args: [if method == "" { class } else { "$class#$method" }], scratch: dir }
+        },
+        _ => fail Fault { msg: "tests by name work for Go, Rust, Python (pytest) and Java (JUnit)" },
+    }
+}
+
+/// This process's id, or 0 where the system does not tell.
+fn own_pid() -> u64 needs { std.sys.Host } {
+    let b: Vec<u8> = std.sys.Fs.read("/proc/self/stat") ?? return 0
+    let t = std.text.from_utf8_lossy(b)
+    (try std.num.parse_u64(t.split(" ")[0])).ok() ?? 0
+}
+
+/// A directory of a session's own. Its name holds the process that uses it, for `sweep`.
+fn new_scratch() -> str needs { std.sys.Host } {
+    let d = "${std.sys.temp_dir()}/langserve-debug-${own_pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all(d) ?? ()
+    d
+}
+
+/// Deletes the directories of earlier servers that were killed before they could.
+fn sweep() needs { std.sys.Host } {
+    // Without /proc nothing says who is still alive.
+    if own_pid() == 0 { return }
+    let tmp = std.sys.temp_dir()
+    for e in std.sys.Fs.list(tmp) ?? [] {
+        if !e.name.starts_with("langserve-debug-") { continue }
+        let rest = e.name[16..].clone()
+        let p = rest.split("-")
+        let pid: u64 = (try std.num.parse_u64(p[0])).ok() ?? continue
+        if pid == 0 || p.len() != 2 || (std.sys.Fs.exists("/proc/$pid") ?? true) { continue }
+        std.sys.Fs.remove_tree("$tmp/${e.name}") ?? ()
+    }
+}
+
+/// Python output without the lines of a traceback that are about the debugger and not the program.
+fn own_traceback(t: str) -> str {
+    if !t.contains("/debugpy/") { return t.clone() }
+    let out: Vec<str> = []
+    let skip = false
+    for l in t.split("\n") {
+        if l.starts_with("  File \"") { skip = l.contains("/debugpy/") || l.contains("/runpy.py\"") || l.contains("\"<frozen runpy>\"") }
+        else if !l.starts_with("    ") { skip = false }
+        if !skip { out.push(l.clone()) }
+    }
+    std.text.join(out, "\n")
+}

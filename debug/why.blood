@@ -1,0 +1,242 @@
+/// Where a value came from: runs the program a second time, unseen, with the place of the value
+/// watched, up to the moment the first run is stopped at. Works because gdb gives a program the
+/// same addresses every time.
+namespace debugger
+
+const GDB_WHY: str = r#"
+import gdb, zlib
+def _ls_sp(f): return int(f.read_register('sp')) & 0xffffffffffffffff
+_ls_plain = (gdb.TYPE_CODE_INT, gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_BOOL, gdb.TYPE_CODE_CHAR, gdb.TYPE_CODE_FLT, gdb.TYPE_CODE_ENUM)
+def _ls_here():
+    f = gdb.newest_frame(); d = []
+    try:
+        b = f.block()
+        while b and not b.is_global and not b.is_static:
+            for s in b:
+                if s.is_variable or s.is_argument:
+                    # Plain values only: tables hashed with a random seed differ in every run.
+                    try:
+                        v = s.value(f)
+                        if v.type.strip_typedefs().code in _ls_plain: d.append(s.name + '=' + v.format_string(raw=True, max_elements=0))
+                    except Exception: pass
+            if b.function: break
+            b = b.superblock
+    except RuntimeError: pass
+    return '%x %x %x' % (f.pc(), _ls_sp(f), zlib.crc32(repr(d).encode()))
+def _ls_owner(a):
+    # The call whose stack frame holds the address, if any does.
+    f = gdb.newest_frame()
+    p = _ls_sp(f)
+    if a < p or a > p + (64 << 20): return ''
+    for _ in range(200):
+        o = f.older()
+        if o is None: return ''
+        q = _ls_sp(o)
+        if a < q: return '%s %x' % (f.name(), q)
+        f = o
+    return ''
+class _LsWatch(gdb.Breakpoint):
+    def __init__(self, place, owner):
+        v = gdb.parse_and_eval(place)
+        self.ls_a = int(v.address) & 0xffffffffffffffff
+        self.ls_t = v.type; self.ls_owner = owner; self.ls_log = []; self.ls_n = 0
+        self.ls_old = self.show()
+        super().__init__(place, gdb.BP_WATCHPOINT, gdb.WP_WRITE, internal=True)
+        self.silent = True
+    def show(self):
+        try: return gdb.Value(self.ls_a).cast(self.ls_t.pointer()).dereference().format_string(max_elements=8, max_depth=2)
+        except Exception as e: return '?'
+    def stop(self):
+        try:
+            old, self.ls_old = self.ls_old, self.show()
+            if _ls_owner(self.ls_a) != self.ls_owner: return False
+            self.ls_n += 1
+            fs = []; f = gdb.newest_frame(); first = True
+            while f and len(fs) < 12:
+                l = gdb.find_pc_line(f.pc() - 1)
+                if l.symtab: fs.append('%s\x1d%s\x1d%d' % (f.name(), l.symtab.fullname(), l.line))
+                f = f.older()
+            self.ls_log = self.ls_log[-5:] + ['\x1f'.join([old, self.ls_old] + fs)]
+        except Exception: pass
+        return False
+class _LsEnd(gdb.Breakpoint):
+    def __init__(self, here):
+        self.ls_here = here; self.ls_hit = False
+        super().__init__('*0x' + here.split()[0], internal=True)
+        self.silent = True
+    def stop(self):
+        self.ls_hit = _ls_here() == self.ls_here
+        return self.ls_hit
+"#
+
+/// gdb knows Rust functions only by their full path with type arguments. This finds the ones that
+/// `Type::method` or a bare name can mean and prints where each starts.
+const GDB_FIND: str = r#"
+import gdb, re
+def _ls_plain_name(t):
+    out = []; d = 0; i = 0
+    while i < len(t):
+        c = t[i]
+        if t.startswith('->', i): i += 2; continue
+        if c == '<': d += 1
+        elif c == '>': d -= 1
+        elif c == '(' and d == 0: return ''.join(out), t[i:]
+        elif d == 0: out.append(c)
+        i += 1
+    return ''.join(out), ''
+def _ls_find(want):
+    want = _ls_plain_name(want)[0].strip()
+    parts = want.split('::')
+    file = ''; seen = []; theirs = []
+    for l in gdb.execute('info functions -n ' + re.sub('[^A-Za-z0-9_]', '.', parts[-1]), to_string=True).split('\n'):
+        if l.startswith('File '): file = l[5:].rstrip(':'); continue
+        m = re.match(r'(\d+):\s+(?:static )?fn (.*)', l)
+        if not m: continue
+        name, args = _ls_plain_name(m.group(2))
+        ok = name == want or name.endswith('::' + want)
+        if not ok and len(parts) > 1 and '{impl#' in name:
+            ok = name.endswith('}::' + parts[-1]) and re.search(r'\b' + re.escape(parts[-2]) + r'\b', args.split(',')[0]) is not None
+        if not ok: continue
+        lib = file.startswith(('/rustc/', 'library/', '/cargo/')) or '/registry/' in file or '/rustlib/' in file
+        at = (file, int(m.group(1)))
+        if at not in (theirs if lib else seen): (theirs if lib else seen).append(at)
+    for f, n in (seen or theirs)[:9]:
+        try: print('%s\x1f%d' % (gdb.decode_line('%s:%d' % (f, n))[1][0].symtab.fullname(), n))
+        except Exception: pass
+"#
+
+/// Replaces function breakpoints of a Rust program by the lines those functions start on.
+fn Session.find_functions(mut s: Session) needs { std.sys.Host } {
+    if !s.adapter.eager || !s.adapter.languages.contains("rust") || s.adapter.languages.contains("c") || !s.breaks.any({ b => b.function != "" && !b.hidden }) || s.phase is .Running { return }
+    let script = new_scratch()
+    let file = "$script/find.py"
+    std.sys.Fs.write(file, std.bytes.of_str(GDB_FIND)) ?? ()
+    let ready = try s.gdb("source $file")
+    std.sys.Fs.remove_tree(script) ?? ()
+    if ready is .Err(_) { return }
+    for i in 0..s.breaks.len() {
+        if s.breaks[i].function == "" || s.breaks[i].hidden { continue }
+        let name = s.breaks[i].function.clone()
+        let said: str = s.gdb("python _ls_find(${py_text(name)})") ?? continue
+        let first = true
+        for l in said.trim().split("\n") {
+            let p = l.split("\u{1f}")
+            if p.len() != 2 { continue }
+            let line = std.num.parse_i64(p[1]) ?? continue
+            let n = s.breaks[i].clone()
+            n.file = p[0].clone()
+            n.line = line
+            n.function = ""
+            n.named = name.clone()
+            if first { s.breaks[i] = n; first = false; continue }
+            n.id = s.next_break
+            s.next_break += 1
+            s.breaks.push(n)
+        }
+    }
+}
+
+/// Answers which statement last wrote the value of `expr`, and a few before it.
+pub fn Debugger.why(mut d: Debugger, id: str, expr: str, frame: i64, wait_ns: u64) -> str needs { std.sys.Host } fails { Fault } {
+    if expr.trim() == "" { fail Fault { msg: "expression is missing: the variable or field whose value is in question" } }
+    let i = d.stopped(id)?
+    let how = "add a breakpoint where the value is still right and then a watch on it with debug_breakpoints {\"add\":[{\"watch\":\"$expr\"}]}; each write then stops the program"
+    if !d.sessions[i].adapter.eager || d.sessions[i].attached || d.sessions[i].spec.len() == 0 { fail Fault { msg: "debug_why works for programs launched under gdb (C, C++, Rust); here, $how" } }
+    let f = d.sessions[i].frame_id(frame)?
+    let now = d.sessions[i].glance(f, expr)?
+    let spot = d.sessions[i].fixed_place(f, expr)?
+    if !spot.contains("0x") { fail Fault { msg: "'$expr' has no address of its own; ask about a variable, a field, or what a reference refers to" } }
+    let kept = d.sessions[i].focus
+    let script = new_scratch()
+    let file = "$script/why.py"
+    std.sys.Fs.write(file, std.bytes.of_str(GDB_WHY)) ?? ()
+    let r = try d.why_again(i, spot, file, wait_ns)
+    std.sys.Fs.remove_tree(script) ?? ()
+    d.sessions[i].focus = kept
+    let base = d.sessions[i].cwd.clone()
+    match r {
+        .Err(e) => fail Fault { msg: "${e.msg}; instead, $how" },
+        .Ok(w) => {
+            let (note, said, count) = w
+            let out = note.clone()
+            let list = said.split("\u{1e}")
+            let shown: u64 = 0
+            for k in 0..list.len() {
+                let p = list[list.len() - 1 - k].split("\u{1f}")
+                if p.len() < 3 || shown == 4 { continue }
+                shown += 1
+                // The innermost place in the user's own code, and who called it.
+                let own: Vec<Frame> = []
+                for x in 2..p.len() {
+                    let q = p[x].split("\u{1d}")
+                    if q.len() == 3 { let fr = Frame { id: 0, name: q[0].clone(), file: q[1].clone(), line: std.num.parse_i64(q[2]) ?? 0 }; if own.len() < 4 && !foreign(fr.file, base) { own.push(fr) } }
+                }
+                if own.len() == 0 { let q = p[2].split("\u{1d}"); if q.len() == 3 { own.push(Frame { id: 0, name: q[0].clone(), file: q[1].clone(), line: std.num.parse_i64(q[2]) ?? 0 }) } }
+                if shown == 2 { out.push("before that:\n") }
+                let change = if p[0] == "?" { "set to ${clip(p[1], 120)}" } else { "${clip(p[0], 120)} -> ${clip(p[1], 120)}" }
+                if own.len() == 0 { out.push("  $change by code without source\n"); continue }
+                if shown == 1 {
+                    out.push("$expr (now $now) was last written${place(own[0], base)} in ${own[0].name}: $change\n")
+                    for l in source_lines(own[0].file, own[0].line, 1) { out.push("${if l.number.to_i64() == own[0].line { ">" } else { " " }} ${l.number} | ${clip(l.text, 200)}\n") }
+                    for x in 1..own.len() { out.push("  called from ${own[x].name}${place(own[x], base)}\n") }
+                } else { out.push("  $change${place(own[0], base)} in ${own[0].name}\n") }
+            }
+            if shown == 0 {
+                // gdb only tells of writes that change something.
+                out.push("no write changed $expr (now $now) after main began: its memory held this value already, so it was assigned the same value or never initialised\n")
+                let at = d.sessions[i].frames[if frame >= 0 && frame.to_u64() < d.sessions[i].frames.len() { frame.to_u64() } else { d.sessions[i].focus }].clone()
+                let hints: Vec<str> = []
+                for l in source_lines(at.file, at.line, 60) { if l.number.to_i64() <= at.line && l.text.contains("=") && has_word(l.text, expr) { hints.push("  ${l.number} | ${clip(l.text, 200)}\n") } }
+                if hints.len() > 0 { out.push("lines above that may set it:\n") }
+                for k in 0..hints.len() { if k + 3 >= hints.len() { out.push(hints[k]) } }
+                return out
+            }
+            if count > shown { out.push("  ... ${count - shown} earlier writes\n") }
+            out
+        },
+    }
+}
+
+/// The second run. Answers a remark, the writes and how many there were.
+fn Debugger.why_again(mut d: Debugger, i: u64, place: str, file: str, wait_ns: u64) -> (str, str, u64) needs { std.sys.Host } fails { Fault } {
+    let _ = d.sessions[i].gdb("source $file")?
+    let old = d.sessions[i].focus
+    d.sessions[i].focus = 0
+    let here = d.sessions[i].gdb("python print(_ls_here())")?.trim().clone()
+    let raw = place[place.find("0x") ?? 0..].clone()
+    let e: u64 = 2
+    while e < raw.len() && is_word(raw.byte(e)) { e += 1 }
+    let addr = raw[..e].clone()
+    let owner = d.sessions[i].gdb("python print(_ls_owner($addr))")?.trim().clone()
+    d.sessions[i].focus = old
+    let spec = d.sessions[i].spec[0].clone()
+    spec.breaks = []
+    spec.stop_on_entry = true
+    spec.adapter = d.sessions[i].adapter.name.clone()
+    spec.exceptions = ["none"]
+    let first = d.launch(spec)?
+    let j = d.find(first.session)?
+    let r = try d.sessions[j].why_run(place, owner, here, file, wait_ns)
+    let _ = try d.terminate(first.session, .Some(true))
+    // Nobody asked for this session, so nobody should see it.
+    let all: Vec<Session> = std.mem.replace(mut d.sessions, Vec.new_linear())
+    for x in move all { if x.id == first.session { x.drop() } else { d.sessions.push_linear(x) } }
+    match r { .Ok(x) => x.clone(), .Err(e) => fail Fault { msg: e.msg.clone() } }
+}
+
+fn Session.why_run(mut s: Session, place: str, owner: str, here: str, file: str, wait_ns: u64) -> (str, str, u64) needs { std.sys.Host } fails { Fault } {
+    if !(s.phase is .Stopped) { fail Fault { msg: "a second run did not stop at main: ${s.over_text()}" } }
+    let _ = s.gdb("source $file")?
+    let said = s.gdb("python _ls_w = _LsWatch(${py_text(place)}, ${py_text(owner)}); _ls_e = _LsEnd(${py_text(here)})")?
+    if said.contains("rror") { fail Fault { msg: "gdb cannot watch this value: ${clip(said.trim(), 200)}" } }
+    let t = s.thread
+    s.go("continue", t)?
+    let note = ""
+    if !s.settle(wait_ns) { s.halt(5_000_000_000)?; note = "(the second run was cut short by the timeout; raise timeout_ms for the full story)\n" }
+    if !(s.phase is .Stopped) { fail Fault { msg: "the second run ended without coming to the same place, so the program does not behave the same every time" } }
+    let same = s.gdb("python print(_ls_here())")?.trim().clone()
+    if note == "" && same != here { note = "(the second run came to a different place: values set by hand are not set there, or the program does not do the same every time; this is what it did)\n" }
+    let log = s.gdb("python print('\\x1e'.join(_ls_w.ls_log))")?.trim().clone()
+    let n = std.num.parse_u64(s.gdb("python print(_ls_w.ls_n)")?.trim()) ?? 0
+    (note, log, n)
+}

@@ -1,0 +1,529 @@
+/// Goes through the blocks of one Terraform file: what each may hold, and what its values are for.
+namespace langserve
+
+struct TfLabel { at: u32, end: u32, quoted: bool }
+
+/// Evaluates `file`, whose text is `src`, as document 0. `probe` is the byte completion asks about.
+fn Q.tf_walk(mut q: Q, file: u32, src: [u8], loud: bool, rec: bool, probe: u32) -> Tf {
+    let t = Tf.new()
+    t.loud = loud
+    t.rec = rec
+    t.probe = probe
+    let path = q.w.x.path(file)
+    let h = hcl_parse(src)
+    t.texts.push(src.to_vec())
+    let Hcl { n, diags } = move h
+    t.docs.push(TfDoc { file, text: 0, n })
+    if tf_config(path) || path.ends_with(".tfvars") {
+        let m = t.module(mut q, dir_of(path))
+        t.m = m
+        // With a bracket missing, a declaration may be hidden.
+        if !diags.is_empty() || tf_config(path) && !t.mods[m.to_u64()].files.contains(file) { t.mods[m.to_u64()].whole = false }
+        t.diags = diags
+        if tf_config(path) { t.top(mut q, path) } else { t.values(mut q, path) }
+    } else { t.diags = diags }
+    t
+}
+
+priv fn Tf.labels(t: Tf, x: HNode) -> Vec<TfLabel> {
+    let out: Vec<TfLabel> = []
+    let i = x.a
+    while i != NONE {
+        let l = t.nd(0, i)
+        out.push(if l.f == 1 { TfLabel { at: l.at + 1, end: l.end - 1, quoted: true } } else { TfLabel { at: l.at, end: l.end, quoted: false } })
+        i = l.next
+    }
+    out
+}
+
+priv fn tf_name_ok(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() || !hcl_start(b[0]) { return false }
+    for c in b { if !hcl_part(c) { return false } }
+    true
+}
+
+const TF_TOP: [str; 16] = ["action", "check", "data", "ephemeral", "import", "language", "locals", "module", "moved", "output", "provider", "removed", "resource", "run", "terraform", "variable"]
+
+priv fn Tf.top(mut t: Tf, mut q: Q, path: str) {
+    let over = tf_override(path)
+    let at: Map<u32, u32> = Map.new()
+    { let f = q.w.x.files[t.docs[0].file.to_u64()].file; for k in 0..f.syms.len() { at.insert(f.syms[k].at, k.to_u32()) } }
+    let i = t.first(0)
+    while i != NONE {
+        let x = t.nd(0, i)
+        i = x.next
+        if x.k == H_ARG {
+            let had: Vec<str> = []
+            for w in TF_TOP { had.push(w.clone()) }
+            t.offer_names(0, x.at, x.a, had)
+            t.err(0, x.at, x.a, "syntax", "arguments belong in a block; a file holds only blocks")
+            continue
+        }
+        let w = t.cut(0, x.at, x.c)
+        let ls = t.labels(x)
+        let sort = hcl_block(std.bytes.of_str(w))
+        if x.f == 0 && sort != HB_OTHER && !t.labelled(x, w, sort, ls) { continue }
+        if sort == HB_OTHER {
+            let has: Vec<str> = []
+            for k in TF_TOP { has.push(k.clone()) }
+            let m = tf_meant(w, has)
+            // Later versions may bring blocks of their own.
+            if m != "" && !tf_one_of(w, TF_TOP) { t.err(0, x.at, x.c, "undefined", "no block `$w`$m") }
+            t.quiet(mut q, x.b)
+            continue
+        }
+        if sort == HB_LOCALS { t.locals(mut q, x, at, over); continue }
+        if sort == HB_TERRAFORM { continue }
+        if sort == HB_MOVED || sort == HB_REMOVED || sort == HB_ACTION { t.quiet(mut q, x.b); continue }
+        if sort == HB_IMPORT { t.imported(mut q, x); continue }
+        if sort == HB_CHECK {
+            let j = x.b
+            while j != NONE {
+                let b = t.nd(0, j)
+                j = b.next
+                if b.k != H_BLOCK { continue }
+                if t.cut(0, b.at, b.c) == "data" { let bl = t.labels(b); if bl.len() == 2 { t.resource(mut q, b, bl, HB_DATA, at, over) } } else if t.cut(0, b.at, b.c) == "assert" { t.condition(mut q, b) } else { t.nest(mut q, b.b) }
+            }
+            continue
+        }
+        if ls.is_empty() { continue }
+        if sort == HB_VARIABLE { t.variable(mut q, x, ls, at, over) }
+        else if sort == HB_OUTPUT { t.output(mut q, x, ls, at, over) }
+        else if sort == HB_MODULE { t.call_module(mut q, x, ls, at, over) }
+        else if sort == HB_PROVIDER { let _ = t.declare(mut q, ls[0], x, at, over, "provider configuration"); t.nest(mut q, x.b) }
+        else if ls.len() >= 2 { t.resource(mut q, x, ls, sort, at, over) }
+    }
+}
+
+priv fn tf_one_of(w: str, of: [str]) -> bool { for k in of { if k == w { return true } }; false }
+
+priv fn Tf.labelled(mut t: Tf, x: HNode, w: str, sort: u8, ls: Vec<TfLabel>) -> bool {
+    let want: u64 = if sort == HB_RESOURCE || sort == HB_DATA || sort == HB_EPHEMERAL || sort == HB_ACTION { 2 } else if sort == HB_VARIABLE || sort == HB_OUTPUT || sort == HB_MODULE || sort == HB_PROVIDER || sort == HB_CHECK { 1 } else { 0 }
+    if ls.len() < want { t.err(0, x.at, x.c, "syntax", if want == 2 { "`$w` needs two labels, its type and its name" } else { "`$w` needs a label, its name" }); return false }
+    if ls.len() > want {
+        let l = ls[want]
+        t.err(0, l.at, l.end, "syntax", if want == 0 { "`$w` takes no label" } else if want == 1 { "`$w` takes only one label, its name" } else { "`$w` takes only two labels, its type and its name" })
+        return false
+    }
+    if sort == HB_PROVIDER { return true }
+    for l in ls { let s = t.cut(0, l.at, l.end); if !tf_name_ok(s) { t.err(0, l.at, l.end, "syntax", "a name starts with a letter or `_` and holds only letters, digits, `_` and `-`"); return false } }
+    true
+}
+
+/// Notes the declaration at label `l`, and an earlier one of the same name.
+priv fn Tf.declare(mut t: Tf, mut q: Q, l: TfLabel, x: HNode, at: Map<u32, u32>, over: bool, what: str) -> Option<Ref> {
+    let s = at.lookup(l.at) ?? return .None
+    let r = Ref { file: t.docs[0].file, sym: s }
+    let y = q.w.x.sym(r)
+    let sort = tf_sort(y)
+    let ty = if t.rec && sort != TO_PROVIDER { t.value_of(mut q, r) } else { TF_ANY }
+    if t.rec { t.occ.push(TfOcc { at: l.at, end: l.end, k: sort, file: r.file, to: y.at, to_end: y.at + y.name.len, ty, r, decl: true }) }
+    if !over && t.loud {
+        if t.mods[t.m.to_u64()].names.lookup(tf_key(sort, y.own, y.h)) is .Some(o) {
+            // Reported at the later one.
+            if (o.file != r.file || o.sym != r.sym) && t.mods[t.m.to_u64()].files.contains(r.file) && !tf_override(q.w.x.path(o.file)) {
+                let nm = t.cut(0, l.at, l.end)
+                let oy = q.w.x.sym(o)
+                let where = if t.text(mut q, o.file) is .Some(k) { let line = hcl_line(t.texts[k.to_u64()], oy.start); if o.file == r.file { " on line $line" } else { " in ${base_of(q.w.x.path(o.file))}:$line" } } else { "" }
+                let _ = x
+                t.err(0, l.at, l.end, "duplicate", "$what `$nm` is already declared$where")
+            }
+        }
+    }
+    .Some(r)
+}
+
+/// Whether an override file changes what `r` declares.
+priv fn Tf.changed(t: Tf, q: Q, r: Option<Ref>) -> bool { let r = r ?? return true; let y = q.w.x.sym(r); t.mods[t.m.to_u64()].over.contains(tf_key(tf_sort(y), y.own, y.h)) }
+
+/// A `validation`, `precondition`, `postcondition` or `assert` block.
+priv fn Tf.condition(mut t: Tf, mut q: Q, x: HNode) {
+    let c = t.arg(0, x.b, "condition")
+    let e = t.arg(0, x.b, "error_message")
+    if x.f == 0 && c == NONE { t.err(0, x.at, x.c, "missing-argument", "`${t.cut(0, x.at, x.c)}` needs a `condition`") }
+    if x.f == 0 && e == NONE { t.err(0, x.at, x.c, "missing-argument", "`${t.cut(0, x.at, x.c)}` needs an `error_message`") }
+    if c != NONE { let y = t.expr(mut q, 0, c); t.need(0, c, y, TF_BOOL) }
+    if e != NONE { let y = t.expr(mut q, 0, e); t.need(0, e, y, TF_STR) }
+}
+
+/// Arguments that must be `true` or `false`.
+priv fn Tf.switches(mut t: Tf, mut q: Q, first: u32, names: [str]) {
+    for w in names { let v = t.arg(0, first, w); if v != NONE { let was = t.loud; t.loud = false; let y = t.expr(mut q, 0, v); t.loud = was; t.need(0, v, y, TF_BOOL) } }
+}
+
+/// Looks at everything below `first` for names to follow, and reports nothing.
+priv fn Tf.quiet(mut t: Tf, mut q: Q, first: u32) {
+    let was = t.loud
+    let e = (t.each_ok, t.count_ok, t.self_ok)
+    t.loud = false
+    t.nest(mut q, first)
+    t.loud = was
+    t.each_ok = e.0
+    t.count_ok = e.1
+    t.self_ok = e.2
+}
+
+/// Arguments and blocks whose meaning is the provider's.
+priv fn Tf.nest(mut t: Tf, mut q: Q, first: u32) {
+    let i = first
+    t.depth += 1
+    while i != NONE && t.depth < 100 {
+        let x = t.nd(0, i)
+        i = x.next
+        if x.k == H_ARG { let _ = t.expr(mut q, 0, x.b); continue }
+        if x.k != H_BLOCK { continue }
+        if t.cut(0, x.at, x.c) == "dynamic" { t.dynamic(mut q, x) } else { t.nest(mut q, x.b) }
+    }
+    t.depth -= 1
+}
+
+priv fn Tf.dynamic(mut t: Tf, mut q: Q, x: HNode) {
+    let ls = t.labels(x)
+    let had = t.env.len()
+    let fe = t.arg(0, x.b, "for_each")
+    let el = TF_ANY
+    let key = TF_ANY
+    if x.f == 0 && ls.len() == 1 && fe == NONE { t.err(0, x.at, x.c, "missing-argument", "`dynamic` needs `for_each`") }
+    if fe != NONE {
+        let c = t.expr(mut q, 0, fe)
+        let k = t.k(c)
+        if k >= TY_TF_STR && k <= TY_TF_BOOL { t.odd(0, fe, "`for_each` cannot go through ${t.word(c)}") }
+        el = t.el(c)
+        key = if k == TY_TF_MAP || k == TY_TF_OBJ { TF_STR } else if k == TY_TF_LIST || k == TY_TF_TUPLE { TF_NUM } else { TF_ANY }
+    }
+    let it = t.arg(0, x.b, "iterator")
+    let o = t.add(TfTy { k: TY_TF_OBJ, fields: [TfField { name: "key", ty: key }, TfField { name: "value", ty: el }] })
+    if it != NONE { let v = t.nd(0, it); if v.k == H_NAME { t.bind(0, v.at, v.end, o) } } else if ls.len() > 0 { t.bind(0, ls[0].at, ls[0].end, o) }
+    let i = x.b
+    while i != NONE {
+        let c = t.nd(0, i)
+        i = c.next
+        if c.k == H_ARG { if t.cut(0, c.at, c.a) == "labels" { let _ = t.expr(mut q, 0, c.b) } }
+        else if c.k == H_BLOCK { t.nest(mut q, c.b) }
+    }
+    t.env.truncate(had)
+}
+
+priv fn Tf.locals(mut t: Tf, mut q: Q, x: HNode, at: Map<u32, u32>, over: bool) {
+    let i = x.b
+    while i != NONE {
+        let a = t.nd(0, i)
+        i = a.next
+        if a.k != H_ARG { continue }
+        let _ = t.declare(mut q, TfLabel { at: a.at, end: a.a, quoted: false }, a, at, over, "local value")
+        let _ = t.expr(mut q, 0, a.b)
+    }
+}
+
+/// Reports arguments that look like a slip in one of `has`.
+priv fn Tf.known(mut t: Tf, first: u32, has: Vec<str>, only: bool, what: str) {
+    let i = first
+    while i != NONE {
+        let a = t.nd(0, i)
+        i = a.next
+        if a.k != H_ARG { continue }
+        t.offer_names(0, a.at, a.a, has)
+        let w = t.cut(0, a.at, a.a)
+        if has.contains(w) { continue }
+        let m = tf_meant(w, has)
+        if only || m != "" { t.err(0, a.at, a.a, "undefined", "$what has no argument `$w`$m") }
+    }
+}
+
+priv fn Tf.variable(mut t: Tf, mut q: Q, x: HNode, ls: Vec<TfLabel>, at: Map<u32, u32>, over: bool) {
+    let r = t.declare(mut q, ls[0], x, at, over, "variable")
+    let nm = t.cut(0, ls[0].at, ls[0].end)
+    if tf_one_of(nm, ["source", "version", "providers", "count", "for_each", "lifecycle", "depends_on", "locals"]) { t.err(0, ls[0].at, ls[0].end, "syntax", "a variable cannot be named `$nm`: it means something else in a `module` block") }
+    t.known(x.b, ["const", "default", "deprecated", "description", "ephemeral", "nullable", "sensitive", "type"], false, "`variable`")
+    let c = t.arg(0, x.b, "type")
+    let ty = if c == NONE { TF_ANY } else { t.constraint(mut q, 0, c, false) }
+    let v = t.arg(0, x.b, "default")
+    if v != NONE {
+        t.still = true
+        let have = t.expr(mut q, 0, v)
+        t.still = false
+        if !over && !t.changed(q, r) { t.need(0, v, have, ty) }
+        let nl = t.arg(0, x.b, "nullable")
+        if t.k(have) == TY_TF_NULL && nl != NONE && t.nd(0, nl).k == TF_H_BOOL && t.nd(0, nl).f == 0 { t.odd(0, v, "`null` cannot be the default of a variable with `nullable = false`") }
+    }
+    let i = x.b
+    while i != NONE { let b = t.nd(0, i); i = b.next; if b.k == H_BLOCK { if t.cut(0, b.at, b.c) == "validation" { t.condition(mut q, b) } else { t.nest(mut q, b.b) } } }
+    t.switches(mut q, x.b, ["sensitive", "nullable", "ephemeral"])
+}
+
+priv fn Tf.output(mut t: Tf, mut q: Q, x: HNode, ls: Vec<TfLabel>, at: Map<u32, u32>, over: bool) {
+    let _ = t.declare(mut q, ls[0], x, at, over, "output")
+    t.known(x.b, ["depends_on", "deprecated", "description", "ephemeral", "sensitive", "type", "value"], false, "`output`")
+    if x.f == 0 && !over && t.arg(0, x.b, "value") == NONE { t.err(0, ls[0].at, ls[0].end, "missing-argument", "`output` needs a `value`") }
+    t.switches(mut q, x.b, ["sensitive", "ephemeral"])
+    let i = x.b
+    while i != NONE {
+        let b = t.nd(0, i)
+        i = b.next
+        if b.k == H_BLOCK { if t.cut(0, b.at, b.c) == "precondition" { t.condition(mut q, b) } else { t.nest(mut q, b.b) } } else if b.k == H_ARG && t.cut(0, b.at, b.a) != "type" { let _ = t.expr(mut q, 0, b.b) }
+    }
+}
+
+/// `count` and `for_each` of the block whose items start at `first`: sets what `each` and `count` are.
+priv fn Tf.instances(mut t: Tf, mut q: Q, first: u32, over: bool) {
+    let c = t.arg(0, first, "count")
+    let f = t.arg(0, first, "for_each")
+    t.each_ok = false
+    t.count_ok = false
+    if c != NONE { let y = t.expr(mut q, 0, c); t.need(0, c, y, TF_NUM) }
+    let each = TF_ANY
+    if f != NONE {
+        let y = t.expr(mut q, 0, f)
+        let k = t.k(y)
+        if k == TY_TF_LIST || k == TY_TF_TUPLE { if t.types[y.to_u64()].many == 0 { t.odd(0, f, "`for_each` takes a map or a set of strings, not a list; `toset(...)` makes a set") } }
+        else if k >= TY_TF_STR && k <= TY_TF_BOOL { t.odd(0, f, "`for_each` takes a map or a set of strings, not ${t.word(y)}") }
+        each = t.el(y)
+        if c != NONE { let x = t.nd(0, f); t.err(0, x.at, x.end, "duplicate", "`count` and `for_each` cannot be used together") }
+    }
+    t.each = each
+    t.each_ok = f != NONE || over
+    t.count_ok = c != NONE || over
+}
+
+priv fn Tf.no_instances(mut t: Tf) { t.each_ok = false; t.count_ok = false; t.each = TF_ANY }
+
+/// A `provider = aws.west`, or a value of `providers`.
+priv fn Tf.provider_ref(mut t: Tf, q: Q, n: u32) {
+    if n == NONE { return }
+    let x = t.nd(0, n)
+    let base = if x.k == H_NAME { x } else if x.k == H_ATTR || x.k == H_INDEX { t.nd(0, x.a) } else { return }
+    if base.k != H_NAME { return }
+    let h = t.hash_at(0, base.at, base.end)
+    let own: u32 = if x.k == H_ATTR { t.hash_at(0, x.b, x.c) } else { 0 }
+    let r = t.find(t.m, TO_PROVIDER, own, h) ?? return
+    if x.k == H_ATTR { t.note(q, 0, x.b, x.c, TO_PROVIDER, r, TF_ANY) } else { t.note(q, 0, base.at, base.end, TO_PROVIDER, r, TF_ANY) }
+}
+
+priv fn Tf.resource(mut t: Tf, mut q: Q, x: HNode, ls: Vec<TfLabel>, sort: u8, at: Map<u32, u32>, over: bool) {
+    let kind = t.cut(0, ls[0].at, ls[0].end)
+    t.note_at(0, ls[0].at, ls[0].end, TO_TYPE, NONE, 0, 0, TF_ANY)
+    let r = t.declare(mut q, ls[1], x, at, over, if sort == HB_DATA { "data source" } else { "`$kind`" })
+    t.instances(mut q, x.b, over || t.changed(q, r))
+    let own = sort == HB_RESOURCE && kind == "terraform_data"
+    if own { t.known(x.b, ["count", "depends_on", "for_each", "input", "provider", "triggers_replace"], true, "`terraform_data`") }
+    let i = x.b
+    while i != NONE {
+        let b = t.nd(0, i)
+        i = b.next
+        if b.k == H_ARG {
+            let w = t.cut(0, b.at, b.a)
+            if !own { t.offer_names(0, b.at, b.a, ["count", "depends_on", "for_each", "provider"]) }
+            if w == "count" || w == "for_each" { continue }
+            if w == "provider" { t.provider_ref(q, b.b) } else { let _ = t.expr(mut q, 0, b.b) }
+            continue
+        }
+        if b.k != H_BLOCK { continue }
+        let w = t.cut(0, b.at, b.c)
+        if w == "lifecycle" { t.lifecycle(mut q, b) }
+        else if w == "provisioner" { t.self_ok = true; t.provisioner(mut q, b.b); t.self_ok = false }
+        else if w == "connection" { t.self_ok = true; t.nest(mut q, b.b); t.self_ok = false }
+        else if w == "dynamic" { t.dynamic(mut q, b) }
+        else { t.nest(mut q, b.b) }
+    }
+    t.no_instances()
+}
+
+priv fn Tf.lifecycle(mut t: Tf, mut q: Q, x: HNode) {
+    t.switches(mut q, x.b, ["create_before_destroy", "prevent_destroy"])
+    let i = x.b
+    while i != NONE {
+        let b = t.nd(0, i)
+        i = b.next
+        if b.k == H_ARG {
+            let w = t.cut(0, b.at, b.a)
+            // Attributes of the resource itself, or places that need not name an instance.
+            if w == "ignore_changes" { continue }
+            if w == "replace_triggered_by" { let was = t.loud; t.loud = false; let _ = t.expr(mut q, 0, b.b); t.loud = was; continue }
+            let _ = t.expr(mut q, 0, b.b)
+            continue
+        }
+        if b.k != H_BLOCK { continue }
+        let w = t.cut(0, b.at, b.c)
+        if w == "precondition" { t.condition(mut q, b) }
+        else if w == "postcondition" { t.self_ok = true; t.condition(mut q, b); t.self_ok = false }
+        else { t.quiet(mut q, b.b) }
+    }
+}
+
+priv fn Tf.provisioner(mut t: Tf, mut q: Q, first: u32) {
+    let i = first
+    while i != NONE {
+        let b = t.nd(0, i)
+        i = b.next
+        if b.k == H_BLOCK { t.nest(mut q, b.b); continue }
+        if b.k != H_ARG { continue }
+        let w = t.cut(0, b.at, b.a)
+        if w != "when" && w != "on_failure" { let _ = t.expr(mut q, 0, b.b) }
+    }
+}
+
+priv fn Tf.imported(mut t: Tf, mut q: Q, x: HNode) {
+    t.instances(mut q, x.b, false)
+    let i = x.b
+    while i != NONE {
+        let b = t.nd(0, i)
+        i = b.next
+        if b.k != H_ARG { continue }
+        let w = t.cut(0, b.at, b.a)
+        if w == "for_each" || w == "count" { continue }
+        if w == "provider" { t.provider_ref(q, b.b); continue }
+        let was = t.loud
+        // Its resource may be one that is yet to be generated.
+        if w == "to" { t.loud = false }
+        let _ = t.expr(mut q, 0, b.b)
+        t.loud = was
+    }
+    t.no_instances()
+}
+
+const TF_CALL: [str; 6] = ["count", "depends_on", "for_each", "providers", "source", "version"]
+
+priv fn Tf.call_module(mut t: Tf, mut q: Q, x: HNode, ls: Vec<TfLabel>, at: Map<u32, u32>, over: bool) {
+    let r = t.declare(mut q, ls[0], x, at, over, "module call")
+    let loose = over || t.changed(q, r)
+    t.instances(mut q, x.b, loose)
+    let src = t.arg(0, x.b, "source")
+    if src == NONE && x.f == 0 && !over { t.err(0, ls[0].at, ls[0].end, "missing-argument", "`module` needs a `source`") }
+    let dir = ""
+    if src != NONE { if t.lit(0, src) is .Some(s) { dir = tf_source(q.w.x.path(t.docs[0].file), s) } }
+    let c = NONE
+    if dir != "" {
+        c = t.module(mut q, dir)
+        let s = t.nd(0, src)
+        let m = c.to_u64()
+        if t.mods[m].there {
+            let f = t.mods[m].files[0]
+            for g in t.mods[m].files { if base_of(q.w.x.path(g)) == "main.tf" { f = g } }
+            t.note_at(0, s.at + 1, s.end - 1, TO_FILE, f, 0, 0, TF_ANY)
+        } else if t.mods[m].whole && !q.w.closed && !loose { t.err(0, s.at, s.end, "missing-module", "no Terraform files in ${t.lit(0, src) ?? dir}") }
+        if !t.mods[m].there { c = NONE }
+    }
+    let has: Vec<str> = []
+    if c != NONE { has = t.declared(q, c, TO_VAR, 0) }
+    let all = has.clone()
+    for w in TF_CALL { all.push(w.clone()) }
+    let given: Set<u32> = Set.new()
+    let broken = x.f != 0
+    let i = x.b
+    while i != NONE {
+        let b = t.nd(0, i)
+        i = b.next
+        if b.k == H_BLOCK { t.quiet(mut q, b.b); continue }
+        if b.k != H_ARG { if b.k == H_BAD { broken = true }; continue }
+        let w = t.cut(0, b.at, b.a)
+        t.offer_names(0, b.at, b.a, all)
+        if w == "count" || w == "for_each" { continue }
+        if w == "providers" { t.providers(q, b.b); continue }
+        let y = t.expr(mut q, 0, b.b)
+        if tf_one_of(w, TF_CALL) || c == NONE { continue }
+        let h = t.hash_at(0, b.at, b.a)
+        given.insert(h)
+        if t.find(c, TO_VAR, 0, h) is .Some(v) {
+            let want = t.value_of(mut q, v)
+            t.note(q, 0, b.at, b.a, TO_VAR, v, want)
+            t.need(0, b.b, y, want)
+        } else if t.mods[c.to_u64()].whole && w != "ignore_nested_deprecations" { t.err(0, b.at, b.a, "undefined", "the module has no variable `$w`${tf_meant(w, has)}") }
+    }
+    t.no_instances()
+    if c == NONE || loose || broken || !t.loud { return }
+    let need: Vec<str> = []
+    for f in t.mods[c.to_u64()].files {
+        let e = q.w.x.files[f.to_u64()].file
+        for y in e.syms { if tf_sort(y) == TO_VAR && y.pmin == 1 && !given.contains(y.h) && !t.mods[c.to_u64()].over.contains(tf_key(TO_VAR, y.own, y.h)) { let s = "`${e.str_of(y.name)}`"; if !need.contains(s) { need.push(s) } } }
+    }
+    if !need.is_empty() { t.err(0, ls[0].at, ls[0].end, "missing-argument", "the module needs ${std.text.join(need, ", ")}") }
+}
+
+priv fn Tf.providers(mut t: Tf, q: Q, n: u32) {
+    if n == NONE { return }
+    let x = t.nd(0, n)
+    if x.k != H_OBJECT { return }
+    let i = x.a
+    while i != NONE { let it = t.nd(0, i); i = it.next; t.provider_ref(q, it.b) }
+}
+
+/// A `.tfvars` file: values for the variables of its directory.
+priv fn Tf.values(mut t: Tf, mut q: Q, path: str) {
+    let base = base_of(path)
+    let m = t.m.to_u64()
+    let has = if t.probe != NONE || t.loud { t.declared(q, t.m, TO_VAR, 0) } else { [] }
+    t.still = true
+    let i = t.first(0)
+    while i != NONE {
+        let a = t.nd(0, i)
+        i = a.next
+        if a.k == H_BLOCK { t.err(0, a.at, a.c, "syntax", "this file holds only values of variables, as in `name = value`"); continue }
+        if a.k != H_ARG { continue }
+        t.offer_names(0, a.at, a.a, has)
+        let y = t.expr(mut q, 0, a.b)
+        if t.find(t.m, TO_VAR, 0, t.hash_at(0, a.at, a.a)) is .Some(r) {
+            let want = t.value_of(mut q, r)
+            t.note(q, 0, a.at, a.a, TO_VAR, r, want)
+            t.need(0, a.b, y, want)
+        } else if t.mods[m].there && t.mods[m].whole && (base == "terraform.tfvars" || base.ends_with(".auto.tfvars")) {
+            // Terraform only warns.
+            let had = t.diags.len()
+            let w = t.cut(0, a.at, a.a)
+            t.err(0, a.at, a.a, "undefined", "no variable `$w` in this module${tf_meant(w, has)}")
+            if t.diags.len() > had { t.diags[had].sev = D_WARN }
+        }
+    }
+}
+
+/// Local values that need themselves.
+fn Tf.cycles(mut t: Tf, mut q: Q) {
+    let file = t.docs[0].file
+    let state: Map<Ref, u8> = Map.new()
+    let n = q.w.x.files[file.to_u64()].file.syms.len()
+    for i in 0..n {
+        let r = Ref { file, sym: i.to_u32() }
+        if tf_sort(q.w.x.sym(r)) != TO_LOCAL || state.contains(r) { continue }
+        let path: Vec<Ref> = []
+        t.follow(mut q, r, mut state, mut path)
+    }
+}
+
+priv fn Tf.follow(mut t: Tf, mut q: Q, r: Ref, mut state: Map<Ref, u8>, mut path: Vec<Ref>) {
+    if path.len() > 200 { return }
+    state.insert(r, 1)
+    path.push(r)
+    for n in t.needs(mut q, r) {
+        let s = state.lookup(n) ?? 0
+        if s == 0 { t.follow(mut q, n, mut state, mut path) }
+        else if s == 1 {
+            let from: u64 = 0
+            while from < path.len() && path[from] != n { from += 1 }
+            let names: Vec<str> = []
+            for k in from..path.len() { names.push("`${q.w.x.name(path[k])}`") }
+            names.push(names[0].clone())
+            for k in from..path.len() {
+                if path[k].file != t.docs[0].file { continue }
+                let y = q.w.x.sym(path[k])
+                t.err(0, y.at, y.at + y.name.len, "cycle", if names.len() == 2 { "${names[0]} is defined by itself" } else { "these local values need each other: ${std.text.join(names, " -> ")}" })
+            }
+        }
+    }
+    path.truncate(path.len() - 1)
+    state.insert(r, 2)
+}
+
+/// The local values that local value `r` mentions.
+priv fn Tf.needs(mut t: Tf, mut q: Q, r: Ref) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    let d = t.decl(mut q, r) ?? return out
+    let local = hash(b"local")
+    for i in 0..t.docs[d.to_u64()].n.len() {
+        let x = t.docs[d.to_u64()].n[i]
+        if x.k != H_ATTR || x.a == NONE { continue }
+        let a = t.nd(d, x.a)
+        if a.k != H_NAME || t.hash_at(d, a.at, a.end) != local { continue }
+        if t.find(t.m, TO_LOCAL, 0, t.hash_at(d, x.b, x.c)) is .Some(n) { if !out.contains(n) { out.push(n) } }
+    }
+    out
+}

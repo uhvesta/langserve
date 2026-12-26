@@ -1,0 +1,499 @@
+/// Dead code: what nothing reaches, how sure that is, and what goes along with it.
+namespace langserve
+
+@derive(Copy, Eq, Show)
+pub enum DeadSure {
+    /// The language lets nobody else name it, and nobody does.
+    Certain
+    /// Nothing in this project uses it, but something outside could.
+    Likely
+    /// Only tests use it.
+    Tests
+}
+
+pub fn DeadSure.name(s: DeadSure) -> str { match s { .Certain => "certain", .Likely => "likely", .Tests => "only tests use it" } }
+
+pub struct DeadPart { pub kind: str, pub name: str, pub loc: Loc, pub lines: u32 }
+
+pub struct DeadFind {
+    /// What it is: `function`, `import`, `statement`, ...
+    pub kind: str
+    pub name: str
+    pub loc: Loc
+    pub sure: DeadSure
+    pub why: str
+    /// Lines saved by removing it with all of `parts`.
+    pub lines: u32
+    /// What nothing else uses once it is gone.
+    pub parts: Vec<DeadPart>
+}
+
+/// Looks for dead code in the whole workspace, most lines first.
+pub fn Workspace.dead_code(mut ws: Workspace, opt: DeadOptions) -> Vec<DeadFind> needs { std.sys.Fs, std.tasks.Tasks } {
+    let d = dead_files(ws, opt, NONE)
+    d.scan_all(ws, opt)
+    d.link()
+    d.judge(ws, opt)
+    let all = d.walk(ws.w.x, true)
+    let plain = d.walk(ws.w.x, false)
+    if d.second_look(ws, all, plain) { all = d.walk(ws.w.x, true); plain = d.walk(ws.w.x, false) }
+    let out = d.report(ws, all, plain)
+    let more: Vec<DeadFind> = []
+    d.words(ws, mut more)
+    d.lines_of(ws, mut more)
+    out.append_move(move more)
+    d.files_alone(ws, mut out)
+    d.builds(ws, mut out)
+    // Dependencies are lines too: they go in among the single lines.
+    out.sort_by { a, b => b.lines.cmp(a.lines) }
+    out
+}
+
+/// What the language itself says is unused in one open file, as hints. Looks at that file's text and
+/// at the names the others mention, nothing else.
+pub fn Workspace.dead_here(ws: Workspace, path: str, opt: DeadOptions) -> Vec<Diag> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<Diag> = []
+    let x: Index = ws.w.x
+    let i = x.find(path) ?? return out
+    let d = dead_files(ws, opt, i)
+    let df = d.files[i.to_u64()]
+    if df.skip { return out }
+    d.scan_all(ws, opt)
+    d.link()
+    d.judge(ws, opt)
+    // Files of other modules were not looked for.
+    d.shaky.clear()
+    let f = x.files[i.to_u64()].file
+    let b = d.base[i.to_u64()].to_u64()
+    let w = d.walk(x, true)
+    // Whatever another file may mean is in use.
+    let seen: Map<u32, bool> = Map.new()
+    for k in 0..f.syms.len() {
+        if !unused(w.fl[b + k]) { continue }
+        let y = f.syms[k]
+        let hit = seen.lookup(y.h) ?? false
+        if !seen.contains(y.h) && !(df.lang is .Java && y.flags & S_PRIVATE != 0) {
+            for j in 0..x.files.len() {
+                let e = x.files[j]
+                if j != i.to_u64() && e.file.lang == f.lang && !e.external && (!(f.lang is .Go) || e.dir == x.files[i.to_u64()].dir) && e.file.mentions(y.h) { hit = true; break }
+            }
+            seen.insert(y.h, hit)
+        }
+        // A class further down may look for it by a made-up name.
+        if f.lang is .Python && y.parent != NONE && f.syms[y.parent.to_u64()].ty.len > 0 { hit = true }
+        for m in d.scans[i.to_u64()].made_names { if glob_fits(std.bytes.of_str(m), f.bytes(y.name), false) { hit = true; break } }
+        if hit { d.fl[b + k] |= N_ROOT }
+    }
+    w = d.walk(x, true)
+    for g in d.report(ws, w, w) {
+        if !(g.sure is .Certain) || g.kind == "import" || g.kind == "load" { continue }
+        let one = g.kind == "statement" || g.kind == "branch"
+        out.push(Diag { at: g.loc.at, end: g.loc.end, sev: D_HINT, code: if one { "unreachable" } else { "unused" }, msg: if one { g.why.clone() } else { "${g.kind} ${g.name}: ${g.why}" } })
+        for p in g.parts { if p.loc.path == path { out.push(Diag { at: p.loc.at, end: p.loc.end, sev: D_HINT, code: "unused", msg: "${p.kind} ${p.name}: only dead code uses it" }) } }
+    }
+    out
+}
+
+/// Decides for each file who sees it and what kind of code it holds, and enters its names. With
+/// `only`, for that file alone.
+fn dead_files(ws: Workspace, opt: DeadOptions, only: u32) -> Dead {
+    let x: Index = ws.w.x
+    let d = Dead { files: [], base: [], fl: [], g: Groups.new(), sub_at: [], sub: [], scans: [] }
+    let py_lib = false
+    for m in ws.manifests { let b = base_of(m); if b == "pyproject.toml" || b == "setup.py" || b == "setup.cfg" { py_lib = true } }
+    // Go: a module with a program at its root is that program.
+    let go_apps: Set<u32> = Set.new()
+    for i in 0..x.files.len() {
+        let e = x.files[i]
+        if e.external || !(e.file.lang is .Go) || e.path.ends_with("_test.go") { continue }
+        if !std.bytes.eq(e.file.bytes(e.file.pkg), b"main") { continue }
+        for s in e.file.syms { if s.h == H_MAIN && s.kind == K_FUNC && s.parent == NONE { go_apps.insert(e.dir); break } }
+    }
+    let n: u32 = 0
+    for i in 0..x.files.len() {
+        let e = x.files[i]
+        let lang = e.file.lang
+        if only != NONE && only != i.to_u32() { d.base.push(n); n += 1; d.files.push(DFile { lang, tests: false, skip: true }); continue }
+        let p = if e.path.starts_with(ws.root) && ws.root.len() > 0 { e.path[ws.root.len()..].clone() } else if e.path.starts_with("/") { e.path.clone() } else { "/${e.path}" }
+        let skip = e.external || lang.plain() || e.file.size == 0 || not_ours(lang, p)
+        let df = DFile { lang, tests: !skip && is_test_file(lang, p), skip }
+        if !skip {
+            match lang {
+                .Go => {
+                    df.scope = e.dir
+                    if ws.w.proj.owner(.Go, e.path) is .Some(m) {
+                        df.lib = !(x.dir_id(ws.w.proj.mods[m].dir) is .Some(r) && go_apps.contains(r))
+                    } else { df.lib = true }
+                    if has_part(p, "internal") { df.lib = false }
+                }
+                .Rust => {
+                    if ws.w.proj.owner(.Rust, e.path) is .Some(m) {
+                        df.scope = m.to_u32()
+                        // Crates of their own: they see what is public in the library, no more.
+                        let dir = ws.w.proj.mods[m].dir
+                        let q = e.path[if dir.len() < e.path.len() { dir.len() } else { 0 }..].clone()
+                        if q == "/build.rs" || q == "build.rs" { df.scope = 0x20000000 | m.to_u32() }
+                        else if q.starts_with("/tests/") || q.starts_with("/benches/") || q.starts_with("/examples/") { df.scope = 0x40000000 | m.to_u32() }
+                        df.lib = ws.w.proj.mods[m].root.ends_with("lib.rs") && !has_part(p, "bin") && base_of(p) != "main.rs"
+                        df.alone = !ws.w.proj.mods[m].root.ends_with("lib.rs")
+                        if has_part(p, "examples") { df.lib = false }
+                    } else { df.scope = NONE - 5; df.lib = true }
+                }
+                .Python => { df.lib = py_lib }
+                .Starlark => { df.lib = !has_part(p, "private") && !has_part(p, "internal") }
+                _ => { df.lib = true }
+            }
+            if opt.library is .Some(l) { df.lib = l }
+        }
+        d.base.push(n)
+        n += 1
+        if !skip { n += e.file.syms.len().to_u32() }
+        d.files.push(df)
+    }
+    d.fl = Vec.filled<u16>(n.to_u64(), 0)
+    for i in 0..x.files.len() { if !d.files[i].skip { d.enter_types(x.files[i], i) } }
+    for i in 0..x.files.len() { if !d.files[i].skip { d.enter(x.files[i], i, x.files[i].file.lang is .Go && !go_apps.contains(x.files[i].dir)) } }
+    d
+}
+
+fn Dead.scan_all(mut d: Dead, ws: Workspace, opt: DeadOptions) needs { std.sys.Fs, std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < d.files.len() { starts.push(at); at += 16 }
+    let notes: Vec<u32> = []
+    for a in opt.annotations { notes.push(hash(std.bytes.of_str(a))) }
+    let me: Dead = d
+    let w: World = ws.w
+    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { from =>
+        let sc = Scratch.new()
+        let out: Vec<DdScan> = []
+        let end = if from + 16 < me.files.len() { from + 16 } else { me.files.len() }
+        for i in from..end {
+            let got: Option<Vec<u8>> = if me.files[i].skip { .None } else { ws_read(w, i.to_u32()) }
+            if move got is .Some(src) { out.push(me.scan(w.x.files[i], i.to_u32(), src, notes, mut sc)) } else { out.push(DdScan.none()) }
+        }
+        out
+    })
+    let all: Vec<DdScan> = Vec.with_capacity(d.files.len())
+    for p in move parts { all.append_move(move p) }
+    d.scans = all
+}
+
+fn DdScan.none() -> DdScan { DdScan { edges: [], marks: [], made_names: [], asked: [], linked: [], made: false, soft: false, out: [], found: [], values: [], outer: [] } }
+
+/// Takes in what the tokens said about declarations, and settles what a library offers.
+fn Dead.judge(mut d: Dead, ws: Workspace, opt: DeadOptions) {
+    let x: Index = ws.w.x
+    let asked: Set<u32> = Set.new()
+    let linked: Set<u32> = Set.new()
+    let outs: Set<u64> = Set.new()
+    let mods: Map<u64, u8> = Map.new()
+    let java_app = false
+    for i in 0..d.files.len() {
+        let b = d.base[i]
+        for h in d.scans[i].asked { asked.insert(h) }
+        for h in d.scans[i].linked { linked.insert(h) }
+        for h in d.scans[i].out { outs.insert((d.files[i].scope.to_u64() << 32) | h.to_u64()) }
+        for m in d.scans[i].marks { d.fl[(b + m.0).to_u64()] |= m.1 }
+        let f = x.files[i].file
+        // Interfaces of copied and external code ask for methods too.
+        if f.lang is .Go { for y in f.syms { if y.kind == K_METHOD && y.parent != NONE { asked.insert(y.h) } } }
+        if d.files[i].skip { continue }
+        if f.lang is .Go && !d.templates && !d.files[i].tests { for m in f.imports { if f.str_of(m.path).ends_with("template") { d.templates = true } } }
+        if f.lang is .Rust { for k in 0..f.syms.len() { let y = f.syms[k]; if y.kind == K_MODULE {
+            let key = (d.files[i].scope.to_u64() << 32) | y.h.to_u64()
+            let v: u8 = (if d.fl[b.to_u64() + k] & N_PUB != 0 { 1 } else { 0 }) | (if y.flags & S_TEST != 0 { 2 } else { 0 })
+            mods.insert(key, (mods.lookup(key) ?? 0) | v)
+        } } }
+        if f.lang is .Java && !d.files[i].tests { for y in f.syms { if y.h == H_MAIN && y.kind == K_METHOD && y.flags & S_STATIC != 0 { java_app = true } } }
+    }
+    if opt.library is .Some(_) { java_app = false }
+    // `mod x;` without a file, and files that do not parse.
+    let stems: Set<u64> = Set.new()
+    for i in 0..d.files.len() { if d.files[i].lang is .Rust && !d.files[i].skip {
+        let p = x.files[i].path
+        let b = base_of(p)
+        let s = if b == "mod.rs" { base_of(dir_of(p)) } else { b[0..b.len() - 3].clone() }
+        stems.insert((d.files[i].scope.to_u64() << 32) | hash(std.bytes.of_str(s)).to_u64())
+    } }
+    for i in 0..d.files.len() {
+        let lang = d.files[i].lang
+        if d.files[i].skip || !(lang is .Rust || lang is .Go) { continue }
+        let f = x.files[i].file
+        if f.diags.len() > 0 { d.shaky.insert(d.files[i].scope) }
+        if lang is .Rust { for h in d.scans[i].outer { if !stems.contains((d.files[i].scope.to_u64() << 32) | h.to_u64()) { d.shaky.insert(d.files[i].scope); break } } }
+    }
+    for i in 0..d.files.len() {
+        if d.files[i].skip { continue }
+        let b = d.base[i].to_u64()
+        let e = x.files[i]
+        let lang = d.files[i].lang
+        let rel = if ws.root.len() > 0 && under(e.path, ws.root) && e.path.len() > ws.root.len() { e.path[ws.root.len() + 1..].clone() } else { e.path.clone() }
+        let rooted = false
+        for g in opt.paths { if glob_fits(std.bytes.of_str(g), std.bytes.of_str(rel), true) { rooted = true } }
+        // Rust: whether outsiders can name the module this file is, and whether it is a test's.
+        let open = true
+        let comps: Vec<u32> = []
+        if lang is .Rust {
+            let parts = std.text.split(rel, "/")
+            for k in 0..parts.len() {
+                let c = parts[k].clone()
+                if c.ends_with(".rs") { c = c[0..c.len() - 3].clone() }
+                if c == "lib" || c == "main" || c == "mod" || c == "src" { continue }
+                let h = hash(std.bytes.of_str(c))
+                let v = mods.lookup((d.files[i].scope.to_u64() << 32) | h.to_u64()) ?? continue
+                comps.push(h)
+                if v & 1 == 0 { open = false }
+                if v & 2 != 0 && k + 1 == parts.len() { d.files[i].tests = true; for z in b..b + e.file.syms.len() + 1 { d.fl[z] |= N_TEST } }
+            }
+        }
+        for k in 0..e.file.syms.len() {
+            let y = e.file.syms[k]
+            let n = b + k
+            let fl = d.fl[n]
+            let up: u16 = if y.parent == NONE { 0 } else { d.fl[b + y.parent.to_u64()] }
+            if up & N_TEST != 0 { fl |= N_TEST }
+            if lang is .Rust && y.kind == K_VARIANT && up & N_PUB != 0 { fl |= N_PUB }
+            // Nobody can depend on a program.
+            if lang is .Rust && d.files[i].alone { fl &= ~N_PUB }
+            // Whatever annotation or tool made the type looks at its members.
+            if up & N_WHOLE != 0 && y.kind != K_METHOD && y.kind != K_FUNC { fl |= N_AUTO }
+            if lang is .Go && y.kind == K_METHOD && y.parent == NONE && asked.contains(y.h) { fl |= N_AUTO | N_MUTE }
+            if lang is .Go && y.parent == NONE && linked.contains(y.h) { fl |= N_ROOT | N_MUTE }
+            if lang is .Java {
+                if java_app { d.files[i].lib = false }
+                if fl & N_PUB != 0 && d.files[i].lib && fl & N_TEST == 0 { fl |= N_API }
+                if fl & N_TEST != 0 && y.kind == K_CLASS && y.parent == NONE { fl |= N_ROOT }
+            }
+            if lang is .Rust && fl & N_PUB != 0 && d.files[i].lib {
+                let inside = y.parent == NONE || e.file.syms[y.parent.to_u64()].kind != K_MODULE || up & (N_API | N_PUB) != 0
+                let scope = d.files[i].scope.to_u64() << 32
+                let named = outs.contains(scope | y.h.to_u64())
+                for c in comps { if outs.contains(scope | c.to_u64()) { named = true } }
+                if open && inside || named || y.kind == K_METHOD || y.kind == K_FIELD || y.kind == K_MACRO { fl |= N_API }
+            }
+            if rooted { fl |= N_ROOT }
+            if opt.names.len() > 0 { for g in opt.names { if glob_fits(std.bytes.of_str(g), e.file.bytes(y.name), false) { fl |= N_ROOT } } }
+            if d.scans[i].made { fl |= N_MUTE }
+            if d.scans[i].soft && lang is .Python { fl |= N_SOFT }
+            if d.scans[i].soft && lang is .Go && y.kind == K_FIELD { fl |= N_SOFT }
+            d.fl[n] = fl
+        }
+    }
+}
+
+/// Whether a declaration is one to talk about when nothing uses it.
+@inline fn unused(fl: u16) -> bool { fl & N_MUTE == 0 && (if fl & N_AUTO != 0 { fl & N_UP != 0 && fl & N_HIT == 0 } else { fl & N_LIVE == 0 }) }
+
+/// Looks again at what seems dead: overrides, names built at run time, files in other languages.
+/// True when some of it is in use after all.
+fn Dead.second_look(mut d: Dead, ws: Workspace, w: Walk, plain: Walk) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let x: Index = ws.w.x
+    let changed = false
+    let names: Set<u32> = Set.new()
+    let made: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for s in d.scans { for m in s.made_names { if !seen.contains(m) && m.len() > 3 { seen.insert(m.clone()); made.push(m.clone()) } } }
+    let go_methods: Vec<u64> = []
+    for i in 0..d.files.len() {
+        if d.files[i].skip { continue }
+        let b = d.base[i].to_u64()
+        let f = x.files[i].file
+        let lang = d.files[i].lang
+        for k in 0..f.syms.len() {
+            let n = b + k
+            if !unused(w.fl[n]) && !(unused(plain.fl[n]) && w.fl[n] & N_TEST == 0) { continue }
+            let y = f.syms[k]
+            if lang is .Python || lang is .Java {
+                // A metaclass or `__init_subclass__` further up registers classes.
+                if lang is .Python && y.kind == K_CLASS && y.ty.len > 0 && d.gathered(x, Ref { file: i.to_u32(), sym: k.to_u32() }, 0) { d.fl[n] |= N_ROOT | N_WHOLE; changed = true; continue }
+                if y.kind == K_METHOD && y.parent != NONE && y.flags & S_PRIVATE == 0 {
+                    let r = d.inherits(x, Ref { file: i.to_u32(), sym: y.parent }, y.h, 0)
+                    if r == 2 || r == 1 && w.fl[n] & N_PUB != 0 { d.fl[n] |= N_AUTO | N_MUTE; changed = true; continue }
+                    if r == 1 { d.fl[n] |= N_SOFT }
+                }
+                let s = f.bytes(y.name)
+                let hit = false
+                for m in made { if glob_fits(std.bytes.of_str(m), s, false) { hit = true; break } }
+                // `getattr(self, "_" + name)` reaches members of the same file at least.
+                if !hit { for m in d.scans[i].made_names { if m.len() <= 3 && glob_fits(std.bytes.of_str(m), s, false) { hit = true; break } } }
+                if hit { d.fl[n] |= N_ROOT; changed = true; continue }
+                names.insert(y.h)
+            } else if lang is .Go {
+                if y.kind == K_METHOD && w.fl[n] & N_PUB != 0 { go_methods.push(n) }
+                names.insert(y.h)
+            }
+        }
+    }
+    if go_methods.len() > 0 {
+        let asked = go_outside(ws, d)
+        for n in go_methods {
+            let r = d.ref_of(n.to_u32())
+            if asked.contains(x.sym(r).h) { d.fl[n] |= N_AUTO | N_MUTE; changed = true }
+        }
+    }
+    if names.len() == 0 || ws.w.closed { return changed }
+    let said = other_texts(ws, names)
+    if said.is_empty() { return changed }
+    for i in 0..d.files.len() {
+        if d.files[i].skip { continue }
+        let b = d.base[i].to_u64()
+        let lang = d.files[i].lang
+        for k in 0..x.files[i].file.syms.len() {
+            let n = b + k
+            if !unused(w.fl[n]) && !(unused(plain.fl[n]) && w.fl[n] & N_TEST == 0) { continue }
+            let y = x.files[i].file.syms[k]
+            let by = said.lookup(y.h) ?? continue
+            if by & 1 != 0 && (lang is .Python || lang is .Java) || by & 2 != 0 && lang is .Go || by & 4 != 0 && lang is .Go && w.fl[n] & N_PUB != 0 && y.kind == K_METHOD { d.fl[n] |= N_ROOT; changed = true }
+        }
+    }
+    changed
+}
+
+/// Whether something above Python class `c` hears of every class below it.
+fn Dead.gathered(d: Dead, x: Index, c: Ref, depth: u64) -> bool {
+    let f = x.files[c.file.to_u64()].file
+    let ty = f.bytes(x.sym(c).ty)
+    if depth > 8 { return false }
+    if std.text.from_utf8_lossy(ty).contains("metaclass") { return true }
+    if depth > 0 && x.kids_of(c, hash(b"__init_subclass__")).len() > 0 { return true }
+    for b in bases_of(ty) {
+        if b == hash(b"object") { continue }
+        for r in x.named(b) { if x.files[r.file.to_u64()].file.lang is .Python && x.sym(r).kind == K_CLASS && r != c && d.gathered(x, r, depth + 1) { return true } }
+    }
+    false
+}
+
+/// Whether a base of class `c` declares member `h`: 0 no, 1 some base is not known, 2 yes.
+fn Dead.inherits(d: Dead, x: Index, c: Ref, h: u32, depth: u64) -> u8 {
+    let y = x.sym(c)
+    let f = x.files[c.file.to_u64()].file
+    if depth > 8 { return 1 }
+    let out: u8 = 0
+    if y.kind == K_ENUM || y.ty.len == 0 { return 0 }
+    for b in bases_of(f.bytes(y.ty)) {
+        if b == hash(b"object") || b == hash(b"Generic") || b == hash(b"ABC") { continue }
+        let known = false
+        for r in x.named(b) {
+            if x.files[r.file.to_u64()].file.lang != f.lang || !is_type_kind(x.sym(r).kind) || r == c { continue }
+            known = true
+            if x.kids_of(r, h).len() > 0 { return 2 }
+            let up = d.inherits(x, r, h, depth + 1)
+            if up == 2 { return 2 }
+            if up > out { out = up }
+        }
+        if !known { out = 1 }
+    }
+    out
+}
+
+/// The last name of each base in `a.B, C[T], D<E, F>`.
+fn bases_of(t: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let depth: u64 = 0
+    let last: u32 = 0
+    let i: u64 = 0
+    while i < t.len {
+        let c = t[i]
+        if ident_byte(c) {
+            let a = i
+            while i < t.len && ident_byte(t[i]) { i += 1 }
+            let h = hash(t[a..i])
+            if depth == 0 {
+                if h == hash(b"implements") || h == hash(b"extends") { if last != 0 { out.push(last) }; last = 0 } else { last = h }
+            }
+            continue
+        }
+        if c == '(' || c == '[' || c == '<' { depth += 1 } else if (c == ')' || c == ']' || c == '>') && depth > 0 { depth -= 1 }
+        else if c == ',' && depth == 0 { if last != 0 { out.push(last) }; last = 0 }
+        i += 1
+    }
+    if last != 0 { out.push(last) }
+    out
+}
+
+/// Names of the methods that interfaces of imported packages outside the project ask for.
+fn go_outside(ws: Workspace, d: Dead) -> Set<u32> needs { std.sys.Fs, std.tasks.Tasks } {
+    let x: Index = ws.w.x
+    let out: Set<u32> = Set.new()
+    if ws.w.closed { return out }
+    let seen: Set<u64> = Set.new()
+    let dirs: Vec<str> = []
+    let known: Set<str> = Set.new()
+    let q = Q.new(ws.w)
+    for i in 0..d.files.len() {
+        if d.files[i].skip || !(d.files[i].lang is .Go) { continue }
+        let f = x.files[i].file
+        let mod = ws.w.proj.owner(.Go, x.files[i].path) ?? 0
+        for m in f.imports {
+            let k = std.hash.wyhash(f.bytes(m.path), mod)
+            if seen.contains(k) { continue }
+            seen.insert(k)
+            for c in q.go_import_dir(x.files[i].path, f.str_of(m.path)) { if !(x.dir_id(c) is .Some(_)) && !known.contains(c) { known.insert(c.clone()); dirs.push(c.clone()) } }
+        }
+    }
+    // `error` is in no package.
+    out.insert(hash(b"Error"))
+    let lists = std.tasks.par_map_dynamic(dirs.view_of(), 8, { p =>
+        let hs: Vec<u32> = []
+        let sc = Scratch.new()
+        for n in std.sys.Fs.list(p) ?? [] {
+            if !n.name.ends_with(".go") || n.name.ends_with("_test.go") { continue }
+            let b = std.bytes.Bytes.new()
+            if (try std.sys.Fs.read_into("$p/${n.name}", mut b)).is_err() { continue }
+            let f = parse(.Go, b, false, mut sc)
+            for y in f.syms { if y.kind == K_METHOD && y.parent != NONE { hs.push(y.h) } }
+        }
+        hs
+    })
+    for l in lists { for h in l { out.insert(h) } }
+    out
+}
+
+/// Which of `names` files in other languages mention: 1 for anything that can name a class or a
+/// function, 2 for assembly, 4 for templates.
+fn other_texts(ws: Workspace, names: Set<u32>) -> Map<u32, u8> needs { std.sys.Fs, std.tasks.Tasks } {
+    let paths: Vec<(str, u8)> = []
+    let o = walk.Options.new([ws.root.clone()])
+    o.max_depth = 3
+    o.sorted = false
+    let w = walk.Walk.new(o)
+    let deep: Vec<str> = []
+    loop {
+        let e = w.next() ?? break
+        if e.kind is .Dir { if e.depth == 3 { deep.push(e.path.clone()) } }
+        else if text_kind(e.path) > 0 { paths.push((e.path.clone(), text_kind(e.path))) }
+    }
+    let more = std.tasks.par_map_dynamic(deep.view_of(), 4, { p =>
+        let out: Vec<(str, u8)> = []
+        let o2 = walk.Options.new([p.clone()])
+        o2.sorted = false
+        let w2 = walk.Walk.new(o2)
+        loop { let e = w2.next() ?? break; if e.kind is .File && text_kind(e.path) > 0 { out.push((e.path.clone(), text_kind(e.path))) } }
+        out
+    })
+    for m in move more { paths.append_move(move m) }
+    let code = false
+    for f in ws.w.x.files { if (f.file.lang is .Python || f.file.lang is .Java) && !f.external { code = true; break } }
+    let found = std.tasks.par_map_dynamic(paths.view_of(), 16, { p =>
+        let hits: Vec<(u32, u8)> = []
+        if p.1 == 1 && !code { return hits }
+        let b = std.bytes.Bytes.new()
+        if (try std.sys.Fs.read_into(p.0, mut b)).is_err() || b.len() > MAX_FILE { return hits }
+        let s = b.view_of()
+        idents_in(s, 0, s.len, { _, _, h => if names.contains(h) { hits.push((h, p.1)) } })
+        hits
+    })
+    let out: Map<u32, u8> = Map.new()
+    for l in found { for h in l { out.insert(h.0, (out.lookup(h.0) ?? 0) | h.1) } }
+    out
+}
+
+fn text_kind(p: str) -> u8 {
+    if p.contains("/META-INF/") { return 1 }
+    let b = base_of(p)
+    if b.ends_with(".s") || b.ends_with(".S") { return 2 }
+    for e in [".html", ".tmpl", ".gotmpl", ".gohtml", ".tpl", ".htm", ".jinja", ".jinja2", ".j2"] { if b.ends_with(e) { return 5 } }
+    for e in [".xml", ".properties", ".cfg", ".ini", ".toml", ".yaml", ".yml", ".proto", ".kt", ".scala", ".groovy", ".gradle", ".kts", ".pyx", ".pxd", ".ipynb", ".sh", ".conf", ".in", ".c", ".cc", ".cpp", ".h", ".cu", ".bnf", ".g4"] { if b.ends_with(e) { return 1 } }
+    if b == "Makefile" || b == "Dockerfile" { 1 } else { 0 }
+}

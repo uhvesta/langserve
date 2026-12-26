@@ -9,6 +9,8 @@ pub struct Tools {
     pub conf: adapters.Config
     /// The latest answer of each build tool.
     pub outs: Vec<adapters.Outcome> = []
+    /// Whether results are kept on disk.
+    pub cache: bool = false
     /// Build tools ran, so their answers are in the project.
     pub built: bool
     pub auto_sync: bool
@@ -33,6 +35,7 @@ pub fn specs() -> Vec<Spec> {
         Spec { name: "callees", about: "Functions a function calls.", schema: object(WHERE, "") },
         Spec { name: "implementations", about: "Subtypes of a type, implementers of an interface or trait, or overrides of a method.", schema: object(WHERE, "") },
         Spec { name: "diagnostics", about: "Errors in a file, a directory or the whole workspace: undefined names, unknown members, unresolved imports, wrong argument counts, syntax errors, and compiler errors after `build`.", schema: object(r#""path":{"type":"string","description":"only files whose path contains this"},"hints":{"type":"boolean","description":"also unused imports and other hints"},"limit":{"type":"integer"}"#, "") },
+        Spec { name: "dead_code", about: "Code that can be deleted: declarations nothing reaches from an entry point, a test or the public interface of a library, with what goes along when they go, plus unused imports, variables, parameters, dependencies and statements that never run. Most lines first. `certain` means the language lets nobody else use it; `likely` means nothing in this project does; `tests` means only tests do.", schema: object(r#""path":{"type":"string","description":"only files whose path contains this"},"confidence":{"type":"string","description":"certain, likely, tests or all (default)"},"public":{"type":"boolean","description":"also public names of libraries that nothing here uses"},"limit":{"type":"integer"}"#, "") },
         Spec { name: "project_status", about: "What is indexed, which build systems were recognised, and what each could and could not resolve.", schema: object("", "") },
         Spec { name: "build", about: "Ask the project's build tools (go, cargo, maven, gradle, bazel, python, or those in langserve.toml) for exact dependencies and compiler errors. Slow; failures keep partial results.", schema: object(r#""diagnose":{"type":"boolean","description":"also run the compilers for their errors (default true)"},"online":{"type":"boolean","description":"let the tools download dependencies"}"#, "") },
     ]
@@ -42,14 +45,26 @@ fn ok(s: str) -> (bool, str) { (true, s.clone()) }
 fn bad(s: str) -> (bool, str) { (false, s.clone()) }
 
 pub fn Tools.open(root: str, mode: langserve.Mode, conf: adapters.Config) -> Tools needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
-    let langs: u8 = 31
+    let langs: u16 = langserve.ALL_LANGS
     if conf.languages.len() > 0 {
         langs = 0
-        for l in conf.languages { if adapters.lang_of(l) is .Some(x) { langs |= 1 << x.id() } }
-        if langs == 0 { langs = 31 }
+        for l in conf.languages { if adapters.lang_of(l) is .Some(x) { langs |= 1u16 << x.id() } }
+        if langs == 0 { langs = langserve.ALL_LANGS }
     }
-    let ws = langserve.Workspace.open(root, mode, langs, std.sys.Env.var_non_empty("LANGSERVE_NO_CACHE") is .None)
-    Tools { ws, conf: conf.clone(), built: false, auto_sync: true }
+    let rust_types = !(std.sys.Env.var_non_empty("LANGSERVE_RUST_TYPES") is .None)
+    let cache = !rust_types && std.sys.Env.var_non_empty("LANGSERVE_NO_CACHE") is .None
+    let ws = langserve.Workspace.open(root, mode, langs, cache)
+    if rust_types { ws.rust_types() }
+    ws.w.schemas = schema_globs(root, conf)
+    if cache { ws.stats.kept = ws.recall() }
+    Tools { ws, conf: conf.clone(), built: false, auto_sync: true, cache }
+}
+
+/// The configuration's schemas with full paths; a glob without `/` goes by the file's name.
+pub fn schema_globs(root: str, conf: adapters.Config) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for s in conf.schemas { out.push((if s.0.contains("/") { "$root/${s.0}" } else { s.0.clone() }, if s.1.starts_with("/") { s.1.clone() } else { langserve.normal("$root/${s.1}") })) }
+    out
 }
 
 /// The path shown to people: relative to the root when inside it.
@@ -74,6 +89,7 @@ pub fn Tools.call(mut t: Tools, name: str, a: std.json.Value) -> (bool, str) nee
         "search_text" => t.search_text(a, limit),
         "outline" => t.outline(jstr(a, "file")),
         "diagnostics" => t.diagnostics(a, if jnum(a, "limit") is .None { 100 } else { limit }),
+        "dead_code" => t.dead_code(a, limit),
         "project_status" => ok(t.status()),
         "build" => t.build(jget(a, "diagnose").as_bool() ?? true, jbool(a, "online")),
         "definition" => {
@@ -124,6 +140,9 @@ priv fn Tools.target(mut t: Tools, a: std.json.Value) -> Result<Vec<langserve.Re
     let out: Vec<langserve.Ref> = []
     let near: Vec<str> = []
     let last = name.clone()
+    // Shell functions have such signs in their names.
+    if name.contains("::") || name.contains(".") || name.contains("/") { for r in t.ws.w.x.named(langserve.hash(std.bytes.of_str(name))) { if t.ws.w.x.name(r) == name && (file == "" || t.ws.w.x.path(r.file).contains(file)) { out.push(r) } } }
+    if !out.is_empty() { return .Ok(out) }
     for sep in [".", "::", "/"] { let w = std.text.split(last, sep); last = w[w.len() - 1].clone() }
     for r in t.ws.w.x.search(name.replace("::", ".").replace("/", "."), 200) {
         let p = t.ws.w.x.path(r.file)
@@ -159,7 +178,7 @@ priv fn Tools.about(mut t: Tools, what: str, rs: Vec<langserve.Ref>, a: std.json
             let depth = jnum(a, "depth") ?? 6
             if !langserve.is_callable(t.ws.w.x.sym(r).kind) { return bad("$head is not a function") }
             let lang = t.ws.w.x.files[r.file.to_u64()].file.lang
-            let s = t.ws.settle({ z => z.budget = 2000; z.effects(r, depth).show(lang) })
+            let s = t.ws.settle({ z => z.budget = 2000; if lang is .Shell { if z.describe(r) is .Some(h) { "${h.fails}\n" } else { "" } } else { z.effects(r, depth).show(lang) } })
             o.push(head)
             o.push(if s == "" { "no failures found: nothing thrown, returned as an error or panicking within $depth calls" } else { s })
         }
@@ -180,6 +199,7 @@ priv fn Tools.about(mut t: Tools, what: str, rs: Vec<langserve.Ref>, a: std.json
         }
         "references" => {
             let us = t.ws.uses_of(r)
+            us.append_move(t.ws.mentions(r))
             let sure: u64 = 0
             for u in us { if u.sure { sure += 1 } }
             o.push("$head$sure uses")
@@ -292,8 +312,10 @@ fn escape_re(s: str) -> str {
 priv fn Tools.outline(t: Tools, file: str) -> (bool, str) needs { std.sys.Fs } {
     let p = t.full(file)
     let f = t.ws.w.x.find(p) ?? return bad("not an indexed source file: $file")
-    let e = t.ws.w.x.files[f.to_u64()].file
     let src = t.ws.text(p) ?? return bad("cannot read $p")
+    // The index keeps little of data files.
+    let lang = t.ws.w.x.files[f.to_u64()].file.lang
+    let e = if lang.data() { langserve.plain_parse(lang, src, true) } else { t.ws.w.x.files[f.to_u64()].file.clone() }
     let ls = Lines.new(src)
     let o = ""
     for i in 0..e.syms.len() {
@@ -315,6 +337,7 @@ priv fn Tools.diagnostics(mut t: Tools, a: std.json.Value, limit: u64) -> (bool,
     let hints = jbool(a, "hints")
     let paths: Vec<str> = []
     for f in t.ws.w.x.files { if !f.external && (part == "" || f.path.contains(part)) { paths.push(f.path.clone()) } }
+    for p in t.ws.told_of() { if part == "" || p.contains(part) { paths.push(p.clone()) } }
     if paths.len() == 0 { return bad("no indexed file matches '$part'") }
     let o = ""
     let n: u64 = 0
@@ -357,7 +380,9 @@ pub fn Tools.absorb(mut t: Tools, move outs: Vec<adapters.Outcome>) needs { std.
     for o in move outs { adapters.keep(mut t.outs, move o) }
     // Start from the build files again, so that errors fixed since the last build go away.
     t.ws.rescan()
+    adapters.make_way(mut t.ws.w.proj, t.outs)
     for o in t.outs { adapters.merge(mut t.ws.w.proj, o.clone()) }
     t.ws.reset_paths()
+    if t.cache { t.ws.stats.kept = t.ws.recall() }
     t.built = true
 }
