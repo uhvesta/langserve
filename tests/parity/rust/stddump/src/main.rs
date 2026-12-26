@@ -6,7 +6,7 @@ use rustc_middle::ty::{self, GenericArg, GenericArgKind, Ty, TyCtxt};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
-struct D<'tcx> { tcx: TyCtxt<'tcx>, path: HashMap<DefId, String>, seen: HashSet<DefId>, hidden: VecDeque<DefId>, out: String, allocator: Option<DefId>, sized: Option<DefId> }
+struct D<'tcx> { tcx: TyCtxt<'tcx>, path: HashMap<DefId, String>, seen: HashSet<DefId>, hidden: VecDeque<DefId>, out: String, allocator: Option<DefId>, sized: Option<DefId>, files: Vec<String> }
 
 const SKIP_MODS: &[&str] = &["arch", "simd", "intrinsics", "core_arch", "backtrace_rs", "core_simd", "contracts", "autodiff", "offload", "ub_checks", "unsafe_binder", "pat", "profiling", "random", "bstr"];
 const SKIP_TRAITS: &[&str] = &["StructuralPartialEq", "Freeze", "TrustedLen", "UnsafeUnpin", "AllocatorNightly", "CoerceUnsized", "DispatchFromDyn", "InPlaceIterable", "SourceIter", "FusedIterator", "Step", "UseCloned", "TrivialClone", "TrustedFused", "TrustedStep", "ZeroablePrimitive", "UnwindSafe", "RefUnwindSafe", "DerefPure", "PinCoerceUnsized", "ConstParamTy_", "BikeshedGuaranteedNoDrop", "Allocator", "AsyncDrop", "Receiver", "CloneToUninit", "TrustedRandomAccess", "TrustedRandomAccessNoCoerce", "NonZero"];
@@ -198,10 +198,21 @@ impl<'tcx> D<'tcx> {
         let c = if sig.c_variadic() { a.push("...".into()); c } else { c };
         Some(format!("{vis}{c}{u}fn {n}{g}({}){r}{w}", a.join(", ")))
     }
+    /// Where `d` is declared, as the end of its line: `//@file:line`, the file by its number.
+    fn at(&mut self, d: DefId) -> String {
+        let sp = self.tcx.def_ident_span(d).unwrap_or_else(|| self.tcx.def_span(d));
+        if sp.is_dummy() { return String::new() }
+        let o = self.tcx.sess.source_map().lookup_char_pos(sp.lo());
+        let f = o.file.name.prefer_local_unconditionally().to_string();
+        let Some(f) = f.split("/library/").nth(1) else { return String::new() };
+        let i = match self.files.iter().position(|x| x == f) { Some(i) => i, None => { self.files.push(f.to_string()); self.files.len() - 1 } };
+        format!(" //@{i}:{}", o.line)
+    }
     fn me(&self, d: DefId) -> Option<Ty<'tcx>> { let p = self.tcx.parent(d); if let DefKind::Impl { .. } = self.tcx.def_kind(p) { Some(self.tcx.type_of(p).instantiate_identity().skip_norm_wip()) } else { None } }
     fn item(&mut self, d: DefId, name: &str, ind: &str) {
         let k = self.tcx.def_kind(d);
         let mut o = String::new();
+        let at = self.at(d);
         match k {
             DefKind::Struct | DefKind::Union | DefKind::Enum => {
                 let (g, w) = self.generics(d); let a = self.tcx.adt_def(d);
@@ -210,10 +221,10 @@ impl<'tcx> D<'tcx> {
                 if k == DefKind::Enum {
                     let mut vs = vec![];
                     for v in a.variants() { let f = self.fields(v, true); vs.push(format!("{}{f}", v.name)) }
-                    let _ = writeln!(o, "{ind}{non}pub enum {name}{g}{w} {{ {} }}", vs.join(", "));
+                    let _ = writeln!(o, "{ind}{non}pub enum {name}{g}{w} {{ {} }}{at}", vs.join(", "));
                 } else {
                     let v = a.non_enum_variant(); let f = self.fields(v, false);
-                    if f.starts_with('(') || f.is_empty() { let _ = writeln!(o, "{ind}{non}pub {kw} {name}{g}{f}{w};"); } else { let _ = writeln!(o, "{ind}{non}pub {kw} {name}{g}{w}{f}"); }
+                    if f.starts_with('(') || f.is_empty() { let _ = writeln!(o, "{ind}{non}pub {kw} {name}{g}{f}{w};{at}"); } else { let _ = writeln!(o, "{ind}{non}pub {kw} {name}{g}{w}{f}{at}"); }
                 }
             }
             DefKind::Trait => {
@@ -221,19 +232,19 @@ impl<'tcx> D<'tcx> {
                 let cs: Vec<ty::Clause<'tcx>> = self.tcx.explicit_super_clauses_of(d).iter_identity_copied().map(|x| x.skip_norm_wip().0).filter(|c| match c.kind().skip_binder() { ty::ClauseKind::Trait(t) => t.self_ty().is_param(0), _ => true }).collect();
                 let sup = self.traits_of(&cs);
                 let au = if self.tcx.trait_is_auto(d) { "auto " } else { "" };
-                let _ = writeln!(o, "{ind}pub {au}trait {name}{g}{}{w} {{", if sup.is_empty() { String::new() } else { format!(": {}", sup.join(" + ")) });
-                for it in self.tcx.associated_items(d).in_definition_order().copied().collect::<Vec<_>>() { let df = it.defaultness(self.tcx).has_value(); match it.kind {
-                    ty::AssocKind::Fn { .. } => { if let Some(s) = self.func(it.def_id, "") { let _ = writeln!(o, "{ind} {s}{}", if df { " {}" } else { ";" }); } }
-                    ty::AssocKind::Type { .. } => { if it.is_impl_trait_in_trait() { continue } let (g, _) = self.generics(it.def_id); let b = self.bounds(it.def_id); let _ = writeln!(o, "{ind} type {}{g}{};", it.name(), if b.is_empty() { String::new() } else { format!(": {}", b.join(" + ")) }); }
-                    ty::AssocKind::Const { .. } => { let t = self.tcx.type_of(it.def_id).instantiate_identity().skip_norm_wip(); let t = self.ty(t); let _ = writeln!(o, "{ind} const {}: {t}{};", it.name(), if df { " = 0" } else { "" }); }
+                let _ = writeln!(o, "{ind}pub {au}trait {name}{g}{}{w} {{{at}", if sup.is_empty() { String::new() } else { format!(": {}", sup.join(" + ")) });
+                for it in self.tcx.associated_items(d).in_definition_order().copied().collect::<Vec<_>>() { let df = it.defaultness(self.tcx).has_value(); let at = self.at(it.def_id); match it.kind {
+                    ty::AssocKind::Fn { .. } => { if let Some(s) = self.func(it.def_id, "") { let _ = writeln!(o, "{ind} {s}{}{at}", if df { " {}" } else { ";" }); } }
+                    ty::AssocKind::Type { .. } => { if it.is_impl_trait_in_trait() { continue } let (g, _) = self.generics(it.def_id); let b = self.bounds(it.def_id); let _ = writeln!(o, "{ind} type {}{g}{};{at}", it.name(), if b.is_empty() { String::new() } else { format!(": {}", b.join(" + ")) }); }
+                    ty::AssocKind::Const { .. } => { let t = self.tcx.type_of(it.def_id).instantiate_identity().skip_norm_wip(); let t = self.ty(t); let _ = writeln!(o, "{ind} const {}: {t}{};{at}", it.name(), if df { " = 0" } else { "" }); }
                 } }
                 let _ = writeln!(o, "{ind}}}");
             }
-            DefKind::Fn => { if let Some(s) = self.func(d, "pub ") { let _ = writeln!(o, "{ind}{s};"); } }
-            DefKind::TyAlias => { let (g, _) = self.generics(d); let t = self.tcx.type_of(d).instantiate_identity().skip_norm_wip(); let t = self.ty(t); let _ = writeln!(o, "{ind}pub type {name}{g} = {t};"); }
-            DefKind::Const { .. } | DefKind::Static { .. } => { let t = self.tcx.type_of(d).instantiate_identity().skip_norm_wip(); let t = self.ty(t); let _ = writeln!(o, "{ind}pub {} {name}: {t} = 0;", if matches!(k, DefKind::Const { .. }) { "const" } else { "static" }); }
-            DefKind::Macro(ks) => { if ks.contains(rustc_hir::def::MacroKinds::BANG) { let _ = writeln!(o, "{ind}pub macro {name} {{}}"); } }
-            DefKind::ForeignTy => { let _ = writeln!(o, "{ind}pub struct {name} {{ _private: _ }}"); }
+            DefKind::Fn => { if let Some(s) = self.func(d, "pub ") { let _ = writeln!(o, "{ind}{s};{at}"); } }
+            DefKind::TyAlias => { let (g, _) = self.generics(d); let t = self.tcx.type_of(d).instantiate_identity().skip_norm_wip(); let t = self.ty(t); let _ = writeln!(o, "{ind}pub type {name}{g} = {t};{at}"); }
+            DefKind::Const { .. } | DefKind::Static { .. } => { let t = self.tcx.type_of(d).instantiate_identity().skip_norm_wip(); let t = self.ty(t); let _ = writeln!(o, "{ind}pub {} {name}: {t} = 0;{at}", if matches!(k, DefKind::Const { .. }) { "const" } else { "static" }); }
+            DefKind::Macro(ks) => { if ks.contains(rustc_hir::def::MacroKinds::BANG) { let _ = writeln!(o, "{ind}pub macro {name} {{}}{at}"); } }
+            DefKind::ForeignTy => { let _ = writeln!(o, "{ind}pub struct {name} {{ _private: _ }}{at}"); }
             _ => {}
         }
         self.out.push_str(&o);
@@ -273,7 +284,7 @@ impl<'tcx> D<'tcx> {
     fn impls(&mut self) {
         let mut blocks: Vec<String> = vec![];
         let crates: Vec<CrateNum> = self.tcx.crates(()).iter().copied().filter(|c| matches!(self.tcx.crate_name(*c).as_str(), "core" | "alloc" | "std")).collect();
-        let mut ints: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut ints: BTreeMap<String, Vec<String>> = BTreeMap::new(); let mut marks: HashMap<String, String> = HashMap::new();
         let mut done = HashSet::new();
         let mut adts: Vec<DefId> = self.path.keys().copied().collect(); adts.sort_by_key(|d| (d.krate.as_u32(), d.index.as_u32()));
         let mut inh: Vec<DefId> = vec![];
@@ -290,15 +301,15 @@ impl<'tcx> D<'tcx> {
             let t = self.tcx.type_of(i).instantiate_identity().skip_norm_wip(); let me = self.ty(t);
             let (g, w) = self.generics(i);
             let mut items = vec![];
-            for it in self.tcx.associated_items(i).in_definition_order().copied().collect::<Vec<_>>() { if !self.tcx.visibility(it.def_id).is_public() { continue } match it.kind {
-                ty::AssocKind::Fn { .. } => if let Some(s) = self.func(it.def_id, "pub ") { items.push(format!("{s};")) },
-                ty::AssocKind::Const { .. } => { let t = self.tcx.type_of(it.def_id).instantiate_identity().skip_norm_wip(); let t = self.ty(t); items.push(format!("pub const {}: {t} = 0;", it.name())) }
+            for it in self.tcx.associated_items(i).in_definition_order().copied().collect::<Vec<_>>() { if !self.tcx.visibility(it.def_id).is_public() { continue } let at = self.at(it.def_id); match it.kind {
+                ty::AssocKind::Fn { .. } => if let Some(s) = self.func(it.def_id, "pub ") { items.push(format!("{s};{at}")) },
+                ty::AssocKind::Const { .. } => { let t = self.tcx.type_of(it.def_id).instantiate_identity().skip_norm_wip(); let t = self.ty(t); items.push(format!("pub const {}: {t} = 0;{at}", it.name())) }
                 _ => {}
             } }
             if items.is_empty() { continue }
             if INTS.contains(&me.as_str()) || matches!(me.as_str(), "f32" | "f64") {
                 let k = if me.starts_with('f') { "float" } else { "int" };
-                for x in items { let y = replace_word(&x, &me, "Self"); ints.entry(format!("{k}\u{1}{y}")).or_default().push(me.clone()) }
+                for x in items { let (x, m) = x.split_once(" //@").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((x.clone(), String::new())); let y = replace_word(&x, &me, "Self"); marks.entry(y.clone()).or_insert(m); ints.entry(format!("{k}\u{1}{y}")).or_default().push(me.clone()) }
                 continue
             }
             blocks.push(format!("impl{g} {me}{w} {{\n{}\n}}", items.iter().map(|x| format!(" {x}")).collect::<Vec<_>>().join("\n")));
@@ -328,7 +339,7 @@ impl<'tcx> D<'tcx> {
         for k in torder { let v = &timpl[&k]; if v.len() == 12 || k.contains("for float") && v.len() == 2 { blocks.push(k) } else { blocks.extend(v.iter().cloned()) } }
         let mut per: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (k, v) in ints { let (ty, s) = k.split_once('\u{1}').unwrap(); if v.len() == 12 || ty == "float" && v.len() == 2 { per.entry(ty.into()).or_default().push(s.into()) } else { for t in v { per.entry(t).or_default().push(s.into()) } } }
-        for (t, v) in per { blocks.push(format!("impl {t} {{\n{}\n}}", v.iter().map(|x| format!(" {x}")).collect::<Vec<_>>().join("\n"))) }
+        for (t, v) in per { blocks.push(format!("impl {t} {{\n{}\n}}", v.iter().map(|x| format!(" {x}{}", marks.get(x).filter(|m| !m.is_empty()).map(|m| format!(" //@{m}")).unwrap_or_default())).collect::<Vec<_>>().join("\n"))) }
         for b in blocks { self.out.push_str(&b); self.out.push('\n') }
     }
 }
@@ -338,7 +349,7 @@ fn replace_word(s: &str, a: &str, b: &str) -> String { let mut o = String::new()
 struct C;
 impl rustc_driver::Callbacks for C {
     fn after_analysis<'tcx>(&mut self, _: &rustc_interface::interface::Compiler, tcx: TyCtxt<'tcx>) -> rustc_driver::Compilation {
-        let mut d = D { tcx, path: HashMap::new(), seen: HashSet::new(), hidden: VecDeque::new(), out: String::new(), allocator: None, sized: tcx.lang_items().sized_trait() };
+        let mut d = D { tcx, path: HashMap::new(), seen: HashSet::new(), hidden: VecDeque::new(), out: String::new(), allocator: None, sized: tcx.lang_items().sized_trait(), files: vec![] };
         d.collect();
         d.allocator = d.path.iter().find(|(_, p)| p.ends_with("alloc::Allocator")).map(|x| *x.0);
         let std = tcx.crates(()).iter().copied().find(|c| tcx.crate_name(*c).as_str() == "std").unwrap();
@@ -347,6 +358,7 @@ impl rustc_driver::Callbacks for C {
         d.out.push_str("pub mod hidden {\n");
         while let Some(h) = d.hidden.pop_front() { let n = tcx.item_name(h).to_string(); d.item(h, &n, " ") }
         d.out.push_str("}\n");
+        for f in std::mem::take(&mut d.files) { d.out.push_str(&format!("//@@{f}\n")) }
         std::fs::write(std::env::var("OUT").unwrap(), d.out).unwrap();
         rustc_driver::Compilation::Stop
     }
