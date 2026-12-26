@@ -393,7 +393,7 @@ def compare_names(tool, name, snap, oss, loud, everything):
             # Bazel tells where functions come from, and nothing about other names.
             if d == "" and snap["lang"] == "starlark": k = ""
             elif d == "": k = "same" if "/" not in path or "langserve:" in path else "different"
-            elif d.startswith("package "): k = "unknown" if not path else "same" if d[8:].rsplit("/", 1)[-1].split(".")[0] in path or d[8:] in path else "different"
+            elif d.startswith("package "): d = re.sub(r"/v\d+$", "", d); k = "unknown" if not path else "same" if d[8:].rsplit("/", 1)[-1].split(".")[0] in path or d[8:] in path else "different"
             elif not path: k = "unknown"
             else:
                 p = path if path[0] == "/" else os.path.join(repo, path)
