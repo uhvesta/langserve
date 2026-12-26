@@ -176,3 +176,6 @@ for u in repo.references(path, offset) { ... }
 Parsed files are kept under `$LANGSERVE_CACHE` (default: the user's cache directory), one snapshot
 per checkout. Files are matched by content, so a second checkout of the same repository starts from
 the first one's snapshot. `LANGSERVE_NO_CACHE=1` turns it off. It is always safe to delete.
+
+`LANGSERVE_RUST_TYPES=0` turns the Rust type checker off, for its reports and for hover and
+definitions; a check then costs less.
