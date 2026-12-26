@@ -1,0 +1,435 @@
+/// The Java Debug Wire Protocol: packets, and the questions the Java debugger asks a JVM.
+namespace debugger
+
+/// A value in the JVM: a JDWP type tag and the raw bits.
+@derive(Copy, Eq)
+pub struct JVal { pub tag: u8, pub bits: u64 }
+
+const J_VOID: u8 = 'V'
+/// A class rather than a value, as in `Math.max`; never on the wire.
+const J_CLASS: u8 = 1
+
+pub fn JVal.is_ref(v: JVal) -> bool { v.tag == 'L' || v.tag == '[' || v.tag == 's' || v.tag == 't' || v.tag == 'g' || v.tag == 'l' || v.tag == 'c' }
+
+/// Reads big-endian fields; past the end everything is zero.
+pub struct Rd { b: Vec<u8>, at: u64 = 0 }
+fn Rd.num(mut r: Rd, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = (v << 8) | (if r.at < r.b.len() { r.b[r.at].to_u64() } else { 0 }); r.at += 1 }
+    v
+}
+fn Rd.u8(mut r: Rd) -> u8 { r.num(1).to_u8() }
+fn Rd.u32(mut r: Rd) -> u64 { r.num(4) }
+fn Rd.i32(mut r: Rd) -> i64 { r.num(4).to_u32().to_i32().to_i64() }
+fn Rd.id(mut r: Rd) -> u64 { r.num(8) }
+fn Rd.text(mut r: Rd) -> str {
+    let n = r.u32()
+    let a = if r.at < r.b.len() { r.at } else { r.b.len() }
+    let e = if a + n < r.b.len() { a + n } else { r.b.len() }
+    r.at = e
+    std.text.from_utf8_lossy(r.b[a..e])
+}
+fn tag_size(t: u8) -> u64 { match t { 'B' | 'Z' => 1, 'C' | 'S' => 2, 'I' | 'F' => 4, 'V' => 0, _ => 8 } }
+fn Rd.bare(mut r: Rd, tag: u8) -> JVal {
+    let n = tag_size(tag)
+    let x = r.num(n)
+    // Integers are kept sign-extended.
+    let bits = match tag { 'B' => x.to_u8().to_i8().to_i64().to_u64(), 'S' => x.to_u16().to_i16().to_i64().to_u64(), 'I' => x.to_u32().to_i32().to_i64().to_u64(), _ => x }
+    JVal { tag, bits }
+}
+fn Rd.value(mut r: Rd) -> JVal { let t = r.u8(); r.bare(t) }
+
+fn put_bare(mut b: std.bytes.Bytes, v: JVal) {
+    match tag_size(v.tag) { 0 => {}, 1 => b.push_byte(v.bits.to_u8()), 2 => b.push_u16_be(v.bits.to_u16()), 4 => b.push_u32_be(v.bits.to_u32()), _ => b.push_u64_be(v.bits) }
+}
+fn put_value(mut b: std.bytes.Bytes, v: JVal) { b.push_byte(v.tag); put_bare(mut b, v) }
+fn put_text(mut b: std.bytes.Bytes, s: str) { b.push_u32_be(s.len().to_u32()); b.push_str(s) }
+
+pub struct JMethod { pub id: u64, pub name: str, pub sig: str, pub mods: u64, pub lines: Vec<(u64, i64)> = [], pub lines_read: bool = false, pub vars: Vec<JLocal> = [], pub vars_read: bool = false, pub no_vars: bool = false }
+pub struct JLocal { pub name: str, pub sig: str, pub from: u64, pub len: u64, pub slot: u64 }
+pub struct JField { pub id: u64, pub name: str, pub sig: str, pub mods: u64 }
+pub struct JClass {
+    pub id: u64
+    /// JNI signature, `Lp/Name;`.
+    pub sig: str
+    pub file: str = ""
+    pub parent: u64 = 0
+    pub methods: Vec<JMethod> = []
+    pub fields: Vec<JField> = []
+    file_read: bool = false
+    members_read: bool = false
+}
+
+@derive(Copy)
+pub struct JFrame { pub id: u64, pub class: u64, pub method: u64, pub pc: u64 }
+
+/// A handle given out as `variablesReference`.
+@derive(Copy)
+struct JRef { kind: u8, thread: u64, depth: u64, id: u64 }
+const R_LOCALS: u8 = 0
+const R_OBJECT: u8 = 1
+const R_STATICS: u8 = 2
+
+struct JBreak {
+    id: i64
+    file: str = ""
+    line: i64 = 0
+    /// `Class.method` for a function breakpoint.
+    function: str = ""
+    condition: str = ""
+    hit: str = ""
+    log: str = ""
+    count: u64 = 0
+    requests: Vec<u64> = []
+    at: i64 = 0
+    /// Only to stop on entry; goes away when hit.
+    entry: bool = false
+}
+
+pub struct Jvm {
+    next: u32 = 1
+    /// Event packets that came while waiting for an answer.
+    pending: Vec<Vec<u8>> = []
+    /// How often everything was suspended.
+    suspends: u64 = 0
+    /// The thread that the last event was about; only it can run methods.
+    event_thread: u64 = 0
+    classes: Vec<JClass> = []
+    by_id: Map<u64, u64> = Map.new()
+    refs: Vec<JRef> = []
+    spots: Vec<(u64, u64)> = []
+    frames: Vec<JFrame> = []
+    frames_of: u64 = 0
+    breaks: Vec<JBreak> = []
+    next_break: i64 = 1
+    step: u64 = 0
+    catcher: u64 = 0
+    /// Patterns whose class loading is watched.
+    watched: Vec<str> = []
+    roots: Vec<str> = []
+    invoking: bool = false
+    entry: str = ""
+    up: bool = false
+}
+
+fn jdwp_error(code: u64) -> str {
+    match code {
+        10 => "the thread no longer exists", 13 => "the thread is not suspended", 20 => "the object no longer exists", 21 => "the class is not loaded yet", 30 => "that frame no longer exists",
+        31 => "no more frames", 32 => "native methods have no variables", 35 => "that variable is not available here", 101 => "compiled without -g", 112 => "the JVM has ended", 502 => "the thread is already being debugged", _ => "JDWP error $code",
+    }
+}
+
+/// Takes one whole packet off the stream; `.None` when none came within `wait`.
+fn Session.jpacket(mut s: Session, wait: u64) -> Option<Vec<u8>> needs { std.sys.Host } fails { Fault } {
+    let until = std.sys.Clock.now() + wait
+    loop {
+        let have = s.link.buf.len()
+        if have >= 11 {
+            let b = s.link.buf.view_of()
+            let n = (b[0].to_u64() << 24) | (b[1].to_u64() << 16) | (b[2].to_u64() << 8) | b[3].to_u64()
+            if n < 11 || n > MAX_FRAME { fail Fault { msg: "the JVM sent something that is not JDWP" } }
+            if have >= n { let p = b[..n].to_vec(); s.link.buf.consume(n); return .Some(p) }
+        }
+        let now = std.sys.Clock.now()
+        let got = s.link.fill(if until > now { until - now } else { 0 })
+        s.take_side()
+        if got is .Closed { fail Fault { msg: "the JVM has ended" } }
+        if got is .Idle && std.sys.Clock.now() >= until { return .None }
+    }
+}
+
+const JVM_NS: u64 = 10_000_000_000
+
+fn Session.jcall(mut s: Session, set: u8, cmd: u8, data: std.bytes.Bytes) -> Rd needs { std.sys.Host } fails { Fault } {
+    let id = s.jvm.next
+    s.jvm.next += 1
+    let p = std.bytes.Bytes.with_capacity(data.len() + 11)
+    p.push_u32_be((data.len() + 11).to_u32())
+    p.push_u32_be(id)
+    p.push_byte(0)
+    p.push_byte(set)
+    p.push_byte(cmd)
+    p.push_bytes(data.view_of())
+    s.link.send(p.view_of())?
+    let until = std.sys.Clock.now() + JVM_NS
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Fault { msg: if s.jvm.invoking { "the method did not return within ${JVM_NS / 1_000_000_000} s and is still running" } else { "the JVM did not answer within ${JVM_NS / 1_000_000_000} s" } } }
+        if s.jpacket(until - now)? is .Some(q) {
+            if q[8] & 0x80 == 0 {
+                // A breakpoint inside a method being evaluated must not hold it up.
+                if s.jvm.invoking && q.len() > 11 && q[9] == 64 && q[11] == 2 { s.jsend(1, 9)? } else { s.jvm.pending.push(q.clone()) }
+                continue
+            }
+            let r = Rd { b: q.clone(), at: 4 }
+            if r.u32() != id.to_u64() { continue }
+            let _ = r.u8()
+            let code = r.num(2)
+            if code != 0 { fail Fault { msg: jdwp_error(code) } }
+            return r
+        }
+    }
+}
+
+/// Sends a command without data whose answer nobody needs.
+fn Session.jsend(mut s: Session, set: u8, cmd: u8) needs { std.sys.Host } fails { Fault } {
+    let p = std.bytes.Bytes.new()
+    p.push_u32_be(11)
+    p.push_u32_be(s.jvm.next)
+    s.jvm.next += 1
+    p.push_byte(0); p.push_byte(set); p.push_byte(cmd)
+    s.link.send(p.view_of())?
+}
+
+fn ids(xs: Vec<u64>) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); for x in xs { b.push_u64_be(x) }; b }
+
+/// Index of a class in the cache, reading its signature the first time.
+fn Session.jclass(mut s: Session, id: u64) -> u64 needs { std.sys.Host } fails { Fault } {
+    if s.jvm.by_id.get_view(id) is .Some(i) { return i.to_owned() }
+    let r = s.jcall(2, 1, ids([id]))?
+    s.jclass_add(id, r.text())
+}
+fn Session.jclass_add(mut s: Session, id: u64, sig: str) -> u64 {
+    if s.jvm.by_id.get_view(id) is .Some(i) { return i.to_owned() }
+    let n = s.jvm.classes.len()
+    s.jvm.classes.push(JClass { id, sig: sig.clone() })
+    s.jvm.by_id.insert(id, n)
+    n
+}
+
+fn Session.jfile(mut s: Session, c: u64) -> str needs { std.sys.Host } {
+    if !s.jvm.classes[c].file_read {
+        s.jvm.classes[c].file_read = true
+        let r: Option<Rd> = try s.jcall(2, 7, ids([s.jvm.classes[c].id]))
+        if move r is .Some(x) { s.jvm.classes[c].file = x.text() }
+    }
+    s.jvm.classes[c].file.clone()
+}
+
+/// Reads the methods, fields and superclass of class `c`.
+fn Session.jmembers(mut s: Session, c: u64) needs { std.sys.Host } fails { Fault } {
+    if s.jvm.classes[c].members_read { return }
+    let id = s.jvm.classes[c].id
+    if !s.jvm.classes[c].sig.starts_with("[") {
+        let r = s.jcall(2, 5, ids([id]))?
+        let ms: Vec<JMethod> = []
+        for _ in 0..r.u32() { let m = r.id(); let n = r.text(); let g = r.text(); ms.push(JMethod { id: m, name: n, sig: g, mods: r.u32() }) }
+        let q = s.jcall(2, 4, ids([id]))?
+        let fs: Vec<JField> = []
+        for _ in 0..q.u32() { let m = q.id(); let n = q.text(); let g = q.text(); fs.push(JField { id: m, name: n, sig: g, mods: q.u32() }) }
+        s.jvm.classes[c].methods = ms
+        s.jvm.classes[c].fields = fs
+        let p: Option<Rd> = try s.jcall(3, 1, ids([id]))
+        if move p is .Some(x) { s.jvm.classes[c].parent = x.id() }
+    }
+    s.jvm.classes[c].members_read = true
+}
+
+fn Session.jmethod(mut s: Session, c: u64, id: u64) -> u64 needs { std.sys.Host } fails { Fault } {
+    s.jmembers(c)?
+    for m in 0..s.jvm.classes[c].methods.len() { if s.jvm.classes[c].methods[m].id == id { return m } }
+    fail Fault { msg: "unknown method" }
+}
+
+fn Session.jlines(mut s: Session, c: u64, m: u64) needs { std.sys.Host } {
+    if s.jvm.classes[c].methods[m].lines_read { return }
+    s.jvm.classes[c].methods[m].lines_read = true
+    let r: Option<Rd> = try s.jcall(6, 1, ids([s.jvm.classes[c].id, s.jvm.classes[c].methods[m].id]))
+    if move r is .Some(x) {
+        let _ = x.id()
+        let _ = x.id()
+        let out: Vec<(u64, i64)> = []
+        for _ in 0..x.u32() { let pc = x.id(); out.push((pc, x.i32())) }
+        s.jvm.classes[c].methods[m].lines = out
+    }
+}
+
+fn Session.jline_at(mut s: Session, c: u64, m: u64, pc: u64) -> i64 needs { std.sys.Host } {
+    s.jlines(c, m)
+    let best: i64 = 0
+    let at: u64 = 0
+    for (p, l) in s.jvm.classes[c].methods[m].lines { if p <= pc && (best == 0 || p >= at) { best = l; at = p } }
+    best
+}
+
+fn Session.jlocals(mut s: Session, c: u64, m: u64) needs { std.sys.Host } {
+    if s.jvm.classes[c].methods[m].vars_read { return }
+    s.jvm.classes[c].methods[m].vars_read = true
+    let r = try s.jcall(6, 2, ids([s.jvm.classes[c].id, s.jvm.classes[c].methods[m].id]))
+    match move r {
+        .Ok(x) => {
+            let _ = x.u32()
+            let out: Vec<JLocal> = []
+            for _ in 0..x.u32() { let from = x.id(); let name = x.text(); let sig = x.text(); let len = x.u32(); out.push(JLocal { name, sig, from, len, slot: x.u32() }) }
+            s.jvm.classes[c].methods[m].vars = out
+        },
+        .Err(_) => s.jvm.classes[c].methods[m].no_vars = true,
+    }
+}
+
+/// The stack of a thread, innermost first.
+fn Session.jframes(mut s: Session, thread: u64) needs { std.sys.Host } fails { Fault } {
+    if s.jvm.frames_of == thread && s.jvm.frames.len() > 0 { return }
+    let b = ids([thread])
+    b.push_u32_be(0)
+    b.push_u32_be(0xffffffff)
+    let r = s.jcall(11, 6, b)?
+    let out: Vec<JFrame> = []
+    for _ in 0..r.u32() { let id = r.id(); let _ = r.u8(); let class = r.id(); let method = r.id(); out.push(JFrame { id, class, method, pc: r.id() }) }
+    s.jvm.frames = out
+    s.jvm.frames_of = thread
+}
+fn Session.jframe(mut s: Session, thread: u64, depth: u64) -> JFrame needs { std.sys.Host } fails { Fault } {
+    s.jframes(thread)?
+    if depth >= s.jvm.frames.len() { fail Fault { msg: "that frame no longer exists" } }
+    s.jvm.frames[depth]
+}
+
+fn Session.jtext(mut s: Session, id: u64) -> str needs { std.sys.Host } fails { Fault } {
+    let r = s.jcall(10, 1, ids([id]))?
+    r.text()
+}
+fn Session.jnew_text(mut s: Session, t: str) -> JVal needs { std.sys.Host } fails { Fault } {
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, t)
+    let r = s.jcall(1, 11, b)?
+    JVal { tag: 's', bits: r.id() }
+}
+
+/// The class of an object.
+fn Session.jclass_of(mut s: Session, v: JVal) -> u64 needs { std.sys.Host } fails { Fault } {
+    if v.tag == J_CLASS { return s.jclass(v.bits)? }
+    let r = s.jcall(9, 1, ids([v.bits]))?
+    let _ = r.u8()
+    s.jclass(r.id())?
+}
+
+fn Session.jfield(mut s: Session, obj: u64, f: u64) -> JVal needs { std.sys.Host } fails { Fault } {
+    let b = ids([obj])
+    b.push_u32_be(1)
+    b.push_u64_be(f)
+    let r = s.jcall(9, 2, b)?
+    let _ = r.u32()
+    r.value()
+}
+fn Session.jstatic(mut s: Session, class: u64, f: u64) -> JVal needs { std.sys.Host } fails { Fault } {
+    let b = ids([class])
+    b.push_u32_be(1)
+    b.push_u64_be(f)
+    let r = s.jcall(2, 6, b)?
+    let _ = r.u32()
+    r.value()
+}
+fn Session.jlength(mut s: Session, array: u64) -> u64 needs { std.sys.Host } fails { Fault } { let r = s.jcall(13, 1, ids([array]))?; r.u32() }
+fn Session.jslice(mut s: Session, array: u64, from: u64, n: u64) -> Vec<JVal> needs { std.sys.Host } fails { Fault } {
+    let out: Vec<JVal> = []
+    if n == 0 { return out }
+    let b = ids([array])
+    b.push_u32_be(from.to_u32())
+    b.push_u32_be(n.to_u32())
+    let r = s.jcall(13, 2, b)?
+    let tag = r.u8()
+    for _ in 0..r.u32() { out.push(if tag_size(tag) == 8 && tag != 'J' && tag != 'D' { r.value() } else { r.bare(tag) }) }
+    out
+}
+
+/// Runs a method on the stopped thread. `target` is an object, or a class for a static method.
+fn Session.jinvoke(mut s: Session, target: JVal, class: u64, method: u64, args: Vec<JVal>) -> JVal needs { std.sys.Host } fails { Fault } {
+    let t = s.jvm.event_thread
+    if t == 0 { fail Fault { msg: "methods can only be called on a thread stopped by a breakpoint, step or exception, not by a pause" } }
+    let b = if target.tag == J_CLASS { ids([target.bits, t, method]) } else { ids([target.bits, t, class, method]) }
+    b.push_u32_be(args.len().to_u32())
+    for a in args { put_value(mut b, a) }
+    b.push_u32_be(1)
+    s.jvm.invoking = true
+    // Running the thread makes its frame ids stale.
+    s.jvm.frames = []
+    let r = try s.jcall(if target.tag == J_CLASS { 3 } else { 9 }, if target.tag == J_CLASS { 3 } else { 6 }, b)
+    s.jvm.invoking = false
+    match move r {
+        .Err(e) => fail Fault { msg: e.msg.clone() },
+        .Ok(x) => {
+            let v = x.value()
+            let bad = x.value()
+            if bad.bits != 0 { fail Fault { msg: "it threw ${s.jobject_text(bad, true) ?? "an exception"}" } }
+            v
+        },
+    }
+}
+
+/// Finds a method by name and arguments in a class, its superclasses and their interfaces.
+fn Session.jfind(mut s: Session, class: u64, name: str, args: Vec<JVal>, only_static: bool) -> Option<(u64, u64, str, u64)> needs { std.sys.Host } fails { Fault } {
+    let todo: Vec<u64> = [class]
+    let k: u64 = 0
+    let best: Option<(u64, u64, str, u64)> = .None
+    let score: u64 = 0
+    while k < todo.len() && k < 200 {
+        let id = todo[k]
+        k += 1
+        let c = s.jclass(id)?
+        s.jmembers(c)?
+        for m in s.jvm.classes[c].methods {
+            if m.name != name || (only_static && m.mods & 8 == 0) || (m.mods & 0x400 != 0) { continue }
+            let ps = param_sigs(m.sig)
+            if ps.len() != args.len() { continue }
+            let n: u64 = 1
+            for i in 0..ps.len() { n += fit(ps[i], args[i]) * 4; if fit(ps[i], args[i]) == 0 { n = 0; break } }
+            // Among equals the nearest class wins.
+            if n > score { score = n; best = .Some((id, m.id, m.sig.clone(), m.mods)) }
+        }
+        let up = s.jvm.classes[c].parent
+        if up != 0 && !todo.contains(up) { todo.push(up) }
+        let faces: Option<Rd> = try s.jcall(2, 10, ids([id]))
+        if move faces is .Some(r) { for _ in 0..r.u32() { let x = r.id(); if !todo.contains(x) { todo.push(x) } } }
+    }
+    best
+}
+
+/// How well an argument fits a parameter; 0 for not at all.
+fn fit(sig: str, v: JVal) -> u64 {
+    let p = sig.byte(0)
+    if p == v.tag { return if p == 'L' { 2 } else { 4 } }
+    if v.is_ref() { return if v.tag == 's' && sig == "Ljava/lang/String;" { 4 } else if v.tag == 's' && sig == "Ljava/lang/CharSequence;" { 3 } else if p == 'L' && (v.tag != 's' || sig == "Ljava/lang/Object;" || sig == "Ljava/lang/Comparable;") { 1 } else if p == '[' && v.bits == 0 { 1 } else { 0 } }
+    if p == 'L' { return if sig == "Ljava/lang/Object;" || sig == box_of(v.tag) { 1 } else { 0 } }
+    if p == '[' || p == 'Z' || v.tag == 'Z' { return 0 }
+    let order = "BSCIJFD"
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0..order.len() { if order.byte(i) == v.tag { a = i }; if order.byte(i) == p { b = i } }
+    if b >= a { 3 } else if v.tag == 'I' { 1 } else { 0 }
+}
+
+fn box_of(tag: u8) -> str {
+    match tag { 'I' => "Ljava/lang/Integer;", 'J' => "Ljava/lang/Long;", 'D' => "Ljava/lang/Double;", 'F' => "Ljava/lang/Float;", 'Z' => "Ljava/lang/Boolean;", 'C' => "Ljava/lang/Character;", 'B' => "Ljava/lang/Byte;", 'S' => "Ljava/lang/Short;", _ => "" }
+}
+
+/// The parameter signatures in a method signature.
+fn param_sigs(sig: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 1
+    while i < sig.len() && sig.byte(i) != ')' {
+        let a = i
+        while i < sig.len() && sig.byte(i) == '[' { i += 1 }
+        if i < sig.len() && sig.byte(i) == 'L' { while i < sig.len() && sig.byte(i) != ';' { i += 1 } }
+        i += 1
+        if i > sig.len() { break }
+        out.push(sig[a..i].clone())
+    }
+    out
+}
+
+/// `Lp/Outer$Inner;` as `p.Outer.Inner`, `[I` as `int[]`; `short` leaves the package out.
+pub fn type_text(sig: str, short: bool) -> str {
+    if sig == "" { return "" }
+    match sig.byte(0) {
+        'I' => "int", 'J' => "long", 'D' => "double", 'F' => "float", 'Z' => "boolean", 'C' => "char", 'B' => "byte", 'S' => "short", 'V' => "void",
+        '[' => { let inner = sig[1..].clone(); "${type_text(inner, short)}[]" },
+        'L' => {
+            let bare = sig[1..if sig.ends_with(";") { sig.len() - 1 } else { sig.len() }].clone()
+            let n = bare.replace("/", ".")
+            if short { let k = n.len(); while k > 0 && n.byte(k - 1) != '.' { k -= 1 }; n = n[k..].clone() }
+            n.replace("$$", ".")
+        },
+        _ => sig.clone(),
+    }
+}
