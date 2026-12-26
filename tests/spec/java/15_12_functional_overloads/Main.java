@@ -12,6 +12,9 @@ class Main {
     static void cons(Consumer<String> c) {}
     static void cons(Function<String, String> f) {}
 
+    static void len(Consumer<String> c) {}
+    static void len(Function<String, Integer> f) {}
+
     static void same(Predicate<String> p) {}
     static void same(Function<String, Boolean> f) {}
 
@@ -29,9 +32,11 @@ class Main {
           //^ type: String
         cons(x -> {});
         cons(x -> "v");
-        cons((String x) -> x.length()); // ERROR both accept a statement expression body
+        len((String x) -> x.length());
+        len(x -> x.length()); // ERROR implicit lambda is ambiguous between void and value
+        len(x -> {});
         same(x -> true); // ERROR implicit lambda cannot choose
-        same(String::isEmpty); // ERROR ambiguous method reference
+        same(String::isEmpty);
         var e = num(() -> 1);
           //^ type: int
         run(() -> 1); // ERROR int result fits neither
