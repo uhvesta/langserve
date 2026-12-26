@@ -13,7 +13,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 args = [a for a in sys.argv[1:] if a != "-v"]
 loud = "-v" in sys.argv
 tool = os.path.abspath(args[0])
-ENDS = (".go", ".py", ".pyi", ".rs", ".java", ".bzl", ".bazel", "BUILD", "WORKSPACE")
+ENDS = (".sh", ".bash", ".bats", ".go", ".py", ".pyi", ".rs", ".java", ".bzl", ".bazel", "BUILD", "WORKSPACE")
 
 
 def projects(top):
