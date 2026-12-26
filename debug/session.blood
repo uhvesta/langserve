@@ -88,6 +88,8 @@ pub struct Session {
     initialized: bool = false
     terminated: bool = false
     closed: bool = false
+    /// The program is over and the debugger told to go; what it still prints is its own.
+    leaving: bool = false
     pub breaks: Vec<Break> = []
     next_break: u64 = 1
     pub filters: Vec<str> = []
@@ -128,7 +130,9 @@ pub fn Session.send(mut s: Session, command: str, move args: std.json.Value) -> 
     o.s("type", "request")
     o.s("command", command)
     if !args.is_null() { o.v("arguments", args) }
-    s.link.send(frame(o.done().encode()))?
+    let zz = o.done().encode()
+    std.sys.Stdio.eprintln("${std.sys.Clock.now() / 1000000} > $zz")
+    s.link.send(frame(zz))?
     n
 }
 
@@ -168,6 +172,7 @@ pub fn Session.pump(mut s: Session, wait: u64) needs { std.sys.Host } {
             .More => break,
             .Message { body, used } => {
                 s.link.buf.consume(used)
+                std.sys.Stdio.eprintln("${std.sys.Clock.now() / 1000000} < ${clip(std.text.from_utf8_lossy(body), 300)}")
                 let v: Option<std.json.Value> = try std.json.Value.parse_bytes(body)
                 if v is .Some(m) { s.receive(m) }
             },
@@ -253,6 +258,11 @@ fn Session.reverse(mut s: Session, m: std.json.Value) needs { std.sys.Host } {
     s.console.push("the debugger asked for '$cmd', which was refused: $why\n")
 }
 
+/// What gdb reports of its own doings as if the program had printed it.
+fn gdb_chatter(t: str) -> bool {
+    (t.starts_with("Breakpoint ") && t.contains(" at 0x")) || t.starts_with("Reading symbols from ") || (t.starts_with("Function \"") && t.contains("not defined.")) || t.starts_with("No source file named ") || t.starts_with("Make breakpoint pending")
+}
+
 pub fn Session.absorb(mut s: Session, event: str, body: std.json.Value) {
     match event {
         "initialized" => s.initialized = true,
@@ -268,13 +278,19 @@ pub fn Session.absorb(mut s: Session, event: str, body: std.json.Value) {
             for i in 0..count_of(body, "hitBreakpointIds") { if item_of(body, "hitBreakpointIds", i).as_i64() is .Some(n) { s.hits.push(n) } }
         },
         "continued" => if s.phase is .Stopped { s.phase = .Running },
-        "exited" => { s.exit_code = int_at(body, "exitCode"); s.phase = .Ended },
+        "exited" => {
+            s.exit_code = int_at(body, "exitCode")
+            s.phase = .Ended
+            // gdb says 0 for a program that a signal killed, lldb the signal's number.
+            if (s.adapter.eager && s.reason == "signal" && s.exit_code == .Some(0)) || (s.reason == "exception" && s.detail.starts_with("signal ")) { s.exit_code = .None; s.ended = "the program ended after ${if s.detail == "" { "a signal" } else { s.detail }}" }
+        },
         "terminated" => { s.terminated = true; s.phase = .Ended },
         "output" => {
+            if s.leaving { return }
             let cat = text_of(body, "category")
             let t = text_of(body, "output")
             match cat {
-                "stdout" | "stderr" => s.out.add(cat, t),
+                "stdout" | "stderr" if !(s.adapter.eager && (s.phase is .Starting || gdb_chatter(t))) => s.out.add(cat, t),
                 "telemetry" => {},
                 _ => {
                     if s.breaks.any({ b => b.log != "" }) && (s.phase is .Running) { s.out.add("log", t) }
@@ -322,6 +338,7 @@ fn Session.finish(mut s: Session) needs { std.sys.Host } {
             // `exited` and `terminated` come close together, in either order.
             s.pump(30_000_000)
             asked = true
+            s.leaving = true
             let o = Obj.new()
             o.b("terminateDebuggee", !s.attached)
             let _ = try s.send("disconnect", o.done())
@@ -433,12 +450,27 @@ pub fn Session.halt(mut s: Session, wait: u64) needs { std.sys.Host } fails { Fa
         if r is .Some(v) { if count_of(v, "threads") > 0 { s.thread = int_of(item_of(v, "threads", 0), "id") } }
     }
     if !(s.phase is .Running) { return }
-    let o = Obj.new()
-    o.n("threadId", if s.thread == 0 { 1 } else { s.thread })
-    let n = s.send("pause", o.done())?
-    let r = try s.reply(n, ASK_NS)
-    if r is .Err(e) && s.phase is .Running { fail Fault { msg: "could not pause: ${e.msg}" } }
-    if !s.settle(wait) { fail Fault { msg: "the program did not stop within ${wait / 1_000_000_000} s of being paused" } }
+    let until = std.sys.Clock.now() + wait
+    while s.phase is .Running {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Fault { msg: "the program did not stop within ${wait / 1_000_000_000} s of being paused" } }
+        let o = Obj.new()
+        o.n("threadId", if s.thread == 0 { 1 } else { s.thread })
+        let n = s.send("pause", o.done())?
+        if s.adapter.eager {
+            // gdb 15 sleeps through some pause requests until its program does something, so
+            // nudge the program with the signal that gdb itself would send.
+            if !s.settle(200_000_000) && s.pid > 0 { std.sys.Process.kill(s.pid.to_u64(), 2) ?? () }
+        } else {
+            let r = try s.reply(n, ASK_NS)
+            if r is .Err(e) && s.phase is .Running { fail Fault { msg: "could not pause: ${e.msg}" } }
+        }
+        let _ = s.settle(if until - now > 2_000_000_000 { 2_000_000_000 } else { until - now })
+    }
+    // Whatever gdb still has queued must run before the program goes on.
+    if s.adapter.eager && s.phase is .Stopped { let _ = s.ask("threads", .Null)? }
+    if s.phase is .Stopped && s.reason != "breakpoint" { s.reason = "pause"; s.detail = "" }
+    if s.phase is .Ended { s.finish() }
 }
 
 /// Lets a stopped program go on with `command` and returns at once.
@@ -447,6 +479,7 @@ pub fn Session.go(mut s: Session, command: str, thread: i64) needs { std.sys.Hos
     o.n("threadId", thread)
     s.phase = .Running
     s.frames = []
+    s.hits = []
     let before = s.stops
     let n = s.send(command, o.done())?
     let r = try s.reply(n, ASK_NS)
