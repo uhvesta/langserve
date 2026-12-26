@@ -42,7 +42,17 @@ impl<'tcx> V<'tcx> {
             _ => self.emit(id, "Other", None, ty),
         }
     }
-    fn ety(&self, h: HirId) -> String { self.tables.and_then(|t| t.node_type_opt(h)).map(|t| ty::print::with_no_trimmed_paths!(t.to_string())).unwrap_or_default() }
+    fn ety(&self, h: HirId) -> String { self.tables.and_then(|t| t.node_type_opt(h).map(|y| (t.hir_owner.to_def_id(), y))).map(|(o, y)| self.show(o, y)).unwrap_or_default() }
+    /// A type as the compiler writes it. The signature of a function is worked out: left alone it says
+    /// `<X as Future>::Output` of what is known.
+    fn show(&self, o: DefId, y: ty::Ty<'tcx>) -> String {
+        if let ty::FnDef(d, _) = y.kind() {
+            let sig = y.fn_sig(self.tcx);
+            let env = ty::TypingEnv::non_body_analysis(self.tcx, o);
+            if let Ok(s) = self.tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new(sig)) { return ty::print::with_no_trimmed_paths!(format!("{s} {{{}}}", self.tcx.def_path_str(*d))) }
+        }
+        ty::print::with_no_trimmed_paths!(y.to_string())
+    }
 }
 
 impl<'tcx> Visitor<'tcx> for V<'tcx> {
