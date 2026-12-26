@@ -1,7 +1,7 @@
 # Module extensions: tags from every module that uses the extension, root first.
 def _repo(rctx):
-    rctx.file("BUILD", "exports_files(['names.bzl'])\\n")
-    rctx.file("names.bzl", "NAMES = %r\\n" % rctx.attr.names)
+    rctx.file("BUILD", "exports_files(['names.bzl'])\n")
+    rctx.file("names.bzl", "NAMES = %r\n" % rctx.attr.names)
 
 hub = repository_rule(implementation = _repo, attrs = {"names": attr.string_list()})
 

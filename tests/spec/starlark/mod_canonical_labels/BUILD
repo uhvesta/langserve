@@ -2,5 +2,5 @@
 load(":c.bzl", "check")
 
 check()
-filegroup(name = "g", srcs = ["@@common+//:common", "@common"])
+filegroup(name = "g", srcs = ["@@common+//:common", "@common//:v1_2"])
 filegroup(name = "h", srcs = ["@@common+1.2//:common"])  # ERROR no such canonical name
