@@ -1,0 +1,131 @@
+# langserve
+
+Language servers for **Go, Java, Python, Rust and Bazel/Starlark**, written in
+[Blood](https://github.com/anomalyco/blood): one binary, one engine, no language runtime needed.
+
+- **LSP server** for editors and **MCP server** for agents, over the same engine.
+- **A library**: open a tree, or hand it sources in memory, and ask.
+- **Works without a build.** Sources, the toolchains on the machine and build files read as text
+  are enough. The real build tools (go, cargo, maven, gradle, bazel, python) make it exact when
+  asked, and whatever part of them fails, the rest is still used.
+- **Shows how functions fail** beside what they return: Rust error types and panics, Java checked
+  and unchecked exceptions, Python `raise`, Go error values, Starlark `fail`, followed through calls.
+
+```
+func (h *HugoSites) Build(config BuildCfg, events ...fsnotify.Event) (err error)
+errors:
+  error: "failed to acquire a build lock: %w"
+  error via writeBuildStats()
+  ... and whatever 4 unresolved call(s) raise
+may panic:
+  panic: "must have deps"
+```
+
+## Build and run
+
+```bash
+blood build app.main -o build/langserve
+```
+
+```bash
+build/langserve ask failures symbol=Session.send --root ~/src/requests
+```
+
+`langserve tools` lists every question; `langserve check` prints diagnostics and
+`langserve status` says what was indexed and what the build files gave.
+
+### Editors
+
+Run `langserve serve` on stdin/stdout. It supports hover, definition, type definition,
+implementation, references, highlight, symbols, completion (with the import a name needs), signature
+help, rename, call and type hierarchy, semantic tokens, folding, selection, inlay hints (failures a
+declaration does not mention), diagnostics, quick fixes and formatting through the usual formatters. `rename` edits only uses it
+resolved, and says how many it left alone. The commands `langserve.build` and `langserve.status`
+run the build tools and report on them.
+
+### Agents
+
+```json
+{ "mcpServers": { "langserve": { "command": "langserve", "args": ["mcp", "--root", "/path/to/repo"] } } }
+```
+
+The same server debugs: `debug_launch`, `debug_attach`, breakpoints, stepping, stacks, variables and
+evaluation for Go (delve), Python (debugpy), Rust and native programs (gdb or lldb) and Java (built
+in, needs only a JDK). Each answer says why the program stopped and shows the source, stack and
+locals there. `langserve debug` gives the same tools in a terminal.
+
+## Modes
+
+| mode | what it does |
+|---|---|
+| `index` | search, outline and navigation; no diagnostics, nothing read outside the tree |
+| `source` | best effort from sources, installed toolchains and build files, running nothing |
+| `build` | asks the build systems for source roots, dependencies and compiler errors |
+| `auto` | `source` at once, upgraded in the background as `build` answers arrive |
+
+A diagnostic is reported only when the engine knows everything it depends on. If an import, a base
+class or a macro could not be resolved, nothing is claimed about names that might come from it.
+
+## Configuration: `langserve.toml`
+
+Every setting is optional, and a mistake in one table is reported without losing the others.
+
+```toml
+mode = "auto"
+languages = ["go", "python"]    # default: all
+disable = ["gradle"]            # built-in adapters not to run
+offline = true                  # do not let build tools download
+timeout = 600                   # seconds, for each build tool
+
+# Any build system: a command that prints a project model.
+[[build]]
+name = "pants"
+detect = ["pants.toml"]         # run where this file is; omit to run once at the root
+command = ["./tools/langserve-model"]
+format = "json"                 # or "paths": one source root a line, with `language`
+replaces = ["python"]
+
+[format]                        # default: gofmt, rustfmt, ruff or black, google-java-format, buildifier
+python = ["black", "-q", "-"]   # reads standard input; {path} is the file
+
+[[debugger]]
+name = "my-debugger"
+languages = ["go"]
+command = ["my-dap", "--port", "{port}"]
+transport = "tcp"               # or "stdio"
+```
+
+The model is JSON; every key is optional and paths are relative to where the command ran:
+
+```json
+{
+  "source_roots": [{ "language": "python", "dir": "src" }],
+  "modules": [{ "language": "rust", "name": "k", "dir": "k", "root": "k/src/lib.rs", "deps": { "serde": "/path/to/serde" } }],
+  "classpath": ["lib/a.jar"],
+  "complete": ["python"],
+  "diagnostics": [{ "path": "src/a.py", "line": 2, "column": 3, "severity": "error", "message": "..." }],
+  "errors": ["target //x failed"]
+}
+```
+
+A language in `complete` has all its dependencies listed, so a missing import is an error. A
+command that fails after printing a model still contributes it.
+
+## As a library
+
+```blood
+let ws = langserve.Workspace.new()                       // in memory, no disk
+ws.put("/m/app.py", source)
+let hover = ws.hover("/m/app.py", offset)                // .code, .ty, .fails, .doc
+
+let repo = langserve.Workspace.open(root, .Source, 31, true)   // a tree, with the cache
+for u in repo.references(path, offset) { ... }
+```
+
+`engine` has no dependency on the servers or on any build tool; `adapters` adds the build systems.
+
+## Cache
+
+Parsed files are kept under `$LANGSERVE_CACHE` (default: the user's cache directory), one snapshot
+per checkout. Files are matched by content, so a second checkout of the same repository starts from
+the first one's snapshot. `LANGSERVE_NO_CACHE=1` turns it off. It is always safe to delete.
