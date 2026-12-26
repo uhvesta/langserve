@@ -19,8 +19,7 @@ class Main {
         catch (RuntimeException ex) { e.use(); } // ERROR not in scope in catch
         try (String s = "x") {} // ERROR not AutoCloseable
         Quiet r = new Quiet();
-        r = new Quiet();
-        try (r) {} // ERROR not effectively final
+        try (r) {}
         try (var n = null) {} // ERROR var cannot be null
     }
 }

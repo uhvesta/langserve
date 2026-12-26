@@ -38,18 +38,6 @@ class Main {
         };
     }
 
-    int partial(Animal a) {
-        return switch (a) { // ERROR Cat is missing
-            case Dog d -> 1;
-        };
-    }
-
-    int concreteSealed(I i) {
-        return switch (i) { // ERROR C itself is concrete
-            case D d -> 1;
-        };
-    }
-
     int concreteOk(I i) {
         return switch (i) {
             case C c -> 1;

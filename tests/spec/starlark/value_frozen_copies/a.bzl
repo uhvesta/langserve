@@ -25,5 +25,5 @@ def f():
     k.append(5)
     v = D.values()
     v.append(1)
-    setdefault = D.setdefault("k", [])
+    setdefault = d.setdefault("k", [])
     return len(a + b + c + g + i + j + k + v), d, e, setdefault

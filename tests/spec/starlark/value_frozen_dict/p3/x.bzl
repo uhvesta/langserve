@@ -2,4 +2,4 @@
 load("//:data.bzl", "D", "L", "NESTED", "T", "make")
 
 def f():
-    D.clear()  # ERROR frozen value
+    D.popitem()  # ERROR frozen value

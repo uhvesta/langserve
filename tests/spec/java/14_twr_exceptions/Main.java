@@ -26,7 +26,7 @@ class Main {
         try (t) {}
     }
     void f() {
-        try (var x = new Narrow()) {}
-        catch (FileNotFoundException e) {} // ERROR IOException not fully caught
+        try (var x = new Narrow()) {} // ERROR IOException not fully caught
+        catch (FileNotFoundException e) {}
     }
 }

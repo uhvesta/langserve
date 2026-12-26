@@ -26,7 +26,11 @@ CERTS = '/etc/ssl/certs/java/cacerts'
 BOILERPLATE = re.compile(
     r'^ERROR: (Build did NOT complete|command succeeded, but (not all targets|there were errors)|'
     r'Analysis of target .* failed|Analysis of aspect .* failed|Build failed|'
-    r'Couldn\'t complete|Evaluation of query|Analysis failed)')
+    r'Couldn\'t complete|Evaluation of query|Analysis failed|cycles detected during target parsing)')
+
+# summaries Bazel prints next to an error it has already located
+SUMMARY = re.compile(r'^ERROR: (package contains errors|error loading package \'[^\']*\': malformed load statements|'
+                     r'error loading package \'[^\']*\': initialization of module|Skipping )')
 
 
 def is_source(name):
@@ -135,6 +139,9 @@ class Runner:
     def where(self, block):
         frames = [self.locate(f, n) for f, n in re.findall(r'File "([^"]+)", line (\d+)', block)]
         frames = [f for f in frames if f]
+        # for a call that does not fit, Bazel adds a frame for the callee: the mistake is the call
+        if len(frames) > 1 and re.search(r'^Error: (\w+\(\) (missing|accepts|got|does not)|function \S+ called recursively)', block, re.M):
+            frames.pop()
         if frames:
             return frames[-1]
         for f, n in re.findall(r'(/[^\s:"\']+):(\d+):\d+', block):
@@ -156,7 +163,7 @@ class Runner:
                 m = re.search(r'@T(\d+)@ (\S+)', b)
                 if m:
                     seen_types[int(m.group(1))] = m.group(2)
-            if not b.startswith('ERROR: ') or b.rstrip().endswith('previously declared here'):
+            if not b.startswith('ERROR: ') or re.search(r'previously declared[\w -]* here$', b.rstrip()):
                 continue
             at = self.where(b)
             if at:
@@ -172,12 +179,11 @@ class Runner:
                 problems.append('no unlocated error containing %r (%s:%d)' % (text, rel, line))
         for b in loose:
             explained = any(text in b for _, _, text in unlocated)
-            # an unlocated summary of errors that are already located says nothing new
-            if not explained and not got and not unlocated:
+            if not explained and not (got and SUMMARY.match(b)):
                 problems.append('unexplained error: ' + b[:600])
-            elif not explained and not errors:
-                problems.append('unexplained error: ' + b[:600])
-        if r.returncode != 0 and not (errors or unlocated):
+        if r.returncode not in (0, 1):
+            problems.append('bazel stopped with status %d: %s' % (r.returncode, r.stderr[:2000]))
+        elif r.returncode != 0 and not (errors or unlocated):
             problems.append('bazel failed (%d): %s' % (r.returncode, r.stderr[-900:]))
         for n, (rel, line, nm, want) in enumerate(types):
             if seen_types.get(n) != want:

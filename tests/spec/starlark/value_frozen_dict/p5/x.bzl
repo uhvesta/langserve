@@ -2,4 +2,4 @@
 load("//:data.bzl", "D", "L", "NESTED", "T", "make")
 
 def f():
-    D.setdefault("z", 1)  # ERROR frozen value
+    D.update(a = 1)  # ERROR frozen value

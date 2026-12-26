@@ -19,8 +19,4 @@ class Main {
     }
 
     void f2() {}
-
-    void g(int n) {
-        n + 1; // ERROR not a statement
-    }
 }

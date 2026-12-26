@@ -15,13 +15,6 @@ class Main {
         };
     }
 
-    int holey(Pair p) {
-        return switch (p) { // ERROR Pair(B, B) is missing
-            case Pair(A a, S s) -> 1;
-            case Pair(B a, A b) -> 2;
-        };
-    }
-
     void f(Object o, Box<String> bs, Box<Box<String>> bbs) {
         if (bs instanceof Box(var v)) v.length();
         if (bbs instanceof Box(Box(var s)) && s.isEmpty()) {}

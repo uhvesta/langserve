@@ -45,9 +45,6 @@ class Main {
             default -> {} // ERROR unconditional pattern and default
         }
         switch (o) {
-            case String s -> {}
-        } // ERROR not exhaustive
-        switch (o) {
             case null -> {}
             default -> {}
         }

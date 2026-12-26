@@ -48,6 +48,8 @@ def edit(p):
 
 
 check(True)
+again = subprocess.run([tool, "--time", "check", "--root", root], capture_output=True, text=True, env={**os.environ, "LANGSERVE_CACHE": os.path.join(work, "cache")})
+if not re.search(r"[1-9]\d* files as before", again.stderr): sys.exit("nothing is kept from one run to the next: " + again.stderr)
 slow = fast = 0.0
 for n in range(rounds):
     p = rnd.choice([f for f in files if os.path.exists(f)])
