@@ -1,0 +1,431 @@
+/// Go templates as Helm uses them: actions, blocks, variables, and where in the values each
+/// `.a.b` leads. One pass, which goes on after errors.
+namespace langserve
+
+/// What an expression stands for, as far as the text tells.
+pub const G_ANY: u8 = 0
+/// What a template is given: `.Values`, `.Chart` and the rest are below it.
+pub const G_ROOT: u8 = 1
+/// Something in the values; `path` says where.
+pub const G_VALUES: u8 = 2
+/// `.Chart` and the others.
+pub const G_OBJECT: u8 = 3
+
+/// Keys from the top, each followed by `\n`; `*` is any element of a list or map.
+pub struct Place { pub kind: u8 = G_ANY, pub path: str = "" }
+
+fn Place.down(p: Place, seg: str) -> Place {
+    if seg == "Values" && p.kind != G_VALUES { return Place { kind: G_VALUES } }
+    if p.kind == G_ROOT { return Place { kind: G_OBJECT, path: "$seg\n" } }
+    if p.kind == G_ANY { return Place {} }
+    Place { kind: p.kind, path: "${p.path}$seg\n" }
+}
+
+pub const GS_FIELD: u8 = 0
+pub const GS_VAR: u8 = 1
+pub const GS_FUNC: u8 = 2
+/// A template's name: where it is defined, and where it is used.
+pub const GS_DEFINE: u8 = 3
+pub const GS_USE: u8 = 4
+pub const GS_WORD: u8 = 5
+
+/// Something with a meaning at `[at, end)`. For a field: its place, itself included.
+pub struct Spot { pub kind: u8, pub at: u32, pub end: u32, pub place: Place = Place {}, pub decl: u32 = NONE }
+
+/// A variable, visible in `[from, to)`.
+pub struct GVar { pub at: u32, pub end: u32, pub from: u32, pub to: u32 = NONE, pub place: Place = Place {} }
+
+/// `define` or `block`: its name without quotes, and its extent.
+@derive(Copy)
+pub struct GDef { pub at: u32, pub end: u32, pub start: u32, pub stop: u32 }
+
+struct GBlock { word: str, at: u32, end: u32, dot: Place, outer: Place, vars: u64, otherwise: bool }
+
+pub struct Template {
+    pub spots: Vec<Spot>
+    pub vars: Vec<GVar>
+    pub defs: Vec<GDef>
+    pub errs: Vec<Diag>
+    /// Some template is included by a name that is not written out.
+    pub loose: bool = false
+}
+
+struct GP { src: [u8], i: u64, end: u64, t: Template, stack: Vec<GBlock>, dot: Place, live: Vec<u32>, depth: u32, lost: bool, closed: bool }
+
+pub fn go_template(src: [u8]) -> Template {
+    let p = GP { src, i: 0, end: 0, t: Template { spots: [], vars: [], defs: [], errs: [] }, stack: [], dot: Place { kind: G_ROOT }, live: [], depth: 0, lost: false, closed: true }
+    let n = src.len()
+    loop {
+        let a = open_at(src, p.i)
+        if a >= n { break }
+        p.i = a + 2
+        p.lost = false
+        p.closed = false
+        p.action(a)
+    }
+    for b in p.stack {
+        if p.t.errs.len() < MAX_ERRS { p.t.errs.push(Diag { at: b.at, end: b.end, sev: D_ERROR, code: "syntax", msg: "{{ ${b.word} }} has no {{ end }}" }) }
+    }
+    let GP { t, .. } = move p
+    t
+}
+
+/// The next `{{` at or after `i`.
+fn open_at(src: [u8], i: u64) -> u64 {
+    let n = src.len()
+    let k = i
+    while k < n {
+        k = std.bytes.find_byte(src, k, n, '{')
+        if k + 1 < n && src[k + 1] == '{' { return k }
+        k += 1
+    }
+    n
+}
+
+fn GP.err(mut p: GP, a: u64, b: u64, move msg: str) {
+    if !p.lost && p.t.errs.len() < MAX_ERRS { p.t.errs.push(Diag { at: a.to_u32(), end: (if b > a { b } else { a + 1 }).to_u32(), sev: D_ERROR, code: "syntax", msg }) }
+    p.lost = true
+}
+
+fn GP.c(p: GP) -> u8 { if p.i < p.src.len() { p.src[p.i] } else { 0 } }
+fn GP.str(p: GP, a: u64, b: u64) -> str { std.text.from_utf8_lossy(p.src[a..b]) }
+
+fn GP.space(mut p: GP) { while p.i < p.src.len() && (is_ws(p.src[p.i]) || is_nl(p.src[p.i])) { p.i += 1 } }
+
+/// Whether the action ends here; steps over its end.
+fn GP.shut(mut p: GP) -> bool {
+    p.space()
+    let n = p.src.len()
+    let s = p.src
+    if p.i + 1 < n && s[p.i] == '}' && s[p.i + 1] == '}' { p.i += 2; p.closed = true; return true }
+    if p.i + 2 < n && s[p.i] == '-' && s[p.i + 1] == '}' && s[p.i + 2] == '}' { p.i += 3; p.closed = true; return true }
+    p.i >= n
+}
+
+/// Goes past the end of an action whatever is in it.
+fn GP.leave(mut p: GP, a: u64) {
+    let n = p.src.len()
+    if p.closed { return }
+    while p.i < n {
+        let c = p.src[p.i]
+        if c == '"' || c == '`' || c == '\'' { let e = go_string(p.src, p.i); if e == 0 { p.i += 1 } else { p.i = e }; continue }
+        if c == '}' && p.i + 1 < n && p.src[p.i + 1] == '}' { p.i += 2; return }
+        if c == '{' && p.i + 1 < n && p.src[p.i + 1] == '{' { p.err(a, a + 2, "this action has no }}"); return }
+        p.i += 1
+    }
+    p.lost = false
+    p.err(a, a + 2, "this action has no }}")
+}
+
+/// The end of a string at `i`; 0 when it does not close.
+fn go_string(s: [u8], i: u64) -> u64 {
+    let q = s[i]
+    let k = i + 1
+    while k < s.len() {
+        if s[k] == q { return k + 1 }
+        if q != '`' { if s[k] == '\n' { return 0 }; if s[k] == '\\' { k += 1 } }
+        k += 1
+    }
+    0
+}
+
+fn GP.word(mut p: GP) -> (u64, u64) { let a = p.i; while p.i < p.src.len() && ident_byte(p.src[p.i]) { p.i += 1 }; (a, p.i) }
+
+fn GP.action(mut p: GP, a: u64) {
+    let n = p.src.len()
+    if p.c() == '-' && p.i + 1 < n && (is_ws(p.src[p.i + 1]) || is_nl(p.src[p.i + 1])) { p.i += 1; p.space() }
+    if p.c() == '/' && p.i + 1 < n && p.src[p.i + 1] == '*' {
+        let k = p.i + 2
+        while k + 1 < n && !(p.src[k] == '*' && p.src[k + 1] == '/') { k += 1 }
+        if k + 1 >= n { p.i = n; p.err(a, a + 2, "this comment is not closed"); return }
+        p.i = k + 2
+        let b = p.i
+        if !p.shut() { p.err(b, b + 1, "a comment must end right before }}"); p.leave(a) }
+        return
+    }
+    p.space()
+    let k = p.i
+    let (wa, wb) = p.word()
+    let w = p.str(wa, wb)
+    let head = { p.i }
+    if w == "if" || w == "with" || w == "range" { p.open(w, a, wa, wb) }
+    else if w == "end" { p.mark_word(wa, wb); p.shut_block(a) }
+    else if w == "else" { p.mark_word(wa, wb); p.otherwise(a) }
+    else if w == "define" || w == "block" || w == "template" { p.mark_word(wa, wb); p.named(w, a) }
+    else if (w == "break" || w == "continue") && p.done_here() {
+        p.mark_word(wa, wb)
+        let inside = false
+        for b in p.stack { if b.word == "range" { inside = true } }
+        if !inside { let say = "{{ $w }} outside {{ range }}"; p.err(wa, wb, move say) }
+    } else {
+        p.i = k
+        if p.shut() { if p.i < n || p.closed { p.err(a, p.i, "this action is empty") }; return }
+        let _ = p.pipeline(false)
+    }
+    let _ = head
+    if !p.closed && !p.lost && !p.shut() { p.err(p.i, p.i + 1, "unexpected text in this action") }
+    if !p.closed { p.leave(a) }
+}
+
+fn GP.done_here(p: GP) -> bool {
+    let k = p.i
+    while k < p.src.len() && (is_ws(p.src[k]) || is_nl(p.src[k])) { k += 1 }
+    k + 1 < p.src.len() && (p.src[k] == '}' || p.src[k] == '-' && p.src[k + 1] == '}')
+}
+
+fn GP.mark_word(mut p: GP, a: u64, b: u64) { p.t.spots.push(Spot { kind: GS_WORD, at: a.to_u32(), end: b.to_u32() }) }
+
+fn GP.open(mut p: GP, w: str, a: u64, wa: u64, wb: u64) {
+    p.mark_word(wa, wb)
+    let vars = p.live.len()
+    let outer = p.dot.clone()
+    p.space()
+    if p.done_here() { let say = "{{ $w }} needs a value"; p.err(a, p.i, move say) }
+    let v = if p.lost { Place {} } else { p.pipeline(w == "range") }
+    let dot = if w == "if" { outer.clone() } else if w == "with" { v } else { v.down("*") }
+    p.dot = dot.clone()
+    p.stack.push(GBlock { word: w.clone(), at: a.to_u32(), end: wb.to_u32(), dot, outer, vars, otherwise: false })
+}
+
+fn GP.shut_block(mut p: GP, a: u64) {
+    if p.stack.len() == 0 { p.err(a, p.i, "{{ end }} closes nothing"); return }
+    let b = p.stack.pop() ?? return
+    p.drop_vars(b.vars, a)
+    p.dot = b.outer.clone()
+    if b.word == "define" || b.word == "block" {
+        let k = p.t.defs.len()
+        // Definitions do not nest, so the last one still open is this one.
+        while k > 0 { k -= 1; if p.t.defs[k].stop == NONE { let _ = p.shut(); p.t.defs[k].stop = p.i.to_u32(); break } }
+    }
+}
+
+fn GP.drop_vars(mut p: GP, to: u64, at: u64) {
+    while p.live.len() > to { let v = p.live.pop() ?? break; p.t.vars[v.to_u64()].to = at.to_u32() }
+}
+
+fn GP.otherwise(mut p: GP, a: u64) {
+    let n = p.stack.len()
+    let w = if n > 0 { p.stack[n - 1].word.clone() } else { "" }
+    if n == 0 || w == "define" || w == "block" { p.err(a, p.i, "{{ else }} outside {{ if }}, {{ with }} and {{ range }}"); return }
+    if p.stack[n - 1].otherwise { p.err(a, p.i, "a second {{ else }}"); return }
+    p.dot = p.stack[n - 1].outer.clone()
+    p.space()
+    let (wa, wb) = p.word()
+    if wa == wb { p.stack[n - 1].otherwise = true; return }
+    let x = p.str(wa, wb)
+    if x != "if" && x != "with" { let say = "unexpected '$x' after else"; p.err(wa, wb, move say); return }
+    p.mark_word(wa, wb)
+    p.space()
+    if p.done_here() { let say = "{{ else $x }} needs a value"; p.err(a, p.i, move say); return }
+    let v = p.pipeline(false)
+    if x == "with" { p.dot = v }
+}
+
+fn GP.named(mut p: GP, w: str, a: u64) {
+    p.space()
+    let q = p.c()
+    let e = if q == '"' || q == '`' { go_string(p.src, p.i) } else { 0 }
+    if e == 0 { let say = "{{ $w }} needs a name in quotes"; p.err(p.i, p.i + 1, move say); if w != "template" { p.push_def(w, a) }; return }
+    let s = p.i.to_u32() + 1
+    p.i = e
+    p.t.spots.push(Spot { kind: if w == "template" { GS_USE } else { GS_DEFINE }, at: s, end: e.to_u32() - 1 })
+    p.space()
+    if w == "template" { if !p.done_here() { let _ = p.pipeline(false) }; return }
+    if w == "define" && p.stack.len() > 0 { let say = "{{ define }} cannot stand inside {{ ${p.stack[p.stack.len() - 1].word} }}"; p.err(a, e, move say) }
+    let given = Place { kind: G_ROOT }
+    if w == "block" { if p.done_here() { p.err(a, e, "{{ block }} needs a value") } else { given = p.pipeline(false) } }
+    p.t.defs.push(GDef { at: s, end: e.to_u32() - 1, start: a.to_u32(), stop: NONE })
+    p.push_def(w, a)
+    p.dot = given
+}
+
+fn GP.push_def(mut p: GP, w: str, a: u64) {
+    let vars = p.live.len()
+    let outer = p.dot.clone()
+    let dot = outer.clone()
+    p.stack.push(GBlock { word: w.clone(), at: a.to_u32(), end: p.i.to_u32(), dot, outer, vars, otherwise: false })
+}
+
+/// `$x := a | b c`. Answers what it stands for.
+fn GP.pipeline(mut p: GP, range: bool) -> Place {
+    if p.depth > 100 { p.err(p.i, p.i + 1, "nested too deeply"); return Place {} }
+    p.space()
+    // Variables that this declares become visible after it.
+    let news: Vec<(u64, u64)> = []
+    let set = false
+    let k = p.i
+    if p.c() == '$' {
+        loop {
+            p.space()
+            if p.c() != '$' { break }
+            let a = p.i
+            p.i += 1
+            let _ = p.word()
+            news.push((a, p.i))
+            p.space()
+            if p.c() == ',' && range && news.len() == 1 { p.i += 1; continue }
+            break
+        }
+        if p.c() == ':' && p.i + 1 < p.src.len() && p.src[p.i + 1] == '=' { p.i += 2 }
+        else if p.c() == '=' { p.i += 1; set = true }
+        else { p.i = k; news.clear() }
+    }
+    let v = Place {}
+    let stage: u64 = 0
+    loop {
+        p.space()
+        let at = p.i
+        let one = p.command(stage > 0)
+        if p.lost { break }
+        // The last stage is the value; a few functions hand on what they are given.
+        v = if stage == 0 { one.0 } else if passes(one.1) { v } else { Place {} }
+        if stage > 0 && one.2 { p.err(at, p.i, "only a function can take what comes through a pipe"); break }
+        p.space()
+        if p.c() != '|' { break }
+        p.i += 1
+        stage += 1
+        if p.done_here() { break }
+    }
+    let from = p.i.to_u32()
+    for j in 0..news.len() {
+        let (a, b) = news[j]
+        if set { p.use_var(a, b); continue }
+        // Two variables of a range are the key and the element; one is the element.
+        let place = if range { if news.len() == 2 && j == 0 { Place {} } else { v.down("*") } } else { v.clone() }
+        let id = p.t.vars.len().to_u32()
+        p.t.vars.push(GVar { at: a.to_u32(), end: b.to_u32(), from, place })
+        p.live.push(id)
+        p.t.spots.push(Spot { kind: GS_VAR, at: a.to_u32(), end: b.to_u32(), decl: a.to_u32() })
+    }
+    v
+}
+
+/// Functions whose result is their last argument, or stands in for it.
+fn passes(f: str) -> bool { f == "default" || f == "required" || f == "deepCopy" || f == "mustDeepCopy" || f == "coalesce" }
+
+fn GP.find_var(p: GP, a: u64, b: u64) -> u32 {
+    let k = p.live.len()
+    while k > 0 {
+        k -= 1
+        let v = p.t.vars[p.live[k].to_u64()]
+        if std.bytes.eq(p.src[v.at.to_u64()..v.end.to_u64()], p.src[a..b]) { return p.live[k] }
+    }
+    NONE
+}
+
+fn GP.use_var(mut p: GP, a: u64, b: u64) -> Place {
+    if b == a + 1 { return Place { kind: G_ROOT } }
+    let v = p.find_var(a, b)
+    if v == NONE {
+        let name = p.str(a, b)
+        if p.t.errs.len() < MAX_ERRS && !p.lost { p.t.errs.push(Diag { at: a.to_u32(), end: b.to_u32(), sev: D_ERROR, code: "undefined-variable", msg: "undefined variable $name" }) }
+        p.t.spots.push(Spot { kind: GS_VAR, at: a.to_u32(), end: b.to_u32() })
+        return Place {}
+    }
+    let d = p.t.vars[v.to_u64()].at
+    p.t.spots.push(Spot { kind: GS_VAR, at: a.to_u32(), end: b.to_u32(), decl: d })
+    p.t.vars[v.to_u64()].place.clone()
+}
+
+/// Operands up to a `|`, a `)` or the end: what it stands for, the function called, and whether
+/// it is something that cannot take a piped value.
+fn GP.command(mut p: GP, piped: bool) -> (Place, str, bool) {
+    let f = ""
+    let first = Place {}
+    let last = Place {}
+    let n: u64 = 0
+    let fixed = false
+    let keys: Vec<str> = []
+    loop {
+        p.space()
+        let c = p.c()
+        if p.i >= p.src.len() || c == '|' || c == ')' || p.done_here() { break }
+        let a = p.i
+        let one_word = false
+        if ident_byte(c) && !is_digit(c) {
+            one_word = true
+            let (wa, wb) = p.word()
+            let w = p.str(wa, wb)
+            if w == "true" || w == "false" || w == "nil" { if n == 0 { fixed = true } } else {
+                p.t.spots.push(Spot { kind: GS_FUNC, at: wa.to_u32(), end: wb.to_u32() })
+                if n == 0 { f = w }
+                last = Place {}
+            }
+            if p.c() == '.' { p.err(p.i, p.i + 1, "a function's result needs brackets before a field"); break }
+        } else {
+            let one = p.operand()
+            if p.lost { break }
+            if n == 0 { first = one.0.clone(); fixed = one.1 != 0 }
+            if (f == "include" || f == "template") && n == 1 && one.1 == 1 { p.t.spots.push(Spot { kind: GS_USE, at: a.to_u32() + 1, end: p.i.to_u32() - 1 }) }
+            if f == "include" && n == 1 && one.1 != 1 { p.t.loose = true }
+            // `get .Values "a"`, `index .Values "a" "b"`
+            if (f == "index" || f == "get" || f == "dig") && one.1 == 1 { keys.push(p.str(a + 1, p.i - 1)) } else if n == 1 { first = one.0.clone() }
+            last = one.0
+        }
+        let z = p.c()
+        if p.i == a || p.i < p.src.len() && !(is_ws(z) || is_nl(z) || z == '|' || z == ')' || z == '(' && one_word || p.done_here()) { p.err(p.i, p.i + 1, "unexpected character in this action"); break }
+        n += 1
+    }
+    if p.lost { return (Place {}, f, false) }
+    if n == 0 { p.err(p.i, p.i + 1, if piped { "a function is expected after '|'" } else { "a value is expected" }); return (Place {}, f, false) }
+    if f == "" { return (if n == 1 { first } else { Place {} }, f, fixed) }
+    if f == "index" || f == "get" { let at = first; for k in keys { at = at.down(k) }; return (at, f, false) }
+    if f == "dict" && n == 1 { return (Place {}, f, false) }
+    (if passes(f) { last } else { Place {} }, f, false)
+}
+
+/// One operand that is not a function's name: what it stands for, and 1 for a string, 2 for
+/// another literal.
+fn GP.operand(mut p: GP) -> (Place, u8) {
+    let a = p.i
+    let c = p.c()
+    if c == '"' || c == '`' || c == '\'' {
+        let e = go_string(p.src, a)
+        if e == 0 { p.err(a, line_end(p.src, a), "this string is not closed"); return (Place {}, 0) }
+        p.i = e
+        return (Place {}, if c == '\'' { 2 } else { 1 })
+    }
+    if is_digit(c) || (c == '-' || c == '+') && a + 1 < p.src.len() && (is_digit(p.src[a + 1]) || p.src[a + 1] == '.') {
+        p.i += 1
+        while p.i < p.src.len() && (ident_byte(p.src[p.i]) || p.src[p.i] == '.') { p.i += 1 }
+        return (Place {}, 2)
+    }
+    let v = Place {}
+    if c == '(' {
+        p.i += 1
+        p.depth += 1
+        v = p.pipeline(false)
+        p.depth -= 1
+        if p.lost { return (Place {}, 0) }
+        p.space()
+        if p.c() != ')' { p.err(a, a + 1, "this bracket is not closed"); return (Place {}, 0) }
+        p.i += 1
+        if p.c() != '.' { return (v, 0) }
+    } else if c == '$' {
+        p.i += 1
+        let _ = p.word()
+        v = p.use_var(a, p.i)
+        if p.c() != '.' { return (v, 0) }
+    } else if c == '.' {
+        v = p.dot.clone()
+        if a + 1 >= p.src.len() || !(ident_byte(p.src[a + 1])) {
+            p.i += 1
+            // `{{ . }}`, and `{{ .` while it is being written.
+            p.t.spots.push(Spot { kind: GS_FIELD, at: p.i.to_u32(), end: p.i.to_u32(), place: v.clone() })
+            return (v, 0)
+        }
+    } else { return (Place {}, 0) }
+    while p.c() == '.' {
+        p.i += 1
+        let (x, y) = p.word()
+        if x == y {
+            // Still being written.
+            p.t.spots.push(Spot { kind: GS_FIELD, at: x.to_u32(), end: x.to_u32(), place: v.down("") })
+            p.err(x - 1, x, "a name is expected after '.'")
+            return (Place {}, 0)
+        }
+        v = v.down(p.str(x, y))
+        p.t.spots.push(Spot { kind: GS_FIELD, at: x.to_u32(), end: y.to_u32(), place: v.clone() })
+    }
+    (v, 0)
+}

@@ -1,0 +1,160 @@
+/// Tests for YAML, JSON, TOML and Helm.
+namespace langserve
+
+priv fn flat(t: Tree, src: str) -> str {
+    let s = std.bytes.of_str(src)
+    let o: Vec<str> = []
+    for i in 0..t.nodes.len() { let k = i.to_u32(); let n = t.nodes[i]; if n.child == NONE && n.parent != NONE { o.push("${t.path(s, k)}=${if n.kind < N_SEQ { t.value(s, k) } else { "?" }}") } }
+    std.text.join(o, " ")
+}
+
+priv fn msgs(ds: Vec<Diag>) -> str { let o: Vec<str> = []; for d in ds { o.push("${d.at}: ${d.msg}") }; std.text.join(o, "; ") }
+
+test "the three parsers read values and paths" {
+    let y = "a: &x {b: 1, c: [t, 'it''s']}\nd:\n  - e: |\n      two\n      lines\n  - *x\n"
+    let j = "{\"a\": {\"b\": [1, \"\\u00e9\\n\"]}, \"c d\": null}"
+    let t = "a.b = 1\n[t.u]\nx = '''\nq'''\n[[l]]\ny = \"\\t\"\n"
+    std.assert_eq(flat(yaml_tree(std.bytes.of_str(y)), y), "a.b=1 a.c[0]=t a.c[1]=it's d[0].e=two\nlines\n d[1]=?")
+    std.assert_eq(flat(json_tree(std.bytes.of_str(j), false), j), "a.b[0]=1 a.b[1]=é\n \"c d\"=null")
+    std.assert_eq(flat(toml_tree(std.bytes.of_str(t)), t), "a.b=1 t.u.x=q l[0].y=\t")
+}
+
+test "parsing goes on after an error" {
+    let j = "{\"a\": 1 \"b\": 2, \"c\": [1, 2}, \"d\": 4}"
+    let t = json_tree(std.bytes.of_str(j), false)
+    std.assert(t.errs.len() >= 2)
+    std.assert(t.get(std.bytes.of_str(j), t.docs[0], b"b") is .Some(_))
+    let y = "a: b: c\nd: 1\n"
+    let u = yaml_tree(std.bytes.of_str(y))
+    std.assert_eq(u.errs.len(), 1)
+    std.assert(u.get(std.bytes.of_str(y), u.docs[0], b"d") is .Some(_))
+}
+
+test "the shallow run keeps the top and stays small" {
+    let j = "{"
+    for i in 0..20000u64 { j.push("\"key$i\": {\"deep\": [$i]},") }
+    j.push("\"last\": 1}")
+    let f = plain_parse(.Json, std.bytes.of_str(j), false)
+    std.assert(f.syms.len() <= 200 && f.syms.len() > 100)
+    std.assert_eq(f.uses.len(), 0)
+    let g = plain_parse(.Yaml, b"on: x\njobs:\n  a: 1\n", false)
+    std.assert_eq(g.syms.len(), 2)
+    let h = plain_parse(.Yaml, b"{{ define \"n.a\" }}{{ include \"n.b\" . }}{{ end }}", false)
+    std.assert_eq(h.syms.len(), 1)
+    std.assert(h.mentions(define_h(b"n.b")) && !h.mentions(define_h(b"n.a")))
+}
+
+test "globs" {
+    std.assert(glob_match(b"/r/**/*.yaml", b"/r/a/b/c.yaml") && glob_match(b"/r/**/*.yaml", b"/r/c.yaml"))
+    std.assert(glob_match(b"*.app.yaml", b"x.app.yaml") && !glob_match(b"/r/*.yaml", b"/r/a/c.yaml") && !glob_match(b"a?c", b"a/c"))
+}
+
+test "a schema tells what is surely wrong and nothing else" {
+    let s = Schemas.new()
+    s.add("/s.json", std.bytes.of_str("{\"properties\": {\"a\": {\"type\": \"integer\"}, \"b\": {\"\$ref\": \"far.json\"}, \"c\": {\"\$ref\": \"#\"}}, \"additionalProperties\": false}"))
+    let y: [u8] = b"a: x\nb: 1\nc: {a: 1, z: 2}\n"
+    let t = yaml_tree(y)
+    let top = SRef { doc: 0, node: s.docs[0].t.docs[0] }
+    let (r, out) = judge(mut s, top, t, y, t.docs[0])
+    std.assert_eq(r, V_BAD)
+    std.assert_eq(msgs(out), "3: expected integer, found a string; 21: 'z' is not a key that may stand here")
+    std.assert_eq(std.text.join(s.miss, " "), "/far.json")
+}
+
+test "a template's scopes lead to the values" {
+    let src: [u8] = b"{{ with .Values.a }}{{ range $k, $v := .b }}{{ $v.c }}{{ .d }}{{ $.Chart.Name }}{{ end }}{{ end }}{{ (index .Values \"q\" \"r\").s }}{{ (.Values.t | default dict).u }}"
+    let g = go_template(src)
+    std.assert_eq(g.errs.len(), 0)
+    let o: Vec<str> = []
+    for s in g.spots { if s.kind == GS_FIELD { o.push(dotted(s.place)) } }
+    std.assert_eq(std.text.join(o, " "), ".Values .Values.a .Values.a.b .Values.a.b[*].c .Values.a.b[*].d .Chart .Chart.Name .Values .Values.q.r.s .Values .Values.t .Values.t.u")
+    std.assert_eq(msgs(go_template(b"{{ if .a }}{{ $x }}{{ else }}").errs), "14: undefined variable $x; 0: {{ if }} has no {{ end }}")
+}
+
+test "changing a schema or a template reaches the files that hang on it" {
+    provide { std.sys.SystemFs } {
+        let ws = Workspace.new()
+        ws.put("/w/s.json", "{\"properties\": {\"a\": {\"type\": \"string\"}}}")
+        ws.put("/w/a.yaml", "# yaml-language-server: \$schema=s.json\na: 1\n")
+        std.assert_eq(msgs(ws.check("/w/a.yaml")), "42: expected string, found an integer")
+        ws.put("/w/s.json", "{\"properties\": {\"a\": {\"type\": \"integer\"}}}")
+        std.assert_eq(ws.check("/w/a.yaml").len(), 0)
+    }
+}
+
+test "completion offers what belongs there" {
+    provide { std.sys.SystemFs } {
+        let ws = Workspace.new()
+        ws.put("/w/s.json", "{\"properties\": {\"size\": {\"enum\": [\"big\", \"small\"]}, \"on\": {\"type\": \"boolean\"}}}")
+        ws.put("/w/a.yaml", "# yaml-language-server: \$schema=s.json\nsize: \n")
+        std.assert_eq(names_at(mut ws, "/w/a.yaml", 45), "big small")
+        ws.put("/w/b.json", "{\"\$schema\": \"s.json\", \"o\"}")
+        std.assert_eq(names_at(mut ws, "/w/b.json", 24), "size on")
+        ws.put("/w/c.yaml", "l:\n  - name: a\n    port: 1\n  - na\n")
+        std.assert_eq(names_at(mut ws, "/w/c.yaml", 34), "name port")
+    }
+}
+
+priv fn names_at(mut ws: Workspace, path: str, pos: u32) -> str needs { std.sys.Fs } {
+    let f = ws.w.x.find(path) ?? return "no file"
+    let o: Vec<str> = []
+    for i in ws.settle({ q => q.complete(f, pos) }) { o.push(i.name.clone()) }
+    std.text.join(o, " ")
+}
+
+/// Every question at every position of texts cut off and garbled anywhere must come back.
+test "broken data files answer without end or crash" {
+    provide { std.sys.SystemFs } {
+        let texts: [(str, str); 6] = [
+            ("/f/a.yaml", "a: &x [1, {b: *x}]\n? k\n: - |2\n   t\n  - \"q\\x41\"\n<<: *x\n--- !!map\n{a: 'b', c}\n"),
+            ("/f/b.json", "{\"\$schema\": \"b.json\", \"a\": [1, {\"\$ref\": \"#/a/1\"}], \"\\u12\": \"x\" /* c */ , }"),
+            ("/f/c.toml", "a.b = [1, {c = \"\\e\"}]\n[a.d]\n[[e]]\nf = '''\nx''' # c\ng = 1979-05-27T07:32:00Z\n"),
+            ("/f/Cargo.toml", "[workspace]\nmembers = [\"\", \".\"]\n[dependencies]\na = { path = \"/\", workspace = true }\n[features]\nx = [\"a/\", \"dep:\"]\n"),
+            ("/f/templates/t.yaml", "{{- define \"a\" -}}{{ include \"a\" (dict \"x\" .Values.b) | nindent 2 }}{{ end }}\n{{ range \$i, \$v := .Values.c }}x: {{ \$v.d }}{{ else }}{{ `r` }}{{ end }}\n"),
+            ("/f/compose.yaml", "services:\n  a: {depends_on: [a, b], volumes: [\"x:/y\"]}\n  <<: *z\n")]
+        for t in texts {
+            let ws = Workspace.new()
+            ws.put("/f/Chart.yaml", "name: f\ndependencies:\n- name: g\n")
+            ws.put("/f/values.yaml", "b: 1\nc: [{d: 2}]\n")
+            let n = t.1.len()
+            for i in 0..n {
+                // Cut here, and with this byte replaced.
+                if i % 3 == 0 { ask_data(mut ws, t.0, t.1[0..i].clone(), i) }
+                let c = "\"[]{}:#&*|-'\n\t .\$"
+                let g = "${t.1[0..i]}${c[i % c.len()..i % c.len() + 1]}${t.1[i + 1..n]}"
+                if i % 2 == 0 { ask_data(mut ws, t.0, g, i) }
+            }
+        }
+    }
+}
+
+priv fn ask_data(mut ws: Workspace, path: str, text: str, i: u64) needs { std.sys.Fs } {
+    ws.put(path, text)
+    let _ = ws.check(path)
+    let f = ws.w.x.find(path) ?? return
+    let lang = ws.w.x.files[f.to_u64()].file.lang
+    let _ = plain_parse(lang, std.bytes.of_str(text), true)
+    for at in [i, i / 2] {
+        let p = at.to_u32()
+        let _ = ws.settle({ q => q.plain_hover(f, p) })
+        let _ = ws.settle({ q => q.plain_definition(f, p) })
+        let _ = ws.settle({ q => q.plain_references(f, p) })
+        let _ = ws.settle({ q => q.complete(f, p) })
+        let _ = ws.settle({ q => q.plain_semantic(f, 0, 1000) })
+    }
+}
+
+test "deep nesting is refused, not followed" {
+    provide { std.sys.SystemFs } {
+        let deep = ""
+        for _i in 0..50000u64 { deep.push("[") }
+        for p in ["/d/a.yaml", "/d/a.json", "/d/a.toml"] {
+            let ws = Workspace.new()
+            ws.put(p, if p.ends_with("toml") { "a = $deep" } else { deep.clone() })
+            let _ = ws.check(p)
+        }
+        let ps = "{{ "
+        for _i in 0..5000u64 { ps.push("(") }
+        std.assert(go_template(std.bytes.of_str(ps)).errs.len() > 0)
+    }
+}
