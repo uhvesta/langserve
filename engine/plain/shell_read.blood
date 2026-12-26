@@ -1,0 +1,871 @@
+/// Reads shell scripts: bash's own grammar, with every name that is declared, called, set or read
+/// on the way. One pass over the bytes, since what a character means depends on where it stands.
+/// Never stops: the first syntax error is kept and reading goes on as well as it can.
+namespace langserve
+
+/// What a name does where it stands.
+pub const SH_CALL: u8 = 1
+/// The name of a function, where it is defined.
+pub const SH_FUN: u8 = 2
+/// Gets a value: `x=`, `read x`, `for x`, `((x = 1))`.
+pub const SH_SET: u8 = 3
+/// Declared in the function around it: `local x`.
+pub const SH_LOCAL: u8 = 4
+pub const SH_GET: u8 = 5
+/// A bare word given to a command, which may name a function: `trap cleanup EXIT`.
+pub const SH_ARG: u8 = 6
+
+pub const SN_ARRAY: u16 = 1
+pub const SN_CONST: u16 = 2
+pub const SN_EXPORT: u16 = 4
+pub const SN_MAP: u16 = 8
+pub const SN_INT: u16 = 16
+/// Read too: `x+=1`, `((x++))`, `${x:=1}`.
+pub const SN_READ: u16 = 32
+/// Inside a subscript, where it may be a key as well as a variable.
+pub const SN_WEAK: u16 = 64
+/// In text another shell runs: `bash -c '...'`.
+pub const SN_FAR: u16 = 128
+/// The command takes functions there: `trap f EXIT`, `export -f f`.
+pub const SN_SURE: u16 = 256
+/// Has a fallback or is only tested for: `${x:-1}`, `[ -v x ]`.
+pub const SN_MAYBE: u16 = 512
+/// Another name for a variable: `local -n x=y`.
+pub const SN_REF: u16 = 1024
+/// May not run: under a condition, or in a function.
+pub const SN_COND: u16 = 2048
+
+@derive(Copy)
+pub struct ShName { pub h: u32, pub at: u32, pub end: u32, pub k: u8, pub fl: u16 = 0, pub fun: u32 = NONE, pub va: u32 = 0, pub vb: u32 = 0 }
+
+/// A function, or a test of bats. `last` is the command whose status it returns when it runs to
+/// its end, if that is a plain one.
+@derive(Copy)
+pub struct ShFun { pub at: u32, pub nend: u32, pub start: u32, pub head: u32, pub end: u32, pub up: u32, pub last: u32 = NONE, pub bats: bool = false }
+
+/// Any quoting; an expansion; one outside quotes, which may come to no word or several; a glob;
+/// `$@` or a whole array; an extended glob; the output of a command; an assignment.
+pub const SW_QUOTE: u16 = 1
+pub const SW_EXP: u16 = 2
+pub const SW_OPEN: u16 = 4
+pub const SW_GLOB: u16 = 8
+pub const SW_MANY: u16 = 16
+pub const SW_EXT: u16 = 32
+pub const SW_CMD: u16 = 64
+pub const SW_ASSIGN: u16 = 128
+
+@derive(Copy)
+pub struct ShWord { pub at: u32, pub end: u32, pub fl: u16 }
+
+/// Runs in a subshell; inside a loop of the same function; may be skipped; text that runs later;
+/// takes its input from a pipe; in `$(...)`, whose status only its command sees.
+pub const SX_SUB: u16 = 1
+pub const SX_LOOP: u16 = 2
+pub const SX_COND: u16 = 4
+pub const SX_TEXT: u16 = 8
+pub const SX_PIPED: u16 = 16
+pub const SX_FAR: u16 = 32
+
+/// A plain command: words `w .. w + n` of `kept`, and the hash of a first word without expansions.
+@derive(Copy)
+pub struct ShCmd { pub at: u32, pub end: u32, pub w: u32, pub n: u32, pub fun: u32, pub fl: u16, pub h: u32 }
+
+/// `source x`, `cd x`: what decides which files a script reads.
+@derive(Copy)
+pub struct ShSrc { pub at: u32, pub end: u32, pub kind: u8, pub fl: u16, pub fun: u32 }
+pub const SRC_FILE: u8 = 0
+pub const SRC_CD: u8 = 1
+/// Bats: `load name`, below the test's directory, `.bash` left out.
+pub const SRC_LOAD: u8 = 2
+
+struct ShHere { a: u32, b: u32, dash: bool, quoted: bool, end: Vec<u8> }
+
+pub const DIA_NONE: u8 = 0
+pub const DIA_BASH: u8 = 1
+pub const DIA_SH: u8 = 2
+/// Shells with a grammar of their own: nothing is reported for them.
+pub const DIA_KSH: u8 = 3
+pub const DIA_ZSH: u8 = 4
+pub const DIA_BATS: u8 = 5
+
+pub struct Sh {
+    pub s: [u8]
+    pub i: u64
+    /// Where the text being read ends.
+    pub n: u64
+    pub deep: bool
+    pub dia: u8 = 0
+    pub names: Vec<ShName> = []
+    pub uses: Vec<u32> = []
+    /// Names just put in `uses`, by the end of their hash, so that most are not put there again.
+    pub seen: [u32; 512] = [0u32; 512]
+    pub funs: Vec<ShFun> = []
+    pub words: Vec<ShWord> = []
+    pub kept: Vec<ShWord> = []
+    pub cmds: Vec<ShCmd> = []
+    pub srcs: Vec<ShSrc> = []
+    pub diags: Vec<Diag> = []
+    /// Set by a syntax error: whatever follows is a guess.
+    pub failed: bool = false
+    /// Above zero nothing is reported.
+    pub quiet: u32 = 0
+    pub fun: u32 = NONE
+    pub ctx: u16 = 0
+    /// Added to every name.
+    pub extra: u16 = 0
+    pub depth: u32 = 0
+    pub heres: Vec<ShHere> = []
+    pub hbase: u64 = 0
+    /// Inside `$(`: a here-document may end at a line that also has the `)`.
+    pub comsub: bool = false
+    /// What would end one of the lists around the current one.
+    pub outer: u32 = 0
+    /// Flags of the word just read.
+    pub wf: u16 = 0
+    /// The last thing read was a compound command, after which reserved words are recognised.
+    pub comp: bool = false
+    /// The last plain command, when a list ends with one.
+    pub lastc: u32 = NONE
+    /// The last redirection of the input, and the first `<` or `>` without a number.
+    pub rin: u32 = NONE
+    pub rmid: u32 = NONE
+    /// The innermost command cut off by the end of the text.
+    pub cut: Option<ShCut> = .None
+}
+
+/// Its first word, how many words it has, and the function around it.
+@derive(Copy)
+pub struct ShCut { pub w0: ShWord, pub n: u32, pub fun: u32 }
+
+/// A dollar sign, which text cannot hold bare before a brace.
+pub const SH_D: str = r"$"
+
+// Classes of bytes in an unquoted word.
+const WC_END: u8 = 1
+const WC_ANGLE: u8 = 2
+const WC_LP: u8 = 3
+const WC_BS: u8 = 4
+const WC_SQ: u8 = 5
+const WC_DQ: u8 = 6
+const WC_BT: u8 = 7
+const WC_DOLLAR: u8 = 8
+const WC_GLOB: u8 = 9
+
+priv fn word_classes() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 {
+        let c = i.to_u8()
+        t[i] = if c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|' || c == ')' { WC_END }
+            else if c == '<' || c == '>' { WC_ANGLE } else if c == '(' { WC_LP } else if c == '\\' { WC_BS } else if c == '\'' { WC_SQ }
+            else if c == '"' { WC_DQ } else if c == '`' { WC_BT } else if c == '$' { WC_DOLLAR } else if c == '*' || c == '?' || c == '[' { WC_GLOB } else { 0 }
+    }
+    t
+}
+const WCLS: [u8; 256] = word_classes()
+
+const NC_START: u8 = 1
+const NC_DIGIT: u8 = 2
+priv fn name_classes() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 {
+        let c = i.to_u8()
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' { t[i] = NC_START } else if c >= '0' && c <= '9' { t[i] = NC_DIGIT }
+    }
+    t
+}
+const NCLS: [u8; 256] = name_classes()
+
+@inline fn sh_start(c: u8) -> bool { NCLS[c.to_u64()] == NC_START }
+@inline fn sh_part(c: u8) -> bool { NCLS[c.to_u64()] != 0 }
+/// Ends a word: blank, newline or an operator.
+@inline fn sh_meta(c: u8) -> bool { let k = WCLS[c.to_u64()]; k > 0 && k <= WC_LP }
+
+pub fn sh_is_name(b: [u8]) -> bool {
+    if b.len == 0 || !sh_start(b[0]) { return false }
+    for c in b { if !sh_part(c) { return false } }
+    true
+}
+
+// Reserved words. The first ones, as bits, are what may end a list.
+const RW_THEN: u8 = 1
+const RW_ELSE: u8 = 2
+const RW_ELIF: u8 = 3
+const RW_FI: u8 = 4
+const RW_DO: u8 = 5
+const RW_DONE: u8 = 6
+const RW_ESAC: u8 = 7
+const RW_RC: u8 = 8
+const RW_IN: u8 = 9
+const RW_IF: u8 = 11
+const RW_FOR: u8 = 12
+const RW_WHILE: u8 = 13
+const RW_UNTIL: u8 = 14
+const RW_CASE: u8 = 15
+const RW_SELECT: u8 = 16
+const RW_FUNCTION: u8 = 17
+const RW_LC: u8 = 18
+const RW_COND: u8 = 19
+const RW_COPROC: u8 = 20
+const RW_BANG: u8 = 21
+const RW_TIME: u8 = 22
+
+const ST_THEN: u32 = 2
+const ST_ELSE: u32 = 4
+const ST_ELIF: u32 = 8
+const ST_FI: u32 = 16
+const ST_DO: u32 = 32
+const ST_DONE: u32 = 64
+const ST_ESAC: u32 = 128
+const ST_RC: u32 = 256
+const ST_RP: u32 = 1048576
+const ST_ARM: u32 = 2097152
+
+fn kw_text(k: u8) -> str {
+    match k {
+        1 => "then", 2 => "else", 3 => "elif", 4 => "fi", 5 => "do", 6 => "done", 7 => "esac", 8 => "}", 9 => "in",
+        11 => "if", 12 => "for", 13 => "while", 14 => "until", 15 => "case", 16 => "select", 17 => "function", 18 => "{", 19 => "[[", 20 => "coproc", 21 => "!", 22 => "time", _ => "",
+    }
+}
+
+fn kw_of(b: [u8]) -> u8 {
+    let c = b[0]
+    if b.len == 1 { return if c == '{' { RW_LC } else if c == '}' { RW_RC } else if c == '!' { RW_BANG } else { 0 } }
+    if c == '[' { return if b.len == 2 && b[1] == '[' { RW_COND } else { 0 } }
+    if c == 't' { return if std.bytes.eq(b, b"then") { RW_THEN } else if std.bytes.eq(b, b"time") { RW_TIME } else { 0 } }
+    if c == 'e' { return if std.bytes.eq(b, b"else") { RW_ELSE } else if std.bytes.eq(b, b"elif") { RW_ELIF } else if std.bytes.eq(b, b"esac") { RW_ESAC } else { 0 } }
+    if c == 'f' { return if std.bytes.eq(b, b"fi") { RW_FI } else if std.bytes.eq(b, b"for") { RW_FOR } else if std.bytes.eq(b, b"function") { RW_FUNCTION } else { 0 } }
+    if c == 'd' { return if std.bytes.eq(b, b"do") { RW_DO } else if std.bytes.eq(b, b"done") { RW_DONE } else { 0 } }
+    if c == 'i' { return if std.bytes.eq(b, b"if") { RW_IF } else if std.bytes.eq(b, b"in") { RW_IN } else { 0 } }
+    if c == 'w' { return if std.bytes.eq(b, b"while") { RW_WHILE } else { 0 } }
+    if c == 'u' { return if std.bytes.eq(b, b"until") { RW_UNTIL } else { 0 } }
+    if c == 'c' { return if std.bytes.eq(b, b"case") { RW_CASE } else if std.bytes.eq(b, b"coproc") { RW_COPROC } else { 0 } }
+    if c == 's' && std.bytes.eq(b, b"select") { RW_SELECT } else { 0 }
+}
+
+const SH_DEEPEST: u32 = 120
+
+/// Reads a whole script. Without `deep` only what other files need is kept.
+pub fn sh_read(s: [u8], deep: bool) -> Sh {
+    let p = Sh { s, i: 0, n: s.len, deep }
+    p.dia = sh_dialect(s)
+    if !deep || p.dia == DIA_KSH || p.dia == DIA_ZSH { p.quiet = 1 }
+    p.top()
+    p
+}
+
+/// The shell a script asks for in its first line, or in a comment for shellcheck.
+pub fn sh_dialect(s: [u8]) -> u8 {
+    let e = std.bytes.find_byte(s, 0, s.len, '\n')
+    if e > 2 && s[0] == '#' && s[1] == '!' { let d = sh_shebang(s[0..e]); if d != 255 { return d } }
+    let a: u64 = 0
+    for _k in 0..6 {
+        let z = std.bytes.find_byte(s, a, s.len, '\n')
+        if z >= s.len || z > a && s[a] != '#' { break }
+        if z > a + 20 {
+            let t = std.text.from_utf8_lossy(s[a..z])
+            let k = std.text.find(t, "shell=") ?? 0
+            if k > 0 && t.contains("shellcheck") { let d = sh_named(s[(a + k + 6)..z]); return if d == 255 { DIA_NONE } else { d } }
+        }
+        a = z + 1
+    }
+    DIA_NONE
+}
+
+fn sh_named(b: [u8]) -> u8 {
+    let e: u64 = 0
+    while e < b.len && sh_part(b[e]) { e += 1 }
+    let w = b[0..e]
+    if std.bytes.eq(w, b"bash") { return DIA_BASH }
+    if std.bytes.eq(w, b"sh") || std.bytes.eq(w, b"dash") || std.bytes.eq(w, b"ash") || std.bytes.eq(w, b"busybox") { return DIA_SH }
+    if std.bytes.eq(w, b"ksh") || std.bytes.eq(w, b"mksh") || std.bytes.eq(w, b"ksh93") { return DIA_KSH }
+    if std.bytes.eq(w, b"zsh") { DIA_ZSH } else if std.bytes.eq(w, b"bats") { DIA_BATS } else { 255 }
+}
+
+/// The shell named by a `#!` line; 255 when it runs something else.
+pub fn sh_shebang(l: [u8]) -> u8 {
+    let i: u64 = 2
+    loop {
+        while i < l.len && (l[i] == ' ' || l[i] == '\t') { i += 1 }
+        let a = i
+        while i < l.len && l[i] > ' ' { i += 1 }
+        if i == a { return 255 }
+        let k = i
+        while k > a && l[k - 1] != '/' { k -= 1 }
+        if std.bytes.eq(l[k..i], b"env") || l[a] == '-' { continue }
+        return sh_named(l[k..i])
+    }
+}
+
+// ---- Cursor ----
+
+@inline fn Sh.c(p: Sh) -> u8 { if p.i < p.n { p.s[p.i] } else { 0 } }
+@inline fn Sh.look(p: Sh, k: u64) -> u8 { if p.i + k < p.n { p.s[p.i + k] } else { 0 } }
+fn Sh.txt(p: Sh, a: u64, b: u64) -> str { std.text.from_utf8_lossy(p.s[a..b]) }
+
+/// Past blanks and continued lines.
+fn Sh.gap(mut p: Sh) {
+    while p.i < p.n {
+        let c = p.s[p.i]
+        if c == ' ' || c == '\t' { p.i += 1 } else if c == '\\' && p.look(1) == '\n' { p.i += 2 } else { return }
+    }
+}
+
+/// The same, and past a comment.
+fn Sh.blank(mut p: Sh) {
+    p.gap()
+    if p.c() == '#' { p.i = std.bytes.find_byte(p.s, p.i, p.n, '\n') }
+}
+
+/// Past blanks, comments and newlines, reading the here-documents that start after one.
+fn Sh.lines(mut p: Sh) {
+    loop {
+        p.blank()
+        if p.c() != '\n' { return }
+        p.i += 1
+        if p.heres.len() > p.hbase { p.bodies() }
+    }
+}
+
+/// The reserved word at the cursor.
+fn Sh.kw(p: Sh) -> u8 {
+    let c = p.c()
+    if !(c >= 'c' && c <= 'w' || c == '{' || c == '}' || c == '!' || c == '[') { return 0 }
+    let e = p.i + 1
+    while e < p.n && !sh_meta(p.s[e]) {
+        if e - p.i > 8 { return 0 }
+        if p.s[e] == '\\' && e + 1 < p.n && p.s[e + 1] == '\n' { break }
+        e += 1
+    }
+    kw_of(p.s[p.i..e])
+}
+
+/// Whether the word at the cursor is exactly `w`.
+fn Sh.at_word(p: Sh, w: [u8]) -> bool {
+    let e = p.i + w.len
+    e <= p.n && std.bytes.eq(p.s[p.i..e], w) && (e == p.n || sh_meta(p.s[e]))
+}
+
+// ---- Problems ----
+
+fn Sh.fail(mut p: Sh, at: u64, end: u64, move msg: str) {
+    if p.quiet == 0 && !p.failed {
+        let e = if end > at { end } else { at + 1 }
+        p.diags.push(Diag { at: at.to_u32(), end: (if e > p.s.len { p.s.len } else { e }).to_u32(), sev: D_ERROR, code: "syntax", msg })
+    }
+    p.failed = true
+}
+
+/// The token at the cursor cannot stand there.
+fn Sh.unexpected(mut p: Sh, move want: str) {
+    if p.failed || p.quiet > 0 { p.failed = true; return }
+    let more = if want == "" { "" } else { "; expected $want" }
+    if p.i >= p.n { p.fail(if p.n > 0 { p.n - 1 } else { 0 }, p.n, "the script ends too early$more"); return }
+    let a = p.i
+    let c = p.s[a]
+    if c == '\n' { p.fail(a, a + 1, "unexpected end of line$more"); return }
+    let e = a + 1
+    if sh_meta(c) { if e < p.n && p.s[e] == c && c != '(' && c != ')' { e += 1 } } else { while e < p.n && !sh_meta(p.s[e]) && e < a + 40 { e += 1 } }
+    p.fail(a, e, "unexpected '${p.txt(a, e)}'$more")
+}
+
+fn Sh.warn(mut p: Sh, at: u64, end: u64, sev: u8, code: str, move msg: str) {
+    if !p.deep || p.quiet > 0 || p.failed || p.diags.len() > 400 { return }
+    p.diags.push(Diag { at: at.to_u32(), end: end.to_u32(), sev, code: code.clone(), msg })
+}
+
+// ---- Names ----
+
+/// Notes a name. Its number in `names`, where it is kept.
+fn Sh.name(mut p: Sh, k: u8, a: u64, b: u64, fl: u16) -> u32 {
+    if b <= a || b - a > 200 { return NONE }
+    let h = hash(p.s[a..b])
+    let slot = (h & 511).to_u64()
+    if p.seen[slot] != h { p.seen[slot] = h; p.uses.push(h) }
+    if !p.deep && k != SH_SET && k != SH_LOCAL { return NONE }
+    let cond = if p.ctx & (SX_COND | SX_SUB | SX_TEXT) != 0 || p.fun != NONE { SN_COND } else { 0 }
+    p.names.push(ShName { h, at: a.to_u32(), end: b.to_u32(), k, fl: fl | p.extra | cond, fun: p.fun })
+    (p.names.len() - 1).to_u32()
+}
+
+// ---- Words ----
+
+/// Reads one word. Whether there was any; its flags are left in `wf`.
+@inline fn Sh.word(mut p: Sh) -> bool { p.word_on(0, false) }
+
+/// The same for what follows text whose flags are `f0`, or for a regular expression.
+fn Sh.word_on(mut p: Sh, f0: u16, regex: bool) -> bool {
+    let f = f0
+    let from = p.i
+    while p.i < p.n {
+        let c = p.s[p.i]
+        let k = WCLS[c.to_u64()]
+        if k == 0 {
+            let i = p.i + 1
+            let n = p.n
+            let s = p.s
+            while i < n && WCLS[s[i].to_u64()] == 0 { i += 1 }
+            p.i = i
+            continue
+        }
+        if k == WC_END {
+            if regex && c == '|' && p.look(1) != '|' { p.i += 1; continue }
+            break
+        }
+        if k == WC_ANGLE {
+            if p.look(1) != '(' || regex { break }
+            p.i += 2
+            f |= SW_EXP | SW_CMD
+            p.command_sub()
+        } else if k == WC_LP {
+            let q = if p.i > from { p.s[p.i - 1] } else { 0 }
+            if !regex && q != '?' && q != '*' && q != '+' && q != '@' && q != '!' { break }
+            p.i += 1
+            p.pair('(', ')', false)
+            f |= SW_EXT | SW_GLOB
+        } else if k == WC_BS {
+            if p.look(1) == '\n' { p.i += 2 } else { p.skip_two(); f |= SW_QUOTE }
+        } else if k == WC_SQ { f |= SW_QUOTE; p.single() }
+        else if k == WC_DQ { p.i += 1; f |= SW_QUOTE | p.double() }
+        else if k == WC_BT { f |= SW_EXP | SW_OPEN | SW_CMD; p.backtick() }
+        else if k == WC_DOLLAR { f |= p.dollar(false) }
+        else { f |= SW_GLOB; p.i += 1 }
+    }
+    p.wf = f
+    p.i > from
+}
+
+/// Past a backslash and what it quotes.
+@inline fn Sh.skip_two(mut p: Sh) { p.i = if p.i + 2 > p.n { p.n } else { p.i + 2 } }
+
+/// `'...'`, the cursor on the first quote.
+fn Sh.single(mut p: Sh) {
+    let a = p.i
+    let e = std.bytes.find_byte(p.s, a + 1, p.n, '\'')
+    if e >= p.n { p.fail(a, a + 1, "this ' is never closed"); p.i = p.n; return }
+    p.i = e + 1
+}
+
+/// `$'...'`, the cursor on the quote.
+fn Sh.ansi(mut p: Sh) {
+    let a = p.i
+    p.i += 1
+    while p.i < p.n {
+        let c = p.s[p.i]
+        if c == '\'' { p.i += 1; return }
+        if c == '\\' { p.skip_two() } else { p.i += 1 }
+    }
+    p.fail(a, a + 1, "this ' is never closed")
+}
+
+/// The rest of `"..."`. What it holds.
+fn Sh.double(mut p: Sh) -> u16 {
+    let a = p.i - 1
+    let f: u16 = 0
+    while p.i < p.n {
+        let c = p.s[p.i]
+        if c == '"' { p.i += 1; return f }
+        if c == '\\' { p.skip_two() }
+        else if c == '$' { f |= p.dollar(true) }
+        else if c == '`' { f |= SW_EXP | SW_CMD; p.backtick() }
+        else {
+            let i = p.i + 1
+            let n = p.n
+            let s = p.s
+            while i < n && (WCLS[s[i].to_u64()] < WC_BS || WCLS[s[i].to_u64()] == WC_SQ || WCLS[s[i].to_u64()] == WC_GLOB) { i += 1 }
+            p.i = i
+        }
+    }
+    p.fail(a, a + 1, "this \" is never closed")
+    f
+}
+
+/// `` `...` ``, whose text bash reads only when it runs it.
+fn Sh.backtick(mut p: Sh) {
+    let a = p.i
+    let e = a + 1
+    while e < p.n && p.s[e] != '`' { e += if p.s[e] == '\\' { 2 } else { 1 } }
+    if e >= p.n { e = p.n; p.fail(a, a + 1, "this ` is never closed") }
+    p.inside(a + 1, e, SX_SUB | SX_FAR)
+    p.i = if e < p.n { e + 1 } else { p.n }
+}
+
+/// Where the reader stands around text that is read on its own.
+struct ShSpot { i: u64, n: u64, ctx: u16, hbase: u64, outer: u32, comsub: bool, comp: bool, failed: bool, lastc: u32, rin: u32, rmid: u32 }
+fn Sh.spot(p: Sh) -> ShSpot { ShSpot { i: p.i, n: p.n, ctx: p.ctx, hbase: p.hbase, outer: p.outer, comsub: p.comsub, comp: p.comp, failed: p.failed, lastc: p.lastc, rin: p.rin, rmid: p.rmid } }
+fn Sh.back(mut p: Sh, t: ShSpot) {
+    p.ctx = t.ctx
+    p.hbase = t.hbase
+    p.outer = t.outer
+    p.comsub = t.comsub
+    p.comp = t.comp
+    p.lastc = t.lastc
+    p.rin = t.rin
+    p.rmid = t.rmid
+}
+
+/// Reads `[a, b)` as commands that run elsewhere or later. Nothing in it is reported.
+fn Sh.inside(mut p: Sh, a: u64, b: u64, ctx: u16) {
+    if a >= b || p.depth > SH_DEEPEST { return }
+    let t = p.spot()
+    p.quiet += 1
+    p.depth += 1
+    p.i = a
+    p.n = b
+    p.outer = 0
+    p.comsub = false
+    p.hbase = p.heres.len()
+    p.ctx = (t.ctx & (SX_COND | SX_TEXT)) | ctx | SX_TEXT
+    while p.i < p.n { let _ = p.list(0); if p.i < p.n { p.i += 1 } }
+    p.heres.truncate(p.hbase)
+    p.depth -= 1
+    p.quiet -= 1
+    p.back(t)
+    p.i = t.i
+    p.n = t.n
+    p.failed = t.failed
+}
+
+/// The rest of `$(...)` or `<(...)`.
+fn Sh.command_sub(mut p: Sh) {
+    let a = p.i - 1
+    if p.depth > SH_DEEPEST { p.i = p.n; return }
+    let t = p.spot()
+    p.depth += 1
+    p.ctx = (t.ctx & (SX_COND | SX_TEXT)) | SX_SUB | SX_FAR
+    p.hbase = p.heres.len()
+    p.outer = ST_RP
+    p.comsub = true
+    let _ = p.list(ST_RP)
+    if p.c() == ')' { p.i += 1 } else if p.i >= p.n { p.fail(a, a + 1, "this ( is never closed") } else { p.unexpected("')'"); p.i = p.n }
+    p.depth -= 1
+    p.back(t)
+}
+
+/// Past the `close` that matches an `open` before the cursor, quotes and expansions skipped.
+fn Sh.pair(mut p: Sh, open: u8, close: u8, arith: bool) {
+    let a = p.i - 1
+    let d: u32 = 1
+    while p.i < p.n {
+        let c = p.s[p.i]
+        if c == close { d -= 1; p.i += 1; if d == 0 { return } }
+        else if c == open { d += 1; p.i += 1 }
+        else if c == '\\' { p.skip_two() }
+        else if c == '\'' { p.single() }
+        else if c == '"' { p.i += 1; let _ = p.double() }
+        else if c == '`' { p.backtick() }
+        else if c == '$' { let _ = p.dollar(false) }
+        else if arith && sh_part(c) { p.operand() }
+        else { p.i += 1 }
+    }
+    p.fail(a, a + 1, "this ${p.txt(a, a + 1)} is never closed")
+}
+
+/// Where the `)` is that closes a `(` before `from`, looking only at quotes; the end of the text
+/// when there is none.
+fn Sh.closing(p: Sh, from: u64) -> u64 {
+    let i = from
+    let d: u32 = 1
+    while i < p.n {
+        let c = p.s[i]
+        if c == ')' { d -= 1; if d == 0 { return i } }
+        else if c == '(' { d += 1 }
+        else if c == '\\' { i += 1 }
+        else if c == '\'' || c == '`' { i += 1; while i < p.n && p.s[i] != c { i += 1 } }
+        else if c == '"' { i += 1; while i < p.n && p.s[i] != '"' { i += if p.s[i] == '\\' { 2 } else { 1 } } }
+        i += 1
+    }
+    p.n
+}
+
+/// A number or a name in arithmetic. A name is set when an assignment operator follows it.
+fn Sh.operand(mut p: Sh) {
+    let a = p.i
+    if !sh_start(p.s[a]) {
+        while p.i < p.n && (sh_part(p.s[p.i]) || p.s[p.i] == '#' || p.s[p.i] == '@') { p.i += 1 }
+        return
+    }
+    while p.i < p.n && sh_part(p.s[p.i]) { p.i += 1 }
+    let b = p.i
+    let k = b
+    let arr = k < p.n && p.s[k] == '['
+    if arr {
+        let d: u32 = 0
+        while k < p.n {
+            if p.s[k] == '[' { d += 1 } else if p.s[k] == ']' { d -= 1; if d == 0 { k += 1; break } }
+            k += 1
+        }
+    }
+    while k < p.n && (p.s[k] == ' ' || p.s[k] == '\t') { k += 1 }
+    let c = if k < p.n { p.s[k] } else { 0 }
+    let d = if k + 1 < p.n { p.s[k + 1] } else { 0 }
+    let e = if k + 2 < p.n { p.s[k + 2] } else { 0 }
+    let set = c == '=' && d != '='
+    let both = (c == '+' || c == '-') && (d == c || d == '=') || (c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^') && d == '=' || (c == '<' || c == '>') && d == c && e == '='
+    if !set && !both && a >= 2 && (p.s[a - 1] == '+' && p.s[a - 2] == '+' || p.s[a - 1] == '-' && p.s[a - 2] == '-') { both = true }
+    let _ = p.name(if set || both { SH_SET } else { SH_GET }, a, b, (if arr { SN_ARRAY } else { 0 }) | (if both { SN_READ } else { 0 }))
+}
+
+/// Reads `[a, b)` as arithmetic. The cursor stays.
+fn Sh.arith(mut p: Sh, a: u64, b: u64) {
+    let i = p.i
+    let n = p.n
+    p.i = a
+    p.n = b
+    while p.i < p.n {
+        let c = p.s[p.i]
+        if sh_part(c) { p.operand() }
+        else if c == '$' { let _ = p.dollar(true) }
+        else if c == '`' { p.backtick() }
+        else if c == '\\' { p.skip_two() }
+        else { p.i += 1 }
+    }
+    p.i = i
+    p.n = n
+}
+
+/// An expansion, the cursor on its `$`. What it makes of the word.
+fn Sh.dollar(mut p: Sh, dq: bool) -> u16 {
+    let a = p.i
+    let open: u16 = if dq { 0 } else { SW_OPEN }
+    let c = p.look(1)
+    if sh_start(c) {
+        p.i += 2
+        while p.i < p.n && sh_part(p.s[p.i]) { p.i += 1 }
+        let _ = p.name(SH_GET, a + 1, p.i, 0)
+        return SW_EXP | open
+    }
+    if c >= '0' && c <= '9' {
+        p.i += 2
+        let d = p.c()
+        if c != '0' && d >= '0' && d <= '9' && p.deep { p.warn(a, p.i + 1, D_WARN, "positional", "this is '${p.txt(a, a + 2)}' followed by a ${p.txt(p.i, p.i + 1)}; braces are needed for arguments after the ninth") }
+        return SW_EXP | open
+    }
+    if c == '(' {
+        if p.look(2) == '(' {
+            let e = p.closing(p.i + 3)
+            if e + 1 < p.n && p.s[e + 1] == ')' { p.arith(p.i + 3, e); p.i = e + 2; return SW_EXP | open }
+            let z = p.closing(p.i + 2)
+            if z < p.n { p.inside(p.i + 2, z, SX_SUB | SX_FAR); p.i = z + 1; return SW_EXP | open | SW_CMD }
+        }
+        p.i += 2
+        p.command_sub()
+        return SW_EXP | open | SW_CMD
+    }
+    if c == '{' { p.i += 2; return SW_EXP | open | p.param(dq) }
+    if c == '[' { p.i += 2; p.pair('[', ']', true); return SW_EXP | open }
+    if c == '\'' && !dq { p.i += 1; p.ansi(); return SW_QUOTE }
+    if c == '"' && !dq { p.i += 2; return SW_QUOTE | p.double() }
+    if c == '@' || c == '*' { p.i += 2; return SW_EXP | open | SW_MANY }
+    if c == '#' || c == '?' || c == '-' || c == '$' || c == '!' { p.i += 2; return SW_EXP }
+    p.i += 1
+    0
+}
+
+/// The rest of `${...}`.
+fn Sh.param(mut p: Sh, dq: bool) -> u16 {
+    let a = p.i
+    let f: u16 = 0
+    let c = p.c()
+    let next = p.look(1)
+    let count = false
+    if (c == '!' || c == '#') && (sh_part(next) || next == '@' || next == '*') { count = c == '#'; p.i += 1; c = next }
+    let at = p.i
+    if sh_start(c) {
+        while p.i < p.n && sh_part(p.s[p.i]) { p.i += 1 }
+        let z = p.i
+        let o = p.c()
+        let o2 = p.look(1)
+        let arr = o == '['
+        let def = o == '-' || o == '+' || o == '?' || o == ':' && (o2 == '-' || o2 == '+' || o2 == '?')
+        let set = o == '=' || o == ':' && o2 == '='
+        let _ = p.name(if set { SH_SET } else { SH_GET }, at, z, (if arr { SN_ARRAY } else { 0 }) | (if def { SN_MAYBE } else { 0 }) | (if set { SN_READ | SN_MAYBE } else { 0 }))
+        if arr {
+            if (o2 == '@' || o2 == '*') && p.look(2) == ']' { p.i += 3; f |= SW_MANY } else { p.i += 1; p.subscript() }
+        }
+    } else if c >= '0' && c <= '9' {
+        while p.i < p.n && p.s[p.i] >= '0' && p.s[p.i] <= '9' { p.i += 1 }
+    } else if c == '$' && (next == '{' || next == '(' || sh_part(next)) {
+        let e = std.bytes.find_byte(p.s, p.i, p.n, '}')
+        p.warn(a - 2, if e < p.n && e < a + 60 { e + 1 } else { a }, D_ERROR, "bad-substitution", "bad substitution: braces after '$SH_D' hold the name of a variable, not its value")
+    } else if c == '@' || c == '*' || c == '#' || c == '?' || c == '-' || c == '$' || c == '!' {
+        if c == '@' || c == '*' { f |= SW_MANY }
+        p.i += 1
+    } else if c == '"' || c == '\'' || c == '}' || c == '.' || c == '/' {
+        let e = std.bytes.find_byte(p.s, p.i, p.n, '}')
+        p.warn(a - 2, if e < p.n && e < a + 60 { e + 1 } else { a }, D_ERROR, "bad-substitution", "bad substitution: braces after '$SH_D' start with the name of a variable")
+    }
+    let op = p.c()
+    let o2 = p.look(1)
+    let from = p.i + 1
+    let word = op == '-' || op == '+' || op == '?' || op == '=' || op == ':' && (o2 == '-' || o2 == '+' || o2 == '?' || o2 == '=')
+    let slice = op == ':' && !word
+    while p.i < p.n {
+        let x = p.s[p.i]
+        if x == '}' { p.i += 1; return if count { f & (511 - SW_MANY) } else { f } }
+        if x == '\\' { p.skip_two() }
+        else if x == '\'' { if dq && word && p.dia == DIA_SH { p.i += 1 } else { p.single() } }
+        else if x == '"' { p.i += 1; let _ = p.double() }
+        else if x == '`' { p.backtick() }
+        else if x == '$' { let _ = p.dollar(dq && !(p.look(1) == '\'' && !(word && p.dia == DIA_SH))) }
+        else if slice && p.i >= from && sh_part(x) { p.operand() }
+        else { p.i += 1 }
+    }
+    p.fail(a - 1, a, "this { is never closed")
+    f
+}
+
+/// `[...]` after a name, the cursor past the `[`. A name in it is an index or a key.
+fn Sh.subscript(mut p: Sh) {
+    let d: u32 = 1
+    let ex = p.extra
+    p.extra |= SN_WEAK
+    while p.i < p.n {
+        let c = p.s[p.i]
+        if c == ']' { d -= 1; p.i += 1; if d == 0 { break } }
+        else if c == '}' && d == 1 { break }
+        else if c == '[' { d += 1; p.i += 1 }
+        else if c == '\\' { p.skip_two() }
+        else if c == '\'' { p.single() }
+        else if c == '"' { p.i += 1; let _ = p.double() }
+        else if c == '`' { p.backtick() }
+        else if c == '$' { let _ = p.dollar(false) }
+        else if sh_part(c) { p.operand() }
+        else { p.i += 1 }
+    }
+    p.extra = ex
+}
+
+// ---- Redirections and here-documents ----
+
+/// Whether a redirection starts at the cursor.
+fn Sh.at_redir(p: Sh) -> bool {
+    let c = p.c()
+    if c == '<' || c == '>' { return p.look(1) != '(' }
+    if c == '&' { return p.look(1) == '>' }
+    let k = p.i
+    if c >= '0' && c <= '9' { while k < p.n && p.s[k] >= '0' && p.s[k] <= '9' { k += 1 } }
+    else if c == '{' {
+        k += 1
+        while k < p.n && (sh_part(p.s[k]) || p.s[k] == '[' || p.s[k] == ']') { k += 1 }
+        if k == p.i + 1 || k >= p.n || p.s[k] != '}' { return false }
+        k += 1
+    } else { return false }
+    k < p.n && (p.s[k] == '<' || p.s[k] == '>')
+}
+
+fn Sh.redir(mut p: Sh) {
+    let a = p.i
+    let c = p.c()
+    let bare = c == '<' || c == '>'
+    let zero = c == '0' && !(p.look(1) >= '0' && p.look(1) <= '9')
+    if c == '{' {
+        p.i += 1
+        let b = p.i
+        while sh_part(p.c()) { p.i += 1 }
+        let _ = p.name(SH_SET, b, p.i, 0)
+        while p.i < p.n && p.c() != '<' && p.c() != '>' { p.i += 1 }
+    }
+    while p.c() >= '0' && p.c() <= '9' { p.i += 1 }
+    let o = p.i
+    let x = p.c()
+    p.i += 1
+    let y = p.c()
+    if x == '&' { p.i += 1; if p.c() == '>' { p.i += 1 } }
+    else if x == '<' {
+        if (bare || zero) && y != '>' { p.rin = a.to_u32() }
+        if y == '<' {
+            p.i += 1
+            if p.c() == '<' { p.i += 1 } else {
+                let dash = p.c() == '-'
+                if dash { p.i += 1 }
+                p.gap()
+                p.here(dash)
+                return
+            }
+        } else if y == '&' || y == '>' { p.i += 1 }
+        else if bare && p.rmid == NONE { p.rmid = a.to_u32() }
+    } else if y == '>' || y == '|' || y == '&' { p.i += 1 }
+    else if bare && p.rmid == NONE { p.rmid = a.to_u32() }
+    let op = p.i
+    p.gap()
+    let k = p.i
+    while k < p.n && p.s[k] >= '0' && p.s[k] <= '9' { k += 1 }
+    // `1>2>3`: the 2 belongs to the second redirection.
+    if k > p.i && k < p.n && (p.s[k] == '<' || p.s[k] == '>') && y != '&' && (k + 1 >= p.n || p.s[k + 1] != '(') { p.unexpected("a file after '${p.txt(o, op)}'"); return }
+    if p.c() == '#' && p.i > op || !p.word() { p.unexpected("a file after '${p.txt(o, op)}'") }
+}
+
+/// The word after `<<`, taken as it is written.
+fn Sh.here(mut p: Sh, dash: bool) {
+    let a = p.i
+    let end: Vec<u8> = []
+    let quoted = false
+    while p.i < p.n {
+        let c = p.s[p.i]
+        if sh_meta(c) { break }
+        if c == '\'' || c == '"' || c == '$' && (p.look(1) == '\'' || p.look(1) == '"') {
+            quoted = true
+            if c == '$' { p.i += 1; c = p.s[p.i] }
+            let e = std.bytes.find_byte(p.s, p.i + 1, p.n, c)
+            if e >= p.n { p.fail(p.i, p.i + 1, "this ${p.txt(p.i, p.i + 1)} is never closed"); p.i = p.n; return }
+            for x in p.s[(p.i + 1)..e] { end.push(x) }
+            p.i = e + 1
+        } else if c == '\\' && p.i + 1 < p.n { if p.s[p.i + 1] != '\n' { quoted = true; end.push(p.s[p.i + 1]) }; p.i += 2 }
+        else { end.push(c); p.i += 1 }
+    }
+    if p.i == a { p.unexpected("the word that ends the here-document"); return }
+    p.heres.push(ShHere { a: a.to_u32(), b: p.i.to_u32(), dash, quoted, end })
+}
+
+/// Reads the here-documents that start on the line that just ended.
+fn Sh.bodies(mut p: Sh) {
+    let hs: Vec<ShHere> = []
+    while p.heres.len() > p.hbase { hs.push(p.heres.pop() ?? break) }
+    hs.reverse()
+    for h in hs {
+        let from = p.i
+        let end = p.n
+        let n = h.end.len()
+        let cont = false
+        loop {
+            let ls = p.i
+            if ls >= p.n { p.no_end(h.a.to_u64(), h.b.to_u64()); break }
+            let le = std.bytes.find_byte(p.s, ls, p.n, '\n')
+            let cs = ls
+            if h.dash { while cs < le && p.s[cs] == '\t' { cs += 1 } }
+            if !cont && le - cs >= n && std.bytes.eq(p.s[cs..(cs + n)], h.end) {
+                if le - cs == n { end = ls; p.i = if le < p.n { le + 1 } else { p.n }; break }
+                if p.comsub && std.bytes.find_byte(p.s, cs + n, le, ')') < le { end = ls; p.i = cs + n; break }
+            }
+            cont = false
+            if !h.quoted { let q = le; while q > ls && p.s[q - 1] == '\\' { q -= 1; cont = !cont } }
+            p.i = if le < p.n { le + 1 } else { p.n }
+        }
+        if !h.quoted && end > from { p.text(from, end) }
+    }
+}
+
+/// Bash takes the rest of the script for the document, and says so.
+fn Sh.no_end(mut p: Sh, a: u64, b: u64) {
+    if !p.deep || p.quiet > 0 { return }
+    let m = "no line below is just the word after '<<' (${p.txt(a, b)}): the here-document takes the rest of the script"
+    p.warn(a, b, D_WARN, "heredoc", m)
+}
+
+/// Expansions in the text of a here-document.
+fn Sh.text(mut p: Sh, a: u64, b: u64) {
+    let i = p.i
+    let n = p.n
+    let failed = p.failed
+    p.quiet += 1
+    p.i = a
+    p.n = b
+    while p.i < p.n {
+        let c = p.s[p.i]
+        if c == '$' { let _ = p.dollar(true) } else if c == '`' { p.backtick() } else if c == '\\' { p.skip_two() } else { p.i += 1 }
+    }
+    p.quiet -= 1
+    p.failed = failed
+    p.i = i
+    p.n = n
+}
