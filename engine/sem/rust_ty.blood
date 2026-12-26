@@ -1,0 +1,912 @@
+/// Rust types: reading them, their members, and the arguments generic calls are given.
+///
+/// References vanish: `&T` is `T`, since methods are found through them anyway. Predeclared
+/// types are `TY_BUILTIN` with these names: the primitives, `int` and `float` for bare literals,
+/// `slice` (arrays too), `tuple`, `ptr`, `never`, `fn` with its result first and then its
+/// parameters, and `future` for what an `async fn` gives. A trait used as a type is an instance
+/// of the trait; `Trait<Item = X>` carries `X` as an argument named `=Item`.
+namespace langserve
+
+/// A type parameter, or `impl A + B`: `args` are its bounds. While inferring a call, `ptr` is one
+/// more than the number of the parameter it stands for.
+pub const TY_PARAM: u8 = 7
+
+const RS_ANY: u8 = 0
+const RS_FIELD: u8 = 1
+const RS_METHOD: u8 = 2
+const RS_ASSOC: u8 = 3
+
+const RS_FNS: [u32; 6] = [hash(b"Fn"), hash(b"FnMut"), hash(b"FnOnce"), hash(b"AsyncFn"), hash(b"AsyncFnMut"), hash(b"AsyncFnOnce")]
+const RS_MARKERS: [u32; 8] = [hash(b"Send"), hash(b"Sync"), hash(b"Sized"), hash(b"Unpin"), hash(b"Copy"), hash(b"UnwindSafe"), hash(b"RefUnwindSafe"), hash(b"Freeze")]
+const RS_ITEM: u32 = hash(b"Item")
+const RS_OUTPUT: u32 = hash(b"Output")
+const RS_TARGET: u32 = hash(b"Target")
+const RS_INTS: [str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"]
+
+pub fn rs_inst(t: Ty) -> Ty { if t.k == TY_PARAM { t.clone() } else { t.instance() } }
+fn rs_never() -> Ty { Ty.builtin("never") }
+pub fn rs_unit() -> Ty { Ty.of("tuple", []) }
+
+/// Whether `t` is the embedded library's type `name`.
+pub fn Q.rust_is(q: Q, t: Ty, name: str) -> bool { t.k == TY_INST && t.r.file == q.rust_std() && t.r.file != NONE && q.w.x.name(t.r) == name }
+
+/// The embedded library's type `name` with `args`.
+pub fn Q.rust_lib(q: Q, name: str, move args: Vec<Ty>) -> Ty {
+    let s = q.rust_std()
+    for r in q.w.x.named(hash(std.bytes.of_str(name))) { if r.file == s && is_type_kind(q.w.x.sym(r).kind) { return Ty { k: TY_INST, r, args } } }
+    Ty {}
+}
+
+// ---- Type parameters
+
+/// The parameters in a declaration's `<...>; where ...` text, with token ranges for what bounds
+/// each and what it defaults to.
+struct RsParams { src: Vec<u8>, toks: Vec<Tok>, ps: Vec<RsParam> }
+@derive(Copy)
+struct RsParam { h: u32, name: Tok, a: u64, b: u64, da: u64, db: u64, decl: bool }
+
+fn rs_params(text: [u8]) -> RsParams {
+    let o = RsParams { src: text.to_vec(), toks: [], ps: [] }
+    if text.len == 0 { return o }
+    lex(.Rust, o.src, mut o.toks)
+    let n = o.toks.len() - 1
+    let i: u64 = 0
+    let decl = true
+    while i < n {
+        // One parameter or predicate, up to a comma or semicolon outside brackets.
+        let e = i
+        let colon: u64 = 0
+        let eq: u64 = 0
+        while e < n && !is_punct(o.toks[e], COMMA) && !is_punct(o.toks[e], SEMI) {
+            let t = o.toks[e]
+            if is_punct(t, COLON) && colon == 0 { colon = e }
+            if is_punct(t, EQ) && eq == 0 { eq = e }
+            e = if is_punct(t, LT) { past_angles(o.toks, e) } else if is_open(t) { past_group(o.toks, e) } else { e + 1 }
+        }
+        if e > n { e = n }
+        let s = i
+        if s < e && o.toks[s].kind == T_IDENT && o.toks[s].h == RS_FOR && is_punct(o.toks[s + 1], LT) { s = past_angles(o.toks, s + 1) }
+        let konst = s < e && o.toks[s].kind == T_IDENT && o.toks[s].h == RS_CONST
+        if konst { s += 1 }
+        // Predicates count when they bound a bare name.
+        if s < e && o.toks[s].kind == T_IDENT && (decl || colon == s + 1) {
+            let p = RsParam { h: o.toks[s].h, name: o.toks[s], a: 0, b: 0, da: 0, db: 0, decl }
+            let stop = if eq > 0 { eq } else { e }
+            if colon > 0 && !konst { p.a = colon + 1; p.b = stop }
+            if eq > 0 && !konst { p.da = eq + 1; p.db = e }
+            o.ps.push(p)
+        }
+        if e < n && is_punct(o.toks[e], SEMI) { decl = false }
+        i = e + 1
+    }
+    o
+}
+
+/// Names of the parameters a declaration's text lists, lifetimes left out.
+pub fn rust_tparams_of(f: File, t: Txt) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if t.len == 0 { return out }
+    for p in rs_params(f.bytes(t)).ps { if p.decl { out.push(p.h) } }
+    out
+}
+
+/// The type parameter `h` of `owner`, with its bounds.
+pub fn Q.rust_param(mut q: Q, owner: Ref, h: u32) -> Ty {
+    let y = q.w.x.sym(owner)
+    let ps = rs_params(q.w.x.files[owner.file.to_u64()].file.bytes(y.tparams))
+    let o = Ty { k: TY_PARAM }
+    if q.depth > RS_DEPTH || q.burn() { return o }
+    for p in ps.ps {
+        if p.h != h { continue }
+        if o.name == "" { o.name = std.text.from_utf8_lossy(ps.src[p.name.at.to_u64()..p.name.end.to_u64()]) }
+        if p.b <= p.a { continue }
+        let none: Vec<Local> = []
+        let ord: Vec<u32> = []
+        let an: Vec<Anon> = []
+        let cx = Cx { src: ps.src.view_of(), toks: ps.toks.view_of(), locals: none.view_of(), order: ord.view_of(), file: owner.file, lang: .Rust, owner: y.parent, env: Env { hs: [h], ts: [Ty { k: TY_PARAM, name: o.name.clone() }] }, anon: an.view_of() }
+        q.depth += 1
+        let b = q.rust_bounds(cx, p.a, p.b)
+        q.depth -= 1
+        for t in b { if o.args.len() < 12 { o.args.push(t.clone()) } }
+    }
+    o
+}
+
+/// Each bound of `A + B + 'a + ?Sized` that says something about members.
+priv fn Q.rust_bounds(mut q: Q, cx: Cx, a: u64, b: u64) -> Vec<Ty> {
+    let out: Vec<Ty> = []
+    let i = a
+    while i < b {
+        let e = i
+        while e < b && !is_punct(cx.toks[e], PLUS) { e = if is_punct(cx.toks[e], LT) { past_angles(cx.toks, e) } else if is_open(cx.toks[e]) { past_group(cx.toks, e) } else { e + 1 } }
+        if e > b { e = b }
+        let s = i
+        while s < e && (is_punct(cx.toks[s], QUES) || is_punct(cx.toks[s], TILDE) || cx.toks[s].kind == T_IDENT && (cx.toks[s].h == RS_CONST || cx.toks[s].h == RS_ASYNC)) { s += 1 }
+        if s < e && cx.toks[s].kind == T_IDENT && cx.toks[s].h == RS_FOR && is_punct(cx.toks[s + 1], LT) { s = past_angles(cx.toks, s + 1) }
+        if s < e && cx.toks[s].kind != T_LIFETIME && !(e == s + 1 && has(RS_MARKERS, cx.toks[s].h)) {
+            let t = q.rust_type_one(cx, s, e)
+            if t.known() { out.push(t) }
+        }
+        i = e + 1
+    }
+    out
+}
+
+/// What the parameters in force at `r` stand for: those of the impl, trait or type around it are
+/// `args` in order, and `Self` is `me` when known. A function's own stay open.
+pub fn Q.rust_env(q: Q, r: Ref, args: Vec<Ty>, me: Ty) -> Env {
+    let e = Env {}
+    if me.known() { e.hs.push(RS_BIGSELF); e.ts.push(me.clone()) }
+    if r.sym == NONE { return e }
+    let f = q.w.x.files[r.file.to_u64()].file
+    let own = enclosing_type(f, r.sym)
+    let k = f.syms[r.sym.to_u64()].kind
+    if is_type_kind(k) && (k != K_ALIAS || own == NONE) { own = r.sym }
+    if own == NONE { return e }
+    let i: u64 = 0
+    for h in rust_tparams_of(f, f.syms[own.to_u64()].tparams) {
+        // One nobody gave is unknown, not the parameter itself.
+        e.hs.push(h)
+        e.ts.push(if i < args.len() && !args[i].name.starts_with("=") { args[i].clone() } else { Ty {} })
+        i += 1
+    }
+    e
+}
+
+/// Evaluates type text as written in `file` inside `owner`.
+pub fn Q.rust_eval(mut q: Q, file: u32, owner: u32, move env: Env, text: [u8]) -> Ty {
+    if text.len == 0 || q.depth > RS_DEPTH || q.burn() { return Ty {} }
+    let src: Vec<u8> = text.to_vec()
+    let toks: Vec<Tok> = []
+    lex(.Rust, src, mut toks)
+    let n = toks.len() - 1
+    if n == 0 { return Ty {} }
+    let none: Vec<Local> = []
+    let ord: Vec<u32> = []
+    let an: Vec<Anon> = []
+    let cx = Cx { src: src.view_of(), toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file, lang: .Rust, owner, env, anon: an.view_of() }
+    q.depth += 1
+    let t = q.rust_type_at(cx, 0, n)
+    q.depth -= 1
+    t
+}
+
+/// The type `Self` is around `owner`.
+pub fn Q.rust_self(mut q: Q, file: u32, owner: u32) -> Ty {
+    if owner == NONE { return Ty {} }
+    let f = q.w.x.files[file.to_u64()].file
+    let t = enclosing_type(f, owner)
+    if t == NONE { return Ty {} }
+    let y = f.syms[t.to_u64()]
+    if y.kind == K_IMPL { return q.rust_impl_type(Ref { file, sym: t }) }
+    let args: Vec<Ty> = []
+    for h in rust_tparams_of(f, y.tparams) { args.push(q.rust_param(Ref { file, sym: t }, h)) }
+    Ty { k: TY_INST, r: Ref { file, sym: t }, args }
+}
+
+/// The type an `impl` block is for, as written, its parameters standing for themselves.
+pub fn Q.rust_impl_type(mut q: Q, r: Ref) -> Ty {
+    let y = q.w.x.sym(r)
+    let text: Vec<u8> = q.w.x.files[r.file.to_u64()].file.side_text(y).to_vec()
+    q.rust_eval(r.file, r.sym, Env {}, text)
+}
+
+/// The declaration an impl block is for.
+priv fn Q.rust_impl_ref(mut q: Q, r: Ref) -> Ref {
+    if q.rs.impls.lookup(r) is .Some(t) { return t }
+    q.rs.impls.insert(r, Ref { file: NONE, sym: NONE })
+    let y = q.w.x.sym(r)
+    let text = std.text.from_utf8_lossy(q.w.x.files[r.file.to_u64()].file.side_text(y))
+    let out = Ref { file: NONE, sym: NONE }
+    // Mostly a bare name or path before `<`; anything else goes the long way.
+    let e: u64 = 0
+    while e < text.len() && (ident_byte(text.byte(e)) || text.byte(e) == ':') { e += 1 }
+    let t = if e > 0 && (e == text.len() || text.byte(e) == '<') { q.rust_use_hit(r.file, y.parent, text[0..e], NS_TYPE).ty } else { q.rust_impl_type(r) }
+    if (t.k == TY_TYPE || t.k == TY_INST) && q.w.x.sym(t.r).kind == K_ALIAS { t = q.rust_alias(t) }
+    if t.k == TY_TYPE || t.k == TY_INST { out = t.r }
+    else if t.k == TY_UNKNOWN && y.flags & S_LOCAL == 0 {
+        // Reached through a macro or a `cfg` we do not follow: a type of that name beside it.
+        for s in q.w.x.within(r.file, y.h) { if out.file == NONE && is_type_kind(q.w.x.sym(s).kind) { out = s } }
+    }
+    q.rs.impls.insert(r, out)
+    out
+}
+
+/// The trait an impl block implements.
+pub fn Q.rust_impl_trait(mut q: Q, r: Ref) -> Ref {
+    if q.rs.traits.lookup(r) is .Some(t) { return t }
+    q.rs.traits.insert(r, Ref { file: NONE, sym: NONE })
+    let y = q.w.x.sym(r)
+    if y.ty.len == 0 { return Ref { file: NONE, sym: NONE } }
+    let text = q.w.x.str_of(r.file, y.ty)
+    let a: u64 = 0
+    while a < text.len() && (text.byte(a) == '!' || text.byte(a) == ' ') { a += 1 }
+    if text[a..].starts_with("const ") { a += 6 }
+    if text[a..].starts_with("::") { a += 2 }
+    let e = a
+    while e < text.len() && (ident_byte(text.byte(e)) || text.byte(e) == ':') { e += 1 }
+    let hit = q.rust_use_hit(r.file, y.parent, text[a..e], NS_TYPE)
+    let out = if hit.def == DEF_SYM && q.w.x.sym(hit.r).kind == K_INTERFACE { hit.r } else { Ref { file: NONE, sym: NONE } }
+    q.rs.traits.insert(r, out)
+    out
+}
+
+/// An alias's type with its arguments, or defaults, in place.
+pub fn Q.rust_alias(mut q: Q, t: Ty) -> Ty {
+    let y = q.w.x.sym(t.r)
+    if y.kind != K_ALIAS || y.ty.len == 0 || q.depth > RS_DEPTH || q.burn() { return Ty {} }
+    let env = q.rust_env(t.r, t.args, Ty {})
+    let ps = rs_params(q.w.x.files[t.r.file.to_u64()].file.bytes(y.tparams))
+    for i in 0..ps.ps.len() {
+        let p = ps.ps[i]
+        if i < t.args.len() || p.db <= p.da { continue }
+        let text: Vec<u8> = ps.src[ps.toks[p.da].at.to_u64()..ps.toks[p.db - 1].end.to_u64()].to_vec()
+        let d = q.rust_eval(t.r.file, y.parent, Env {}, text)
+        env.hs.push(p.h)
+        env.ts.push(d)
+    }
+    let text: Vec<u8> = q.w.x.files[t.r.file.to_u64()].file.bytes(y.ty).to_vec()
+    let u = q.rust_eval(t.r.file, t.r.sym, move env, text)
+    if t.k == TY_TYPE { u.as_type() } else { u }
+}
+
+// ---- Reading types
+
+pub fn Q.rust_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
+    // `A + B`, after `dyn` or `impl` or as a bound list.
+    let i = a
+    while i < b && !is_punct(cx.toks[i], PLUS) { i = if is_punct(cx.toks[i], LT) { past_angles(cx.toks, i) } else if is_open(cx.toks[i]) { past_group(cx.toks, i) } else { i + 1 } }
+    if i >= b { return q.rust_type_one(cx, a, b) }
+    let s = a
+    while s < b && (is_punct(cx.toks[s], AMP) || cx.toks[s].kind == T_LIFETIME || cx.toks[s].kind == T_IDENT && (cx.toks[s].h == RS_MUT || cx.toks[s].h == RS_DYN || cx.toks[s].h == RS_IMPL)) { s += 1 }
+    let bs = q.rust_bounds(cx, s, b)
+    if bs.len() == 1 { return bs[0].clone() }
+    Ty { k: TY_PARAM, name: "impl", args: bs }
+}
+
+priv fn Q.rust_type_one(mut q: Q, cx: Cx, from: u64, b: u64) -> Ty {
+    let a = from
+    while a < b {
+        let t = cx.toks[a]
+        if t.kind == T_LIFETIME || is_punct(t, AMP) || is_punct(t, pk("&&")) || t.kind == T_IDENT && (t.h == RS_MUT || t.h == RS_DYN || t.h == RS_IMPL || t.h == RS_UNSAFE || t.h == RS_EXTERN) || t.kind == T_STR { a += 1 } else { break }
+    }
+    if a >= b || q.burn() { return Ty {} }
+    let t = cx.toks[a]
+    if is_punct(t, STAR) && a + 1 < b { return Ty.of("ptr", [q.rust_type_one(cx, if cx.toks[a + 1].h == RS_CONST { a + 2 } else { a + 1 }, b)]) }
+    if is_punct(t, BANG) { return rs_never() }
+    if is_punct(t, LP) {
+        let e = past_group(cx.toks, a)
+        let parts = rust_split(cx.toks, a + 1, e - 1)
+        let args: Vec<Ty> = []
+        for k in 0..parts.len() - 1 { if parts[k] < parts[k + 1] - 1 { args.push(q.rust_type_at(cx, parts[k], parts[k + 1] - 1)) } }
+        if args.len() == 1 && parts.len() == 2 { return args[0].clone() }
+        return Ty.of("tuple", move args)
+    }
+    if is_punct(t, LB) {
+        let e = past_group(cx.toks, a) - 1
+        return Ty.of("slice", [q.rust_type_at(cx, a + 1, rust_find(cx.toks, a + 1, e, SEMI))])
+    }
+    if t.kind == T_IDENT && t.h == RS_FN { return q.rust_fn_type(cx, a, b) }
+    if t.kind == T_IDENT && t.h == RS_FOR && a + 1 < b && is_punct(cx.toks[a + 1], LT) { return q.rust_type_one(cx, past_angles(cx.toks, a + 1), b) }
+    if t.h == UNDERSCORE && t.kind == T_IDENT { return Ty {} }
+    if t.kind != T_IDENT && !is_punct(t, LT) && !is_punct(t, PATHSEP) { return Ty {} }
+    if t.kind == T_IDENT && has(RS_FNS, t.h) { return q.rust_fn_type(cx, a, b) }
+    let p = q.rust_path_at(cx, a, b, true, NS_TYPE)
+    if p.end > 0 && p.end < b && is_punct(cx.toks[p.end], LP) && has(RS_FNS, cx.toks[p.end - 1].h) { return q.rust_fn_type(cx, p.end - 1, b) }
+    let ty = rs_inst(p.hit.ty)
+    if ty.k == TY_INST && q.w.x.sym(ty.r).kind == K_ALIAS { return q.rust_alias(ty) }
+    ty
+}
+
+/// `fn(A) -> B` and `Fn(A) -> B`: the result, then the parameters.
+priv fn Q.rust_fn_type(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
+    let i = a + 1
+    let args: Vec<Ty> = [rs_unit()]
+    if i < b && is_punct(cx.toks[i], LP) {
+        let e = past_group(cx.toks, i)
+        let parts = rust_split(cx.toks, i + 1, e - 1)
+        for k in 0..parts.len() - 1 {
+            let s = parts[k]
+            let z = parts[k + 1] - 1
+            if s >= z { continue }
+            // `fn(name: T)`.
+            if s + 1 < z && cx.toks[s].kind == T_IDENT && is_punct(cx.toks[s + 1], COLON) { s += 2 }
+            args.push(q.rust_type_at(cx, s, z))
+        }
+        if e < b && is_punct(cx.toks[e], ARROW) { args[0] = q.rust_type_at(cx, e + 1, b) }
+        // Calling an async closure's bound gives a future.
+        let name = cx.toks[a].h
+        if name == hash(b"AsyncFn") || name == hash(b"AsyncFnMut") || name == hash(b"AsyncFnOnce") { args[0] = Ty.of("future", [args[0].clone()]) }
+    } else { args[0] = Ty {} }
+    Ty.of("fn", move args)
+}
+
+/// A path and what its last segment refers to, with the `::<...>` given to it.
+pub struct RsPath { pub hit: Hit, pub end: u64, pub args: Vec<Ty> }
+
+/// Reads the path at `a`. In types `<` opens arguments by itself; elsewhere only after `::`.
+pub fn Q.rust_path_at(mut q: Q, cx: Cx, a: u64, b: u64, types: bool, ns: u8) -> RsPath {
+    let cur = Hit.none()
+    let first = true
+    let i = a
+    let via = Ty {}
+    if is_punct(cx.toks[a], LT) {
+        // `<T as Trait>::name`
+        let e = past_angles(cx.toks, a)
+        let s = a + 1
+        while s < e - 1 && !(cx.toks[s].kind == T_IDENT && cx.toks[s].h == RS_AS) { s = if is_punct(cx.toks[s], LT) { past_angles(cx.toks, s) } else if is_open(cx.toks[s]) { past_group(cx.toks, s) } else { s + 1 } }
+        let t = q.rust_type_at(cx, a + 1, if s < e { s } else { e })
+        if s + 1 < e - 1 { via = q.rust_type_at(cx, s + 1, e - 1) }
+        cur = Hit { def: DEF_BUILTIN, ty: t.as_type() }
+        first = false
+        i = e
+        if i + 1 >= b || !is_punct(cx.toks[i], PATHSEP) { return RsPath { hit: cur, end: if i < b { i } else { b }, args: [] } }
+        i += 1
+    } else if is_punct(cx.toks[a], PATHSEP) { i += 1 }
+    let scope = if cx.doc { NONE } else { q.rust_scope(cx.file, cx.owner) }
+    let args: Vec<Ty> = []
+    while i < b && cx.toks[i].kind == T_IDENT {
+        let t = cx.toks[i]
+        let k = i + 1
+        args = []
+        let g = NONE.to_u64()
+        if k < b && types && is_punct(cx.toks[k], LT) { g = k }
+        if k + 1 < b && is_punct(cx.toks[k], PATHSEP) && is_punct(cx.toks[k + 1], LT) { g = k + 1 }
+        if g != NONE.to_u64() {
+            k = past_angles(cx.toks, g)
+            if k > b { k = b }
+            args = q.rust_args(cx, g + 1, k - 1)
+        }
+        let last = !(k + 1 < b && is_punct(cx.toks[k], PATHSEP) && cx.toks[k + 1].kind == T_IDENT)
+        let n = if last { ns } else { NS_TYPE }
+        if first { cur = q.rust_ident(cx, t.h, t.at, n) }
+        else if via.known() && cur.ty.known() { cur = q.rust_via(cur.ty, via, t.h) }
+        else if !cur.ty.known() { cur = if via.known() { q.rust_assoc(via, t.h, n) } else { Hit.none() } }
+        else { cur = q.rust_seg(cx.file, scope, cur, false, t.h, n, 0) }
+        via = Ty {}
+        first = false
+        if args.len() > 0 && (cur.ty.k == TY_TYPE || cur.ty.k == TY_BUILTIN_TYPE || cur.ty.k == TY_INST) { cur.ty.args = args.clone() }
+        i = k
+        if last { break }
+        i += 1
+    }
+    RsPath { hit: cur, end: i, args }
+}
+
+/// The arguments between angle brackets; bindings are named `=Item`.
+fn Q.rust_args(mut q: Q, cx: Cx, a: u64, b: u64) -> Vec<Ty> {
+    let out: Vec<Ty> = []
+    let bind: Vec<Ty> = []
+    let parts = rust_split(cx.toks, a, b)
+    for j in 0..parts.len() - 1 {
+        let s = parts[j]
+        let z = parts[j + 1] - 1
+        if s >= z || cx.toks[s].kind == T_LIFETIME { continue }
+        if s + 1 < z && cx.toks[s].kind == T_IDENT && (is_punct(cx.toks[s + 1], EQ) || is_punct(cx.toks[s + 1], COLON)) {
+            let n = std.text.from_utf8_lossy(cx.src[cx.toks[s].at.to_u64()..cx.toks[s].end.to_u64()])
+            bind.push(Ty.of("=$n", [q.rust_type_at(cx, s + 2, z)]))
+        } else { out.push(q.rust_type_at(cx, s, z)) }
+    }
+    out.append_move(move bind)
+    out
+}
+
+// ---- Members
+
+/// What the callers of a member see: its owner's arguments, then `Self`.
+fn Q.rust_hit(mut q: Q, r: Ref, move args: Vec<Ty>, me: Ty) -> Hit {
+    let y = q.w.x.sym(r)
+    if is_callable(y.kind) {
+        args.push(rs_inst(me))
+        return Hit { def: DEF_SYM, r, ty: Ty { k: TY_FUNC, r, name: "self", args } }
+    }
+    if y.kind == K_ALIAS || y.kind == K_FIELD || y.kind == K_CONST || y.kind == K_VAR {
+        let env = q.rust_env(r, args, rs_inst(me))
+        let text: Vec<u8> = q.w.x.files[r.file.to_u64()].file.bytes(y.ty).to_vec()
+        let t = q.rust_eval(r.file, if y.parent == NONE { r.sym } else { y.parent }, move env, text)
+        if y.kind == K_ALIAS {
+            if !t.known() && y.ty.len == 0 { t = Ty { k: TY_PARAM, name: q.w.x.name(r) } }
+            t = t.as_type()
+        }
+        return Hit { def: DEF_SYM, r, ty: t }
+    }
+    if y.kind == K_VARIANT { return Hit { def: DEF_SYM, r, ty: q.rust_variant(r, args) } }
+    q.sym_hit(r, args)
+}
+
+/// A variant as a value: a constructor when it has an unnamed payload, else its enum.
+priv fn Q.rust_variant(q: Q, r: Ref, args: Vec<Ty>) -> Ty {
+    let y = q.w.x.sym(r)
+    if y.tparams.len > 0 { return Ty { k: TY_FUNC, r, args: args.clone() } }
+    Ty { k: TY_INST, r: Ref { file: r.file, sym: y.parent }, args: args.clone() }
+}
+
+/// The shared evaluator's entry: a symbol's value with its owner's arguments.
+pub fn Q.rust_sym_ty(mut q: Q, r: Ref, args: Vec<Ty>) -> Ty {
+    let y = q.w.x.sym(r)
+    if y.kind == K_MODULE { return q.rust_mod_ty(r) }
+    if y.kind == K_VARIANT { return q.rust_variant(r, args) }
+    if is_type_kind(y.kind) && (y.kind != K_ALIAS || y.parent == NONE || q.w.x.sym(Ref { file: r.file, sym: y.parent }).kind == K_MODULE || is_callable(q.w.x.sym(Ref { file: r.file, sym: y.parent }).kind)) { return Ty { k: TY_TYPE, r, args: args.clone() } }
+    if y.kind == K_MACRO { return Ty { k: TY_FUNC, r } }
+    let me = if y.parent == NONE { Ty {} } else { q.rust_self(r.file, y.parent) }
+    q.rust_hit(r, if args.len() > 0 { args.clone() } else { me.args.clone() }, me).ty
+}
+
+priv fn rs_fits(k: u8, want: u8) -> bool { want == RS_ANY || want == RS_FIELD && k == K_FIELD || want == RS_METHOD && k != K_FIELD || want == RS_ASSOC && k == K_ALIAS }
+
+/// Traits that declare `h`.
+priv fn Q.rust_traits_with(mut q: Q, h: u32) -> Vec<Ref> {
+    if q.rs.with.lookup(h) is .Some(v) { return v }
+    let out: Vec<Ref> = []
+    for r in q.w.x.named(h) {
+        let p = Ref { file: r.file, sym: q.w.x.sym(r).parent }
+        if p.sym != NONE && q.w.x.sym(p).kind == K_INTERFACE && q.w.x.files[r.file.to_u64()].file.lang is .Rust { out.push(p) }
+    }
+    q.rs.with.insert(h, out.clone())
+    out
+}
+
+/// `h` as a member of exactly `t`, without looking through pointers.
+priv fn Q.rust_on(mut q: Q, t: Ty, h: u32, want: u8, depth: u32) -> Hit {
+    if depth > 8 || q.burn() { return Hit.none() }
+    if t.k == TY_PARAM {
+        for b in t.args {
+            for a in b.args { if a.name.starts_with("=") && hash(std.bytes.of_str(a.name)[1..]) == h && want != RS_FIELD { return Hit { def: DEF_BUILTIN, path: a.name[1..].clone(), ty: a.arg(0).as_type() } } }
+            let m = q.rust_trait_item(b, h, want, t, depth + 1)
+            if m.found() { return m }
+        }
+        return Hit.none()
+    }
+    if t.k == TY_BUILTIN || t.k == TY_BUILTIN_TYPE {
+        if (t.name == "future" || t.name == "fn") && h == RS_OUTPUT { return Hit { def: DEF_BUILTIN, path: "Output", ty: t.arg(0).as_type() } }
+        if t.name == "slice" && h == RS_ITEM { return Hit { def: DEF_BUILTIN, path: "Item", ty: t.arg(0).as_type() } }
+        let m = q.rust_prim(t, t.name, h, want)
+        if m.found() { return m }
+        if has_str(RS_INTS, t.name) { return q.rust_prim(t, "int", h, want) }
+        if t.name == "f32" || t.name == "f64" { return q.rust_prim(t, "float", h, want) }
+        return Hit.none()
+    }
+    if t.k != TY_INST && t.k != TY_TYPE { return Hit.none() }
+    let y = q.w.x.sym(t.r)
+    if y.kind == K_ALIAS {
+        let u = q.rust_alias(t)
+        return if u.known() && !(u.k == t.k && u.r == t.r) { q.rust_on(u, h, want, depth + 1) } else { Hit.none() }
+    }
+    if y.kind == K_INTERFACE {
+        for a in t.args { if a.name.starts_with("=") && hash(std.bytes.of_str(a.name)[1..]) == h && want != RS_FIELD { return Hit { def: DEF_BUILTIN, path: a.name[1..].clone(), ty: a.arg(0).as_type() } } }
+        return q.rust_trait_item(t, h, want, t, depth + 1)
+    }
+    for r in q.rust_children(t.r, h) { if rs_fits(q.w.x.sym(r).kind, want) { return q.rust_hit(r, t.args.clone(), t) } }
+    if want == RS_FIELD { return Hit.none() }
+    // Impl items, inherent ones first.
+    let best = Hit.none()
+    let more: Vec<Ref> = []
+    let cands = q.w.x.members_of(y.h)
+    if y.flags & S_LOCAL != 0 {
+        let f = q.w.x.files[t.r.file.to_u64()].file
+        for i in 0..f.syms.len() { if f.syms[i].h == h && f.syms[i].own == y.h { cands.push(Ref { file: t.r.file, sym: i.to_u32() }) } }
+    }
+    let via_trait = false
+    for r in cands {
+        let z = q.w.x.sym(r)
+        if z.h != h || !rs_fits(z.kind, want) || z.parent == NONE { continue }
+        let p = Ref { file: r.file, sym: z.parent }
+        let pk_ = q.w.x.sym(p)
+        if pk_.kind != K_IMPL { continue }
+        if q.rust_impl_ref(p) != t.r { continue }
+        let args = q.rust_impl_args(p, t)
+        if !args.1 { if !more.contains(r) { more.push(r) }; continue }
+        if !best.found() || via_trait && pk_.own == 0 {
+            if best.found() { more.push(best.r) }
+            best = q.rust_hit(r, args.0.clone(), t)
+            via_trait = pk_.own != 0
+        } else { more.push(r) }
+    }
+    if best.found() {
+        best.more = more
+        return best
+    }
+    // Default methods of the traits it implements.
+    let ts = q.rust_traits_with(h)
+    if ts.len() > 0 {
+        let n: u64 = 0
+        for r in q.w.x.named(y.h) {
+            let z = q.w.x.sym(r)
+            if z.kind != K_IMPL || z.own == 0 { continue }
+            n += 1
+            if n > 200 { break }
+            let could = false
+            for tr in ts { if q.w.x.sym(tr).h == z.own || z.own != 0 && q.w.x.sym(tr).kind == K_INTERFACE { could = true } }
+            if !could || q.rust_impl_ref(r) != t.r { continue }
+            let tr = q.rust_impl_trait(r)
+            if tr.file == NONE { continue }
+            for c in q.rust_children(tr, h) { if rs_fits(q.w.x.sym(c).kind, want) {
+                let args = q.rust_impl_args(r, t)
+                let env = q.rust_env(r, args.0, t)
+                let text: Vec<u8> = q.w.x.files[r.file.to_u64()].file.bytes(z.ty).to_vec()
+                let tt = q.rust_eval(r.file, r.sym, move env, text)
+                return q.rust_hit(c, tt.args.clone(), t)
+            } }
+        }
+    }
+    if more.len() > 0 { return q.rust_hit(more[0], [], t) }
+    Hit.none()
+}
+
+/// An item of trait `b`, or of the traits it extends, for a value of type `me`.
+fn Q.rust_trait_item(mut q: Q, b: Ty, h: u32, want: u8, me: Ty, depth: u32) -> Hit {
+    if depth > 8 || q.burn() { return Hit.none() }
+    if b.k == TY_PARAM || b.k == TY_BUILTIN { return q.rust_on(b, h, want, depth + 1) }
+    if b.k != TY_INST { return Hit.none() }
+    let y = q.w.x.sym(b.r)
+    if y.kind == K_ALIAS { return q.rust_trait_item(q.rust_alias(b), h, want, me, depth + 1) }
+    for r in q.rust_children(b.r, h) { if rs_fits(q.w.x.sym(r).kind, want) { return q.rust_hit(r, b.args.clone(), me) } }
+    if y.kind != K_INTERFACE || y.ty.len == 0 { return Hit.none() }
+    for s in q.rust_supers(b) {
+        let m = q.rust_trait_item(s, h, want, me, depth + 1)
+        if m.found() { return m }
+    }
+    Hit.none()
+}
+
+/// The traits a trait extends.
+priv fn Q.rust_supers(mut q: Q, b: Ty) -> Vec<Ty> {
+    let y = q.w.x.sym(b.r)
+    if y.ty.len == 0 { return [] }
+    let env = q.rust_env(b.r, b.args, Ty {})
+    let text: Vec<u8> = q.w.x.files[b.r.file.to_u64()].file.bytes(y.ty).to_vec()
+    let s = q.rust_eval(b.r.file, b.r.sym, move env, text)
+    if s.k == TY_PARAM { s.args.clone() } else if s.known() { [s] } else { [] }
+}
+
+priv fn has_str(set: [str], s: str) -> bool {
+    for x in set { if x == s { return true } }
+    false
+}
+
+/// A member of a primitive, from the impls written for `name`.
+priv fn Q.rust_prim(mut q: Q, t: Ty, name: str, h: u32, want: u8) -> Hit {
+    if want == RS_FIELD { return Hit.none() }
+    let n = hash(std.bytes.of_str(name))
+    for r in q.w.x.members_of(n) {
+        let z = q.w.x.sym(r)
+        if z.h == h && rs_fits(z.kind, want) && z.parent != NONE && q.w.x.sym(Ref { file: r.file, sym: z.parent }).kind == K_IMPL { return q.rust_hit(r, t.args.clone(), t) }
+    }
+    if q.rust_traits_with(h).len() == 0 { return Hit.none() }
+    for r in q.w.x.named(n) {
+        let z = q.w.x.sym(r)
+        if z.kind != K_IMPL || z.own == 0 { continue }
+        let tr = q.rust_impl_trait(r)
+        if tr.file == NONE { continue }
+        for c in q.rust_children(tr, h) { if rs_fits(q.w.x.sym(c).kind, want) { return q.rust_hit(c, [], t) } }
+    }
+    Hit.none()
+}
+
+/// What a smart pointer points to: `Deref::Target`.
+pub fn Q.rust_deref(mut q: Q, t: Ty) -> Ty {
+    if t.is_b("ptr") { return Ty {} }
+    if t.k != TY_INST && t.k != TY_PARAM { return Ty {} }
+    let m = q.rust_on(t, RS_TARGET, RS_ASSOC, 0)
+    if m.def == DEF_NONE { Ty {} } else { rs_inst(m.ty) }
+}
+
+/// Traits every type may have by derive or by blanket impls we need not see.
+priv fn Q.rust_common(mut q: Q, t: Ty, h: u32, want: u8) -> Hit {
+    let s = q.rust_std()
+    for tr in q.rust_traits_with(h) {
+        if tr.file != s { continue }
+        let m = q.rust_scope(s, tr.sym)
+        if m == NONE { continue }
+        let mh = q.w.x.sym(Ref { file: s, sym: m }).h
+        if mh == hash(b"iter") || mh == hash(b"io") || mh == hash(b"future") || mh == hash(b"ops") { continue }
+        for c in q.rust_children(tr, h) { if rs_fits(q.w.x.sym(c).kind, want) { return q.rust_hit(c, [], t) } }
+    }
+    Hit.none()
+}
+
+/// Whether `t` is known to implement the trait `tr`.
+priv fn Q.rust_does(mut q: Q, t: Ty, tr: Ref, depth: u32) -> bool {
+    if depth > 6 || q.burn() { return false }
+    if t.k == TY_PARAM { for b in t.args { if q.rust_does(b, tr, depth + 1) { return true } }; return false }
+    if t.k != TY_INST { return false }
+    if t.r == tr { return true }
+    let y = q.w.x.sym(t.r)
+    if y.kind == K_INTERFACE { for s in q.rust_supers(t) { if q.rust_does(s, tr, depth + 1) { return true } }; return false }
+    for r in q.w.x.named(y.h) { if q.w.x.sym(r).kind == K_IMPL && q.w.x.sym(r).own == q.w.x.sym(tr).h && q.rust_impl_ref(r) == t.r && q.rust_impl_trait(r) == tr { return true } }
+    false
+}
+
+/// A method of an extension trait: one with `impl<T: Bound> Trait for T`.
+priv fn Q.rust_ext(mut q: Q, t: Ty, h: u32, want: u8) -> Hit {
+    let maybe = Hit.none()
+    let n: u32 = 0
+    for tr in q.rust_traits_with(h) {
+        if tr.file == q.rust_std() { continue }
+        let y = q.w.x.sym(tr)
+        for r in q.w.x.members_of(y.h) {
+            let z = q.w.x.sym(r)
+            if z.kind != K_IMPL || z.tparams.len == 0 || q.rust_impl_trait(r) != tr { continue }
+            let ps = rust_tparams_of(q.w.x.files[r.file.to_u64()].file, z.tparams)
+            if !ps.contains(z.h) { continue }
+            for c in q.rust_children(tr, h) {
+                if !rs_fits(q.w.x.sym(c).kind, want) { continue }
+                let hit = q.rust_hit(c, [], t)
+                let p = q.rust_param(r, z.h)
+                for b in p.args { if b.k == TY_INST && q.rust_does(t, b.r, 0) { return hit } }
+                n += 1
+                maybe = hit
+            }
+        }
+    }
+    if n == 1 { maybe } else { Hit.none() }
+}
+
+/// Member `h` of a value, looking through references and smart pointers.
+pub fn Q.rust_member(mut q: Q, t: Ty, h: u32, want: u8) -> Hit {
+    if !t.known() || q.depth > RS_DEPTH { return Hit.none() }
+    q.depth += 1
+    let hit = q.rust_member_now(t, h, want)
+    q.depth -= 1
+    hit
+}
+
+priv fn Q.rust_member_now(mut q: Q, t: Ty, h: u32, want: u8) -> Hit {
+    let steps: Vec<Ty> = [t.clone()]
+    let whole = true
+    loop {
+        let u = steps[steps.len() - 1].clone()
+        let m = q.rust_on(u, h, want, 0)
+        if m.found() { return m }
+        let d = q.rust_deref(u)
+        if !d.known() {
+            if u.k == TY_INST && q.rust_on(u, RS_TARGET, RS_ASSOC, 0).found() { whole = false }
+            break
+        }
+        steps.push(d)
+        if steps.len() > 8 { break }
+    }
+    if want == RS_FIELD { return Hit.none() }
+    for u in steps {
+        let m = q.rust_ext(u, h, want)
+        if m.found() { return m }
+    }
+    if whole { return q.rust_common(steps[0], h, want) }
+    Hit.none()
+}
+
+/// `h` after `t::`: an associated function, constant or type, or a variant.
+pub fn Q.rust_assoc(mut q: Q, t: Ty, h: u32, ns: u8) -> Hit {
+    if q.depth > RS_DEPTH { return Hit.none() }
+    q.depth += 1
+    let want = if ns == NS_TYPE { RS_ASSOC } else { RS_METHOD }
+    let hit = q.rust_on(t, h, want, 0)
+    if !hit.found() && want == RS_ASSOC { hit = q.rust_on(t, h, RS_METHOD, 0) }
+    if !hit.found() { hit = q.rust_ext(rs_inst(t), h, want) }
+    if !hit.found() { hit = q.rust_common(rs_inst(t), h, want) }
+    q.depth -= 1
+    hit
+}
+
+/// `<t as tr>::h`.
+priv fn Q.rust_via(mut q: Q, t: Ty, tr: Ty, h: u32) -> Hit {
+    let m = q.rust_on(rs_inst(t), h, RS_METHOD, 0)
+    if m.found() { return m }
+    // `<Vec<T> as Deref>::Target` and the like go through pointers for the embedded library.
+    if h == RS_TARGET { let d = q.rust_deref(rs_inst(t)); return Hit { def: DEF_BUILTIN, path: "Target", ty: (if d.known() { d } else { rs_inst(t) }).as_type() } }
+    q.rust_trait_item(rs_inst(tr), h, RS_METHOD, rs_inst(t), 0)
+}
+
+/// An associated type of `t`, through pointers.
+pub fn Q.rust_proj(mut q: Q, t: Ty, h: u32) -> Ty {
+    let u = t.clone()
+    for _i in 0..6 {
+        let m = q.rust_on(u, h, RS_ASSOC, 0)
+        if m.found() { return rs_inst(m.ty) }
+        u = q.rust_deref(u)
+        if !u.known() { break }
+    }
+    Ty {}
+}
+
+/// What `for` yields over `t`.
+pub fn Q.rust_elem(mut q: Q, t: Ty) -> Ty { q.rust_proj(t, RS_ITEM) }
+
+pub fn Q.rust_await(mut q: Q, t: Ty) -> Ty { q.rust_proj(t, RS_OUTPUT) }
+
+// ---- Inference
+
+/// Matches `p`, whose open parameters carry a number, against `a`, filling `got`. False only when
+/// the two cannot be the same type.
+pub fn Q.rust_unify(mut q: Q, p: Ty, a: Ty, mut got: Vec<Ty>, depth: u32) -> bool {
+    if p.k == TY_PARAM && p.ptr > 0 {
+        let i = p.ptr.to_u64() - 1
+        if i < got.len() && !got[i].known() && a.known() { got[i] = rs_inst(a) }
+        return true
+    }
+    if depth > 12 || !p.known() || !a.known() || p.k == TY_PARAM || a.k == TY_PARAM { return true }
+    if p.is_b("fn") && a.is_b("fn") {
+        for i in 0..p.args.len() { if i < a.args.len() { let _ = q.rust_unify(p.args[i], a.args[i], mut got, depth + 1) } }
+        return true
+    }
+    if p.k == TY_INST && a.k == TY_INST {
+        if p.r != a.r {
+            // A trait asks for any implementor; what it binds is an associated type of it.
+            if q.w.x.sym(p.r).kind == K_INTERFACE {
+                for x in p.args { if x.name.starts_with("=") { let u = q.rust_proj(a, hash(std.bytes.of_str(x.name)[1..])); let _ = q.rust_unify(x.arg(0), u, mut got, depth + 1) } }
+                return true
+            }
+            let d = q.rust_deref(a)
+            return d.known() && depth < 4 && q.rust_unify(p, d, mut got, depth + 1)
+        }
+        let ok = true
+        for i in 0..p.args.len() { if i < a.args.len() && !q.rust_unify(p.args[i], a.args[i], mut got, depth + 1) { ok = false } }
+        return ok
+    }
+    if p.k == TY_BUILTIN && a.k == TY_BUILTIN {
+        if p.name != a.name {
+            let n = p.name
+            return a.name == "never" || a.name == "int" && has_str(RS_INTS, n) || a.name == "float" && (n == "f32" || n == "f64")
+        }
+        let ok = true
+        for i in 0..p.args.len() { if i < a.args.len() && !q.rust_unify(p.args[i], a.args[i], mut got, depth + 1) { ok = false } }
+        return ok
+    }
+    if a.k == TY_INST && p.k == TY_BUILTIN {
+        let d = q.rust_deref(a)
+        return d.known() && depth < 4 && q.rust_unify(p, d, mut got, depth + 1)
+    }
+    false
+}
+
+/// Parameters `names` as open variables.
+fn rs_open(names: Vec<u32>) -> Env {
+    let e = Env {}
+    for i in 0..names.len() { if i < 200 { e.hs.push(names[i]); e.ts.push(Ty { k: TY_PARAM, name: "_", ptr: (i + 1).to_u8() }) } }
+    e
+}
+
+/// The arguments an impl's parameters take for its type to be `t`, and whether it can be.
+priv fn Q.rust_impl_args(mut q: Q, r: Ref, t: Ty) -> (Vec<Ty>, bool) {
+    let y = q.w.x.sym(r)
+    let f = q.w.x.files[r.file.to_u64()].file
+    let names = rust_tparams_of(f, y.tparams)
+    if t.args.len() == 0 { return ([], true) }
+    let text: Vec<u8> = f.side_text(y).to_vec()
+    let has_args = false
+    for c in text { if c == '<' { has_args = true } }
+    if !has_args { return ([], true) }
+    let got: Vec<Ty> = Vec.filled<Ty>(names.len(), Ty {})
+    let p = q.rust_eval(r.file, r.sym, rs_open(names), text)
+    let ok = !p.known() || q.rust_unify(p, rs_inst(t), mut got, 0)
+    (got, ok)
+}
+
+/// A callable's written signature, cut into parameters.
+pub struct RsSig { pub src: Vec<u8>, pub toks: Vec<Tok>, pub ps: Vec<(u64, u64)>, pub ra: u64, pub rb: u64 }
+
+pub fn Q.rust_sig(q: Q, r: Ref) -> RsSig {
+    let y = q.w.x.sym(r)
+    let o = RsSig { src: q.w.x.files[r.file.to_u64()].file.side_text(y).to_vec(), toks: [], ps: [], ra: 0, rb: 0 }
+    if o.src.len() == 0 { return o }
+    lex(.Rust, o.src, mut o.toks)
+    if !is_punct(o.toks[0], LP) { return o }
+    let e = past_group(o.toks, 0)
+    let parts = rust_split(o.toks, 1, e - 1)
+    for k in 0..parts.len() - 1 {
+        let s = parts[k]
+        let z = parts[k + 1] - 1
+        if s >= z { continue }
+        while s < z && is_punct(o.toks[s], HASH) { s = past_group(o.toks, s + 1) }
+        let c = rust_find(o.toks, s, z, COLON)
+        if c >= z {
+            // `self` in one of its spellings.
+            continue
+        }
+        if o.toks[s].h == RS_SELF && o.toks[s].kind == T_IDENT || o.toks[s].h == RS_MUT && o.toks[s + 1].h == RS_SELF { continue }
+        o.ps.push((c + 1, z))
+    }
+    if is_punct(o.toks[e], ARROW) {
+        o.ra = e + 1
+        let i = o.ra
+        let n = o.toks.len() - 1
+        while i < n && !(o.toks[i].kind == T_IDENT && o.toks[i].h == RS_WHERE) { i += 1 }
+        o.rb = i
+    }
+    o
+}
+
+/// Type of parameter `i` (receiver not counted) of callable `f`, with the callee's own parameters
+/// taken from `got` where inferred, and as their bounds where not.
+pub fn Q.rust_sig_param(mut q: Q, f: Ty, sig: RsSig, i: u64, env: Env) -> Ty {
+    if i >= sig.ps.len() || q.depth > RS_DEPTH { return Ty {} }
+    let none: Vec<Local> = []
+    let ord: Vec<u32> = []
+    let an: Vec<Anon> = []
+    let cx = Cx { src: sig.src.view_of(), toks: sig.toks.view_of(), locals: none.view_of(), order: ord.view_of(), file: f.r.file, lang: .Rust, owner: f.r.sym, env: Env { hs: env.hs.clone(), ts: env.ts.clone() }, anon: an.view_of() }
+    q.depth += 1
+    let t = q.rust_type_at(cx, sig.ps[i].0, sig.ps[i].1)
+    q.depth -= 1
+    t
+}
+
+/// The owner's arguments and `Self` of a callable's type, as an environment.
+pub fn Q.rust_fn_env(q: Q, f: Ty) -> Env {
+    let args = f.args.clone()
+    let me = Ty {}
+    if f.name == "self" && args.len() > 0 {
+        me = args[args.len() - 1].clone()
+        args.truncate(args.len() - 1)
+    }
+    q.rust_env(f.r, args, me)
+}
+
+/// The bounds of the callee's own parameter `h`, with `env` in force.
+pub fn Q.rust_param_in(mut q: Q, f: Ty, h: u32, env: Env) -> Ty {
+    let y = q.w.x.sym(f.r)
+    let ps = rs_params(q.w.x.files[f.r.file.to_u64()].file.bytes(y.tparams))
+    let o = Ty { k: TY_PARAM }
+    if q.depth > RS_DEPTH { return o }
+    for p in ps.ps {
+        if p.h != h || p.b <= p.a { continue }
+        let none: Vec<Local> = []
+        let ord: Vec<u32> = []
+        let an: Vec<Anon> = []
+        let cx = Cx { src: ps.src.view_of(), toks: ps.toks.view_of(), locals: none.view_of(), order: ord.view_of(), file: f.r.file, lang: .Rust, owner: f.r.sym, env: Env { hs: env.hs.clone(), ts: env.ts.clone() }, anon: an.view_of() }
+        q.depth += 1
+        for t in q.rust_bounds(cx, p.a, p.b) { o.args.push(t.clone()) }
+        q.depth -= 1
+    }
+    o
+}
+
+// ---- Printing
+
+/// A type as Rust writes it, `_` where unknown.
+pub fn Q.rust_show(q: Q, t: Ty) -> str {
+    let s = ""
+    q.rust_show_into(t, 0, mut s)
+    s
+}
+
+priv fn Q.rust_show_into(q: Q, t: Ty, depth: u32, mut s: str) {
+    if depth > 8 { s.push(".."); return }
+    if t.k == TY_UNKNOWN { s.push("_"); return }
+    if t.k == TY_BUILTIN || t.k == TY_BUILTIN_TYPE {
+        if t.name == "slice" { s.push("["); q.rust_show_into(t.arg(0), depth + 1, mut s); s.push("]"); return }
+        if t.name == "ptr" { s.push("*"); q.rust_show_into(t.arg(0), depth + 1, mut s); return }
+        if t.name == "tuple" { s.push("("); q.rust_show_list(t.args, 0, depth, mut s); s.push(if t.args.len() == 1 { ",)" } else { ")" }); return }
+        if t.name == "fn" {
+            s.push("fn(")
+            q.rust_show_list(t.args, 1, depth, mut s)
+            s.push(")")
+            if t.args.len() > 0 && !(t.args[0].is_b("tuple") && t.args[0].args.len() == 0) { s.push(" -> "); q.rust_show_into(t.args[0], depth + 1, mut s) }
+            return
+        }
+        if t.name == "future" { s.push("impl Future<Output = "); q.rust_show_into(t.arg(0), depth + 1, mut s); s.push(">"); return }
+        if t.name.starts_with("=") { s.push(t.name[1..]); s.push(" = "); q.rust_show_into(t.arg(0), depth + 1, mut s); return }
+        s.push(match t.name { "never" => "!", "int" => "i32", "float" => "f64", _ => t.name.clone() })
+        return
+    }
+    if t.k == TY_PARAM && t.name != "impl" && t.name != "" { s.push(t.name); return }
+    if t.k == TY_PARAM {
+        s.push("impl ")
+        for i in 0..t.args.len() { if i > 0 { s.push(" + ") }; q.rust_show_into(t.args[i], depth + 1, mut s) }
+        return
+    }
+    if t.r.file == NONE || t.r.sym == NONE { s.push("_"); return }
+    let n = q.w.x.name(t.r)
+    s.push(n)
+    let args = t.args.clone()
+    // The hasher and the initialiser's type are noise.
+    let most: u64 = if t.r.file != q.rust_std() { 99 } else if n == "HashMap" { 2 } else if n == "HashSet" || n == "LazyLock" || n == "LazyCell" { 1 } else { 99 }
+    if args.len() > most { args.truncate(most) }
+    if args.len() > 0 && t.k != TY_FUNC { s.push("<"); q.rust_show_list(args, 0, depth, mut s); s.push(">") }
+}
+
+priv fn Q.rust_show_list(q: Q, ts: Vec<Ty>, from: u64, depth: u32, mut s: str) {
+    for i in from..ts.len() {
+        if i > from { s.push(", ") }
+        q.rust_show_into(ts[i], depth + 1, mut s)
+    }
+}
