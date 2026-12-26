@@ -15,7 +15,7 @@ def f():
     e = [x * y + z for (x, y), z in [((2, 3), 5), (("o", 2), "!")]]
     t = e[1]
 #   ^ type: string
-    g = {w: i for i, w in enumerate("a b".split())}
+    g = {w: i for i, w in enumerate("a b".split(" "))}
     u = g["b"]
 #   ^ type: int
     return a, b, c, d, e, g

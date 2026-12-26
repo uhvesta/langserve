@@ -1,0 +1,60 @@
+# Working on langserve
+
+Very fast language servers written in [Blood](https://github.com/anomalyco/blood). They answer from the sources alone, better with a build
+system, and never fall over on failures. Usable as a library, from an editor (LSP) and by language models (MCP).
+
+## Order of work
+1. **The same index as the compiler.** For every name in valid, real code: the same definition, and the same inferred type. Wrong is
+   worse than unknown, unknown is worse than right.
+2. **Three modes**, once the answers are right: efficient (least memory), balanced, instant (fastest at any cost).
+3. **Full type checker parity**: every error of the compiler, on the same line, and no others.
+
+## How it is measured
+- `python3 tests/errors/score.py build/langserve tests/spec/<lang>`: small cases; `verify.py` there checks the cases themselves against
+  the compiler.
+- `python3 tests/parity/parity.py compare build/langserve -v`: real repositories against saved answers of the compilers. `names`
+  snapshots hold the definition and type of every name, the others planted mistakes. The compiler runs once, to record; never to compare.
+- `python3 tests/same_after_edits.py build/langserve PROJECT`: kept results equal checking everything again.
+Report both sides always: what is right, and what is wrong or unknown. Everything found on a real repository becomes the smallest
+project that shows it, in `tests/spec/<lang>/<rule>/`; a fix without a case is not finished.
+
+## Layout (engine = everything in one flat namespace `langserve`; adapters = `namespace adapters`)
+- `engine/syn/*` lexer + resilient hand-written parsers per language (`parse(lang, src, deep, mut Scratch)`), `File/Sym/Imp/Local`.
+- `engine/idx/*` index (`Index.named`, `.within(file,h)` = cheap per-file lookup, `.members_of`, `.find(path)`, `.dir_files`), discovery, jars.
+- `engine/proj/*` project model; `scan.blood` reads build files as text without running tools; `bzlmod.blood` resolver.
+- `engine/sem/*` resolution. A **pure** question `Q` over a `World`; whatever is not loaded is asked for with `q.need(Want)`,
+  the `Workspace` loads it and asks again. `ty` types, `scope`, `expr` (expression typing), one file per language, `ask` (what is
+  at a position), `check` (diagnostics), `effects` (throws/errors), `feat` (hover, completion, signature, search).
+- `engine/api.blood` the `Workspace` library facade. `cli/app/main.blood` command line.
+- `adapters/outcome.blood` the interface for running build tools: write `pub fn run_<tool>(ask: Ask) -> Outcome needs {Process, Fs, Env...}`
+  in your own `adapters/<tool>.blood`. Missing tool, failure, timeout, garbage output: always a useful partial `Outcome`.
+
+**Diagnostics rule**: report only when every place a name could come from was looked at (`DEF_ABSENT`); `DEF_NONE` or
+`q.doubt` = silence. A false positive on code that compiles is a bug; so is silencing a whole class of true ones to get there.
+Bound recursion (`q.depth`, `q.burn()`), bounds-check token indexes (fuzz test feeds broken input).
+Speed matters: no copying `Vec`s in hot paths where a view will do, no whole-index scans per lookup.
+
+Prefer editing your own language's files. Shared files (`expr, scope, ask, check, effects, feat, ty, api, main`) may be edited
+where your language needs it, with small local changes, since others edit them too and we merge.
+
+## Commands (in your worktree)
+- `blood check` ; `blood test` ; `blood test NAME --show-output` ; `blood build app.main -o build/langserve`
+- `./build/langserve index|check <root> [path-filter]`, `def|refs|hover <root> <file>:<line>:<col>`, `search <root> <query>`
+- Tests go beside the code as `*_tests.blood` with `test "..." { ... }` and `assert`. In-memory: `let ws = Workspace.new(); ws.put("a.go", "..."); ws.ask({ q => q.hover(ws.w.x.find("a.go") ?? 0, pos) })`.
+
+## Blood notes (reference: github.com/anomalyco/blood, skills/blood/SKILL.md and its references/{language,traps,errors}.md; std/ and pkg/ there)
+- No `let mut`, no `as`; `x.to_u32()`; params are `x: T` (read), `mut x: T`, `move x: T`. Pass `mut x` at call sites for non-receivers.
+- `s[a..b]` of a str is a view: `.clone()` into a `let` before storing/returning/passing to a fn whose result is kept (`view_escapes`).
+- `??` binds loosest: parenthesize. Two statements on one line need `;` after a block. `if x is .Some(y) { }`, `else { return }` via `?? return`.
+- `needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks }` rows on functions; tests use `provide { std.sys.SystemProcess, std.sys.OsFs... }` (grep std tests for the provider names).
+- Fallible calls: `f() ?? default`, `(try f()).ok()`, `let x: Option<T> = try f()`.
+- Closures that capture cannot be stored; pass them directly.
+- `blood map --sig 'std.X*'`, `blood show --docs NAME` look things up.
+
+
+## Building
+`blood build app.main --dev -o build/langserve` while working, without `--dev` for timings. `blood check` first: it is quick.
+When parser output or the snapshot layout changes, raise `SNAP_VERSION` in `engine/idx/cache.blood`.
+
+## Who works on what
+Java and Rust: branch `java-rust`. Everything else: the main line. Each side merges the other often.
