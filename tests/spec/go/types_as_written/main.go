@@ -76,3 +76,9 @@ func count() {
 	_ = none
 	//  ^ type: [0]string
 }
+
+type Small interface{ ~int8 | ~int16 }
+type Whole interface{ Small | Small | ~int16 } // interfaces in a union may overlap
+
+func least[T Whole | string](x T) {}
+//   ^ type: func[T Whole | string](x T)
