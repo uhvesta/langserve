@@ -28,8 +28,8 @@ type F interface {
 	M() // ERROR duplicate method
 }
 
-type G interface {
-	G // ERROR interface embeds itself
+type G interface { // ERROR interface embeds itself
+	G
 }
 
 type H interface {

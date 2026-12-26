@@ -7,7 +7,7 @@ def f() -> None:
 
 def g() -> None:
     m: int | str = 1
-        m = "s"
-       #^ type: str
+    m = str(2)
+   #^ type: str
     m.upper()
     m = 1.5  # ERROR float assigned to int or str
