@@ -1,0 +1,806 @@
+/// Calls when Starlark is run: functions, built-in functions and methods.
+namespace langserve
+
+struct StarArgs { pos: Vec<StarV> = [], names: Vec<str> = [], vals: Vec<StarV> = [], toks: Vec<u32> = [], vague: bool = false, fi: u64 = 0, t: u32 = 0 }
+
+fn StarArgs.by(a: StarArgs, name: str) -> Option<StarV> { for i in 0..a.names.len() { if a.names[i] == name { return .Some(a.vals[i]) } }; .None }
+/// The argument called `name`, or at place `i`; `None` when it was not given.
+fn StarArgs.of(a: StarArgs, name: str, i: u64) -> Option<StarV> { if i < a.pos.len() { .Some(a.pos[i]) } else { a.by(name) } }
+
+/// A provider that Bazel has built in.
+fn Q.sl_known(mut q: Q, w: str) -> StarV {
+    if q.star.live.known.lookup_str(w) is .Some(v) { return v }
+    let v = q.star.live.obj(StarObj { k: ST_V_PROV, s: w.clone(), kind: "native", open: true, frozen: true })
+    q.star.live.known.insert(w.clone(), v)
+    v
+}
+
+/// Something unknown may have run here: the package may have more targets.
+fn Q.sl_open(mut q: Q) {
+    q.star.live.acts_open = true
+    if q.star.live.pkg != NONE && q.star.live.mode != ST_IN_RULE { q.star.live.pkgs[q.star.live.pkg.to_u64()].open = true }
+}
+
+/// Values handed to something unknown.
+fn StarLive.taint(mut l: StarLive, v: StarV, depth: u32) {
+    if v.k == ST_V_CTX { l.acts_open = true; return }
+    if v.k < ST_V_LIST || v.k > ST_V_STRUCT || depth > 8 { return }
+    let i = v.i.to_u64()
+    if l.objs[i].frozen || l.objs[i].lost { return }
+    let vs = l.objs[i].vals.clone()
+    if v.k == ST_V_LIST || v.k == ST_V_DICT || v.k == ST_V_SET { l.objs[i].lost = true }
+    for x in vs { l.taint(x, depth + 1) }
+}
+
+fn Q.sl_call(mut q: Q, fi: u64, env: u32, n: SNode) -> StarV {
+    let f = q.sl_ex(fi, env, n.a)
+    let a = StarArgs { fi, t: n.t }
+    for i in 0..n.n.to_u64() {
+        let x = q.sn(fi, q.kid(fi, n, i))
+        let v = q.sl_ex(fi, env, x.a)
+        if q.star.live.stop != ST_GO { return StarV {} }
+        if x.op == 0 { a.pos.push(v) }
+        else if x.op == 1 { a.names.push(q.st(fi, x.t)); a.vals.push(v); a.toks.push(x.t) }
+        else if x.op == 2 { if q.star.live.items(v) is .Some(its) { for y in its { a.pos.push(y) } } else { a.vague = true } }
+        else if q.star.live.pairs(v) is .Some(ps) {
+            for p in ps {
+                if p.0.k != ST_V_STR { if p.0.k != ST_V_UNK { return q.sl_err_n(fi, x.a, "type", "keywords must be strings, not ${st_v_type(q.star.live, p.0)}") }; a.vague = true; continue }
+                let w = q.star.live.text(p.0)
+                if a.names.contains(w) { return q.sl_err_t(fi, n.t, "duplicate-argument", "got multiple values for keyword argument '$w'") }
+                a.names.push(w)
+                a.vals.push(p.1)
+                a.toks.push(x.t)
+            }
+        } else { a.vague = true }
+    }
+    q.sl_invoke(f, a)
+}
+
+fn Q.sl_invoke(mut q: Q, f: StarV, a: StarArgs) -> StarV {
+    if q.star.live.stop != ST_GO { return StarV {} }
+    if f.k == ST_V_DEF { return q.sl_run_def(f, a) }
+    if f.k == ST_V_FN {
+        let o = q.star.live.objs[f.i.to_u64()]
+        let name = o.s.clone()
+        if o.vals.len() > 0 { let me = o.vals[0]; return q.sl_method(me, name, a) }
+        return q.sl_fn(name, a)
+    }
+    if f.k == ST_V_PROV { return q.sl_instance(f, a) }
+    if f.k == ST_V_RULE { return q.sl_call_rule(f, a) }
+    if f.k != ST_V_UNK && f.k < ST_V_DEF || f.k == ST_V_LABEL || f.k == ST_V_FILE || f.k == ST_V_DEPSET || f.k == ST_V_SELECT { return q.sl_err_t(a.fi, a.t, "type", "'${st_v_type(q.star.live, f)}' object is not callable") }
+    q.sl_unknown(a)
+    StarV {}
+}
+
+fn Q.sl_unknown(mut q: Q, a: StarArgs) {
+    for v in a.pos { q.star.live.taint(v, 0) }
+    for v in a.vals { q.star.live.taint(v, 0) }
+    if q.star.live.pkg != NONE && q.star.live.mode != ST_IN_RULE { q.star.live.pkgs[q.star.live.pkg.to_u64()].open = true }
+}
+
+fn Q.sl_run_def(mut q: Q, f: StarV, a: StarArgs) -> StarV {
+    let i = f.i.to_u64()
+    let (fi, def, up) = (q.star.live.objs[i].a, q.star.live.objs[i].b, q.star.live.objs[i].env)
+    let d = q.sn(fi, def)
+    let name = if d.k == ST_DEF { q.st(fi, d.t) } else { "lambda" }
+    for x in q.star.live.frames { if x.fi == fi && x.def == def { return q.sl_err_t(a.fi, a.t, "recursion", "function '$name' called recursively") } }
+    let env = q.star.live.scope(up)
+    let used: Vec<u64> = []
+    let next: u64 = 0
+    let named_only = false
+    let star = false
+    let stars = NONE
+    let missing = ""
+    for j in 0..d.n.to_u64() {
+        let p = q.sn(fi, q.kid(fi, d, j))
+        if p.op == 3 { named_only = true; continue }
+        let h = q.sh(fi, p.t)
+        if p.op == 1 {
+            let rest: Vec<StarV> = []
+            while next < a.pos.len() { rest.push(a.pos[next]); next += 1 }
+            let t = q.star.live.obj(StarObj { k: ST_V_TUPLE, vals: rest, lost: a.vague })
+            q.star.live.set(env, h, t)
+            named_only = true
+            star = true
+            continue
+        }
+        if p.op == 2 { stars = h; continue }
+        let w = q.st(fi, p.t)
+        let v = StarV {}
+        let got = false
+        if !named_only && next < a.pos.len() { v = a.pos[next]; next += 1; got = true }
+        for k in 0..a.names.len() { if a.names[k] == w {
+            if got { return q.sl_err_t(a.fi, a.t, "duplicate-argument", "$name() got multiple values for parameter '$w'") }
+            v = a.vals[k]; got = true; used.push(k)
+        } }
+        if !got {
+            let df = q.star.live.objs[i].vals[j]
+            if a.vague { v = StarV {} } else if st_missing(df) { missing = w; continue } else { v = df }
+        }
+        q.star.live.set(env, h, v)
+    }
+    if next < a.pos.len() && !star { return q.sl_err_t(a.fi, a.t, "arity", "$name() accepts no more than $next positional argument${if next == 1 { "" } else { "s" }} but got ${a.pos.len()}") }
+    let more: Vec<(StarV, StarV)> = []
+    for k in 0..a.names.len() { if !used.contains(k) {
+        if stars == NONE { return q.sl_err_t(a.fi, a.toks[k], "unknown-argument", "$name() got unexpected keyword argument '${a.names[k]}'") }
+        let s = q.star.live.str(a.names[k].clone())
+        more.push((s, a.vals[k]))
+    } }
+    if missing != "" { return q.sl_err_t(a.fi, a.t, "missing-argument", "$name() missing 1 required argument: $missing") }
+    if stars != NONE { let kw = q.star.live.dict(more); if a.vague { q.star.live.objs[kw.i.to_u64()].open = true }; q.star.live.set(env, stars, kw) }
+    q.star.live.frames.push(StarFrame { fi, def, tok: a.t })
+    let out = ST_NOTHING
+    if d.k == SX_LAMBDA { out = q.sl_ex(fi, env, d.a) } else {
+        q.sl_block(fi, env, d.c)
+        if q.star.live.stop == ST_RET { out = q.star.live.ret; q.star.live.stop = ST_GO }
+    }
+    let _ = (try q.star.live.frames.pop()).ok()
+    if q.star.live.stop == ST_BAIL { q.star.live.stop = ST_GO; q.star.live.lose(); q.sl_open(); return StarV {} }
+    if q.star.live.stop != ST_GO { StarV {} } else { out }
+}
+
+fn Q.sl_bad(mut q: Q, a: StarArgs, code: str, msg: str) -> StarV { q.sl_err_t(a.fi, a.t, code, msg) }
+
+fn Q.sl_int_at(q: Q, a: StarArgs, name: str, i: u64) -> Option<i64> { if a.of(name, i) is .Some(v) { if v.k == ST_V_INT { return .Some(v.i) } }; .None }
+
+/// A function of the language, or of Bazel.
+fn Q.sl_fn(mut q: Q, name: str, a: StarArgs) -> StarV {
+    let none = a.pos.len() == 0
+    let x = if none { StarV {} } else { a.pos[0] }
+    if a.vague { q.sl_unknown(a); return StarV {} }
+    match name {
+        "len" => {
+            if x.k == ST_V_STR { let s = q.star.live.text(x); return if st_ascii(s) { st_v(ST_V_INT, s.len().to_i64()) } else { StarV {} } }
+            if x.k == ST_V_NONE || x.k == ST_V_BOOL || x.k == ST_V_INT || x.k == ST_V_FLOAT || x.k == ST_V_DEPSET || x.k == ST_V_LABEL || x.k == ST_V_SELECT { return q.sl_bad(a, "type", "${st_v_type(q.star.live, x)} is not iterable") }
+            return if q.star.live.items(x) is .Some(v) { st_v(ST_V_INT, v.len().to_i64()) } else { StarV {} }
+        },
+        "type" => {
+            if x.k == ST_V_UNK || x.k == ST_V_CTX || x.k == ST_V_API || x.k == ST_V_MOD || x.k >= ST_V_PROV && x.k <= ST_V_ATTR { return StarV {} }
+            let w = if x.k == ST_V_INST { "struct" } else { st_v_type(q.star.live, x) }
+            return q.star.live.str(w)
+        },
+        "bool" => { return if none { st_bool(false) } else if q.star.live.truth(x) is .Some(b) { st_bool(b) } else { StarV {} } },
+        "str" => { return if q.star.live.show(x, false, 0) is .Some(s) { q.star.live.str(s) } else { StarV {} } },
+        "repr" => { return if q.star.live.show(x, true, 0) is .Some(s) { q.star.live.str(s) } else { StarV {} } },
+        "print" => { return ST_NOTHING },
+        "fail" => {
+            let ws: Vec<str> = []
+            if a.by("msg") is .Some(m) && m.k != ST_V_NONE { ws.push(q.star.live.show(m, false, 0) ?? "...") }
+            for v in a.pos { ws.push(q.star.live.show(v, false, 0) ?? "...") }
+            let sep = " "
+            if a.by("sep") is .Some(s) && s.k == ST_V_STR { sep = q.star.live.text(s) }
+            let w = std.text.join(ws, sep)
+            if a.by("attr") is .Some(s) && s.k == ST_V_STR { w = "attribute ${q.star.live.text(s)}: $w" }
+            return q.sl_bad(a, "fail", "fail() is reached: ${if w == "" { "no message" } else if w.len() > 300 { w[0..w.floor_char_boundary(300)].clone() } else { w }}")
+        },
+        "int" => {
+            if x.k == ST_V_INT { return if a.of("base", 1) is .Some(_) { q.sl_bad(a, "type", "can't convert non-string with explicit base") } else { x } }
+            if x.k == ST_V_BOOL { return st_v(ST_V_INT, x.i) }
+            if x.k == ST_V_FLOAT { return if x.i == 1 { q.sl_bad(a, "value", "cannot convert float NaN to integer") } else if x.i == 2 { q.sl_bad(a, "value", "cannot convert float infinity to integer") } else { StarV {} } }
+            if x.k == ST_V_STR {
+                if a.of("base", 1) is .Some(_) { return StarV {} }
+                let s = q.star.live.text(x)
+                let w = if s.starts_with("-") || s.starts_with("+") { s[1..].clone() } else { s.clone() }
+                for i in 0..w.len() { if w.byte(i) < '0' || w.byte(i) > '9' { return q.sl_bad(a, "value", "invalid base-10 literal: \"$s\"") } }
+                if w == "" { return q.sl_bad(a, "value", "invalid base-10 literal: \"$s\"") }
+                let v = st_num(w) ?? return StarV {}
+                return st_v(ST_V_INT, if s.starts_with("-") { -v } else { v })
+            }
+            if x.k == ST_V_NONE || x.k == ST_V_LIST || x.k == ST_V_TUPLE || x.k == ST_V_DICT { return q.sl_bad(a, "type", "${st_v_type(q.star.live, x)} cannot be converted to int") }
+        },
+        "float" => {
+            if x.k == ST_V_INT || x.k == ST_V_BOOL { return st_v(ST_V_FLOAT, 0) }
+            if x.k == ST_V_FLOAT { return x }
+            if x.k == ST_V_STR {
+                let s = q.star.live.text(x)
+                if s == "" { return q.sl_bad(a, "value", "empty string") }
+                let k = st_float_kind(s)
+                return if k == 3 { q.sl_bad(a, "value", "invalid float literal: $s") } else if k < 3 { st_v(ST_V_FLOAT, k) } else { StarV {} }
+            }
+        },
+        "list" | "tuple" => {
+            let k = if name == "list" { ST_V_LIST } else { ST_V_TUPLE }
+            if none { return q.star.live.seq(k, []) }
+            let its = q.sl_iterate(a, x) ?? return if q.star.live.stop == ST_GO { q.star.live.obj(StarObj { k, lost: true }) } else { StarV {} }
+            return q.star.live.seq(k, its)
+        },
+        "set" => {
+            let s = q.star.live.obj(StarObj { k: ST_V_SET })
+            if none { return s }
+            for y in (q.sl_iterate(a, x) ?? { q.star.live.objs[s.i.to_u64()].lost = true; return s }) {
+                if q.star.live.unhashable(y) { return q.sl_bad(a, "type", "unhashable type: '${st_v_type(q.star.live, y)}'") }
+                q.star.live.put(s, y, ST_NOTHING)
+            }
+            return s
+        },
+        "dict" => {
+            let d = q.star.live.obj(StarObj { k: ST_V_DICT })
+            if !none { q.sl_merge(a, d, x) }
+            for i in 0..a.names.len() { let k = q.star.live.str(a.names[i].clone()); q.star.live.put(d, k, a.vals[i]) }
+            return d
+        },
+        "range" => {
+            for v in a.pos { if v.k != ST_V_INT { return StarV {} } }
+            if none { return StarV {} }
+            let lo: i64 = if a.pos.len() == 1 { 0 } else { x.i }
+            let hi: i64 = if a.pos.len() == 1 { x.i } else { a.pos[1].i }
+            let by: i64 = if a.pos.len() > 2 { a.pos[2].i } else { 1 }
+            if by == 0 { return q.sl_bad(a, "value", "step cannot be 0") }
+            let vs: Vec<StarV> = []
+            let v = lo
+            while (by > 0 && v < hi || by < 0 && v > hi) && vs.len() < 3000 { vs.push(st_v(ST_V_INT, v)); v += by }
+            return q.star.live.obj(StarObj { k: ST_V_RANGE, open: vs.len() >= 3000, vals: vs, frozen: true })
+        },
+        "enumerate" => {
+            let its = q.sl_iterate(a, x) ?? return StarV {}
+            let from = q.sl_int_at(a, "start", 1) ?? 0
+            let vs: Vec<StarV> = []
+            for i in 0..its.len() { let t = q.star.live.seq(ST_V_TUPLE, [st_v(ST_V_INT, from + i.to_i64()), its[i]]); vs.push(t) }
+            return q.star.live.seq(ST_V_LIST, vs)
+        },
+        "zip" => {
+            let all: Vec<Vec<StarV>> = []
+            for v in a.pos { all.push(q.sl_iterate(a, v) ?? return StarV {}) }
+            let n: u64 = if all.len() == 0 { 0 } else { all[0].len() }
+            for v in all { if v.len() < n { n = v.len() } }
+            let vs: Vec<StarV> = []
+            for i in 0..n { let t: Vec<StarV> = []; for v in all { t.push(v[i]) }; let y = q.star.live.seq(ST_V_TUPLE, t); vs.push(y) }
+            return q.star.live.seq(ST_V_LIST, vs)
+        },
+        "reversed" => { let its = q.sl_iterate(a, x) ?? return StarV {}; let vs: Vec<StarV> = []; for i in 0..its.len() { vs.push(its[its.len() - 1 - i]) }; return q.star.live.seq(ST_V_LIST, vs) },
+        "any" | "all" => {
+            let its = q.sl_iterate(a, x) ?? return StarV {}
+            for y in its { let t = q.star.live.truth(y) ?? return StarV {}; if t == (name == "any") { return st_bool(t) } }
+            return st_bool(name == "all")
+        },
+        "sorted" | "min" | "max" => {
+            let its = if name != "sorted" && a.pos.len() != 1 { a.pos.clone() } else { q.sl_iterate(a, x) ?? return StarV {} }
+            if name != "sorted" && its.len() == 0 { return q.sl_bad(a, "value", "expected at least one item") }
+            let ks: Vec<StarV> = []
+            let key = a.of("key", 1) ?? ST_NOTHING
+            if name != "sorted" { key = a.by("key") ?? ST_NOTHING }
+            for y in its { ks.push(if key.k == ST_V_NONE { y } else { let v = q.sl_invoke(key, StarArgs { pos: [y], fi: a.fi, t: a.t }); if q.star.live.stop != ST_GO { return StarV {} }; v }) }
+            let back = false
+            if a.by("reverse") is .Some(r) { back = q.star.live.truth(r) ?? return StarV {} }
+            // Insertion keeps equal ones in order.
+            let at: Vec<u64> = []
+            if ks.len() > 400 { return StarV {} }
+            for i in 0..ks.len() {
+                let j = at.len()
+                while j > 0 {
+                    let c = q.sl_order(ks[at[j - 1]], ks[i])
+                    if c == 9 { return q.sl_bad(a, "operator", "unsupported comparison: ${st_v_type(q.star.live, ks[at[j - 1]])} <=> ${st_v_type(q.star.live, ks[i])}") }
+                    if c == 8 { return StarV {} }
+                    if if back { c >= 0 } else { c <= 0 } { break }
+                    j -= 1
+                }
+                at.push(i)
+                let k = at.len() - 1
+                while k > j { at[k] = at[k - 1]; k -= 1 }
+                at[j] = i
+            }
+            if name == "min" { return its[at[0]] }
+            // The first of the largest ones.
+            if name == "max" { let b = at.len() - 1; while b > 0 && q.sl_order(ks[at[b - 1]], ks[at[b]]) == 0 { b -= 1 }; return its[at[b]] }
+            let vs: Vec<StarV> = []
+            for i in at { vs.push(its[i]) }
+            return q.star.live.seq(ST_V_LIST, vs)
+        },
+        "abs" => { return if x.k == ST_V_INT { st_v(ST_V_INT, if x.i < 0 { -x.i } else { x.i }) } else { StarV {} } },
+        "hasattr" | "getattr" => {
+            if a.pos.len() < 2 || a.pos[1].k != ST_V_STR || x.k == ST_V_UNK { return StarV {} }
+            let w = q.star.live.text(a.pos[1])
+            let had = q.sl_has_field(x, w) ?? return StarV {}
+            if name == "hasattr" { return st_bool(had) }
+            if !had && (a.pos.len() > 2 || a.names.len() > 0) { return if a.pos.len() > 2 { a.pos[2] } else { a.vals[0] } }
+            return q.sl_dot(a.fi, a.t, x, w)
+        },
+        "struct" => { return q.star.live.obj(StarObj { k: ST_V_STRUCT, names: a.names.clone(), vals: a.vals.clone() }) },
+        "select" => { return q.sl_select(a, x) },
+        "depset" => { return q.sl_depset(a) },
+        "Label" => {
+            if x.k == ST_V_LABEL { return x }
+            if x.k != ST_V_STR { return StarV {} }
+            let s = q.star.live.text(x)
+            let bad = st_bad_label(s)
+            if bad != "" { return q.sl_bad(a, "label", "invalid label '$s': $bad") }
+            return q.sl_label(q.star.files[a.fi].file, s)
+        },
+        "visibility" => { return ST_NOTHING },
+        "provider" => {
+            let o = StarObj { k: ST_V_PROV, open: true, a: a.fi, b: a.t, frozen: true }
+            if a.by("fields") is .Some(f) && f.k != ST_V_NONE { if q.star.live.items(f) is .Some(fs) { o.open = false; for w in fs { if w.k == ST_V_STR { o.names.push(q.star.live.text(w)) } else { o.open = true } } } }
+            if a.by("init") is .Some(i) && i.k != ST_V_NONE {
+                // The provider with its own way to make instances, and the plain one.
+                o.kind = "init"
+                let p = q.star.live.obj(o)
+                let raw = q.star.live.obj(StarObj { k: ST_V_FN, s: "raw provider", frozen: true })
+                return q.star.live.seq(ST_V_TUPLE, [p, raw])
+            }
+            return q.star.live.obj(o)
+        },
+        "rule" | "macro" | "aspect" | "repository_rule" | "module_extension" | "tag_class" | "subrule" | "transition" => { return q.sl_define(name, a) },
+        _ => {},
+    }
+    if name.starts_with("attr.") { return q.sl_attr(name[5..].clone(), a) }
+    if name.starts_with("config.") { return if name == "config.exec" || name == "config.target" || name == "config.none" { q.star.live.api(name) } else { q.star.live.obj(StarObj { k: ST_V_API, s: name.clone(), kind: "setting", frozen: true }) } }
+    if ST_BUILD_ONLY.contains(" $name ") || st_row(STAR_RULES, name) != "" { return q.sl_native(name, a) }
+    q.sl_unknown(a)
+    StarV {}
+}
+
+/// 0 a number, 1 not a number, 2 infinite, 3 malformed, 4 in doubt.
+fn st_float_kind(s: str) -> i64 {
+    let w = if s.starts_with("+") || s.starts_with("-") { s[1..].clone() } else { s.clone() }
+    let low: Vec<u8> = []
+    for i in 0..w.len() { low.push(if w.byte(i) >= 'A' && w.byte(i) <= 'Z' { w.byte(i) + 32 } else { w.byte(i) }) }
+    let l = std.text.from_utf8_lossy(low)
+    if l == "nan" { return 1 }
+    if l == "inf" || l == "infinity" { return 2 }
+    let digits = false
+    for i in 0..l.len() {
+        let c = l.byte(i)
+        if c >= '0' && c <= '9' { digits = true; continue }
+        // Java's own forms: hexadecimal, a type letter, blanks.
+        if c == '.' || c == 'e' || c == '+' || c == '-' || c == '_' || c == 'x' || c == 'p' || c == ' ' || c == 'd' || c == 'f' { if !digits && c != '.' { return if c == 'e' || c == 'd' || c == 'f' { 3 } else { 4 } }; continue }
+        return 3
+    }
+    if digits { for i in 0..l.len() { let c = l.byte(i); if !(c >= '0' && c <= '9' || c == '.') { return 4 } }; 0 } else { 3 }
+}
+
+fn Q.sl_iterate(mut q: Q, a: StarArgs, v: StarV) -> Option<Vec<StarV>> {
+    if v.k == ST_V_NONE || v.k == ST_V_BOOL || v.k == ST_V_INT || v.k == ST_V_FLOAT || v.k == ST_V_STR || v.k == ST_V_DEPSET || v.k == ST_V_LABEL || v.k == ST_V_SELECT { let _ = q.sl_bad(a, "type", "type '${st_v_type(q.star.live, v)}' is not iterable"); return .None }
+    q.star.live.items(v)
+}
+
+/// `dict(x)` and `d.update(x)`
+fn Q.sl_merge(mut q: Q, a: StarArgs, d: StarV, x: StarV) {
+    let o = d.i.to_u64()
+    if x.k == ST_V_DICT {
+        if q.star.live.pairs(x) is .Some(ps) { for p in ps { q.star.live.put(d, p.0, p.1) } } else { q.star.live.objs[o].lost = true }
+        return
+    }
+    if x.k == ST_V_UNK { q.star.live.objs[o].lost = true; return }
+    let its = q.sl_iterate(a, x) ?? { q.star.live.objs[o].lost = true; return }
+    for i in 0..its.len() {
+        let y = its[i]
+        if y.k == ST_V_UNK || y.k >= ST_V_STRUCT { q.star.live.objs[o].lost = true; continue }
+        if y.k < ST_V_LIST { let _ = q.sl_bad(a, "type", "cannot convert dictionary update sequence element #$i to a sequence"); return }
+        let ps = q.star.live.items(y) ?? { q.star.live.objs[o].lost = true; continue }
+        if ps.len() != 2 { let _ = q.sl_bad(a, "value", "dictionary update sequence element #$i has length ${ps.len()}; 2 is required"); return }
+        if q.star.live.unhashable(ps[0]) { let _ = q.sl_bad(a, "type", "unhashable type: '${st_v_type(q.star.live, ps[0])}'"); return }
+        q.star.live.put(d, ps[0], ps[1])
+    }
+}
+
+fn Q.sl_depset(mut q: Q, a: StarArgs) -> StarV {
+    let order = "default"
+    let sure = true
+    if a.of("order", 1) is .Some(o) { if o.k == ST_V_STR { order = q.star.live.text(o) } else { sure = false } }
+    if order != "default" && order != "postorder" && order != "preorder" && order != "topological" { return q.sl_bad(a, "value", "Invalid order: $order") }
+    let kind = ""
+    let vals: Vec<StarV> = []
+    let direct = a.of("direct", 0) ?? ST_NOTHING
+    if direct.k != ST_V_NONE {
+        if direct.k == ST_V_UNK || direct.k == ST_V_DEPSET { sure = false } else {
+            let its = q.sl_iterate(a, direct) ?? []
+            if q.star.live.stop != ST_GO { return StarV {} }
+            if q.star.live.items(direct) is .None { sure = false }
+            for x in its {
+                if x.k == ST_V_UNK { sure = false; continue }
+                if x.k == ST_V_LIST || x.k == ST_V_DICT { return q.sl_bad(a, "type", "depset elements must not be mutable values") }
+                let w = q.sl_elem_kind(x)
+                if w == "" { sure = false; continue }
+                if kind != "" && w != kind { return q.sl_bad(a, "type", "cannot add an item of type '$w' to a depset of '$kind'") }
+                kind = w
+                vals.push(x)
+            }
+        }
+    }
+    let trans = a.by("transitive") ?? ST_NOTHING
+    if trans.k != ST_V_NONE {
+        let its = q.star.live.items(trans) ?? { sure = false; [] }
+        for x in its {
+            if x.k == ST_V_UNK { sure = false; continue }
+            if x.k != ST_V_DEPSET { return q.sl_bad(a, "type", "at index 0 of transitive, got element of type ${st_v_type(q.star.live, x)}, want depset") }
+            let o = q.star.live.objs[x.i.to_u64()]
+            let (k2, s2, open) = (o.kind.clone(), o.s.clone(), o.open)
+            let vs = o.vals.clone()
+            if vs.len() > 0 {
+                if kind != "" && k2 != "" && k2 != kind { return q.sl_bad(a, "type", "cannot add an item of type '$k2' to a depset of '$kind'") }
+                if k2 != "" { kind = k2 }
+                if s2 != "" && order != s2 && order != "default" && s2 != "default" { return q.sl_bad(a, "value", "Order '$order' is incompatible with order '$s2'") }
+            }
+            if open { sure = false }
+            for v in vs { vals.push(v) }
+        }
+    }
+    q.star.live.obj(StarObj { k: ST_V_DEPSET, vals, s: order, kind, open: !sure, frozen: true })
+}
+/// The class of an element as Bazel tells them apart; empty when that is not certain.
+fn Q.sl_elem_kind(q: Q, v: StarV) -> str { if v.k == ST_V_BOOL || v.k == ST_V_INT || v.k == ST_V_STR || v.k == ST_V_TUPLE || v.k == ST_V_FILE || v.k == ST_V_LABEL || v.k == ST_V_STRUCT || v.k == ST_V_INST { st_v_type(q.star.live, v) } else { "" } }
+
+fn Q.sl_select(mut q: Q, a: StarArgs, x: StarV) -> StarV {
+    if x.k == ST_V_UNK { return StarV {} }
+    let msg = ""
+    if a.of("no_match_error", 1) is .Some(m) && m.k == ST_V_STR { msg = q.star.live.text(m) }
+    if x.k == ST_V_DICT {
+        let ps = q.star.live.pairs(x) ?? return StarV {}
+        if ps.len() == 0 { return q.sl_bad(a, "select", "select({}) with an empty dictionary can never resolve because it includes no conditions to match") }
+        for p in ps { if p.0.k != ST_V_STR && p.0.k != ST_V_LABEL && p.0.k != ST_V_UNK { return q.sl_bad(a, "select", "select: got ${st_v_type(q.star.live, p.0)} for dict key, want a Label or label string") } }
+        let copy = q.star.live.dict(ps)
+        q.star.live.objs[copy.i.to_u64()].frozen = true
+        return q.star.live.obj(StarObj { k: ST_V_SELECT, vals: [copy], s: msg, frozen: true })
+    }
+    StarV {}
+}
+
+/// Why a string is not a label at all; empty when it may be one.
+fn st_bad_label(s: str) -> str {
+    let w = s.clone()
+    if w.starts_with("@") {
+        let i: u64 = 1
+        if w.starts_with("@@") { i = 2 }
+        while i < w.len() && w.byte(i) != '/' && w.byte(i) != ':' { i += 1 }
+        w = w[i..].clone()
+        if w == "" { return "" }
+        if !w.starts_with("//") { return "" }
+    }
+    let pkg = ""
+    let name = w.clone()
+    if w.starts_with("//") {
+        w = w[2..].clone()
+        let c = w.len()
+        for i in 0..w.len() { if w.byte(i) == ':' { c = i; break } }
+        pkg = w[0..c].clone()
+        name = if c < w.len() { w[c + 1..].clone() } else { base_of(w) }
+        if c < w.len() && name == "" { return "invalid target name '': empty target name" }
+        if pkg.contains("//") { return "invalid package name '$pkg': package names may not contain '//' path separators" }
+        if pkg.starts_with("/") { return "invalid package name '$pkg': package names may not start with '/'" }
+        if pkg.ends_with("/") { return "invalid package name '$pkg': package names may not end with '/'" }
+        if pkg.contains("*") || pkg.contains("...") { return "" }
+    } else if w.starts_with(":") { name = w[1..].clone(); if name == "" { return "invalid target name '': empty target name" } }
+    st_bad_name(name)
+}
+/// Why `name` cannot be a target's name.
+fn st_bad_name(name: str) -> str {
+    if name == "" { return "invalid target name '': empty target name" }
+    if name.starts_with("/") { return "invalid target name '$name': target names may not start with '/'" }
+    if name.ends_with("/") { return "invalid target name '$name': target names may not end with '/'" }
+    if name.contains(":") { return "invalid target name '$name': target names may not contain ':'" }
+    if name == ".." || name.starts_with("../") || name.contains("/../") || name.ends_with("/..") { return "invalid target name '$name': target names may not contain up-level references '..'" }
+    if name.contains("//") { return "invalid target name '$name': target names may not contain '//' path separators" }
+    if name != "." && (name.starts_with("./") || name.contains("/./") || name.ends_with("/.")) { return "invalid target name '$name': target names may not contain '.' as a path segment" }
+    for i in 0..name.len() { let c = name.byte(i); if c < 32 || c == 127 || c == '\\' { return "invalid target name '$name': target names may not contain non-printable characters or '\\'" } }
+    ""
+}
+
+/// `s` as written in `file`.
+fn Q.sl_label(mut q: Q, file: u32, s: str) -> StarV {
+    let l = q.label(file, s)
+    let w = if l.root == "" { "" } else { "${l.root}//${l.pkg}:${l.name}" }
+    if w == "" { return StarV {} }
+    q.star.live.obj(StarObj { k: ST_V_LABEL, s: w, kind: s.clone(), names: [l.name.clone(), l.pkg.clone(), l.path.clone()], frozen: true, a: file.to_u64() })
+}
+
+/// Whether `x` has a member `w`, when that is known.
+fn Q.sl_has_field(mut q: Q, x: StarV, w: str) -> Option<bool> {
+    if x.k == ST_V_STRUCT || x.k == ST_V_INST {
+        let o = q.star.live.objs[x.i.to_u64()]
+        if o.names.contains(w) { return .Some(true) }
+        if o.open || w == "to_json" || w == "to_proto" { return .None }
+        return .Some(false)
+    }
+    if x.k == ST_V_STR || x.k == ST_V_LIST || x.k == ST_V_DICT || x.k == ST_V_LABEL { return .Some(q.star.member(st_v_type(q.star.live, x), w) != NONE) }
+    if x.k < ST_V_STR || x.k == ST_V_TUPLE { return .Some(false) }
+    if x.k == ST_V_MOD && q.star.live.objs[x.i.to_u64()].s == "native" { return if ST_BUILD_ONLY.contains(" $w ") { .Some(true) } else { .None } }
+    .None
+}
+
+fn Q.sl_dot(mut q: Q, fi: u64, t: u32, v: StarV, w: str) -> StarV {
+    if q.star.live.stop != ST_GO || v.k == ST_V_UNK { return StarV {} }
+    if v.k == ST_V_CTX { return q.sl_ctx_field(fi, t, v, w) }
+    if v.k == ST_V_MOD {
+        let m = q.star.live.objs[v.i.to_u64()].s.clone()
+        if m == "native" { return if ST_BUILD_ONLY.contains(" $w ") || st_row(STAR_RULES, w) != "" { q.star.live.fun(w) } else { StarV {} } }
+        return q.star.live.fun("$m.$w")
+    }
+    if v.k == ST_V_STRUCT || v.k == ST_V_INST {
+        let o = q.star.live.objs[v.i.to_u64()]
+        let off: u64 = if v.k == ST_V_INST { 1 } else { 0 }
+        for i in 0..o.names.len() { if o.names[i] == w { return o.vals[i + off] } }
+        if o.open || w == "to_json" || w == "to_proto" || w == "_asdict" { return StarV {} }
+        if v.k == ST_V_INST {
+            let p = q.star.live.objs[o.vals[0].i.to_u64()]
+            let (name, native) = (p.s.clone(), p.kind != "")
+            return if native { StarV {} } else { q.sl_err_t(fi, t, "no-member", "'${if name == "" { "struct" } else { name }}' value has no field or method '$w'") }
+        }
+        return q.sl_err_t(fi, t, "no-member", "'struct' value has no field or method '$w'")
+    }
+    if v.k == ST_V_LABEL {
+        let ns = q.star.live.names_of(v)
+        if w == "name" { return q.star.live.str(ns[0].clone()) }
+        if w == "package" { return q.star.live.str(ns[1].clone()) }
+        if w == "relative" || w == "same_package_label" { return q.star.live.obj(StarObj { k: ST_V_FN, s: w.clone(), vals: [v], frozen: true }) }
+        return if q.star.member("Label", w) == NONE { q.sl_err_t(fi, t, "no-member", "'Label' value has no field or method '$w'") } else { StarV {} }
+    }
+    if v.k == ST_V_FILE {
+        let n = q.star.live.objs[v.i.to_u64()].s.clone()
+        let b = base_of(n)
+        if w == "basename" { return q.star.live.str(b) }
+        if w == "extension" { let e = ""; for i in 0..b.len() { if b.byte(i) == '.' { e = b[i + 1..].clone() } }; return q.star.live.str(e) }
+        if w == "is_source" { return st_bool(q.star.live.objs[v.i.to_u64()].kind == "source") }
+        return if q.star.member("File", w) == NONE { q.sl_err_t(fi, t, "no-member", "'File' value has no field or method '$w'") } else { StarV {} }
+    }
+    if v.k == ST_V_TARGET {
+        if q.star.member("Target", w) == NONE { return q.sl_err_t(fi, t, "no-member", "'Target' value has no field or method '$w'") }
+        return q.sl_target_field(v, w)
+    }
+    if v.k == ST_V_SELECT { return q.sl_err_t(fi, t, "no-member", "'select' value has no field or method '$w'") }
+    if v.k == ST_V_DEPSET { return if q.star.member("depset", w) == NONE { q.sl_err_t(fi, t, "no-member", "'depset' value has no field or method '$w'") } else { q.star.live.obj(StarObj { k: ST_V_FN, s: w.clone(), vals: [v], frozen: true }) } }
+    if v.k >= ST_V_STR && v.k <= ST_V_SET && v.k != ST_V_TUPLE {
+        let ty = st_v_type(q.star.live, v)
+        if q.star.member(ty, w) == NONE { return q.sl_err_t(fi, t, "no-member", "'$ty' value has no field or method '$w'") }
+        return q.star.live.obj(StarObj { k: ST_V_FN, s: w.clone(), vals: [v], frozen: true })
+    }
+    if v.k < ST_V_STR || v.k == ST_V_TUPLE || v.k == ST_V_RANGE || v.k == ST_V_DEF { return q.sl_err_t(fi, t, "no-member", "'${st_v_type(q.star.live, v)}' value has no field or method '$w'") }
+    StarV {}
+}
+
+// ---- Methods
+
+fn Q.sl_method(mut q: Q, me: StarV, name: str, a: StarArgs) -> StarV {
+    let i = me.i.to_u64()
+    let x = if a.pos.len() > 0 { a.pos[0] } else { StarV {} }
+    if a.vague { if me.k >= ST_V_LIST { q.star.live.taint(me, 0) }; q.sl_unknown(a); return StarV {} }
+    if me.k == ST_V_STR { return q.sl_str_method(me, name, a) }
+    if me.k == ST_V_DEPSET { return if name == "to_list" { q.star.live.obj(StarObj { k: ST_V_LIST, vals: q.star.live.objs[i].vals.clone(), lost: q.star.live.objs[i].open || q.star.live.objs[i].vals.len() > 1 }) } else { StarV {} } }
+    if me.k == ST_V_LABEL { return if name == "same_package_label" && x.k == ST_V_STR { let l = q.star.live.objs[i]; let w = q.star.live.text(x); let (n, s) = (l.names.clone(), l.s.clone()); let c = s.len() - n[0].len(); q.star.live.obj(StarObj { k: ST_V_LABEL, s: "${s[0..c]}$w", kind: ":$w", names: [w.clone(), n[1].clone(), ""], frozen: true }) } else { StarV {} } }
+    if me.k == ST_V_CTX { return q.sl_action(me, name, a) }
+    if me.k == ST_V_LIST {
+        if name == "index" {
+            let its = q.star.live.items(me) ?? return StarV {}
+            if a.pos.len() != 1 { return StarV {} }
+            for j in 0..its.len() { if q.star.live.same(its[j], x) ?? return ST_UNK { return st_v(ST_V_INT, j.to_i64()) } }
+            return q.sl_bad(a, "value", "item ${q.star.live.show(x, true, 0) ?? "?"} not found in list")
+        }
+        if !q.sl_writable(a.fi, a.t, me) { return StarV {} }
+        match name {
+            "append" => { q.star.live.objs[i].vals.push(x); return ST_NOTHING },
+            "extend" => {
+                let its = q.sl_iterate(a, x) ?? { q.star.live.objs[i].lost = true; return ST_NOTHING }
+                for y in its { q.star.live.objs[i].vals.push(y) }
+                return ST_NOTHING
+            },
+            "clear" => { if i >= q.star.live.gone { q.star.live.objs[i].lost = false; q.star.live.objs[i].vals.clear() }; return ST_NOTHING },
+            "insert" => {
+                let its = q.star.live.items(me) ?? return ST_NOTHING
+                if x.k != ST_V_INT || a.pos.len() < 2 { q.star.live.objs[i].lost = true; return ST_NOTHING }
+                let n = its.len().to_i64()
+                let at = if x.i < 0 { x.i + n } else { x.i }
+                at = if at < 0 { 0 } else if at > n { n } else { at }
+                let vs: Vec<StarV> = []
+                for j in 0..its.len() { if j.to_i64() == at { vs.push(a.pos[1]) }; vs.push(its[j]) }
+                if at == n { vs.push(a.pos[1]) }
+                q.star.live.objs[i].vals = vs
+                return ST_NOTHING
+            },
+            "pop" => {
+                let its = q.star.live.items(me) ?? return StarV {}
+                let n = its.len().to_i64()
+                if a.pos.len() > 0 && x.k != ST_V_INT && x.k != ST_V_NONE { q.star.live.objs[i].lost = true; return StarV {} }
+                let k = if x.k == ST_V_INT { x.i } else { -1 }
+                let at = if k < 0 { k + n } else { k }
+                if at < 0 || at >= n { return q.sl_bad(a, "index", "index out of range (index is $k, but sequence has $n elements)") }
+                let vs: Vec<StarV> = []
+                for j in 0..its.len() { if j.to_i64() != at { vs.push(its[j]) } }
+                q.star.live.objs[i].vals = vs
+                return its[at.to_u64()]
+            },
+            "remove" => {
+                let its = q.star.live.items(me) ?? return ST_NOTHING
+                for j in 0..its.len() { if q.star.live.same(its[j], x) ?? { q.star.live.objs[i].lost = true; return ST_NOTHING } {
+                    let vs: Vec<StarV> = []
+                    for k in 0..its.len() { if k != j { vs.push(its[k]) } }
+                    q.star.live.objs[i].vals = vs
+                    return ST_NOTHING
+                } }
+                return q.sl_bad(a, "value", "item ${q.star.live.show(x, true, 0) ?? "?"} not found in list")
+            },
+            _ => { q.star.live.objs[i].lost = true; return StarV {} },
+        }
+    }
+    if me.k == ST_V_DICT {
+        match name {
+            "keys" => { return if q.star.live.items(me) is .Some(v) { q.star.live.seq(ST_V_LIST, v) } else { q.star.live.obj(StarObj { k: ST_V_LIST, lost: true }) } },
+            "values" | "items" => {
+                let ps = q.star.live.pairs(me) ?? return q.star.live.obj(StarObj { k: ST_V_LIST, lost: true })
+                let vs: Vec<StarV> = []
+                for p in ps { vs.push(if name == "values" { p.1 } else { q.star.live.seq(ST_V_TUPLE, [p.0, p.1]) }) }
+                return q.star.live.seq(ST_V_LIST, vs)
+            },
+            "get" => {
+                if q.star.live.unhashable(x) && x.k != ST_V_FN { return q.sl_bad(a, "type", "unhashable type: '${st_v_type(q.star.live, x)}'") }
+                let v = q.star.live.get(me, x) ?? return StarV {}
+                return if st_missing(v) { a.of("default", 1) ?? ST_NOTHING } else { v }
+            },
+            _ => {},
+        }
+        if !q.sl_writable(a.fi, a.t, me) { return StarV {} }
+        match name {
+            "update" => {
+                if a.pos.len() > 0 { q.sl_merge(a, me, x) }
+                for j in 0..a.names.len() { let k = q.star.live.str(a.names[j].clone()); q.star.live.put(me, k, a.vals[j]) }
+                return ST_NOTHING
+            },
+            "setdefault" => {
+                if q.star.live.unhashable(x) { return q.sl_bad(a, "type", "unhashable type: '${st_v_type(q.star.live, x)}'") }
+                let v = q.star.live.get(me, x) ?? { q.star.live.objs[i].lost = true; return StarV {} }
+                if !st_missing(v) { return v }
+                let d = a.of("default", 1) ?? ST_NOTHING
+                q.star.live.put(me, x, d)
+                return d
+            },
+            "pop" => {
+                let v = q.star.live.get(me, x) ?? { q.star.live.objs[i].lost = true; return StarV {} }
+                if st_missing(v) { return a.of("default", 1) ?? q.sl_bad(a, "missing-key", "KeyError: ${q.star.live.show(x, true, 0) ?? "?"}") }
+                q.star.live.drop_key(me, x)
+                return v
+            },
+            "popitem" => {
+                let ps = q.star.live.pairs(me) ?? return StarV {}
+                if ps.len() == 0 { return q.sl_bad(a, "missing-key", "popitem: empty dictionary") }
+                q.star.live.drop_key(me, ps[0].0)
+                return q.star.live.seq(ST_V_TUPLE, [ps[0].0, ps[0].1])
+            },
+            "clear" => { if i >= q.star.live.gone { q.star.live.objs[i].lost = false; q.star.live.objs[i].vals.clear(); q.star.live.objs[i].at.clear() }; return ST_NOTHING },
+            _ => { q.star.live.objs[i].lost = true; return StarV {} },
+        }
+    }
+    if me.k == ST_V_SET {
+        if name == "add" { if q.sl_writable(a.fi, a.t, me) { if q.star.live.unhashable(x) { return q.sl_bad(a, "type", "unhashable type: '${st_v_type(q.star.live, x)}'") }; q.star.live.put(me, x, ST_NOTHING) }; return ST_NOTHING }
+        if name == "discard" { if q.sl_writable(a.fi, a.t, me) { q.star.live.drop_key(me, x) }; return ST_NOTHING }
+        if !(name.starts_with("is") || name == "union" || name == "difference" || name == "intersection" || name == "symmetric_difference") { if q.sl_writable(a.fi, a.t, me) { q.star.live.objs[i].lost = true } }
+        return StarV {}
+    }
+    q.sl_unknown(a)
+    StarV {}
+}
+
+fn st_lower(s: str, up: bool) -> str { let o: Vec<u8> = []; for i in 0..s.len() { let c = s.byte(i); o.push(if !up && c >= 'A' && c <= 'Z' { c + 32 } else if up && c >= 'a' && c <= 'z' { c - 32 } else { c }) }; std.text.from_utf8_lossy(o) }
+
+fn Q.sl_strs(mut q: Q, k: u8, ws: Vec<str>) -> StarV { let vs: Vec<StarV> = []; for w in ws { let v = q.star.live.str(w.clone()); vs.push(v) }; q.star.live.seq(k, vs) }
+
+fn Q.sl_str_method(mut q: Q, me: StarV, name: str, a: StarArgs) -> StarV {
+    let s = q.star.live.text(me)
+    let x = if a.pos.len() > 0 { a.pos[0] } else { StarV {} }
+    if name == "format" { return q.sl_format(s, a) }
+    if name == "join" {
+        let its = q.sl_iterate(a, a.of("elements", 0) ?? StarV {}) ?? return StarV {}
+        let ws: Vec<str> = []
+        let sure = true
+        for i in 0..its.len() {
+            if its[i].k == ST_V_UNK { sure = false; continue }
+            if its[i].k != ST_V_STR { return q.sl_bad(a, "type", "expected string for sequence element $i, got '${st_v_type(q.star.live, its[i])}'") }
+            ws.push(q.star.live.text(its[i]))
+        }
+        return if sure { q.star.live.str(std.text.join(ws, s)) } else { StarV {} }
+    }
+    for v in a.pos { if v.k == ST_V_UNK { return StarV {} } }
+    if a.names.len() > 0 || !st_ascii(s) { return StarV {} }
+    let w = if x.k == ST_V_STR { q.star.live.text(x) } else { "" }
+    let one = a.pos.len() == 1 && x.k == ST_V_STR
+    match name {
+        "lower" => { return q.star.live.str(st_lower(s, false)) },
+        "upper" => { return q.star.live.str(st_lower(s, true)) },
+        "strip" | "lstrip" | "rstrip" => {
+            if a.pos.len() > 0 && x.k != ST_V_STR && x.k != ST_V_NONE { return StarV {} }
+            let cut = if one { w } else { " \t\n\r\u{b}\u{c}" }
+            let i: u64 = 0
+            let e = s.len()
+            if name != "rstrip" { while i < e && st_has_byte(cut, s.byte(i)) { i += 1 } }
+            if name != "lstrip" { while e > i && st_has_byte(cut, s.byte(e - 1)) { e -= 1 } }
+            return q.star.live.str(s[i..e].clone())
+        },
+        "startswith" | "endswith" => {
+            if a.pos.len() != 1 { return StarV {} }
+            let ws: Vec<str> = []
+            if x.k == ST_V_STR { ws.push(w) } else if x.k == ST_V_TUPLE { for y in q.star.live.items(x) ?? return ST_UNK { if y.k != ST_V_STR { return StarV {} }; ws.push(q.star.live.text(y)) } } else { return StarV {} }
+            for y in ws { if if name == "startswith" { s.starts_with(y) } else { s.ends_with(y) } { return st_bool(true) } }
+            return st_bool(false)
+        },
+        "removeprefix" => { return if one { q.star.live.str(if s.starts_with(w) { s[w.len()..].clone() } else { s }) } else { StarV {} } },
+        "removesuffix" => { return if one { q.star.live.str(if s.ends_with(w) && w != "" { s[0..s.len() - w.len()].clone() } else { s }) } else { StarV {} } },
+        "replace" => { return if a.pos.len() == 2 && x.k == ST_V_STR && a.pos[1].k == ST_V_STR && w != "" { let by = q.star.live.text(a.pos[1]); q.star.live.str(s.replace(w, by)) } else { StarV {} } },
+        "split" | "rsplit" => {
+            if a.pos.len() == 0 || x.k == ST_V_NONE { return StarV {} }
+            if x.k != ST_V_STR { return StarV {} }
+            if w == "" { return q.sl_bad(a, "value", "Empty separator") }
+            let max: i64 = -1
+            if a.pos.len() > 1 { if a.pos[1].k != ST_V_INT { return StarV {} }; max = a.pos[1].i }
+            let ps = std.text.split(s, w)
+            if max < 0 || ps.len().to_i64() <= max + 1 { let ws: Vec<str> = []; for p in ps { ws.push(p.clone()) }; return q.sl_strs(ST_V_LIST, ws) }
+            let m = max.to_u64()
+            let ws: Vec<str> = []
+            if name == "split" { for i in 0..m { ws.push(ps[i].clone()) }; let r: Vec<str> = []; for i in m..ps.len() { r.push(ps[i].clone()) }; ws.push(std.text.join(r, w)) }
+            else { let r: Vec<str> = []; for i in 0..ps.len() - m { r.push(ps[i].clone()) }; ws.push(std.text.join(r, w)); for i in ps.len() - m..ps.len() { ws.push(ps[i].clone()) } }
+            return q.sl_strs(ST_V_LIST, ws)
+        },
+        "partition" | "rpartition" => {
+            if !one { return StarV {} }
+            if w == "" { return q.sl_bad(a, "value", "empty separator") }
+            let ps = std.text.split(s, w)
+            if ps.len() == 1 { return q.sl_strs(ST_V_TUPLE, if name == "partition" { [s, "", ""] } else { ["", "", s] }) }
+            let r: Vec<str> = []
+            if name == "partition" { for i in 1..ps.len() { r.push(ps[i].clone()) }; return q.sl_strs(ST_V_TUPLE, [ps[0].clone(), w.clone(), std.text.join(r, w)]) }
+            for i in 0..ps.len() - 1 { r.push(ps[i].clone()) }
+            return q.sl_strs(ST_V_TUPLE, [std.text.join(r, w), w.clone(), ps[ps.len() - 1].clone()])
+        },
+        "find" | "index" | "rfind" | "rindex" => {
+            if !one || w == "" { return StarV {} }
+            let ps = std.text.split(s, w)
+            if ps.len() == 1 { return if name.ends_with("index") { q.sl_bad(a, "value", "substring \"$w\" not found in \"$s\"") } else { st_v(ST_V_INT, -1) } }
+            return st_v(ST_V_INT, if name == "find" || name == "index" { ps[0].len().to_i64() } else { (s.len() - ps[ps.len() - 1].len() - w.len()).to_i64() })
+        },
+        "count" => { return if one && w != "" { st_v(ST_V_INT, (std.text.split(s, w).len() - 1).to_i64()) } else { StarV {} } },
+        "isdigit" => { if s == "" { return st_bool(false) }; for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return st_bool(false) } }; return st_bool(true) },
+        "elems" => { let ws: Vec<str> = []; for i in 0..s.len() { ws.push(s[i..i + 1].clone()) }; return q.sl_strs(ST_V_LIST, ws) },
+        _ => {},
+    }
+    StarV {}
+}
+fn st_has_byte(s: str, c: u8) -> bool { for i in 0..s.len() { if s.byte(i) == c { return true } }; false }
+
+fn Q.sl_format(mut q: Q, s: str, a: StarArgs) -> StarV {
+    let o = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    let next: u64 = 0
+    let manual = false
+    let sure = true
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != '{' && c != '}' { i += 1; continue }
+        o.push(s[from..i])
+        if i + 1 < s.len() && s.byte(i + 1) == c { o.push(s[i..i + 1]); i += 2; from = i; continue }
+        if c == '}' { return q.sl_bad(a, "format", "Found '}' without matching '{'") }
+        let e = i + 1
+        while e < s.len() && s.byte(e) != '}' {
+            let d = s.byte(e)
+            if d == '{' { return q.sl_bad(a, "format", "Nested replacement fields are not supported") }
+            if d == '.' || d == '[' || d == ']' || d == ',' { return q.sl_bad(a, "format", "Invalid character '${s[e..e + 1]}' inside replacement field") }
+            e += 1
+        }
+        if e >= s.len() { return q.sl_bad(a, "format", "Found '{' without matching '}'") }
+        let w = s[i + 1..e].clone()
+        i = e + 1
+        from = i
+        let digit = w != ""
+        for j in 0..w.len() { if w.byte(j) < '0' || w.byte(j) > '9' { digit = false } }
+        let v = StarV {}
+        if w == "" || digit {
+            let at = next
+            if digit { if next > 0 { return q.sl_bad(a, "format", "Cannot mix manual and automatic numbering of positional fields") }; manual = true; at = std.text.parse_u64(w) ?? 0 }
+            else { if manual { return q.sl_bad(a, "format", "Cannot mix manual and automatic numbering of positional fields") }; next += 1 }
+            if at >= a.pos.len() { return q.sl_bad(a, "format", "No replacement found for index $at") }
+            v = a.pos[at]
+        } else { v = a.by(w) ?? return q.sl_bad(a, "format", "Missing argument '$w'") }
+        if q.star.live.show(v, false, 0) is .Some(t) { o.push(t) } else { sure = false }
+    }
+    o.push(s[from..s.len()])
+    if sure { q.star.live.str(o) } else { StarV {} }
+}
+
+/// Makes an instance of provider `p`.
+fn Q.sl_instance(mut q: Q, p: StarV, a: StarArgs) -> StarV {
+    let o = q.star.live.objs[p.i.to_u64()]
+    let (open, kind, name) = (o.open, o.kind.clone(), o.s.clone())
+    let fields = o.names.clone()
+    if kind == "init" { q.sl_unknown(a); return q.star.live.obj(StarObj { k: ST_V_INST, vals: [p], open: true }) }
+    if a.pos.len() > 0 { return q.sl_bad(a, "arity", "unexpected positional arguments") }
+    if kind != "native" && !open { for i in 0..a.names.len() { if !fields.contains(a.names[i]) { return q.sl_err_t(a.fi, a.toks[i], "unknown-argument", "got unexpected field '${a.names[i]}' in call to instantiate provider ${name}") } } }
+    if name == "DefaultInfo" && a.by("files") is .Some(f) && f.k != ST_V_UNK && f.k != ST_V_NONE && f.k != ST_V_DEPSET && f.k != ST_V_API { return q.sl_bad(a, "type", "in call to DefaultInfo(), parameter 'files' got value of type '${st_v_type(q.star.live, f)}', want 'depset or NoneType'") }
+    let vals: Vec<StarV> = [p]
+    for v in a.vals { vals.push(v) }
+    q.star.live.obj(StarObj { k: ST_V_INST, vals, names: a.names.clone(), open: a.vague || kind == "native", frozen: true })
+}
