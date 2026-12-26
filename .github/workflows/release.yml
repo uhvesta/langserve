@@ -1,0 +1,154 @@
+# Tests, builds and releases every push, then points the Homebrew tap at the release.
+# Does nothing until the secret HOMEBREW_TAP_DEPLOY_KEY exists: a deploy key that may write to the tap.
+name: release
+
+on:
+  push:
+    branches: [main, claude/youthful-brown-c7txl4]
+    paths: [engine/**, adapters/**, cli/**, debug/**, workspace.blood, package.lock, .github/workflows/release.yml]
+  workflow_dispatch:
+
+# A newer push waits for a release that has started, and replaces the ones that have not.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TAP: uhvesta/homebrew-tap
+
+jobs:
+  ready:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      go: ${{ steps.key.outputs.go }}
+    steps:
+      - id: key
+        env:
+          KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then echo "go=yes" >> "$GITHUB_OUTPUT"
+          else echo "::notice::HOMEBREW_TAP_DEPLOY_KEY is not set: nothing is released"; fi
+
+  build:
+    needs: ready
+    if: needs.ready.outputs.go == 'yes'
+    strategy:
+      matrix:
+        include:
+          # The oldest Linux offered, so that the binary runs on systems with an older libc.
+          - { os: ubuntu-22.04, platform: linux_amd64 }
+          - { os: ubuntu-22.04-arm, platform: linux_arm64 }
+          - { os: macos-14, platform: darwin_arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version="$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood test langserve
+      - run: blood build app.main -o build/langserve
+      - name: Pack
+        run: |
+          set -eu
+          ./build/langserve --version
+          tar -C build -czf "langserve-${{ matrix.platform }}.tar.gz" langserve
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: langserve-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          version="0.1.${{ github.run_number }}"
+          cd dist
+          sha256sum langserve-*.tar.gz > SHA256SUMS
+          # A second attempt of this run finds its release already there.
+          gh release view "v$version" > /dev/null 2>&1 ||
+            gh release create "v$version" --target "$GITHUB_SHA" --title "langserve $version" --generate-notes
+          gh release upload "v$version" ./*.tar.gz SHA256SUMS --clobber
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Homebrew
+        env:
+          KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          VERSION: ${{ steps.release.outputs.version }}
+          BASE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -eu
+          umask 077
+          ssh="$(mktemp -d)"; trap 'rm -rf "$ssh"' EXIT
+          printf '%s\n' "$KEY" > "$ssh/key"
+          # GitHub's published host key, over HTTPS rather than from whoever answers on port 22.
+          curl -fsSL --retry 3 https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com \(.)"' > "$ssh/hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh/hosts -o StrictHostKeyChecking=yes"
+          sum() { awk -v f="langserve-$1.tar.gz" '$2 == f { print $1 }' dist/SHA256SUMS; }
+          url="$BASE/releases/download/v$VERSION/langserve"
+          git clone -q --depth 1 "git@github.com:$TAP.git" tap
+          mkdir -p tap/Formula
+          cat > tap/Formula/langserve.rb <<EOF
+          class Langserve < Formula
+            desc "Language servers, code search and debuggers for editors and language models"
+            homepage "$BASE"
+            version "$VERSION"
+
+            on_macos do
+              on_arm do
+                url "$url-darwin_arm64.tar.gz"
+                sha256 "$(sum darwin_arm64)"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "$url-linux_arm64.tar.gz"
+                sha256 "$(sum linux_arm64)"
+              end
+
+              on_intel do
+                url "$url-linux_amd64.tar.gz"
+                sha256 "$(sum linux_amd64)"
+              end
+            end
+
+            def install
+              bin.install "langserve"
+            end
+
+            test do
+              assert_match "langserve", shell_output("#{bin}/langserve --version")
+            end
+          end
+          EOF
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/langserve.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -qm "langserve $VERSION"
+          git push -q
