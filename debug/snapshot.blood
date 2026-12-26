@@ -1,0 +1,255 @@
+/// What a stopped, running or ended program looks like, in one compact answer.
+namespace debugger
+
+pub struct SourceLine { pub number: u64, pub text: str }
+
+pub struct Snapshot {
+    pub session: str
+    pub debugger: str
+    pub phase: Phase
+    pub reason: str = ""
+    pub detail: str = ""
+    /// Numbers of the breakpoints that were hit.
+    pub hits: Vec<u64> = []
+    pub thread: i64 = 0
+    pub frames: Vec<Frame> = []
+    pub more_frames: u64 = 0
+    /// The frame shown, evaluated in, and stepped from.
+    pub focus: u64 = 0
+    pub source: Vec<SourceLine> = []
+    pub locals: Tree = Tree {}
+    /// Printed since the last answer.
+    pub output: str = ""
+    pub exit_code: Option<i64> = .None
+    pub ended: str = ""
+    /// Things worth knowing, such as breakpoints that could not be set.
+    pub notes: Vec<str> = []
+    pub waited_ms: u64 = 0
+}
+
+/// Code that came with a toolchain or package rather than the user's own.
+fn foreign(file: str) -> bool {
+    for p in ["/usr/", "/rustc/", "/build/", "/lib/", "/opt/"] { if file.starts_with(p) { return true } }
+    for p in ["/rustlib/src/", "/.cargo/registry/", "/site-packages/", "/dist-packages/", "/lib/python3", "/pkg/mod/", "/go/src/runtime/", "/debugpy/"] { if file.contains(p) { return true } }
+    false
+}
+
+fn frame_of(v: std.json.Value) -> Frame {
+    let f = Frame { id: int_of(v, "id"), name: text_of(v, "name"), file: "", line: int_of(v, "line") }
+    if v.get_view("source") is .Some(src) { f.file = text_of(src, "path"); if f.file == "" { f.file = text_of(src, "name") } }
+    f.subtle = text_of(v, "presentationHint") == "subtle" || text_of(v, "presentationHint") == "label"
+    f
+}
+
+pub const FRAMES: u64 = 20
+
+/// Reads the stack of `thread` and picks the frame to look at.
+pub fn Session.load_stack(mut s: Session, thread: i64, from: u64, count: u64) -> Vec<Frame> needs { std.sys.Host } fails { Fault } {
+    let o = Obj.new()
+    o.n("threadId", thread)
+    o.n("startFrame", from.to_i64())
+    o.n("levels", count.to_i64())
+    let v = s.ask("stackTrace", o.done())?
+    let out: Vec<Frame> = []
+    for i in 0..count_of(v, "stackFrames") {
+        if out.len() >= count { break }
+        let f = frame_of(item_of(v, "stackFrames", i))
+        f.readable = f.file.starts_with("/") && (std.sys.Fs.exists(f.file) ?? false)
+        out.push(f)
+    }
+    s.total_frames = if int_at(v, "totalFrames") is .Some(n) && n > 0 { n.to_u64() } else { from + out.len() }
+    if s.total_frames < from + count_of(v, "stackFrames") { s.total_frames = from + count_of(v, "stackFrames") }
+    out
+}
+
+fn Session.refocus(mut s: Session) {
+    s.focus = 0
+    if s.frames.len() == 0 { return }
+    let died = s.reason != "step" && s.reason != "breakpoint" && s.reason != "function breakpoint" && s.reason != "entry"
+    if s.breaks.any({ b => b.hidden && s.hits.contains(b.remote) }) { died = true }
+    if s.frames[0].readable && (!died || !foreign(s.frames[0].file)) { return }
+    if !died && s.frames[0].line > 0 && s.reason != "function breakpoint" { }
+    for i in 0..s.frames.len() { if s.frames[i].readable && !foreign(s.frames[i].file) { s.focus = i; return } }
+    for i in 0..s.frames.len() { if s.frames[i].readable { s.focus = i; return } }
+}
+
+fn source_lines(file: str, line: i64, around: u64) -> Vec<SourceLine> needs { std.sys.Host } {
+    let out: Vec<SourceLine> = []
+    if line <= 0 { return out }
+    let b: Vec<u8> = std.sys.Fs.read(file) ?? []
+    let at = line.to_u64()
+    let from = if at > around { at - around } else { 1 }
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < b.len() && n <= at + around {
+        let e = i
+        while e < b.len() && b[e] != '\n' { e += 1 }
+        if n >= from { out.push(SourceLine { number: n, text: clip(std.text.from_utf8_lossy(b[i..e]).replace("\r", ""), 200) }) }
+        i = e + 1
+        n += 1
+    }
+    out
+}
+
+/// The local variables of a frame, arguments first.
+pub fn Session.locals_of(mut s: Session, frame: i64, scope: str, lim: Limits) -> Tree needs { std.sys.Host } fails { Fault } {
+    let o = Obj.new()
+    o.n("frameId", frame)
+    let v = s.ask("scopes", o.done())?
+    let t = Tree {}
+    let groups: Vec<u64> = []
+    let names: Vec<str> = []
+    for i in 0..count_of(v, "scopes") {
+        let x = item_of(v, "scopes", i)
+        let name = std.text.ascii_lower_str(text_of(x, "name"))
+        names.push(text_of(x, "name"))
+        let hint = text_of(x, "presentationHint")
+        let wanted = if scope == "" { hint == "locals" || hint == "arguments" || name.starts_with("local") || name.starts_with("arg") } else { name.starts_with(std.text.ascii_lower_str(scope)) }
+        if !wanted { continue }
+        groups.push(t.nodes.len())
+        t.nodes.push(Node { name, handle: int_of(x, "variablesReference"), members: (int_of(x, "namedVariables") + int_of(x, "indexedVariables")).to_u64() })
+    }
+    if scope != "" && groups.len() == 0 { fail Fault { msg: "this frame has no scope '$scope'; it has: ${std.text.join(names, ", ")}" } }
+    let top = Limits { depth: 1, width: if lim.width < 40 { 40 } else { lim.width }, from: lim.from, total: lim.total }
+    s.open(mut t, groups.clone(), top)?
+    for g in groups {
+        for k in t.nodes[g].kids.clone() { t.roots.push(k) }
+        if t.nodes[g].more > 0 { t.roots.push(t.nodes.len()); let m = t.nodes[g].more; t.nodes.push(Node { name: "...", value: "$m more" }) }
+        if t.nodes[g].note != "" { let m = t.nodes[g].note.clone(); t.roots.push(t.nodes.len()); t.nodes.push(Node { name: "(${t.nodes[g].name})", value: m }) }
+    }
+    if lim.depth > 0 { let roots = t.roots.clone(); s.open(mut t, roots, Limits { from: 0, ..lim })? }
+    t
+}
+
+/// The current state. Reading it never fails: what cannot be read becomes a note.
+pub fn Session.snapshot(mut s: Session) -> Snapshot needs { std.sys.Host } {
+    let snap = Snapshot { session: s.id.clone(), debugger: s.adapter.name.clone(), phase: s.phase }
+    if s.phase is .Stopped { s.look(mut snap) }
+    // Looking may have found the debugger gone.
+    if s.phase is .Ended { s.finish() }
+    snap.phase = s.phase
+    snap.ended = s.ended.clone()
+    snap.exit_code = s.exit_code
+    snap.output = s.out.take()
+    snap
+}
+
+fn Session.look(mut s: Session, mut snap: Snapshot) needs { std.sys.Host } {
+    snap.reason = s.reason.clone()
+    snap.thread = s.thread
+    if s.reason == "exception" && s.can("supportsExceptionInfoRequest") {
+        let o = Obj.new()
+        o.n("threadId", s.thread)
+        let r: Option<std.json.Value> = try s.ask("exceptionInfo", o.done())
+        if r is .Some(v) {
+            let id = text_of(v, "exceptionId")
+            let d = text_of(v, "description")
+            let both = if d == "" { id } else if id == "" || d.contains(id) || id == "signal" { d } else { "$id: $d" }
+            if both != "" && !s.detail.contains(both) { s.detail = both }
+        }
+    }
+    for b in s.breaks { if s.hits.contains(b.remote) && !b.hidden { snap.hits.push(b.id) } }
+    if s.breaks.any({ b => b.hidden && s.hits.contains(b.remote) }) { snap.reason = "panic" }
+    if s.frames.len() == 0 {
+        let r = try s.load_stack(s.thread, 0, FRAMES)
+        match r { .Ok(f) => s.frames = f.clone(), .Err(e) => snap.notes.push("no stack: ${e.msg}") }
+        s.refocus()
+    }
+    if s.adapter.eager && s.reason == "signal" && s.detail == "" { s.detail = s.gdb_signal() }
+    snap.detail = s.detail.clone()
+    snap.frames = s.frames.clone()
+    snap.more_frames = if s.total_frames > s.frames.len() { s.total_frames - s.frames.len() } else { 0 }
+    snap.focus = s.focus
+    if s.focus < s.frames.len() {
+        let f = s.frames[s.focus].clone()
+        if f.readable { snap.source = source_lines(f.file, f.line, 3) }
+        let r = try s.locals_of(f.id, "", Limits { depth: 3, width: 8, total: 160, lazy: true })
+        match r { .Ok(t) => snap.locals = t.clone(), .Err(e) => snap.notes.push("no locals: ${e.msg}") }
+    }
+}
+
+/// gdb's protocol says only "signal"; its command line knows which.
+fn Session.gdb_signal(mut s: Session) -> str needs { std.sys.Host } {
+    let o = Obj.new()
+    o.s("expression", "p $$_siginfo.si_signo")
+    o.s("context", "repl")
+    let r: Option<std.json.Value> = try s.ask("evaluate", o.done())
+    if r is .Some(v) {
+        let t = text_of(v, "result")
+        let at = t.find("= ") ?? return ""
+        return match t[at + 2..].trim() {
+            "2" => "SIGINT", "4" => "SIGILL (illegal instruction)", "5" => "SIGTRAP", "6" => "SIGABRT (abort)", "7" => "SIGBUS (bus error)",
+            "8" => "SIGFPE (arithmetic error)", "11" => "SIGSEGV (invalid memory access)", "13" => "SIGPIPE", "15" => "SIGTERM", _ => "signal ${t[at + 2..].trim()}",
+        }
+    }
+    ""
+}
+
+fn place(f: Frame) -> str { if f.file == "" { "" } else if f.line > 0 { " at ${f.file}:${f.line}" } else { " in ${f.file}" } }
+
+/// The answer as text.
+pub fn Snapshot.text(s: Snapshot) -> str {
+    let out = "[${s.session} ${s.debugger}] "
+    match s.phase {
+        .Starting => out.push("starting\n"),
+        .Running => out.push(if s.waited_ms > 0 { "still running after ${s.waited_ms} ms; use debug_wait to wait longer or debug_pause to stop it\n" } else { "running\n" }),
+        .Ended => {
+            if s.exit_code is .Some(c) { out.push("program exited with code $c\n") }
+            else if s.ended == "" { out.push("program ended\n") }
+            if s.ended != "" { out.push("${s.ended}\n") }
+        },
+        .Stopped => {
+            out.push("stopped: ${s.reason}")
+            if s.hits.len() > 0 { for h in s.hits { out.push(" #$h") } }
+            if s.detail != "" && s.detail != s.reason { out.push(" (${clip(s.detail, 600)})") }
+            if s.focus < s.frames.len() { out.push(" in ${s.frames[s.focus].name}${place(s.frames[s.focus])}") }
+            out.push(", thread ${s.thread}\n")
+            for l in s.source {
+                let here = s.frames[s.focus].line == l.number.to_i64()
+                out.push("${if here { ">" } else { " " }}${pad(l.number, 5)} | ${l.text}\n")
+            }
+            if s.frames.len() > 0 {
+                out.push("stack:\n")
+                let n: u64 = 0
+                for i in 0..s.frames.len() {
+                    if n >= 8 && i != s.focus { continue }
+                    n += 1
+                    out.push("${if i == s.focus { "* " } else { "  " }}#$i ${clip(s.frames[i].name, 160)}${place(s.frames[i])}\n")
+                }
+                let rest = s.frames.len() - n + s.more_frames
+                if rest > 0 { out.push("  ... $rest more\n") }
+            }
+            if s.locals.roots.len() > 0 {
+                out.push(if s.focus == 0 { "locals:\n" } else { "locals of #${s.focus}:\n" })
+                out.push(tree_text(s.locals, false, 4000))
+            }
+        },
+    }
+    for n in s.notes { out.push("note: $n\n") }
+    if s.output != "" {
+        let t = tail(s.output, 4000)
+        out.push(if t.len() < s.output.len() { "output (last ${t.len()} of ${s.output.len()} new bytes; debug_output with all=true has the rest):\n" } else { "output:\n" })
+        out.push(t)
+        if !t.ends_with("\n") { out.push("\n") }
+    }
+    out
+}
+
+pub fn tree_text(t: Tree, wide: bool, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for r in t.roots {
+        if out.len() > max { out.push("  ... ${t.roots.len() - n} more variables\n"); break }
+        t.show(r, "  ", wide, mut out)
+        n += 1
+    }
+    out
+}
+
+fn pad(n: u64, w: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for _ in s.len()..w { out.push(" ") }
+    out.push(s)
+    out
+}
