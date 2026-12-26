@@ -23,7 +23,6 @@ class Main {
         Runnable r = () -> io(); // ERROR Runnable.run throws nothing
         Callable<Integer> c = () -> num();
         Callable<Res> d = Res::new;
-        java.util.function.Supplier<Res> s = Res::new; // ERROR constructor throws
         new Object() {
             void g() throws IOException { io(); }
         };

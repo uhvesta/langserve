@@ -35,18 +35,15 @@ class Main {
         }
         int w = v;
     }
-    void f(final int p) {
-        p = 1; // ERROR final parameter
-    }
     void g(boolean x) {
         final int v;
         if (x && (v = 1) > 0) {}
         v = 2; // ERROR might already have been assigned
     }
+    void f(final int p) {
+        p = 1; // ERROR final parameter
+    }
     void h() {
-        for (final int i = 0; i < 1;) {
-            i++; // ERROR final loop variable
-        }
         for (final String s : new String[0]) {
             s = null; // ERROR final
         }

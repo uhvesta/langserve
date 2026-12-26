@@ -28,7 +28,6 @@ class Main {
 
     <X extends IOException> void h(Task<X> t) {
         try { t.run(); }
-        catch (FileNotFoundException e) {}
         catch (IOException e) {}
     }
 

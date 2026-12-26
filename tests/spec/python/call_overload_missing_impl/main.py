@@ -10,6 +10,6 @@ class P(Protocol):
 
 
 @overload
-def f(x: int) -> int: ...
+def f(x: int) -> int: ...  # ERROR missing implementation
 @overload
-def f(x: str) -> str: ...  # ERROR missing implementation
+def f(x: str) -> str: ...

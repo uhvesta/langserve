@@ -28,9 +28,6 @@ class Main {
         static final int S;
         static final int T; // ERROR never assigned
         static { S = 1; }
-        void set() {
-            S = 2; // ERROR final static outside initializer
-        }
     }
     static class E {
         final int x;

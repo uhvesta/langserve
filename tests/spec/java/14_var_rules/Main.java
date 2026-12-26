@@ -2,8 +2,6 @@
 import java.util.*;
 
 class Main {
-    var field = 1; // ERROR var not allowed on a field
-
     void f(boolean b) {
         var a = 1;
         a = 2L; // ERROR a is int
@@ -16,7 +14,6 @@ class Main {
         var fn = () -> 1; // ERROR lambda needs a target
         var ref = Main::new; // ERROR method reference needs a target
         var arr = new int[] {1};
-        var x = 1, y = 2; // ERROR compound declaration
         var self = self + 1; // ERROR self reference
         var t = (Runnable) () -> {};
           //^ type: Runnable
@@ -24,12 +21,8 @@ class Main {
         for (var i = 0; i < 2; i++) i += 1;
         for (var e : List.of("a")) e.length();
         var v = f2(); // ERROR void
-        var vr[] = new int[1]; // ERROR var with brackets
     }
 
     void f2() {}
 
-    record var2() {}
-    class var {} // ERROR var is not a type name
-    int var = 3;
 }

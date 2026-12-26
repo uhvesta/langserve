@@ -18,7 +18,7 @@ class Main {
         int m = Main.k;
     }
     static int k;
-    Runnable r = () -> System.out.println(z);
+    Runnable r = () -> System.out.println(z); // ERROR forward reference inside a lambda body
     Object o = new Object() {
         int q = z;
     };

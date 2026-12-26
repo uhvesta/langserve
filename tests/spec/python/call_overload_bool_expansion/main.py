@@ -14,4 +14,4 @@ def f(flag: bool) -> None:
     out: bytes | str = read(flag)
     read(True).decode()
     read(False).upper()
-    read(flag).upper()  # ERROR may be bytes
+    read(flag).encode()  # ERROR may be bytes

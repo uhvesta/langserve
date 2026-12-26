@@ -50,7 +50,7 @@ def edit(p):
 check(True)
 slow = fast = 0.0
 for n in range(rounds):
-    p = rnd.choice(files)
+    p = rnd.choice([f for f in files if os.path.exists(f)])
     keep = open(p, "rb").read()
     what = edit(p)
     a, ta, ca = check(True)

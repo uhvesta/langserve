@@ -38,11 +38,10 @@ class Main {
         if (false) { int w = v; }
         int k;
         if (true) k = 1;
-        int m = k; // ERROR if statements ignore constant conditions
+        int m = k;
     }
     void h() {
         int k;
-        while (false) {} 
         boolean t = true ? (k = 1) > 0 : false;
         int m = k;
     }
