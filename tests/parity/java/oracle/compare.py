@@ -24,6 +24,9 @@ def simp(t):
     t=re.sub(r'@[\w.]+(\([^()]*\))?\s*','',t).replace(' []','[]')
     t=re.sub(r'\b(?:[a-z_][\w]*\.)+','',t)
     return unarr(t).replace('[]','{}').replace('[','<').replace(']','>').replace('<>','{}')
+def full(t):
+    t=re.sub(r'capture#\d+ of ','',re.sub(r'@[\w.]+(\([^()]*\))?\s*','',t))
+    t=re.sub(r'\b(?:\w+\.)+(?=\w)','',simp(t)); return re.sub(r'\? extends Object\b','?',t).replace(' ','')
 def er(t):
     t=simp(t); d=0; o=''
     for c in t:
@@ -31,7 +34,7 @@ def er(t):
         elif c=='>': d-=1
         elif d==0: o+=c
     return o.split('.')[-1].strip()
-cnt=collections.Counter(); why=collections.Counter(); ex=collections.defaultdict(list); tcnt=collections.Counter()
+cnt=collections.Counter(); why=collections.Counter(); ex=collections.defaultdict(list); tcnt=collections.Counter(); fcnt=collections.Counter()
 src={}
 def text(p):
     if p not in src: src[p]=open(p,'rb').read()
@@ -80,9 +83,12 @@ for l in open(ora,encoding='utf8'):
     if r=='same' and kind=='VAR' and ety!='?':
         t='same' if er(m[3])==er(ety) or er(m[3])==er(ty) or er(m[3])==ty.split(' ')[-1] else 'none' if m[3] in('','?') else 'diff'
         tcnt[t]+=1
+        u='same' if full(m[3])==full(ty) else 'none' if m[3] in('','?') else 'diff'
+        fcnt[u]+=1
+        if show=='full' and u=='diff' and len(ex['type'])<N: ex['type'].append((cur,at,name,kind,path,to,ty,m))
         if show=='type' and t=='diff' or show=='ntype' and t=='none': ex['type'].append((cur,at,name,kind,path,to,ty,m))
 t=sum(cnt.values()) or 1
-print('uses',t,{k:f'{v} ({100*v/t:.2f}%)' for k,v in cnt.items()}); print(dict(why)); print('variable types',dict(tcnt))
+print('uses',t,{k:f'{v} ({100*v/t:.2f}%)' for k,v in cnt.items()}); print(dict(why)); print('variable types, erased',dict(tcnt)); print('variable types, with arguments',dict(fcnt))
 import random
 for r in ex:
     random.seed(4); s=ex[r]; s=random.sample(s,min(N,len(s)))
