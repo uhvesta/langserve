@@ -371,11 +371,14 @@ pub fn Server.settle(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys
     s.absorb(move outs)
 }
 
-/// How long a background check may keep a request waiting.
-const SLICE_NS: u64 = 10000000
+/// How much one step of the background check takes on: files next to each other, which use the same
+/// declarations, and as many as one worker gets.
+const STEP_FILES: u64 = 24
+const STEP_BYTES: u64 = 150000
 
-/// Checks the next files in line. False when there are none left.
-pub fn Server.sweep(mut s: Server) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+/// Checks the next files in line, or as many as it can before `bell` rings. False when there are
+/// none left.
+pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     if !s.ready || s.down { return false }
     if !s.fade.is_empty() {
         let p = s.fade.pop() ?? ""
@@ -391,18 +394,27 @@ pub fn Server.sweep(mut s: Server) -> bool needs { std.sys.Process, std.sys.Fs, 
         return true
     }
     if s.queue.is_empty() { return false }
-    if s.queue.len() > 200 { s.t.ws.prepare_all() }
-    // A few files at a time, one after the other, so that a request never waits long and only one
-    // core is ever busy.
+    if s.queue.len() > 200 { s.t.ws.prepare_all(bell) }
+    if bell is .Some(b) && b.rung() { return true }
     let paths: Vec<str> = []
-    let found: Vec<(str, Vec<langserve.Diag>)> = []
-    let t0 = std.sys.Clock.now()
-    while !s.queue.is_empty() && std.sys.Clock.now() - t0 < SLICE_NS {
+    let size: u64 = 0
+    let lang: Option<langserve.Lang> = .None
+    while !s.queue.is_empty() && paths.len() < STEP_FILES && size < STEP_BYTES {
         let p = s.queue.pop() ?? break
         if s.open.contains(p) { continue }
-        for r in move s.t.ws.check_all([p.clone()]) { found.push(r) }
+        if s.t.ws.w.x.find(p) is .Some(f) {
+            let e = s.t.ws.w.x.files[f.to_u64()].file
+            // Languages differ in what they share.
+            if lang is .Some(l) && l != e.lang { s.queue.push(p); break }
+            lang = .Some(e.lang)
+            size += e.size.to_u64()
+        }
         paths.push(p)
     }
+    let found = s.t.ws.check_all(paths, bell)
+    let left: Set<str> = Set.new()
+    for p in s.t.ws.undone { left.insert(p.clone()); s.queue.push(p.clone()) }
+    paths.retain({ p => !left.contains(p) })
     let none: Vec<langserve.Diag> = []
     for p in paths {
         if !s.shown.contains(p) { continue }
@@ -506,7 +518,7 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
 }
 
 /// Publishes diagnostics for the open files that need it. Call when no message is waiting.
-pub fn Server.idle(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+pub fn Server.idle(mut s: Server, bell: Option<view langserve.Bell> = .None) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     if s.touched { s.touched = false; s.affected() }
     if s.dirty.is_empty() || s.t.ws.mode is .Index { return }
     let paths: Vec<str> = []
@@ -516,9 +528,10 @@ pub fn Server.idle(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.E
     let none: Vec<langserve.Diag> = []
     let clean: Set<str> = Set.new()
     for p in paths { clean.insert(p.clone()) }
-    for r in s.t.ws.check_all(paths) { clean.remove(r.0); s.publish(r.0, r.1) }
+    for r in s.t.ws.check_all(paths, bell) { clean.remove(r.0); s.publish(r.0, r.1) }
+    for p in s.t.ws.undone.clone() { clean.remove(p); let _ = s.dirty.insert(p.clone()) }
     for p in paths { if clean.contains(p) { s.publish(p, none) } }
-    for p in paths { if s.open.contains(p) && !s.fade.contains(p) { s.fade.push(p.clone()) } }
+    for p in paths { if s.open.contains(p) && !s.dirty.contains(p) && !s.fade.contains(p) { s.fade.push(p.clone()) } }
 }
 
 /// Takes in the build tools' answers and checks everything again with what they told.
@@ -746,6 +759,7 @@ pub fn take_frames(mut b: Vec<u8>, mut out: Vec<str>) -> bool {
 pub fn serve_lsp(root: str, mode: langserve.Mode) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let ch: std.sync.Channel<adapters.News> = std.sync.Channel.new(0)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let bell = langserve.Bell.new()
     let vars = std.sys.Env.snapshot()
     let code: u8 = 0
     scope {
@@ -759,7 +773,7 @@ pub fn serve_lsp(root: str, mode: langserve.Mode) -> u8 needs { std.sys.Host, st
                 buf.push_bytes(chunk.view_of())
                 let got: Vec<str> = []
                 let fine = take_frames(mut buf, mut got)
-                for g in move got { ch.send(.In(g)) }
+                for g in move got { bell.ring(); ch.send(.In(g)) }
                 if !fine { std.sys.Stdio.eprintln("langserve: input is not the language server protocol"); break }
             }
             ch.send(.Eof)
@@ -786,7 +800,7 @@ pub fn serve_lsp(root: str, mode: langserve.Mode) -> u8 needs { std.sys.Host, st
             let r = ch.try_recv()
             if move r is .Ok(x) { m = .Some(x) } else {
                 s.settle()
-                s.idle()
+                s.idle(.Some(bell))
                 flush(mut s)
                 if !building && s.want_build && s.ready && !s.down {
                     s.want_build = false
@@ -795,13 +809,14 @@ pub fn serve_lsp(root: str, mode: langserve.Mode) -> u8 needs { std.sys.Host, st
                     jobs.send(Job { ask, conf: s.t.conf.clone() })
                 }
                 // The rest of the workspace a slice at a time, looking for messages in between.
-                if s.sweep() { flush(mut s); continue }
+                if s.sweep(.Some(bell)) { flush(mut s); continue }
                 let w = try ch.recv()
                 if move w is .Ok(x) { m = .Some(x) }
             }
             if move m is .Some(x) {
                 match move x {
                     .In(text) => {
+                        bell.heard()
                         let v: Option<std.json.Value> = try std.json.Value.parse(text)
                         if v is .Some(j) {
                             s.handle(j)

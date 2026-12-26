@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds a minimal jlink JVM runtime + langserve-java-rpc.jar for release
-# distribution (or local testing via LANGSERVE_JAVA_RPC_DIR).
+# Builds a minimal jlink JVM runtime + langserve-java-rpc.jar + AppCDS archive
+# for release distribution (or local testing via LANGSERVE_JAVA_RPC_DIR).
 # Usage: tools/java-rpc/build_runtime.sh <output-dir> [--tarball <path.tar.gz>]
 
 if [ "$#" -lt 1 ]; then
@@ -30,7 +30,7 @@ done
 # Locate gradle-tooling-api and slf4j-api jars.
 GRADLE_LIB="${GRADLE_LIB_DIR:-}"
 if [ -z "$GRADLE_LIB" ]; then
-    for d in "${GRADLE_HOME:-}/lib" /usr/share/gradle/lib /opt/gradle/lib /usr/local/opt/gradle/libexec/lib; do
+    for d in "${GRADLE_HOME:-}/lib" /usr/share/gradle/lib /opt/gradle/lib /usr/local/opt/gradle/libexec/lib /opt/homebrew/opt/gradle/libexec/lib; do
         if [ -n "$d" ] && ls "$d"/gradle-tooling-api-*.jar >/dev/null 2>&1; then
             GRADLE_LIB="$d"
             break
@@ -52,13 +52,22 @@ javac -nowarn -proc:none -cp "$TOOLING_JAR:$SLF4J_JAR" -d "$OUT/classes" "$SCRIP
 jar cf "$OUT/lib/langserve-java-rpc.jar" -C "$OUT/classes" .
 rm -rf "$OUT/classes"
 cp "$TOOLING_JAR" "$SLF4J_JAR" "$OUT/lib/"
-echo "1" > "$OUT/version.txt"
+echo "2" > "$OUT/version.txt"
 
 # Build minimal stripped JVM runtime with jlink.
-jlink \
-    --add-modules java.base,java.compiler,java.desktop,java.logging,java.xml,java.naming,java.management,java.instrument,jdk.compiler,jdk.jdi,jdk.unsupported \
-    --strip-debug --no-man-pages --no-header-files --compress=zip-6 \
-    --output "$OUT/runtime"
+# jdeps confirms gradle-tooling-api + slf4j-api only require java.base;
+# java.logging, java.management, java.xml, and jdk.jdi cover Gradle daemon IPC & JDI.
+MODULES="java.base,java.logging,java.management,java.xml,jdk.jdi"
+if ! jlink \
+    --add-modules "$MODULES" \
+    --strip-debug --no-man-pages --no-header-files --compress=zip-9 \
+    --output "$OUT/runtime" 2>/dev/null; then
+    rm -rf "$OUT/runtime"
+    jlink \
+        --add-modules "$MODULES" \
+        --strip-debug --no-man-pages --no-header-files --compress=zip-6 \
+        --output "$OUT/runtime"
+fi
 
 CP="$OUT/lib/langserve-java-rpc.jar:$OUT/lib/$(basename "$TOOLING_JAR"):$OUT/lib/$(basename "$SLF4J_JAR")"
 FLAGS=(
@@ -70,12 +79,30 @@ FLAGS=(
     -Djava.awt.headless=true
 )
 
+# Generate static AppCDS archive (works even on stripped jlink runtimes without base classes.jsa).
+JSA="$OUT/lib/rpc.jsa"
+CLASSLIST="$OUT/lib/rpc.classlist"
+printf '%s\n%s\n%s\n' \
+    '{"id":1,"method":"ping","params":{}}' \
+    '{"id":2,"method":"jdi.info","params":{}}' \
+    '{"id":3,"method":"shutdown","params":{}}' \
+    | "$OUT/runtime/bin/java" "${FLAGS[@]}" -XX:DumpLoadedClassList="$CLASSLIST" -cp "$CP" langserve.RpcServer >/dev/null 2>&1 || true
+if [ -s "$CLASSLIST" ]; then
+    "$OUT/runtime/bin/java" -Xshare:dump -XX:SharedClassListFile="$CLASSLIST" -XX:SharedArchiveFile="$JSA" -cp "$CP" >/dev/null 2>&1 || rm -f "$JSA"
+fi
+rm -f "$CLASSLIST"
+
+RUN_FLAGS=("${FLAGS[@]}")
+if [ -f "$JSA" ]; then
+    RUN_FLAGS+=(-Xshare:auto -XX:SharedArchiveFile="$JSA")
+fi
+
 START_NS="$(date +%s%N)"
 RESP="$(printf '%s\n%s\n%s\n' \
     '{"id":1,"method":"ping","params":{}}' \
     '{"id":2,"method":"jdi.info","params":{}}' \
     '{"id":3,"method":"shutdown","params":{}}' \
-    | "$OUT/runtime/bin/java" "${FLAGS[@]}" -cp "$CP" langserve.RpcServer)"
+    | "$OUT/runtime/bin/java" "${RUN_FLAGS[@]}" -cp "$CP" langserve.RpcServer)"
 END_NS="$(date +%s%N)"
 MS="$(( (END_NS - START_NS) / 1000000 ))"
 
@@ -83,8 +110,12 @@ echo "$RESP" | grep -q '"pong":true' || { echo "smoke test failed (ping): $RESP"
 echo "$RESP" | grep -q '"available":true' || { echo "smoke test failed (jdi.info): $RESP" >&2; exit 1; }
 echo "$RESP" | grep -q '"bye":true' || { echo "smoke test failed (shutdown): $RESP" >&2; exit 1; }
 
+CDS_NOTE="no AppCDS"
+if [ -f "$JSA" ]; then
+    CDS_NOTE="AppCDS $(du -sh "$JSA" | cut -f1)"
+fi
 SIZE="$(du -sh "$OUT" | cut -f1)"
-echo "ok: built minimal Java RPC runtime at $OUT ($SIZE unpacked, smoke test ${MS} ms)"
+echo "ok: built minimal Java RPC runtime at $OUT ($SIZE unpacked, $CDS_NOTE, smoke test ${MS} ms)"
 
 if [ -n "$TARBALL" ]; then
     tar -C "$(dirname "$OUT")" -czf "$TARBALL" "$(basename "$OUT")"

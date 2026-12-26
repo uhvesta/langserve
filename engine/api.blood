@@ -26,6 +26,8 @@ pub struct Loc { pub path: str, pub at: u32, pub end: u32 }
 pub struct Hover { pub at: u32, pub end: u32, pub lang: Lang, pub code: str, pub doc: str, pub fails: str, pub ty: str }
 
 pub struct Workspace {
+    /// Files that the last `check_all` left, since a message came in.
+    pub undone: Vec<str> = []
     pub root: str
     pub mode: Mode
     pub w: World
@@ -611,10 +613,11 @@ priv fn Workspace.put_class(mut ws: Workspace, move c: Class) {
 /// Works out every class's supertypes and loads what the imports name, so that checking many
 /// files finds most of what it needs in place.
 /// Works out what checks of many files share, ahead of them.
-pub fn Workspace.prepare_all(mut ws: Workspace) needs { std.sys.Fs, std.tasks.Tasks } { ws.link_java() }
+pub fn Workspace.prepare_all(mut ws: Workspace, bell: Option<view Bell> = .None) needs { std.sys.Fs, std.tasks.Tasks } { ws.link_java(bell) }
 
-priv fn Workspace.link_java(mut ws: Workspace) needs { std.sys.Fs, std.tasks.Tasks } {
-    let todo: Vec<u32> = []
+priv fn Workspace.link_java(mut ws: Workspace, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    // What was left when a message came in.
+    let todo = std.mem.take<Vec<u32>>(mut ws.w.unlinked)
     let known = ws.w.linked
     ws.w.linked = ws.w.x.files.len()
     for _round in 0..12 {
@@ -632,9 +635,11 @@ priv fn Workspace.link_java(mut ws: Workspace) needs { std.sys.Fs, std.tasks.Tas
         let w: World = ws.w
         let parts = std.tasks.par_map_dynamic(groups.view_of(), 1, { fs =>
             let q = Q.new(w)
+            q.bell = bell
             let again: Vec<u32> = []
-            for f in fs { if q.link_file(f) { again.push(f) } }
-            (again, q.want.clone(), q.finished_lines())
+            for f in fs { if !q.rung() && q.link_file(f) { again.push(f) } }
+            // Half worked out, none of it counts.
+            if q.rung() { let none = Q.new(w); (fs.clone(), none.want.clone(), none.finished_lines()) } else { (again, q.want.clone(), q.finished_lines()) }
         })
         todo = []
         let want: Vec<Want> = []
@@ -650,8 +655,9 @@ priv fn Workspace.link_java(mut ws: Workspace) needs { std.sys.Fs, std.tasks.Tas
                 ws.w.lines.push(line)
             }
         }
-        if want.len() == 0 { return }
+        if want.len() == 0 { ws.w.unlinked = todo; return }
         ws.load_all(want)
+        if bell is .Some(b) && b.rung() { ws.w.unlinked = todo; return }
     }
 }
 
@@ -823,12 +829,15 @@ pub fn Workspace.check(mut ws: Workspace, path: str) -> Vec<Diag> needs { std.sy
 }
 
 /// Diagnostics for many files at once, in parallel. Paths with nothing to report are left out.
-pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<Diag>)> needs { std.sys.Fs, std.tasks.Tasks } {
+/// When `bell` rings it stops, with the files it did not finish in `ws.undone`.
+pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>, bell: Option<view Bell> = .None) -> Vec<(str, Vec<Diag>)> needs { std.sys.Fs, std.tasks.Tasks } {
     let out: Vec<(str, Vec<Diag>)> = []
     if ws.mode is .Index { return out }
     let todo: Vec<Todo> = []
     let java = false
     let found: Map<u32, Vec<Diag>> = Map.new()
+    let undone: Set<u32> = Set.new()
+    ws.undone.clear()
     ws.spread()
     for p in paths { if ws.w.x.find(p) is .Some(f) {
         if ws.known.lookup(f) is .Some(k) {
@@ -841,7 +850,7 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<
         if ws.w.x.files[f.to_u64()].file.lang is .Java { java = true }
     } }
     // For a few files it is cheaper to work out the supertypes they need.
-    if java && (ws.w.linked > 0 || paths.len() > 8) { ws.link_java() }
+    if java && (ws.w.linked > 0 || paths.len() > 8) { ws.link_java(bell) }
     let ids: Vec<u32> = []
     for t in todo { ids.push(t.file) }
     if !ids.is_empty() { ws.py_prepare(ids); ws.rust_prepare(ids) }
@@ -851,7 +860,7 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<
     let others: Vec<Todo> = []
     for t in move todo { if ws.w.x.files[t.file.to_u64()].file.lang is .Go { gos.push(t.file) } else { others.push(t) } }
     todo = others
-    if !gos.is_empty() { ws.go_check_files(gos, mut found) }
+    if !gos.is_empty() { ws.go_check_files(gos, bell, mut found, mut undone) }
     // What is missing for one file is mostly missing for many, and a file that misses something is
     // looked at again, so a sample goes first.
     let later = in_turns(mut todo)
@@ -869,8 +878,11 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<
                 let q = Q.new(w)
                 q.inherit(mut last)
                 q.near = w.x.path(todo[i].file)
+                q.bell = bell
                 let left = todo[i].clone()
-                let ds = q.check_one(mut left, round < 15)
+                let ds: Vec<Diag> = []
+                if !q.rung() { ds = q.check_one(mut left, round < 15) }
+                if q.rung() { out.push((Todo { file: left.file, cut: true }, [], [])); continue }
                 out.push((left, ds, q.want.clone()))
                 last = q
             }
@@ -881,17 +893,23 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<
         let seen: Set<Want> = Set.new()
         for ps in move parts { for p in move ps {
             let (left, ds, missing) = move p
+            if left.cut { undone.insert(left.file); continue }
             for d in move ds { found.push_entry(left.file, d) }
             if !left.left() { continue }
             for n in missing { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
             todo.push(left)
         } }
         if todo.len() == 0 && later.is_empty() { break }
+        if bell is .Some(b) && b.rung() {
+            for t in todo { undone.insert(t.file) }
+            for l in later { for t in l { undone.insert(t.file) } }
+            break
+        }
         ws.load_all(want)
     }
     ws.w.proj.unsort()
     let py: Vec<u32> = []
-    for f in ids { let e = ws.w.x.files[f.to_u64()]; if e.file.lang is .Python && e.file.diags.len() == 0 { py.push(f) } }
+    for f in ids { let e = ws.w.x.files[f.to_u64()]; if e.file.lang is .Python && e.file.diags.len() == 0 && !undone.contains(f) { py.push(f) } }
     if py.len() > 0 {
         // Files share the modules that one worker has read, so each takes a run of them.
         let size = py.len() / 16 + 1
@@ -899,10 +917,14 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<
         let runs: Vec<Vec<u32>> = []
         for i in 0..py.len() { if i % size == 0 { runs.push([]) }; runs[i / size].push(py[i]) }
         let w: World = ws.w
-        let parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { r => py_check(w, r) })
-        for p in move parts { for e in move p { let (f, ds) = move e; for d in move ds { found.push_entry(f, d) } } }
+        let parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { r => py_check(w, r, bell) })
+        let seen: Set<u32> = Set.new()
+        for p in move parts { for e in move p { let (f, ds) = move e; seen.insert(f); for d in move ds { found.push_entry(f, d) } } }
+        if bell is .Some(b) && b.rung() { for f in py { if !seen.contains(f) { undone.insert(f) } } }
     }
+    for f in undone.items_view() { let _ = found.remove(f); ws.undone.push(ws.w.x.path(f)) }
     if ws.track { for f in ids {
+        if undone.contains(f) { continue }
         let e = ws.w.x.files[f.to_u64()]
         // Bazel files, Markdown, scripts and data files refer to files that are not indexed.
         if e.external || e.key == 0 || e.text is .Some(_) || e.file.lang is .Starlark || e.file.lang is .Markdown || e.file.lang.data() && looks_outside(e.file, e.path) || e.file.lang is .Shell && e.file.imports.len() > 0 { continue }
@@ -924,7 +946,7 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>) -> Vec<(str, Vec<
         let asked: Set<str> = Set.new()
         for p in paths { asked.insert(p.clone()) }
         for p in ws.w.proj.problems {
-            if !asked.contains_str(p.path) { continue }
+            if !asked.contains_str(p.path) || !undone.is_empty() && ws.undone.contains(p.path) { continue }
             let i = at.lookup_str(p.path) ?? out.len()
             if i == out.len() { at.insert(p.path.clone(), i); out.push((p.path.clone(), [])) }
             out[i].1.push(Diag { at: p.at, end: p.end, sev: p.sev, code: "build", msg: p.msg.clone() })
@@ -1012,7 +1034,7 @@ priv fn go_runs(x: Index, files: Vec<u32>) -> Vec<(u64, u64)> {
 }
 
 /// Go files are checked a directory at a time: they need the same declarations.
-priv fn Workspace.go_check_files(mut ws: Workspace, files: Vec<u32>, mut found: Map<u32, Vec<Diag>>) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn Workspace.go_check_files(mut ws: Workspace, files: Vec<u32>, bell: Option<view Bell>, mut found: Map<u32, Vec<Diag>>, mut undone: Set<u32>) needs { std.sys.Fs, std.tasks.Tasks } {
     // What they import is certain to be needed.
     let first: Vec<Want> = []
     {
@@ -1044,10 +1066,13 @@ priv fn Workspace.go_check_files(mut ws: Workspace, files: Vec<u32>, mut found: 
         let w: World = ws.w
         let runs = go_runs(w.x, left)
         let parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { g =>
-            let r = GoRun.new(w)
+            let r = GoRun.new(w, bell)
             let rows: Vec<(u32, Vec<Diag>, bool)> = []
             let want: Vec<Want> = []
-            for i in g.0..g.1 { if ws_read(w, left[i]) is .Some(src) { rows.push(r.file(w, Doc.open(left[i], .Go, move src), mut want)) } }
+            for i in g.0..g.1 {
+                if bell is .Some(b) && b.rung() { rows.push((left[i], [], false)); continue }
+                if ws_read(w, left[i]) is .Some(src) { rows.push(r.file(w, bell, Doc.light(w.x, left[i], move src), mut want)) }
+            }
             (rows, want)
         })
         left = []
@@ -1058,11 +1083,16 @@ priv fn Workspace.go_check_files(mut ws: Workspace, files: Vec<u32>, mut found: 
             for n in missing { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
             for r in move rows {
                 let (f, ds, done) = move r
-                if !done && round < 15 { left.push(f); continue }
+                if !done && (round < 15 || bell is .Some(b) && b.rung()) { left.push(f); continue }
                 if !ds.is_empty() { found.insert(f, ds) }
             }
         }
         if left.is_empty() && later.is_empty() { break }
+        if bell is .Some(b) && b.rung() {
+            for f in left { undone.insert(f) }
+            for l in later { for f in l { undone.insert(f) } }
+            return
+        }
         ws.load_all(want)
     }
 }
