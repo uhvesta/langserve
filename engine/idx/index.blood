@@ -1,0 +1,174 @@
+/// The workspace index: every file's declarations, and hash chains from a name to the symbols that
+/// carry it. Updating a file appends new rows and retires the old ones by generation.
+namespace langserve
+
+
+/// A symbol: a file number and an index into that file's `syms`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Ref { pub file: u32, pub sym: u32 }
+
+pub struct Entry {
+    pub path: str
+    pub file: File
+    pub gen: u32
+    /// Outside the workspace: a dependency or a standard library.
+    pub external: bool
+    /// Text held by an editor or an in-memory workspace; `None` reads the disk.
+    pub text: Option<Vec<u8>>
+    pub version: i64
+    /// Content hash, for the cache.
+    pub key: u64
+}
+
+@derive(Copy)
+struct Row { r: Ref, gen: u32, h: u32, next: u32 }
+
+/// Open chains from a 32-bit hash to rows.
+struct Table { heads: Vec<u32>, rows: Vec<Row> }
+
+fn Table.new() -> Table { Table { heads: Vec.filled<u32>(1024, NONE), rows: [] } }
+
+@inline fn slot(h: u32, n: u64) -> u64 { (h.to_u64() ^ (h.to_u64() >> 13)) & (n - 1) }
+
+fn Table.add(mut t: Table, h: u32, r: Ref, gen: u32) {
+    if t.rows.len() >= t.heads.len() { t.rehash(t.heads.len() * 4) }
+    let s = slot(h, t.heads.len())
+    let next = t.heads[s]
+    t.heads[s] = t.rows.len().to_u32()
+    t.rows.push(Row { r, gen, h, next })
+}
+
+fn Table.rehash(mut t: Table, n: u64) {
+    t.heads = Vec.filled<u32>(n, NONE)
+    for i in 0..t.rows.len() {
+        let s = slot(t.rows[i].h, n)
+        t.rows[i].next = t.heads[s]
+        t.heads[s] = i.to_u32()
+    }
+}
+
+pub struct Index {
+    pub files: Vec<Entry>
+    by_path: Map<str, u32>
+    /// Directory to the files directly in it.
+    dirs: Map<str, Vec<u32>>
+    names: Table
+    members: Table
+    dead: u64
+}
+
+pub fn Index.new() -> Index {
+    Index { files: [], by_path: Map.new(), dirs: Map.new(), names: Table.new(), members: Table.new(), dead: 0 }
+}
+
+pub fn dir_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    if i == 0 { return "" }
+    path[0..if i == 1 { 1 } else { i - 1 }].clone()
+}
+
+pub fn base_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..].clone()
+}
+
+pub fn Index.find(x: Index, path: str) -> Option<u32> { x.by_path.lookup_str(path) }
+
+pub fn Index.dir_files(x: Index, dir: str) -> Vec<u32> { x.dirs.lookup_str(dir) ?? [] }
+
+@inline pub fn Index.sym(x: Index, r: Ref) -> Sym { x.files[r.file.to_u64()].file.syms[r.sym.to_u64()] }
+
+pub fn Index.name(x: Index, r: Ref) -> str { x.files[r.file.to_u64()].file.sym_name(r.sym) }
+
+pub fn Index.str_of(x: Index, file: u32, t: Txt) -> str { x.files[file.to_u64()].file.str_of(t) }
+
+pub fn Index.path(x: Index, file: u32) -> str { x.files[file.to_u64()].path.clone() }
+
+/// Adds a file or replaces what the index knew about it. Returns its number, which is stable.
+pub fn Index.put(mut x: Index, path: str, move file: File, external: bool, move text: Option<Vec<u8>>, version: i64, key: u64) -> u32 {
+    let id: u32 = 0
+    let gen: u32 = 1
+    if x.by_path.lookup_str(path) is .Some(old) {
+        id = old
+        let e = old.to_u64()
+        gen = x.files[e].gen + 1
+        x.dead += x.files[e].file.syms.len()
+        x.files[e].file = file
+        x.files[e].gen = gen
+        x.files[e].text = text
+        x.files[e].version = version
+        x.files[e].key = key
+    } else {
+        id = x.files.len().to_u32()
+        x.by_path.insert(path.clone(), id)
+        x.dirs.push_entry(dir_of(path), id)
+        x.files.push(Entry { path: path.clone(), file, gen, external, text, version, key })
+    }
+    x.add_rows(id, gen)
+    if x.dead > 100000 && x.dead * 2 > x.names.rows.len() { x.compact() }
+    id
+}
+
+priv fn Index.add_rows(mut x: Index, id: u32, gen: u32) {
+    let n = x.files[id.to_u64()].file.syms.len()
+    for i in 0..n {
+        let s = x.files[id.to_u64()].file.syms[i]
+        if s.flags & S_LOCAL != 0 { continue }
+        let r = Ref { file: id, sym: i.to_u32() }
+        x.names.add(s.h, r, gen)
+        if s.own != 0 { x.members.add(s.own, r, gen) }
+    }
+}
+
+/// Forgets a file's contents. Its number stays reserved.
+pub fn Index.remove(mut x: Index, path: str) {
+    if x.by_path.lookup_str(path) is .Some(id) {
+        let e = id.to_u64()
+        let lang = x.files[e].file.lang
+        x.dead += x.files[e].file.syms.len()
+        x.files[e].file = File.new(lang)
+        x.files[e].gen += 1
+        x.files[e].text = .None
+    }
+}
+
+priv fn Index.compact(mut x: Index) {
+    x.names = Table.new()
+    x.members = Table.new()
+    x.dead = 0
+    for i in 0..x.files.len() {
+        let g = x.files[i].gen
+        x.add_rows(i.to_u32(), g)
+    }
+}
+
+priv fn Index.chain(x: Index, t: Table, h: u32) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    let i = t.heads[slot(h, t.heads.len())]
+    while i != NONE {
+        let r = t.rows[i.to_u64()]
+        if r.h == h && x.files[r.r.file.to_u64()].gen == r.gen { out.push(r.r) }
+        i = r.next
+    }
+    out.reverse()
+    out
+}
+
+/// Every declaration named by hash `h`, oldest file first.
+pub fn Index.named(x: Index, h: u32) -> Vec<Ref> { x.chain(x.names, h) }
+
+/// Everything declared inside a type (or impl, or receiver) whose name hashes to `h`.
+pub fn Index.members_of(x: Index, h: u32) -> Vec<Ref> { x.chain(x.members, h) }
+
+pub fn Index.symbol_count(x: Index) -> u64 { x.names.rows.len() - x.dead }
+
+/// Files that contain the identifier `h` anywhere.
+pub fn Index.mentioning(x: Index, h: u32, externals: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..x.files.len() {
+        if (externals || !x.files[i].external) && x.files[i].file.mentions(h) { out.push(i.to_u32()) }
+    }
+    out
+}
