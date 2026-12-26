@@ -1,0 +1,335 @@
+/// One lexer for every supported language. It never fails: unterminated strings and comments end
+/// at the line or the file and are reported as a flag on the token.
+namespace syn
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Lang { Go, Java, Python, Rust, Starlark }
+
+pub const LANG_COUNT: u64 = 5
+
+pub fn Lang.id(l: Lang) -> u8 {
+    match l { .Go => 0, .Java => 1, .Python => 2, .Rust => 3, .Starlark => 4 }
+}
+
+pub fn Lang.from_id(n: u8) -> Lang {
+    if n == 0 { return .Go }
+    if n == 1 { return .Java }
+    if n == 2 { return .Python }
+    if n == 3 { return .Rust }
+    .Starlark
+}
+
+pub fn Lang.name(l: Lang) -> str {
+    match l { .Go => "go", .Java => "java", .Python => "python", .Rust => "rust", .Starlark => "starlark" }
+}
+
+pub fn Lang.from_name(s: str) -> Option<Lang> {
+    if s == "go" { return .Some(.Go) }
+    if s == "java" { return .Some(.Java) }
+    if s == "python" || s == "py" { return .Some(.Python) }
+    if s == "rust" || s == "rs" { return .Some(.Rust) }
+    if s == "starlark" || s == "bazel" || s == "bzl" { return .Some(.Starlark) }
+    .None
+}
+
+/// The language a file name belongs to, from its extension or its well-known Bazel name.
+pub fn detect(name: [u8]) -> Option<Lang> {
+    let n = name.len()
+    if n > 3 && std.bytes.eq(name[n - 3..], b".go") { return .Some(.Go) }
+    if n > 3 && std.bytes.eq(name[n - 3..], b".py") { return .Some(.Python) }
+    if n > 4 && std.bytes.eq(name[n - 4..], b".pyi") { return .Some(.Python) }
+    if n > 3 && std.bytes.eq(name[n - 3..], b".rs") { return .Some(.Rust) }
+    if n > 5 && std.bytes.eq(name[n - 5..], b".java") { return .Some(.Java) }
+    if n > 4 && std.bytes.eq(name[n - 4..], b".bzl") { return .Some(.Starlark) }
+    if n > 6 && std.bytes.eq(name[n - 6..], b".bazel") { return .Some(.Starlark) }
+    if n == 5 && std.bytes.eq(name, b"BUILD") { return .Some(.Starlark) }
+    if n == 9 && std.bytes.eq(name, b"WORKSPACE") { return .Some(.Starlark) }
+    .None
+}
+
+pub const T_EOF: u8 = 0
+pub const T_IDENT: u8 = 1
+pub const T_NUM: u8 = 2
+pub const T_STR: u8 = 3
+pub const T_CHAR: u8 = 4
+pub const T_PUNCT: u8 = 5
+pub const T_LIFETIME: u8 = 6
+
+/// First token of a logical line (a new line outside brackets, with no `\` continuation).
+pub const F_BOL: u8 = 1
+/// A string or comment that never closed.
+pub const F_OPEN: u8 = 2
+/// A Python f-string: identifiers inside `{}` are uses.
+pub const F_FMT: u8 = 4
+/// First token of a physical line.
+pub const F_NL: u8 = 8
+
+/// `h` is the name hash of an identifier, or the packed bytes of a punctuator.
+@derive(Copy)
+pub struct Tok { pub at: u32, pub end: u32, pub h: u32, pub kind: u8, pub flags: u8 }
+
+/// The name hash used by every table in the index. 32-bit FNV-1a; zero is reserved.
+@inline @overflow(wrap)
+pub fn hash(d: [u8]) -> u32 {
+    let h: u32 = 2166136261
+    for b in d { h = (h ^ b.to_u32()) * 16777619 }
+    h
+}
+
+const C_OTHER: u8 = 0
+const C_ID: u8 = 1
+const C_DIGIT: u8 = 2
+const C_SPACE: u8 = 3
+const C_NL: u8 = 4
+
+priv fn classes() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 {
+        let c = i.to_u8()
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 { t[i] = C_ID }
+        else if c >= '0' && c <= '9' { t[i] = C_DIGIT }
+        else if c == ' ' || c == '\t' || c == '\r' || c == 12 { t[i] = C_SPACE }
+        else if c == '\n' { t[i] = C_NL }
+    }
+    t
+}
+const CLS: [u8; 256] = classes()
+
+@inline priv fn at_or0(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+/// End of a quoted string that starts after its opening quote at `i`. The bool is false when the
+/// string ran into a newline or the end of the file.
+priv fn quoted(s: [u8], from: u64, q: u8, esc: bool, multi: bool) -> (u64, bool) {
+    let i = from
+    let n = s.len()
+    while i < n {
+        let c = s[i]
+        if c == q { return (i + 1, true) }
+        if c == '\\' && esc { i += 2 } else {
+            if c == '\n' && !multi { return (i, false) }
+            i += 1
+        }
+    }
+    (n, false)
+}
+
+priv fn triple(s: [u8], from: u64, q: u8, esc: bool) -> (u64, bool) {
+    let i = from
+    let n = s.len()
+    while i < n {
+        let c = s[i]
+        if c == q && i + 2 < n && s[i + 1] == q && s[i + 2] == q { return (i + 3, true) }
+        if c == '\\' && esc { i += 2 } else { i += 1 }
+    }
+    (n, false)
+}
+
+/// Rust `r"..."`, `r#"..."#`: `i` is at the first `#` or `"`.
+priv fn rust_raw(s: [u8], from: u64) -> Option<(u64, bool)> {
+    let i = from
+    let n = s.len()
+    let hashes: u64 = 0
+    while i < n && s[i] == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= n || s[i] != '"' { return .None }
+    i += 1
+    while i < n {
+        if s[i] == '"' {
+            let k: u64 = 0
+            while k < hashes && at_or0(s, i + 1 + k) == '#' { k += 1 }
+            if k == hashes { return .Some((i + 1 + hashes, true)) }
+        }
+        i += 1
+    }
+    .Some((n, false))
+}
+
+priv fn block_comment(s: [u8], from: u64, nested: bool) -> u64 {
+    let i = from
+    let n = s.len()
+    let depth: u64 = 1
+    while i + 1 < n {
+        if s[i] == '*' && s[i + 1] == '/' {
+            depth -= 1
+            i += 2
+            if depth == 0 { return i }
+        } else if nested && s[i] == '/' && s[i + 1] == '*' {
+            depth += 1
+            i += 2
+        } else { i += 1 }
+    }
+    n
+}
+
+/// Two- and three-byte punctuators worth joining. `>>` stays split so generics nest.
+@inline priv fn joined(a: u8, b: u8, c: u8, lang: Lang) -> u64 {
+    if a == '.' && b == '.' && c == '.' { return 3 }
+    if b == '=' {
+        if a == '=' || a == '!' || a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' { return 2 }
+        if a == ':' || a == '|' || a == '&' || a == '%' || a == '^' { return 2 }
+        return 1
+    }
+    if b == ':' && a == ':' { return if lang is .Python | .Starlark { 1 } else { 2 } }
+    if b == '>' && (a == '-' || a == '=') { return 2 }
+    if b == '&' && a == '&' { return 2 }
+    if b == '|' && a == '|' { return 2 }
+    if b == '-' && a == '<' && lang is .Go { return 2 }
+    if b == '.' && a == '.' && lang is .Rust { return 2 }
+    1
+}
+
+/// Fills `out` with the tokens of `s`, ending with one `T_EOF`. `out` is cleared first so callers
+/// can reuse its storage.
+@overflow(wrap)
+pub fn lex(lang: Lang, s: [u8], mut out: Vec<Tok>) {
+    out.clear()
+    let n = s.len()
+    out.reserve(n / 5 + 16)
+    let hash_comments = lang is .Python | .Starlark
+    let i: u64 = 0
+    let depth: u64 = 0
+    let fl: u8 = F_BOL | F_NL
+    if n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF { i = 3 }
+    if n >= 2 && s[0] == '#' && s[1] == '!' && at_or0(s, 2) != '[' { i = std.bytes.find_byte(s, 0, n, '\n') }
+    while i < n {
+        let c = s[i]
+        let k = CLS[c.to_u64()]
+        if k == C_SPACE {
+            i += 1
+            continue
+        }
+        if k == C_NL {
+            i += 1
+            fl |= if depth == 0 || !hash_comments { F_BOL | F_NL } else { F_NL }
+            continue
+        }
+        if k == C_ID {
+            let j = i
+            let h: u32 = 2166136261
+            while j < n && CLS[s[j].to_u64()] - 1 < 2 {
+                h = (h ^ s[j].to_u32()) * 16777619
+                j += 1
+            }
+            let q = at_or0(s, j)
+            // String prefixes: r"", b'', f"", rb"", br#""#.
+            if j - i <= 2 && (q == '"' || q == '\'' || q == '#') && !(lang is .Go | .Java) {
+                let raw = false
+                let fmt = false
+                let ok = true
+                for p in s[i..j] {
+                    let l = p | 32
+                    if l == 'r' { raw = true }
+                    else if l == 'f' || l == 't' { fmt = true }
+                    else if l != 'b' && l != 'u' && l != 'c' { ok = false }
+                }
+                if ok && lang is .Rust {
+                    if raw {
+                        if rust_raw(s, j) is .Some(e) {
+                            out.push(Tok { at: i.to_u32(), end: e.0.to_u32(), h: 0, kind: T_STR, flags: if e.1 { fl } else { fl | F_OPEN } })
+                            fl = 0
+                            i = e.0
+                            continue
+                        }
+                        if q == '#' && s[i] == 'r' && CLS[at_or0(s, j + 1).to_u64()] == C_ID {
+                            // r#ident: the name is what follows.
+                            i = j + 1
+                            continue
+                        }
+                    } else if q == '"' && j - i == 1 {
+                        let e = quoted(s, j + 1, '"', true, true)
+                        out.push(Tok { at: i.to_u32(), end: e.0.to_u32(), h: 0, kind: T_STR, flags: if e.1 { fl } else { fl | F_OPEN } })
+                        fl = 0
+                        i = e.0
+                        continue
+                    }
+                } else if ok && q != '#' && hash_comments {
+                    let e = if at_or0(s, j + 1) == q && at_or0(s, j + 2) == q { triple(s, j + 3, q, true) } else { quoted(s, j + 1, q, true, false) }
+                    let f2 = fl | (if e.1 { 0 } else { F_OPEN }) | (if fmt { F_FMT } else { 0 })
+                    out.push(Tok { at: i.to_u32(), end: e.0.to_u32(), h: 0, kind: T_STR, flags: f2 })
+                    fl = 0
+                    i = e.0
+                    continue
+                }
+            }
+            out.push(Tok { at: i.to_u32(), end: j.to_u32(), h, kind: T_IDENT, flags: fl })
+            fl = 0
+            i = j
+            continue
+        }
+        if k == C_DIGIT {
+            let j = i + 1
+            while j < n {
+                let d = s[j]
+                let dk = CLS[d.to_u64()]
+                if dk == C_ID || dk == C_DIGIT { j += 1 }
+                else if d == '.' && CLS[at_or0(s, j + 1).to_u64()] == C_DIGIT && s[j - 1] != '.' { j += 1 }
+                else if (d == '+' || d == '-') && (s[j - 1] | 32) == 'e' && at_or0(s, i + 1) | 32 != 'x' { j += 1 }
+                else { break }
+            }
+            out.push(Tok { at: i.to_u32(), end: j.to_u32(), h: 0, kind: T_NUM, flags: fl })
+            fl = 0
+            i = j
+            continue
+        }
+        let c2 = at_or0(s, i + 1)
+        if c == '#' && hash_comments {
+            i = std.bytes.find_byte(s, i, n, '\n')
+            continue
+        }
+        if c == '/' && !hash_comments {
+            if c2 == '/' {
+                i = std.bytes.find_byte(s, i, n, '\n')
+                continue
+            }
+            if c2 == '*' {
+                i = block_comment(s, i + 2, lang is .Rust)
+                continue
+            }
+        }
+        if c == '\\' && hash_comments {
+            // Line continuation: swallow the newline so the next token is not a new line.
+            i += 1
+            while i < n && CLS[s[i].to_u64()] == C_SPACE { i += 1 }
+            if i < n && s[i] == '\n' { i += 1 }
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            let e = (i + 1, true)
+            let kind = T_STR
+            if c == '`' { e = quoted(s, i + 1, '`', false, true) }
+            else if hash_comments || (lang is .Java && c == '"') {
+                e = if c2 == c && at_or0(s, i + 2) == c { triple(s, i + 3, c, true) } else { quoted(s, i + 1, c, true, false) }
+            } else if c == '"' { e = quoted(s, i + 1, '"', true, lang is .Rust) }
+            else {
+                kind = T_CHAR
+                if lang is .Rust && c2 != '\\' && CLS[c2.to_u64()] == C_ID {
+                    // 'a' is a char, 'a is a lifetime; a multi-byte char closes within 4 bytes.
+                    let j = i + 1
+                    while j < n && CLS[s[j].to_u64()] - 1 < 2 { j += 1 }
+                    if at_or0(s, j) == '\'' { e = (j + 1, true) } else {
+                        e = (j, true)
+                        kind = T_LIFETIME
+                    }
+                } else { e = quoted(s, i + 1, '\'', true, false) }
+            }
+            let stop = if e.0 > n { n } else { e.0 }
+            out.push(Tok { at: i.to_u32(), end: stop.to_u32(), h: 0, kind, flags: if e.1 { fl } else { fl | F_OPEN } })
+            fl = 0
+            i = stop
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        else if (c == ')' || c == ']' || c == '}') && depth > 0 { depth -= 1 }
+        let c3 = at_or0(s, i + 2)
+        let w = joined(c, c2, c3, lang)
+        let h = c.to_u32()
+        if w > 1 { h |= c2.to_u32() << 8 }
+        if w > 2 { h |= c3.to_u32() << 16 }
+        out.push(Tok { at: i.to_u32(), end: (i + w).to_u32(), h, kind: T_PUNCT, flags: fl })
+        fl = 0
+        i += w
+    }
+    out.push(Tok { at: n.to_u32(), end: n.to_u32(), h: 0, kind: T_EOF, flags: F_BOL | F_NL })
+}
