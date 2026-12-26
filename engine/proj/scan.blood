@@ -417,13 +417,15 @@ fn find_java_jar(m2: str, gradle_cache: str, g: str, a: str, v: str) -> str need
 }
 
 /// Adds a Maven coordinate jar (or its `-jvm` KMP variant) to `p.classpath` if present locally.
-fn add_java_jar(mut p: Project, m2: str, gradle_cache: str, g: str, a: str, v: str) -> bool needs { std.sys.Fs } {
-    if g == "" || a == "" || v == "" || g.contains("$$") || v.contains("$$") || v.contains("[") || v.contains(",") { return false }
+fn add_java_jar(mut p: Project, m2: str, gradle_cache: str, g: str, a: str, v: str) -> bool needs { std.sys.Fs } { put_java_jar(mut p, m2, gradle_cache, g, a, v) != "" }
+
+/// `add_java_jar`, giving the jar's path, or nothing when it is not at hand.
+fn put_java_jar(mut p: Project, m2: str, gradle_cache: str, g: str, a: str, v: str) -> str needs { std.sys.Fs } {
+    if g == "" || a == "" || v == "" || g.contains("$$") || v.contains("$$") || v.contains("[") || v.contains(",") { return "" }
     let jar = find_java_jar(m2, gradle_cache, g, a, v)
     if jar == "" && !a.ends_with("-jvm") { jar = find_java_jar(m2, gradle_cache, g, "$a-jvm", v) }
-    if jar == "" { return false }
-    if !p.classpath.contains(jar) { p.classpath.push(jar) }
-    true
+    if jar != "" && !p.classpath.contains(jar) { p.classpath.push(jar.clone()) }
+    jar
 }
 
 /// Resolves a version string from a TOML value (either `"1.2.3"` or `{ ref = "..." }` / `{ prefer = "..." }`).
@@ -489,50 +491,358 @@ fn scan_gradle_catalog(cat_path: str, m2: str, gradle_cache: str, mut p: Project
     (found, miss)
 }
 
-/// Discovers transitive runtime/compile jars from sibling `.pom` files of jars already on `p.classpath` (up to 2 hops).
-fn scan_transitive_poms(m2: str, gradle_cache: str, mut p: Project) needs { std.sys.Fs } {
-    let depths: Vec<u8> = []
-    for _ in 0..p.classpath.len() { depths.push(0) }
+/// The poms above the one with text `s`, one after the other, as far as they are at hand.
+priv fn pom_parents(m2: str, s: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    let cur = s.clone()
+    for _ in 0..6 {
+        let up = xml_tag(cur, "parent")
+        if up == "" { break }
+        let g = xml_tag(up, "groupId")
+        let a = xml_tag(up, "artifactId")
+        let v = xml_tag(up, "version")
+        cur = slurp("$m2/${std.text.replace(g, ".", "/")}/$a/$v/$a-$v.pom") ?? break
+        out.push(cur)
+    }
+    out
+}
+
+/// Adds what the jars on the classpath need themselves. Of those in `of`, by module, the module
+/// stops being sure when something in that chain is not at hand: a class it cannot find may be there.
+fn scan_transitive_poms(m2: str, gradle_cache: str, of: Vec<(u64, str)>, mut p: Project) needs { std.sys.Fs } {
+    let gap: Vec<bool> = []
+    let needs: Vec<(u64, u64)> = []
     let i: u64 = 0
-    while i < p.classpath.len() && p.classpath.len() < 256 {
-        let d = depths[i]
+    while i < p.classpath.len() {
+        let me = i
         let jar = p.classpath[i].clone()
         i += 1
-        if d >= 2 || !jar.ends_with(".jar") { continue }
-        let pom = "${jar[0..jar.len() - 4]}.pom"
-        if !is_there(pom) { continue }
-        let s = slurp(pom) ?? continue
-        let without_parent = s.clone()
-        let parent_ver = ""
-        let pa = std.text.find(s, "<parent>") ?? s.len()
-        if pa < s.len() {
-            let pb = std.text.find_from(s, "</parent>", pa) ?? s.len()
-            if pb < s.len() {
-                parent_ver = xml_tag(s[pa..pb + 9], "version")
-                without_parent = "${s[0..pa]}${s[pb + 9..]}"
-            }
-        }
-        let proj_ver = xml_tag(without_parent, "version")
-        if proj_ver == "" { proj_ver = parent_ver }
-        for raw in std.text.split(s, "<dependency>")[1..] {
+        gap.push(true)
+        if !jar.ends_with(".jar") || p.classpath.len() >= 512 { continue }
+        let s = slurp("${jar[0..jar.len() - 4]}.pom") ?? continue
+        gap[me] = false
+        s = xml_strip_comments(s)
+        let up = xml_tag(s, "parent")
+        let own = xml_strip_tag(s, "parent")
+        let ver = xml_tag(xml_strip_tag(xml_strip_tag(xml_strip_tag(own, "dependencies"), "dependencyManagement"), "build"), "version")
+        if ver == "" { ver = xml_tag(up, "version") }
+        // Read only when a version is not said here.
+        let above: Option<str> = .None
+        for raw in std.text.split(xml_strip_tag(xml_strip_tag(xml_strip_tag(own, "dependencyManagement"), "build"), "profiles"), "<dependency>")[1..] {
             let end = std.text.find(raw, "</dependency>") ?? raw.len()
-            let part = raw[0..end]
+            let part = xml_strip_tag(raw[0..end].clone(), "exclusions")
             let scope = xml_tag(part, "scope")
-            if scope == "test" || scope == "provided" { continue }
-            if xml_tag(part, "optional") == "true" { continue }
+            if scope == "test" || scope == "provided" || scope == "runtime" || xml_tag(part, "optional") == "true" { continue }
             let g = xml_tag(part, "groupId")
             let a = xml_tag(part, "artifactId")
             let v = xml_tag(part, "version")
-            if v == "$${project.version}" || v == "$${pom.version}" { v = proj_ver.clone() }
-            else if v.starts_with("$${") && v.ends_with("}") { v = xml_tag(s, v[2..v.len() - 1]) }
-            if g == "" || a == "" || v == "" || g.contains("$$") { continue }
-            let before = p.classpath.len()
-            if add_java_jar(mut p, m2, gradle_cache, g, a, v) {
-                while depths.len() < p.classpath.len() { depths.push(d + 1) }
-                let _ = before
+            if g == "$${project.groupId}" || g == "$${pom.groupId}" { g = xml_tag(xml_strip_tag(xml_strip_tag(own, "dependencies"), "dependencyManagement"), "groupId"); if g == "" { g = xml_tag(up, "groupId") } }
+            if v == "" || v.starts_with("$${") {
+                if above is .None { above = .Some(pom_parents(m2, s)) }
+                let all = "$s${above ?? ""}"
+                if v == "" {
+                    for m in std.text.split(all, "<dependency>")[1..] {
+                        let z = std.text.find(m, "</dependency>") ?? m.len()
+                        let k = m[0..z]
+                        if xml_tag(k, "artifactId") == a && xml_tag(k, "version") != "" { v = xml_tag(k, "version"); break }
+                    }
+                }
+                if v == "$${project.version}" || v == "$${pom.version}" { v = ver.clone() }
+                else if v.starts_with("$${") && v.ends_with("}") { v = xml_tag(all, v[2..v.len() - 1]) }
+            }
+            let to = put_java_jar(mut p, m2, gradle_cache, g, a, v)
+            if to == "" { gap[me] = true; continue }
+            for k in 0..p.classpath.len() { if p.classpath[k] == to { needs.push((me, k)); break } }
+        }
+    }
+    // What lacks something is lacking to all that need it.
+    loop {
+        let more = false
+        for n in needs { if gap[n.1] && !gap[n.0] { gap[n.0] = true; more = true } }
+        if !more { break }
+    }
+    for o in of { if p.mods[o.0].sure { for k in 0..p.classpath.len() { if p.classpath[k] == o.1 { if gap[k] { p.mods[o.0].sure = false }; break } } } }
+    loop {
+        let more = false
+        for m in 0..p.mods.len() {
+            if !(p.mods[m].lang is .Java) || !p.mods[m].sure { continue }
+            let bad = false
+            for d in p.mods[m].deps { for o in p.mods { if o.lang is .Java && o.dir == d.to && !o.sure { bad = true } } }
+            if bad { p.mods[m].sure = false; more = true }
+        }
+        if !more { break }
+    }
+}
+
+/// Strips XML comments (`<!-- ... -->`) from `s`.
+fn xml_strip_comments(s: str) -> str {
+    if !s.contains("<!--") { return s.clone() }
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    let blen = b.len()
+    let i: u64 = 0
+    while i < blen {
+        if i + 4 <= blen && b[i] == '<' && b[i + 1] == '!' && b[i + 2] == '-' && b[i + 3] == '-' {
+            let j = i + 4
+            while j + 3 <= blen && !(b[j] == '-' && b[j + 1] == '-' && b[j + 2] == '>') { j += 1 }
+            i = if j + 3 <= blen { j + 3 } else { blen }
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    out.into_str() ?? s.clone()
+}
+
+/// Strips all `<tag>...</tag>` blocks from `s`.
+fn xml_strip_tag(s: str, tag: str) -> str {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    if !s.contains(open) { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    while from < s.len() {
+        let a = std.text.find_from(s, open, from) ?? break
+        out = "$out${s[from..a]}"
+        let b = std.text.find_from(s, close, a + open.len()) ?? { from = s.len(); break }
+        from = b + close.len()
+    }
+    if from < s.len() { out = "$out${s[from..]}" }
+    out
+}
+
+/// Extracts `<key>value</key>` entries from the first `<properties>...</properties>` block.
+fn xml_props(s: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let a = std.text.find(s, "<properties>") ?? return out
+    let b = std.text.find_from(s, "</properties>", a) ?? return out
+    let body = s[a + 12..b]
+    let i: u64 = 0
+    while i < body.len() {
+        let lt = std.text.find_from(body, "<", i) ?? break
+        let gt = std.text.find_from(body, ">", lt + 1) ?? break
+        let tag = body[lt + 1..gt].trim()
+        if tag.len() == 0 || tag.starts_with("/") || tag.starts_with("!") || tag.ends_with("/") {
+            i = gt + 1
+            continue
+        }
+        let end = std.text.find_from(body, "</$tag>", gt + 1) ?? { i = gt + 1; continue }
+        let tlen = tag.len()
+        out.insert(tag, body[gt + 1..end].trim())
+        i = end + tlen + 3
+    }
+    out
+}
+
+/// Resolves `${prop}` references in `val` using `props`, `pg` (`project.groupId`), and `pv` (`project.version`).
+fn xml_resolve(val: str, props: Map<str, str>, pg: str, pv: str) -> str {
+    let cur = val.clone()
+    for _ in 0..3 {
+        let a = std.text.find(cur, "$${") ?? break
+        let b = std.text.find_from(cur, "}", a + 2) ?? break
+        let k = cur[a + 2..b]
+        let rep = if k == "project.groupId" || k == "pom.groupId" { pg.clone() }
+            else if k == "project.version" || k == "pom.version" { pv.clone() }
+            else { props.lookup_str(k) ?? break }
+        if rep == "" { break }
+        cur = "${cur[0..a]}$rep${cur[b + 1..]}"
+    }
+    cur
+}
+
+/// Shared leading directory count between two paths.
+fn pom_shared_dirs(a: str, b: str) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < a.len() && i < b.len() && a.byte(i) == b.byte(i) {
+        if a.byte(i) == '/' { n += 1 }
+        i += 1
+    }
+    if i == a.len() && (i == b.len() || b.byte(i) == '/') { n += 1 }
+    else if i == b.len() && a.byte(i) == '/' { n += 1 }
+    n
+}
+
+struct PomDoc {
+    dir: str
+    g: str
+    a: str
+    v: str
+    packaging: str
+    parent_dir: str
+    parent_ga: str
+    raw: str
+    props: Map<str, str>
+    dep_mgmt: Map<str, str>
+    parent_idx: u64 = 999999
+    miss: u64 = 0
+    /// The jars it depends on, its parents' included.
+    jars: Vec<str> = []
+}
+
+/// Parses Maven `pom.xml` manifests into `Project.mods` and `Project.classpath`.
+fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64, str)>, mut p: Project) -> (u64, u64) needs { std.sys.Fs } {
+    let docs: Vec<PomDoc> = []
+    for f in manifests {
+        if base_of(f) != "pom.xml" { continue }
+        let raw0 = slurp(f) ?? continue
+        let raw = xml_strip_comments(raw0)
+        let dir = dir_of(f)
+        let pblock = xml_tag(raw, "parent")
+        let pg = xml_tag(pblock, "groupId")
+        let pa = xml_tag(pblock, "artifactId")
+        let pv = xml_tag(pblock, "version")
+        let prel = xml_tag(pblock, "relativePath")
+        let parent_dir = if pblock == "" { "" }
+            else if prel == "" || prel == "../pom.xml" || prel == ".." { dir_of(dir) }
+            else if prel.ends_with("/pom.xml") { "$dir/${prel[0..prel.len() - 8]}" }
+            else { "" }
+        let top = xml_strip_tag(xml_strip_tag(xml_strip_tag(xml_strip_tag(raw, "parent"), "dependencies"), "dependencyManagement"), "build")
+        let top2 = xml_strip_tag(xml_strip_tag(top, "profiles"), "reporting")
+        let g = xml_tag(top2, "groupId")
+        if g == "" { g = pg.clone() }
+        let a = xml_tag(top2, "artifactId")
+        let v = xml_tag(top2, "version")
+        if v == "" { v = pv.clone() }
+        let packaging = xml_tag(top2, "packaging")
+        let no_prof = xml_strip_tag(raw, "profiles")
+        let props = xml_props(no_prof)
+        let dep_mgmt: Map<str, str> = Map.new()
+        docs.push(PomDoc {
+            dir, g, a, v, packaging, parent_dir,
+            parent_ga: if pg != "" && pa != "" { "$pg:$pa" } else { "" },
+            raw, props, dep_mgmt,
+        })
+    }
+    if docs.len() == 0 { return (0, 0) }
+    // Process shallowest POMs first so parents populate before children.
+    let order: Vec<u64> = []
+    for i in 0..docs.len() { order.push(i) }
+    for i in 1..order.len() {
+        let cur = order[i]
+        let j = i
+        while j > 0 && docs[order[j - 1]].dir.len() > docs[cur].dir.len() {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = cur
+    }
+    let by_dir: Map<str, u64> = Map.new()
+    let by_ga: Map<str, Vec<u64>> = Map.new()
+    for i in 0..docs.len() {
+        by_dir.insert(docs[i].dir.clone(), i)
+        if docs[i].g != "" && docs[i].a != "" {
+            by_ga.push_entry("${docs[i].g}:${docs[i].a}", i)
+        }
+    }
+    // Inherit properties and dependencyManagement from parent POMs.
+    for oi in 0..order.len() {
+        let i = order[oi]
+        let par: Option<u64> = if docs[i].parent_dir != "" { by_dir.lookup_str(docs[i].parent_dir) } else { .None }
+        if par is .None && docs[i].parent_ga != "" {
+            if by_ga.get_view_str(docs[i].parent_ga) is .Some(v) && v.len() > 0 { par = .Some(v[0]) }
+        }
+        if par is .Some(pi) && pi != i {
+            docs[i].parent_idx = pi
+            let p_props: Vec<(str, str)> = []
+            for (k, v) in docs[pi].props.entries() { p_props.push((k.clone(), v.clone())) }
+            for kv in p_props { if !docs[i].props.contains_str(kv.0) { docs[i].props.insert(kv.0.clone(), kv.1.clone()) } }
+            let p_dm: Vec<(str, str)> = []
+            for (k, v) in docs[pi].dep_mgmt.entries() { p_dm.push((k.clone(), v.clone())) }
+            for kv in p_dm { if !docs[i].dep_mgmt.contains_str(kv.0) { docs[i].dep_mgmt.insert(kv.0.clone(), kv.1.clone()) } }
+        }
+        let dm = xml_tag(xml_strip_tag(docs[i].raw, "profiles"), "dependencyManagement")
+        if dm != "" {
+            for raw_dep in std.text.split(dm, "<dependency>")[1..] {
+                let end = std.text.find(raw_dep, "</dependency>") ?? raw_dep.len()
+                let part = xml_strip_tag(raw_dep[0..end].clone(), "exclusions")
+                let dg = xml_resolve(xml_tag(part, "groupId"), docs[i].props, docs[i].g, docs[i].v)
+                let da = xml_resolve(xml_tag(part, "artifactId"), docs[i].props, docs[i].g, docs[i].v)
+                let dv = xml_resolve(xml_tag(part, "version"), docs[i].props, docs[i].g, docs[i].v)
+                if dg != "" && da != "" && dv != "" { docs[i].dep_mgmt.insert("$dg:$da", dv) }
             }
         }
     }
+    // Collect non-aggregator Maven modules (those with source code or non-pom packaging).
+    let ws_mods: Vec<(str, str)> = []
+    for i in 0..docs.len() {
+        let is_agg = docs[i].packaging == "pom" && !is_there("${docs[i].dir}/src")
+        if !is_agg && docs[i].g != "" && docs[i].a != "" {
+            ws_mods.push(("${docs[i].g}:${docs[i].a}", docs[i].dir.clone()))
+        }
+    }
+    let total_miss: u64 = 0
+    for oi in 0..order.len() {
+        let i = order[oi]
+        let is_agg = docs[i].packaging == "pom" && !is_there("${docs[i].dir}/src")
+        let dep_body = xml_strip_tag(xml_strip_tag(xml_strip_tag(xml_strip_tag(docs[i].raw, "dependencyManagement"), "pluginManagement"), "plugins"), "profiles")
+        let build_body = xml_strip_tag(xml_strip_tag(docs[i].raw, "pluginManagement"), "profiles")
+        let has_codegen = build_body.contains("generate-sources") || build_body.contains("antlr") || build_body.contains("protobuf") || build_body.contains("avro") || build_body.contains("thrift") || build_body.contains("jaxb") || build_body.contains("jooq") || build_body.contains("openapi") || build_body.contains("immutables") || build_body.contains("auto-value") || build_body.contains("annotationProcessorPaths")
+        let mod_deps: Vec<Alias> = []
+        let mod_miss: u64 = if docs[i].parent_idx < docs.len() { docs[docs[i].parent_idx].miss } else { 0 }
+        let jars: Vec<str> = if docs[i].parent_idx < docs.len() { docs[docs[i].parent_idx].jars.clone() } else { [] }
+        for raw_dep in std.text.split(dep_body, "<dependency>")[1..] {
+            let end = std.text.find(raw_dep, "</dependency>") ?? raw_dep.len()
+            let part = xml_strip_tag(raw_dep[0..end].clone(), "exclusions")
+            let dg = xml_resolve(xml_tag(part, "groupId"), docs[i].props, docs[i].g, docs[i].v)
+            let da = xml_resolve(xml_tag(part, "artifactId"), docs[i].props, docs[i].g, docs[i].v)
+            let dv = xml_resolve(xml_tag(part, "version"), docs[i].props, docs[i].g, docs[i].v)
+            if dv == "" && dg != "" && da != "" { dv = docs[i].dep_mgmt.lookup_str("$dg:$da") ?? "" }
+            let scope = xml_tag(part, "scope")
+            let dtype = xml_tag(part, "type")
+            if dg == "" || da == "" { continue }
+            let key = "$dg:$da"
+            // Prefer a sibling workspace module when one matches this coordinate.
+            let best_dir = ""
+            let best_shared: u64 = 0
+            for wm in ws_mods {
+                if wm.0 != key || wm.1 == docs[i].dir { continue }
+                let s = pom_shared_dirs(docs[i].dir, wm.1)
+                if best_dir == "" || s > best_shared || (s == best_shared && wm.1.len() < best_dir.len()) {
+                    best_dir = wm.1.clone()
+                    best_shared = s
+                }
+            }
+            if best_dir != "" {
+                let seen_d = false
+                for md in mod_deps { if md.to == best_dir { seen_d = true; break } }
+                if !seen_d { mod_deps.push(Alias { name: key, to: best_dir }) }
+                continue
+            }
+            if scope == "runtime" || dtype == "pom" || dtype == "test-jar" { continue }
+            let jar = put_java_jar(mut p, m2, gradle_cache, dg, da, dv)
+            if jar != "" { jars.push(jar) } else {
+                mod_miss += 1
+                total_miss += 1
+            }
+        }
+        docs[i].miss = mod_miss
+        docs[i].jars = jars.clone()
+        if !is_agg && !build_body.contains("gwt-maven-plugin") {
+            let has_gradle = is_there("${docs[i].dir}/build.gradle") || is_there("${docs[i].dir}/build.gradle.kts")
+            let mname = if docs[i].g != "" && docs[i].a != "" { "${docs[i].g}:${docs[i].a}" } else { docs[i].a.clone() }
+            for j in jars { of.push((p.mods.len(), j.clone())) }
+            p.mods.push(Module {
+                lang: .Java,
+                name: mname,
+                dir: docs[i].dir.clone(),
+                root: "maven",
+                version: docs[i].v.clone(),
+                deps: mod_deps,
+                sure: mod_miss == 0 && !has_codegen && !has_gradle && p.java_home != "",
+            })
+            p.has_maven = true
+        }
+    }
+    // Isolate Gradle-only subprojects inside a Maven repo so they don't inherit the root POM's sure=true.
+    for f in manifests {
+        let b = base_of(f)
+        if b != "build.gradle" && b != "build.gradle.kts" { continue }
+        let gdir = dir_of(f)
+        if by_dir.contains_str(gdir) { continue }
+        p.mods.push(Module { lang: .Java, name: base_of(gdir), dir: gdir, root: "gradle", sure: false })
+    }
+    (docs.len(), total_miss)
 }
 
 fn scan_java(root: str, manifests: Vec<str>, _x: Index, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
@@ -547,8 +857,6 @@ fn scan_java(root: str, manifests: Vec<str>, _x: Index, mut p: Project) needs { 
     let gradle_home = env("GRADLE_USER_HOME")
     if gradle_home == "" { gradle_home = "${env("HOME")}/.gradle" }
     let gradle_cache = "$gradle_home/caches/modules-2/files-2.1"
-    let miss: u64 = 0
-    let poms: u64 = 0
     let cats: Vec<str> = []
     let root_cat = "$root/gradle/libs.versions.toml"
     if is_there(root_cat) { cats.push(root_cat) }
@@ -558,18 +866,9 @@ fn scan_java(root: str, manifests: Vec<str>, _x: Index, mut p: Project) needs { 
             let c = "${dir_of(f)}/gradle/libs.versions.toml"
             if is_there(c) && !cats.contains(c) { cats.push(c) }
         }
-        if b != "pom.xml" { continue }
-        poms += 1
-        let s = slurp(f) ?? continue
-        for part in std.text.split(s, "<dependency>")[1..] {
-            let g = xml_tag(part, "groupId")
-            let a = xml_tag(part, "artifactId")
-            let v = xml_tag(part, "version")
-            if v.starts_with("$${") { v = xml_tag(s, v[2..v.len() - 1]) }
-            if g == "" || a == "" || v == "" || g.contains("$$") { continue }
-            if !add_java_jar(mut p, m2, gradle_cache, g, a, v) { miss += 1 }
-        }
     }
+    let of: Vec<(u64, str)> = []
+    let (poms, miss) = scan_maven(manifests, m2, gradle_cache, mut of, mut p)
     let gfound: u64 = 0
     let gmiss: u64 = 0
     for c in cats {
@@ -577,7 +876,7 @@ fn scan_java(root: str, manifests: Vec<str>, _x: Index, mut p: Project) needs { 
         gfound += r.0
         gmiss += r.1
     }
-    scan_transitive_poms(m2, gradle_cache, mut p)
+    scan_transitive_poms(m2, gradle_cache, of, mut p)
     p.java_ver = scan_java_version(root, manifests)
     if poms > 0 { p.status.push(Status { adapter: "maven", dir: root.clone(), ok: miss == 0, detail: if miss == 0 { "$poms modules" } else { "$miss dependencies are not in $m2" } }) }
     if cats.len() > 0 { p.status.push(Status { adapter: "gradle", dir: root.clone(), ok: gmiss == 0, detail: "$gfound jars from ${cats.len()} version catalogs ($gmiss not cached)" }) }
@@ -654,6 +953,15 @@ priv fn scan_java_version(root: str, manifests: Vec<str>) -> u64 needs { std.sys
             } else if !k.starts_with(".") && k != "build" && e.kind is .Dir {
                 dirs.push(p)
             }
+        }
+    }
+    // Also check standard JDK version files at project root.
+    for (rel, pat) in [(".buildspec", "jdk="), ("gradle/gradle-daemon-jvm.properties", "toolchainVersion="), (".sdkmanrc", "java="), (".java-version", "")] {
+        if slurp("$root/$rel") is .Some(s) {
+            let v: u64 = 0
+            if pat.len() == 0 { v = scan_uint(s.trim(), 0) }
+            else { let idx = std.text.find(s, pat) ?? continue; v = scan_uint(s, idx + pat.len()) }
+            if v >= 8 && v <= 99 && v > best { best = v }
         }
     }
     best

@@ -6,6 +6,8 @@ namespace langserve
 /// How many names one worker takes, and how many files around the open ones are gone through.
 const LOOK_TOKS: u64 = 600
 const LOOK_NEAR: u64 = 48
+/// How many names may lack something before it is loaded: after each such the next starts afresh.
+const LOOK_LACK: u64 = 6
 /// How often something missing is loaded before the question is left for when it is asked.
 const LOOK_ROUNDS: u32 = 16
 
@@ -46,7 +48,7 @@ pub struct Ahead {
 }
 
 /// What one question leaves to the next while nothing changes.
-priv struct Carry { rs: RsMemo, body: RsMemo, go: GoKept, open: Option<Doc> }
+priv struct Carry { rs: RsMemo, body: RsMemo, go: GoKept, open: Option<Doc>, described: Map<Ref, Option<Hover>> = Map.new() }
 
 /// Asks the way `settle` and `settle_in` do.
 priv fn Carry.ask<R>(mut c: Carry, w: World, rust: bool, bell: Option<view Bell>, mut want: Vec<Want>, f: |mut Q| -> R) -> R {
@@ -60,7 +62,9 @@ priv fn Carry.ask<R>(mut c: Carry, w: World, rust: bool, bell: Option<view Bell>
         std.mem.swap(mut q.rs_body, mut c.body)
         q.rs.next_file(w.perf.rust_names())
     }
+    std.mem.swap(mut q.described, mut c.described)
     let r = f(mut q)
+    std.mem.swap(mut q.described, mut c.described)
     std.mem.swap(mut q.go_kept, mut c.go)
     std.mem.swap(mut q.open, mut c.open)
     if rust {
@@ -82,6 +86,7 @@ fn Workspace.stirred(mut ws: Workspace, f: u32 = NONE) {
     ws.prepared.clear()
     ws.followed.clear()
     ws.tries.clear()
+    ws.described.clear()
     if !(ws.w.perf is .Instant) { return }
     let a = Ahead { utf8: ws.ahead.utf8 }
     if f != NONE {
@@ -187,7 +192,21 @@ pub fn Workspace.look_ahead(mut ws: Workspace, open: Vec<str>, all: bool, bell: 
     false
 }
 
+/// Has the Python checker look at whole files of `fs` before many names in them are asked for, since
+/// name by name it goes through a function each time. False when a message cut it short.
+priv fn Workspace.learn(mut ws: Workspace, fs: Vec<u32>, bell: Option<view Bell>) -> bool needs { std.sys.Fs } {
+    for f in fs {
+        if !(ws.w.x.files[f.to_u64()].file.lang is .Python) || ws.w.facts.contains(f) { continue }
+        if bell is .Some(b) && b.waits() { return false }
+        ws.py_types([f])
+    }
+    true
+}
+
 priv fn Workspace.look_step(mut ws: Workspace, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let py: Vec<u32> = []
+    for l in ws.ahead.looks { py.push(l.file) }
+    if !ws.learn(py, bell) { return }
     let looks = std.mem.take<Vec<Look>>(mut ws.ahead.looks)
     let rust = ws.rust_wide && looks.any({ l => ws.w.x.files[l.file.to_u64()].file.lang is .Rust })
     if rust { ws.rust_widen() }
@@ -201,14 +220,16 @@ priv fn Workspace.look_step(mut ws: Workspace, bell: Option<view Bell>) needs { 
         let rs = wide && w.x.files[f.to_u64()].file.lang is .Rust
         let c = Carry { rs: RsMemo { std: Q.new(w).rs.std }, body: RsMemo {}, go: GoKept {}, open: .None }
         let d = Doc.open(f, w.x.files[f.to_u64()].file.lang, if bell is .Some(b) && b.waits() { [] } else { ws_read(w, f) ?? [] })
+        let lack: u64 = 0
         for i in l.toks {
-            if bell is .Some(b) && b.waits() { left.push(i); continue }
+            if bell is .Some(b) && b.waits() || lack >= LOOK_LACK { left.push(i); continue }
             let t = d.toks[i.to_u64()]
             let had = want.len()
             let hover = c.ask(w, rs, bell, mut want, { q => q.hover(f, t.at) })
             let locs = if want.len() > had { [] } else { c.ask(w, rs, bell, mut want, { q => q.definition(f, t.at) }) }
             // `symbol_at` asks without the Rust type checker.
             let target = if want.len() > had { Ref { file: NONE, sym: NONE } } else { c.ask(w, false, bell, mut want, { q => q.use_target(f, t.at).0 }) }
+            if want.len() > had { lack += 1 }
             if want.len() > had || bell is .Some(b) && b.waits() { left.push(i) } else { out.push(Told { at: t.at, end: t.end, hover, locs, target }) }
         }
         (out, left, want)
@@ -224,11 +245,12 @@ priv fn Workspace.look_step(mut ws: Workspace, bell: Option<view Bell>) needs { 
         let l = looks[i]
         i += 1
         let got = ws.ahead.told.remove(l.file) ?? []
+        let some = !out.is_empty()
         got.append_move(move out)
         ws.ahead.told.insert(l.file, got)
         done.insert(l.file)
         for n in missing { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
-        if !left.is_empty() && l.round < LOOK_ROUNDS { ws.ahead.looks.push(Look { file: l.file, toks: left, round: if cut { l.round } else { l.round + 1 } }) }
+        if !left.is_empty() && l.round < LOOK_ROUNDS { ws.ahead.looks.push(Look { file: l.file, toks: left, round: if cut || some { l.round } else { l.round + 1 } }) }
     }
     for f in done.items_view() { if ws.ahead.told.remove(f) is .Some(l) { l.sort_unstable_by { a, b => a.at.cmp(b.at) }; ws.ahead.told.insert(f, l) } }
     ws.load_all(want, bell)
@@ -241,6 +263,9 @@ priv fn Workspace.hunt_step(mut ws: Workspace, mut h: Hunt, bell: Option<view Be
     let some: Vec<u32> = []
     let most = std.tasks.Tasks.width() * 32
     while some.len() < most { some.push(h.left.pop() ?? break) }
+    let py: Vec<u32> = []
+    for f in some { if ws.w.x.files[f.to_u64()].file.lang is .Python && ws.w.x.files[f.to_u64()].file.uses.any({ u => by.contains(u) }) { py.push(f) } }
+    if !ws.learn(py, bell) { h.left.append_move(some); return }
     for round in 0..8 {
         let groups: Vec<(u64, u64)> = []
         let i: u64 = 0

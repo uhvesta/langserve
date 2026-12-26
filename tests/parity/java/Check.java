@@ -12,7 +12,8 @@ public class Check {
         var options = new ArrayList<>(List.of("-proc:none", "-implicit:none", "-Xmaxerrs", "1000000", "-nowarn", "--release", a[0],
             // Keep going into attribution and flow analysis after errors.
             "-XDshould-stop.ifError=FLOW", "-d", Files.createTempDirectory("parity").toString()));
-        if (a.length > 1 && !a[1].isEmpty()) options.addAll(List.of("-cp", a[1]));
+        boolean modular = paths.stream().anyMatch(p -> p.getFileName().toString().equals("module-info.java"));
+        if (a.length > 1 && !a[1].isEmpty()) options.addAll(List.of(modular ? "-p" : "-cp", a[1]));
         DiagnosticListener<JavaFileObject> say = d -> {
             if (d.getKind() != Diagnostic.Kind.ERROR) return;
             var f = d.getSource() == null ? "" : d.getSource().toUri().getPath();
