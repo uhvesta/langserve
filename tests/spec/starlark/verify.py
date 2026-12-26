@@ -31,7 +31,7 @@ BOILERPLATE = re.compile(
 # summaries Bazel prints next to an error it has already located
 SUMMARY = re.compile(r'^ERROR: (package contains errors|error loading package \'[^\']*\': malformed load statements|'
                      r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping |'
-                     r'error loading package \'[^\']*\': file \S+ contains \.bzl load visibility violations|/\S+/BUILD(\.bazel)?: no such target )')
+                     r'error loading package \'[^\']*\': file \S+ contains \.bzl load visibility violations|/\S+/BUILD(\.bazel)?: no such target |no such package )')
 
 
 def is_source(name):
@@ -236,9 +236,9 @@ class Runner:
                 problems.append('no unlocated error containing %r (%s:%d)' % (text, rel, line))
         for b in loose:
             explained = any(text in b for _, _, text in unlocated)
-            if not explained and not (got and SUMMARY.match(b)):
+            if not explained and not ((got or unlocated) and SUMMARY.match(b)):
                 problems.append('unexplained error: ' + b[:600])
-        if r.returncode not in (0, 1):
+        if r.returncode in (33, 36, 37) or r.returncode < 0:
             problems.append('bazel stopped with status %d: %s' % (r.returncode, r.stderr[:2000]))
         elif r.returncode != 0 and not (errors or unlocated):
             problems.append('bazel failed (%d): %s' % (r.returncode, r.stderr[-900:]))

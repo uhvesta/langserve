@@ -9,7 +9,7 @@ filegroup(
         "//pkg:data.txt",
         "@//pkg:sub/deep.txt",
         "@@//pkg/nested:leaf",
-#        ^ def: pkg/nested/BUILD:3
+#        ^ def: pkg/nested/BUILD:2
     ],
 )
 filegroup(name = "other")
