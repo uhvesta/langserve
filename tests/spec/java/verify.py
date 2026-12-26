@@ -6,7 +6,7 @@ Usage: verify.py [case-directory-name ...]
 import os, re, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-FLAGS = ["-Xmaxerrs", "1000", "-XDrawDiagnostics", "-proc:none", "-encoding", "utf-8"]
+FLAGS = ["-Xmaxerrs", "1000", "-proc:none", "-encoding", "utf-8"]
 
 # Asks javac (tree API) for the type and the declaration behind the name at each marker.
 PROBE = r'''
@@ -112,21 +112,20 @@ def simple(name):
     return name.replace(" ", "")
 
 
-def check(case, work, probe_dir):
+def check(case, work, probe_dir, exports):
     files = sources(case)
     errors, types, defs = markers(case, files)
     out = os.path.join(work, "out")
     run = subprocess.run(["javac", *FLAGS, "-d", out, *files], cwd=case, capture_output=True, text=True)
     got, problems = set(), []
     for line in run.stderr.split("\n"):
-        if line.startswith("Picked up ") or not line:
-            continue
-        m = re.match(r"(.+?\.java):(\d+):\d+: compiler\.err\.(.*)", line)
+        m = re.match(r"(.+?\.java):(\d+): error: (.*)", line)
         if m:
-            got.add((os.path.normpath(m[1]), int(m[2])))
-            if (os.path.normpath(m[1]), int(m[2])) not in errors:
+            where = (os.path.normpath(m[1]), int(m[2]))
+            got.add(where)
+            if where not in errors:
                 problems.append("unmarked: " + line)
-        elif re.match(r"(error: )?compiler\.err\.", line) or line.startswith("error:"):
+        elif line.startswith("error:"):
             problems.append("global: " + line)
     for f, n in sorted(errors - got):
         problems.append(f"marked but silent: {f}:{n}")
@@ -134,7 +133,7 @@ def check(case, work, probe_dir):
         problems.append("javac failed: " + run.stderr)
     if types or defs:
         queries = sorted({f"{f}|{n}|{c}" for f, n, c, _ in types + defs})
-        probe = subprocess.run(["java", "-cp", probe_dir, "Probe", *files, *queries],
+        probe = subprocess.run(["java", *exports, "-cp", probe_dir, "Probe", *files, *queries],
                                cwd=case, capture_output=True, text=True)
         answers = {}
         for line in probe.stdout.split("\n"):
@@ -166,7 +165,7 @@ def main():
                        check=True, capture_output=True)
         for name in cases:
             with tempfile.TemporaryDirectory(dir=tmp) as work:
-                problems, *counts = check(os.path.join(ROOT, name), work, probe_dir)
+                problems, *counts = check(os.path.join(ROOT, name), work, probe_dir, exports)
             totals = [a + b for a, b in zip(totals, counts)]
             if problems:
                 failed += 1
