@@ -140,6 +140,36 @@ priv fn Gc.reaches(mut c: Gc, t: u32, d: u32, mut path: Vec<u32>) -> bool {
 
 // ---- Files
 
+/// Checks files of one directory with what the first of them needed kept for the rest. For each
+/// file its diagnostics, or none and `false` when something has to be loaded first.
+pub fn go_check_dir(w: World, docs: Vec<Doc>) -> (Vec<(u32, Vec<Diag>, bool)>, Vec<Want>) {
+    let out: Vec<(u32, Vec<Diag>, bool)> = []
+    let want: Vec<Want> = []
+    let q = Q.new(w)
+    let c = Gc.new(q)
+    let first = true
+    for d in docs {
+        let near = w.x.path(d.file)
+        let cond = w.x.str_of(d.file, w.x.files[d.file.to_u64()].file.cond)
+        if first || !c.q.go_turn(near, cond) {
+            for n in c.q.want { if !want.contains(n) { want.push(n.clone()) } }
+            let fresh = Q.new(w)
+            fresh.near = near
+            c = Gc.new(fresh)
+            first = false
+        }
+        c.check_doc(d)
+        let ds = std.mem.replace(mut c.diags, [])
+        c.q.check_imports(d, mut ds)
+        // What was missing may have been asked for by an earlier file.
+        let done = c.q.want.is_empty()
+        if !done { ds.clear() }
+        out.push((d.file, ds, done))
+    }
+    for n in c.q.want { if !want.contains(n) { want.push(n.clone()) } }
+    (out, want)
+}
+
 /// What the type checker finds in `d`.
 pub fn Q.go_types_check(mut q: Q, d: Doc) -> Vec<Diag> {
     let own = Q.new(q.w)
@@ -160,7 +190,7 @@ pub fn Gc.check_doc(mut c: Gc, d: Doc) {
     let p = Gp.new(d.src, d.toks[0..d.main], false)
     let tops = p.file()
     let tree = p.done()
-    let Tree { nodes, kids, errs } = move tree
+    let Tree { nodes, kids, errs, soft } = move tree
     c.u = Unit { src: d.src.clone(), toks: d.toks[0..d.main].to_vec(), nodes, kids, file: d.file }
     c.quiet = 0
     c.main = d.file
@@ -168,12 +198,19 @@ pub fn Gc.check_doc(mut c: Gc, d: Doc) {
     c.pkg = c.pkg_id(d.file)
     c.tests = c.q.w.x.path(d.file).ends_with("_test.go")
     c.minor = c.q.go.cfg.minor.to_u32()
-    c.names.clear()
+    c.block = 0
+    c.scope.clear()
+    c.later.clear()
+    c.needs.clear()
+    c.clash.clear()
+    c.panics = Set.new()
     if errs.len() > 0 {
         // What follows a syntax error means little.
         c.report(errs[0].0, errs[0].0 + 1, "syntax", errs[0].1)
         return
     }
+    for e in soft { c.report(e.0, e.0 + 1, "syntax", e.1) }
+    c.tops.clear()
     let at: Map<u32, u32> = Map.new()
     let f = c.q.w.x.files[d.file.to_u64()].file
     for i in 0..f.syms.len() { if f.syms[i].parent == NONE { at.insert(f.syms[i].at, i.to_u32()) } }
@@ -189,6 +226,11 @@ pub fn Gc.check_doc(mut c: Gc, d: Doc) {
             c.cur = NONE
             c.settle_later()
         }
+    }
+    for e in c.tops.clone() {
+        if !c.loops.contains(e.1) { continue }
+        let o = c.obj_ref(e.1)
+        c.err_tok(e.0, "invalid-cycle", if c.obj(o).k == OB_TYPE { "invalid recursive type ${c.text(e.0)}" } else { "initialization cycle or refers to itself: ${c.text(e.0)}" })
     }
     c.init_cycles()
     c.imports(d)
@@ -214,7 +256,7 @@ priv fn Gc.top_name(mut c: Gc, i: u32, at: Map<u32, u32>) {
     }
     let o = c.obj_ref(r)
     c.resolve(o)
-    if c.loops.contains(r) { c.err_tok(i, "invalid-cycle", if c.obj(o).k == OB_TYPE { "invalid recursive type ${c.text(i)}" } else { "initialization cycle or refers to itself: ${c.text(i)}" }) }
+    c.tops.push((i, r))
     if c.earlier(r, 0) { c.err_tok(i, "redeclared", "${c.text(i)} redeclared in this block") }
     if c.imported(t.h) { c.err_tok(i, "redeclared", "${c.text(i)} already declared through import of package") }
 }
@@ -246,7 +288,7 @@ priv fn Gc.top_type(mut c: Gc, y: Nd, s: u32) {
     c.block = mark
     if y.a != 0 { let _ = c.tparams(y.a, NONE) }
     let t = c.constraint(y.b)
-    if c.t.k(t) == G_TPARAM && y.op == 0 { c.err(y.b, "constraint", "cannot use a type parameter as RHS in type declaration") }
+    if c.t.k(t) == G_TPARAM { c.err(y.b, "constraint", "cannot use a type parameter as RHS in type declaration") }
     c.scope.truncate(mark)
     if s == NONE || y.op == 1 { return }
     let r = Ref { file: c.main, sym: s }
@@ -257,7 +299,8 @@ priv fn Gc.top_type(mut c: Gc, y: Nd, s: u32) {
     let ty = c.t.named(d, args)
     let path: Vec<u32> = []
     let u = c.under(ty)
-    if c.reaches(u, d, mut path) {
+    let direct = c.t.defs[d.to_u64()].rhs
+    if c.reaches(if l == 0 && c.t.k(direct) == G_NAMED { direct } else { u }, d, mut path) {
         // One of the types in the circle is blamed: the first.
         let here = c.q.w.x.path(c.main)
         for p in path {
@@ -265,7 +308,10 @@ priv fn Gc.top_type(mut c: Gc, y: Nd, s: u32) {
             if q.file == NONE || q == r { continue }
             if q.file == c.main { if c.q.w.x.sym(q).at < c.q.w.x.sym(r).at { return } } else if c.q.w.x.path(q.file).cmp(here) is .Less { return }
         }
-        c.err_tok(y.t, "invalid-cycle", "invalid recursive type ${c.text(y.t)}")
+        // A generic type is blamed where it is instantiated.
+        let at = y.t
+        if l != 0 && path.len() == 1 { let x = c.nd(y.b); for i in x.s..x.e { if c.tok(i).h == c.tok(y.t).h && c.tok(i).kind == T_IDENT { at = i; break } } }
+        if !c.loops.contains(r) { c.err_tok(at, "invalid-cycle", "invalid recursive type ${c.text(y.t)}") }
     }
     // A field and a method of one name.
     let k = c.t.at(u)
@@ -323,8 +369,19 @@ priv fn Gc.receiver(mut c: Gc, f: u32, _s: u32) {
         else if b.k == OB_TYPE {
             c.resolve(o)
             t = c.obj(o).ty
+            if b.r.file != NONE && c.q.w.x.sym(b.r).flags & S_SAME != 0 {
+                // An alias has the methods of what it stands for, unless type parameters are involved.
+                let bare = c.t.k(t) == G_PTR
+                let e = if bare { c.t.elem(t) } else { t }
+                if c.def_generic(b.r) { c.err(base, "receiver", "cannot define new methods on generic alias type ${c.src(base)}"); t = 0; e = 0 }
+                else if c.t.k(e) == G_NAMED && c.t.at(e).n > 0 { c.err(base, "receiver", "cannot define new methods on instantiated type ${c.show(e)}"); t = 0; e = 0 }
+                else if c.t.k(e) == G_NAMED && c.def_tps(c.t.at(e).a) != 0 { t = 0; e = 0 }
+                if bare && !ptr && e != 0 { t = e; ptr = true }
+                if e == 0 { y = Nd {}; }
+            }
             let l = if c.t.k(t) == G_NAMED && c.t.at(t).n == 0 { c.def_tps(c.t.at(t).a) } else { 0 }
-            if y.k == N_INDEX && l == 0 && t != 0 { c.err(base, "generic", "cannot use a type argument list: ${c.show(t)} is not a generic type"); t = 0 }
+            if t == 0 { if c.nd(n).k == N_INDEX { for k in c.kids(n) { let z = c.nd(k); if z.k == N_IDENT { let zh = c.tok(z.t).h; let _ = c.declare(zh, Obj { k: OB_UNKNOWN, h: zh, at: z.t, fl: OF_FREE }) } } } }
+            else if y.k == N_INDEX && l == 0 { c.err(base, "generic", "cannot use a type argument list: ${c.show(t)} is not a generic type"); t = 0 }
             else if y.k == N_INDEX {
                 let ks = c.kids(n)
                 let ps = c.t.ws(l)
@@ -356,6 +413,8 @@ priv fn Gc.receiver(mut c: Gc, f: u32, _s: u32) {
         let _ = c.declare(c.tok(i).h, Obj { k: OB_VAR, ty: t, h: c.tok(i).h, at: i, fl: OF_FREE })
     }
 }
+
+priv fn Gc.def_generic(c: Gc, r: Ref) -> bool { c.q.w.x.sym(r).tparams.len > 0 }
 
 /// Imports whose name was never needed, and names two imports share.
 priv fn Gc.imports(mut c: Gc, d: Doc) {
