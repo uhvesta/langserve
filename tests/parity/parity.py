@@ -192,13 +192,37 @@ def ask_go(root, files, opt):
     a = Answers(root)
     for l in out.splitlines():
         r = json.loads(l)
+        # The second line of a report, what the loader could not look up in a file with a broken import,
+        # and uses of what a package that does not compile exports: the compiler never gets there.
+        if re.match(r"\t|.*\((no metadata for |variable with invalid type)", r.get("msg", "")): continue
         if "checked" in r: a.checked(r["checked"])
         elif "line" in r: a.error(r["file"], r["line"], r["msg"])
         else:
             p = r["at"].rsplit(":", 2)
             if len(p) == 3: a.error(p[0], p[1], r["msg"])
-    if not a.files: sys.exit("go: " + err[-2000:])
+    if not a.files: sys.exit("go: %s: %s" % (root, (err or out)[-2000:]))
     return a
+
+
+def go_apart(a, repo, root, files, edits, opt):
+    """The compiler stops at the files it cannot read, where the type checker goes on and reports what
+    follows from that. Those lines are kept apart: what the compiler has no word for is `a` less what is
+    found when only the other mistakes are made."""
+    bad = Answers(root)
+    for f in sorted({e["file"] for e in edits}):
+        out, err = run(["go", "tool", "compile", "-e", "-o", os.path.join(tempfile.gettempdir(), "parity-go.o"), f], root)
+        for m in re.finditer(r"^(.*?\.go):(\d+):\d+: (syntax error: .*)", out + err, re.M): bad.error(*m.groups())
+    if not bad.at: return {}
+    again = os.path.join(tempfile.mkdtemp(prefix="parity-"), "p")
+    try:
+        copy(repo, again)
+        apply(again, [e for e in edits if e["file"] not in bad.at])
+        b = ask_go(again, files, opt)
+    finally: shutil.rmtree(os.path.dirname(again), ignore_errors=True)
+    for f, v in bad.at.items(): b.at[f] = v
+    after = {f: {l: m for l, m in v.items() if l not in b.at.get(f, {})} for f, v in a.at.items()}
+    a.at = b.at
+    return {f: v for f, v in after.items() if v}
 
 
 def ask_java(root, files, opt):
@@ -302,9 +326,11 @@ def record(lang, repo, opt):
         edits = choose(lang, root, pool, count, rnd)
         apply(root, edits)
         a = {"go": ask_go, "java": ask_java, "rust": ask_rust, "python": ask_python}[lang](root, files, opt)
+        after = go_apart(a, repo, root, files, edits, opt) if lang == "go" else {}
         git = lambda *c: run(["git", *c], repo)[0].strip()
         snap = {"lang": lang, "url": git("remote", "get-url", "origin"), "commit": git("rev-parse", "HEAD"), "seed": seed, "only": only,
                 "edits": edits, "checked": sorted(a.files), "errors": {f: {l: m[:2] for l, m in sorted(v.items(), key=lambda x: int(x[0]))} for f, v in sorted(a.at.items())}}
+        if after: snap["after"] = {f: {l: m[:1] for l, m in v.items()} for f, v in sorted(after.items())}
         name = "%s-%s%s-%d-%d.json.gz" % (lang, os.path.basename(repo), "-" + re.sub(r"\W+", "_", only.strip("/")) if only else "", len(edits), seed)
         out = os.path.join(HERE, "snapshots", name)
         with open(out, "wb") as f, gzip.GzipFile(fileobj=f, mode="wb", mtime=0) as z: z.write(json.dumps(snap, separators=(",", ":")).encode())
@@ -710,8 +736,10 @@ def compare(tool, names, oss, loud, everything):
                 if m:
                     p = m[1].replace(root + "/", "")
                     if p in checked and (p, int(m[2])) not in unsure: got[p, int(m[2])] = m[4]
-            missed, false = sorted(k for k in want if k not in got), sorted(k for k in got if k not in want)
-            print("%-44s%8d of %6d%9d%10.1f" % (os.path.basename(name).replace(".json.gz", ""), len(want) - len(missed), len(want), len(false), t))
+            # What only follows from a file the compiler cannot read, and what it says nothing about.
+            after = {(f, int(l)): m[0] for f, v in snap.get("after", {}).items() for l, m in v.items()}
+            missed, false = sorted(k for k in want if k not in got), sorted(k for k in got if k not in want and k not in after)
+            print("%-44s%8d of %6d%9d%10.1f%s" % (os.path.basename(name).replace(".json.gz", ""), len(want) - len(missed), len(want), len(false), t, "   follow-on %d of %d" % (sum(k in got for k in after), len(after)) if after else ""))
             if not loud: continue
             made = {(e["file"], e["line"]): e for e in snap["edits"]}
             total, hit = collections.Counter(), collections.Counter()
