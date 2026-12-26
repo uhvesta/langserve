@@ -1,0 +1,263 @@
+/// Go: `go list` says which directory every module is in and why a package cannot be loaded, and
+/// with its `-export` flag also what the compiler thinks of each package on its own.
+namespace adapters
+
+@derive(std.Json)
+struct GoErr { @std.Json(rename: "Pos") pos: str = "", @std.Json(rename: "Err") err: str = "" }
+
+@derive(std.Json)
+struct GoModule {
+    @std.Json(rename: "Path") path: str = "",
+    @std.Json(rename: "Dir") dir: str = "",
+    @std.Json(rename: "Version") version: str = "",
+    @std.Json(rename: "Main") main: bool = false,
+}
+
+@derive(std.Json)
+struct GoPkg {
+    @std.Json(rename: "ImportPath") path: str = "",
+    @std.Json(rename: "Standard") standard: bool = false,
+    @std.Json(rename: "Module") module: Option<GoModule> = .None,
+    @std.Json(rename: "Error") error: Option<GoErr> = .None,
+    @std.Json(rename: "DepsErrors") deps: Vec<GoErr> = [],
+}
+
+/// Where to run, what to list and how.
+struct GoRun { dir: str, pattern: str, vars: Vec<str>, more: Vec<str> = [] }
+
+struct GoSeen { mods: Set<str>, said: Set<str>, missing: Set<str>, gone: Vec<(str, str, str)> = [], mains: Vec<str> = [], packages: u64 = 0, broken: u64 = 0 }
+
+pub fn run_go(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let o = Outcome.of("go", ask.root)
+    // No newer toolchain is fetched for a `go` line unless downloads are allowed.
+    let vars: Vec<str> = if ask.offline { ["GOPROXY=off", "GOTOOLCHAIN=local"] } else { [] }
+    let e = tool_env(["go", "env", "GOFLAGS"], ask.root, 60000000000, vars)
+    if e.missing { o.fault("go is not on PATH"); return o }
+    let flags = if e.ok { e.out.trim() } else { getenv("GOFLAGS") }
+    for f in std.text.split(flags, " ") { for p in ["-tags=", "--tags="] { if f.starts_with(p) { let list = f[p.len()..].clone(); for t in std.text.split(list, ",") { if t != "" { o.go_tags.push(t.clone()) } } } } }
+    let seen = GoSeen { mods: Set.new(), said: Set.new(), missing: Set.new() }
+    let full = true
+    let runs = go_runs(ask, flags, vars)
+    for r in runs { if !go_list(r, ask, mut o, mut seen) { full = false } }
+    // A package of our own modules is not waiting to be downloaded.
+    for x in seen.gone {
+        if !seen.mains.any({ m => x.0 == m || x.0.starts_with("$m/") }) { seen.missing.insert(x.0.clone()); continue }
+        seen.broken += 1
+        for p in go_said("${x.1}: cannot find package \"${x.0}\"", x.2) { o.problems.push(p.clone()) }
+    }
+    let head = "${seen.packages} packages, ${o.mods.len()} modules"
+    o.status.detail = if o.status.detail == "" { head } else { "$head; ${o.status.detail}" }
+    if seen.broken > 0 { o.fault("${seen.broken} packages do not load or compile") }
+    if seen.missing.len() > 0 {
+        full = false
+        let some: Vec<str> = []
+        for m in seen.missing.items_view() { if some.len() < 3 { some.push(m.clone()) } }
+        o.fault("${seen.missing.len()} packages are not downloaded (go mod download), such as ${std.text.join(some, ", ")}")
+    }
+    if full && runs.len() > 0 {
+        o.owns = 1 << langserve.Lang.Go.id()
+        if seen.broken == 0 { o.sure = 1 << langserve.Lang.Go.id() }
+    }
+    o
+}
+
+/// One run for each workspace, and for each module that is in none.
+priv fn go_runs(ask: Ask, flags: str, vars: Vec<str>) -> Vec<GoRun> needs { std.sys.Fs } {
+    let out: Vec<GoRun> = []
+    let used: Set<str> = Set.new()
+    for w in tops(ask.manifests, ["go.work"], ask.root) {
+        let dir = langserve.dir_of(w)
+        if used.contains_str(dir) { continue }
+        for u in go_uses(std.text.from_utf8_lossy(std.sys.Fs.read(w) ?? [])) { used.insert(join(dir, u)) }
+        out.push(GoRun { dir: dir.clone(), pattern: "work", vars: go_mode(dir, flags, vars) })
+    }
+    for m in tops(ask.manifests, ["go.mod"], ask.root) {
+        let dir = langserve.dir_of(m)
+        // Modules inside `testdata` are often broken on purpose.
+        if used.contains_str(dir) || dir[ask.root.len()..].contains("/testdata/") || out.len() >= 64 { continue }
+        let v = go_mode(dir, flags, vars)
+        if out.any({ r => r.pattern == "work" && langserve.under(dir, r.dir) }) { v.push("GOWORK=off") }
+        out.push(GoRun { dir: dir.clone(), pattern: "./...", vars: v })
+    }
+    out
+}
+
+/// The environment for the module or workspace at `d`.
+priv fn go_mode(d: str, flags: str, vars: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    // The user's own choice of `-mod` stands. Vendored modules are nowhere else.
+    let m = if flags.contains("-mod=") { "" } else if std.sys.Fs.exists("$d/vendor/modules.txt") ?? false { "-mod=vendor" } else { "-mod=readonly" }
+    let v = vars.clone()
+    v.push("GOFLAGS=${"$flags $m".trim()}")
+    v
+}
+
+/// The directories a `go.work` uses.
+pub fn go_uses(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let block = false
+    for raw in std.text.split(src, "\n") {
+        let l = raw[0..std.text.find(raw, "//") ?? raw.len()].trim()
+        if block { if l == ")" { block = false } else if l != "" { out.push(l.replace("\"", "")) }; continue }
+        if l == "use (" || l == "use(" { block = true } else if l.starts_with("use ") { out.push(l[4..].trim().replace("\"", "")) }
+    }
+    out
+}
+
+/// Lists one module or workspace. Returns whether everything was listed.
+priv fn go_list(r0: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let r = GoRun { dir: r0.dir.clone(), pattern: r0.pattern.clone(), vars: r0.vars.clone() }
+    let got = go_ask(r, ask)
+    let clean = true
+    let shadow = ""
+    // A manifest go cannot read, or wants changed, is repaired in a copy.
+    for i in 0..6 {
+        if got.ok || got.missing || got.timed_out { break }
+        let bad = go_said(got.err, r.dir)
+        if i == 0 {
+            clean = false
+            for b in bad { o.problems.push(b.clone()) }
+            o.fault("${shorter(r.dir, ask.root)}: ${if bad.len() > 0 { bad[0].msg.clone() } else { first_line(got.err) }}")
+        }
+        if r.pattern == "work" {
+            // Without the workspace, its modules one by one.
+            for u in go_uses(std.text.from_utf8_lossy(std.sys.Fs.read("${r.dir}/go.work") ?? [])) {
+                let dir = join(r.dir, u)
+                if !(std.sys.Fs.exists("$dir/go.mod") ?? false) { continue }
+                let vars: Vec<str> = []
+                for v in r.vars { vars.push(v.replace("-mod=vendor", "-mod=readonly")) }
+                vars.push("GOWORK=off")
+                let _ = go_list(GoRun { dir, pattern: "./...", vars }, ask, mut o, mut seen)
+            }
+            return false
+        }
+        if shadow == "" {
+            shadow = run_dir()
+            for n in ["go.mod", "go.sum"] { let _ = put_file("$shadow/$n", std.text.from_utf8_lossy(std.sys.Fs.read("${r.dir}/$n") ?? [])) }
+            r.more = ["-modfile=$shadow/go.mod"]
+            for v in mut r.vars { if v.starts_with("GOFLAGS=") { v = v.replace("-mod=readonly", "-mod=mod").replace("-mod=vendor", "-mod=mod") } }
+            if !r.vars.contains("GOWORK=off") { r.vars.push("GOWORK=off") }
+        }
+        let drop: Set<u64> = Set.new()
+        for b in go_lines(got.err) { if b.path.ends_with("go.mod") { drop.insert(b.line) } }
+        if drop.len() == 0 && i > 0 { break }
+        let keep: Vec<str> = []
+        let text = std.text.split(std.text.from_utf8_lossy(std.sys.Fs.read("$shadow/go.mod") ?? []), "\n")
+        for k in 0..text.len() { if !drop.contains(k + 1) { keep.push(text[k].clone()) } }
+        let _ = put_file("$shadow/go.mod", std.text.join(keep, "\n"))
+        got = go_ask(r, ask)
+    }
+    let good: Vec<str> = []
+    let whole = go_read(got.out, r, mut o, mut seen, mut good) && (got.ok || got.missing)
+    if got.timed_out { o.fault("${shorter(r.dir, ask.root)}: timed out after ${ask.timeout_ns / 1000000000} s") }
+    if ask.diagnose && !got.timed_out && good.len() > 0 {
+        let args: Vec<str> = ["go", "list", "-e", "-export", "-test", "-gcflags=-e", "-json=ImportPath,Error"]
+        for m in r.more { args.push(m.clone()) }
+        args.push(r.pattern.clone())
+        let c = tool_env(args, r.dir, ask.timeout_ns, r.vars)
+        let fine: Vec<str> = []
+        let none: Vec<str> = []
+        let _ = go_read(c.out, r, mut o, mut seen, mut fine)
+        if !c.ok { o.fault("compiling: ${why(c, ask.timeout_ns, 2)}") }
+        else {
+            // One that did not compile has been reported on; `go vet` stops at nothing else.
+            for f in fine { if good.contains(f) { none.push(f.clone()) } }
+            if none.len() > 0 {
+                let vet: Vec<str> = ["go", "vet"]
+                for m in r.more { vet.push(m.clone()) }
+                for f in none { vet.push(f.clone()) }
+                let v = tool_env(vet, r.dir, ask.timeout_ns, r.vars)
+                for p in go_said(v.err, r.dir) { if seen.fresh(p) { o.problems.push(langserve.Problem { path: p.path.clone(), at: p.at, end: p.end, sev: langserve.D_WARN | UNPLACED, msg: p.msg.clone() }) } }
+                if v.timed_out { o.fault("go vet timed out") }
+            }
+        }
+    }
+    if shadow != "" { for n in ["go.mod", "go.sum"] { let _ = try std.sys.Fs.remove("$shadow/$n") }; let _ = try std.sys.Fs.remove(shadow) }
+    whole && clean
+}
+
+priv fn go_ask(r: GoRun, ask: Ask) -> Ran needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = ["go", "list", "-e", "-deps", "-test", "-json=ImportPath,Module,Standard,Error,DepsErrors"]
+    for m in r.more { args.push(m.clone()) }
+    args.push(r.pattern.clone())
+    tool_env(args, r.dir, ask.timeout_ns, r.vars)
+}
+
+fn shorter(p: str, root: str) -> str { if p == root { "." } else if langserve.under(p, root) { p[root.len() + 1..].clone() } else { p.clone() } }
+fn first_line(s: str) -> str { for l in std.text.split(s, "\n") { if l.trim() != "" { return l.trim() } }; "" }
+
+priv fn GoSeen.fresh(mut g: GoSeen, p: langserve.Problem) -> bool { g.said.insert("${p.path}:${p.at}:${p.end}:${p.msg}") }
+
+/// Reads what `go list` printed, one JSON object after another; `good` gets the packages of ours
+/// without an error. False when the output ends early.
+priv fn go_read(text: str, r: GoRun, mut o: Outcome, mut seen: GoSeen, mut good: Vec<str>) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes)
+    loop {
+        let next = try c.next_doc()
+        let doc = match next { .Ok(.Some(d)) => d, .Ok(.None) => break true, .Err(_) => break false }
+        let got: Option<GoPkg> = try doc.decode<GoPkg>()
+        if move got is .Some(p) {
+            if p.standard { continue }
+            let ours = true
+            if p.module is .Some(m) {
+                ours = m.main
+                if m.main && !seen.mains.contains(m.path) { seen.mains.push(m.path.clone()) }
+                if m.main && p.deps.len() == 0 && !p.path.contains(" ") { seen.packages += 1 }
+                if m.dir != "" && seen.mods.insert(m.path.clone()) { o.mods.push(langserve.Module { lang: .Go, name: m.path.clone(), dir: m.dir.clone(), version: m.version.clone(), external: !m.main }) }
+            }
+            if p.error is .Some(e) { seen.trouble(e, p.path, r.dir, mut o) }
+            for e in p.deps { seen.trouble(e, "", r.dir, mut o) }
+            if ours && p.error is .None && p.deps.len() == 0 && !p.path.contains(" ") && !p.path.ends_with(".test") { good.push(p.path.clone()) }
+        }
+    }
+}
+
+priv fn GoSeen.trouble(mut g: GoSeen, e: GoErr, pkg: str, dir: str, mut o: Outcome) {
+    let m = e.err
+    // Nothing for this platform, which is no mistake.
+    for w in ["build constraints exclude all Go files", "no Go files in", "no non-test Go files"] { if m.contains(w) { return } }
+    for w in ["disabled by GOPROXY=off", "module lookup disabled", "dial tcp", "cannot find module providing package"] { if m.contains(w) && (w != "cannot find module providing package" || m.contains("import lookup disabled")) {
+        if pkg != "" { g.gone.push((pkg.clone(), e.pos.clone(), dir.clone())) }
+        return
+    } }
+    if pkg != "" { g.broken += 1 }
+    let n: u64 = 0
+    if e.pos == "" || m.starts_with("# ") {
+        for p in go_said(m, dir) { n += 1; if g.fresh(p) { o.problems.push(p.clone()) } }
+    } else {
+        for p in go_said("${e.pos}: ${std.text.split(m, "\n")[0]}", dir) { n += 1; if g.fresh(p) { o.problems.push(p.clone()) } }
+    }
+    if n == 0 && pkg != "" && g.said.insert("$pkg $m") && g.broken < 5 { o.note("$pkg: ${first_line(m)}") }
+}
+
+struct GoLine { path: str, line: u64, col: u64, msg: str }
+
+/// `file:line:col: message` lines, the column optional; indented lines go on with the one before.
+priv fn go_lines(text: str) -> Vec<GoLine> {
+    let out: Vec<GoLine> = []
+    let open = false
+    for raw in std.text.split(text, "\n") {
+        if raw.starts_with("\t") { if open { let i = out.len() - 1; out[i].msg = "${out[i].msg} ${raw.trim()}" }; continue }
+        open = false
+        let l = raw.trim()
+        for x in ["vet: ", "go: "] { if l.starts_with(x) { l = l[x.len()..].clone() } }
+        let k: u64 = 0
+        for x in [".go:", "go.mod:", "go.work:", ".s:", ".c:", ".h:"] { if k == 0 && l.contains(x) { k = (std.text.find(l, x) ?? 0) + x.len() - 1 } }
+        if k == 0 || l[0..k].contains(" ") { continue }
+        let (line, e) = number(l, k + 1)
+        if line == 0 { continue }
+        let col: u64 = 0
+        if e < l.len() && l.byte(e) == ':' { let c = number(l, e + 1); if c.0 > 0 { col = c.0; e = c.1 } }
+        let msg = if e + 1 < l.len() { l[e + 1..].trim() } else { "" }
+        if msg == "" { continue }
+        out.push(GoLine { path: l[0..k].clone(), line, col, msg })
+        open = true
+    }
+    out
+}
+
+priv fn go_said(text: str, dir: str) -> Vec<langserve.Problem> {
+    let out: Vec<langserve.Problem> = []
+    for l in go_lines(text) { if l.msg != "too many errors" { out.push(langserve.Problem { path: join(dir, l.path), at: l.line.to_u32(), end: l.col.to_u32(), sev: langserve.D_ERROR | UNPLACED, msg: l.msg.clone() }) } }
+    out
+}
