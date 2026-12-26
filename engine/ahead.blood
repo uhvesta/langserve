@@ -1,0 +1,414 @@
+/// What people may ask next, worked out before they do: at the level `instant` idle processors
+/// answer for every name in the open files and their neighbours, and find the uses of what the open
+/// files name. The questions are the same ones, asked the same way, so the answers are too.
+namespace langserve
+
+/// How many names one worker takes, and how many files around the open ones are gone through.
+const LOOK_TOKS: u64 = 600
+const LOOK_NEAR: u64 = 48
+/// How often something missing is loaded before the question is left for when it is asked.
+const LOOK_ROUNDS: u32 = 16
+
+/// The answers for one token.
+priv struct Told { at: u32, end: u32, hover: Option<Hover>, locs: Vec<Loc>, target: Ref }
+
+/// Tokens of a file still to go through.
+priv struct Look { file: u32, toks: Vec<u32>, round: u32 = 0 }
+
+/// One use of the declaration numbered `n`, as an editor counts: line, and columns in UTF-16 units
+/// or bytes.
+pub struct UseAt { pub n: u32, pub at: u32, pub end: u32, pub line: u32, pub a: u32, pub b: u32, pub sure: bool }
+
+/// Per declaration of a file: which letters its name has, and where it is.
+priv struct Places { gen: u32, letters: Vec<u32>, spots: Vec<(u32, u32, u32)> }
+
+/// A walk through the workspace for the uses of declarations `from..to`.
+priv struct Hunt { from: u32, to: u32, left: Vec<u32>, round: u32 = 0 }
+
+pub struct Ahead {
+    pub utf8: bool = false
+    /// The open files were put in line, what they name was, and their neighbours were.
+    seeded: bool = false
+    aimed: bool = false
+    spread: bool = false
+    looks: Vec<Look> = []
+    told: Map<u32, Vec<Told>> = Map.new()
+    targets: Vec<Ref> = []
+    number: Map<Ref, u32> = Map.new()
+    /// The declarations below this one have all their uses in `rows`, but for the files in `redo`.
+    ready: u32 = 0
+    hunt: Option<Hunt> = .None
+    redo: Vec<u32> = []
+    rows: Map<u32, Vec<UseAt>> = Map.new()
+    places: Map<u32, Places> = Map.new()
+    /// Files up to here have their `places`.
+    placed: u64 = 0
+}
+
+/// What one question leaves to the next while nothing changes.
+priv struct Carry { rs: RsMemo, body: RsMemo, go: GoKept, open: Option<Doc> }
+
+/// Asks the way `settle` and `settle_in` do.
+priv fn Carry.ask<R>(mut c: Carry, w: World, rust: bool, bell: Option<view Bell>, mut want: Vec<Want>, f: |mut Q| -> R) -> R {
+    let q = Q.new(w)
+    q.bell = bell
+    c.go.most = w.perf.go_types()
+    std.mem.swap(mut q.go_kept, mut c.go)
+    std.mem.swap(mut q.open, mut c.open)
+    if rust {
+        std.mem.swap(mut q.rs, mut c.rs)
+        std.mem.swap(mut q.rs_body, mut c.body)
+        q.rs.next_file(w.perf.rust_names())
+    }
+    let r = f(mut q)
+    std.mem.swap(mut q.go_kept, mut c.go)
+    std.mem.swap(mut q.open, mut c.open)
+    if rust {
+        let whole = true
+        for n in q.want { if !(n is .Text(_)) { whole = false } }
+        let std0 = q.rs.std
+        if whole { std.mem.swap(mut q.rs, mut c.rs); std.mem.swap(mut q.rs_body, mut c.body) }
+        else if !q.rs_lack { c.rs = RsMemo { std: std0 }; std.mem.swap(mut q.rs_body, mut c.body) }
+        else { c.rs = RsMemo { std: std0 }; c.body = RsMemo {} }
+    }
+    for n in q.want { want.push(n.clone()) }
+    r
+}
+
+/// Forgets what was worked out ahead or by halves, since some source or setting is not what it was.
+/// `f`: only the bodies of this file changed, or a file no one else reads.
+fn Workspace.stirred(mut ws: Workspace, f: u32 = NONE) {
+    ws.half.clear()
+    if !(ws.w.perf is .Instant) { return }
+    let a = Ahead { utf8: ws.ahead.utf8 }
+    if f != NONE {
+        std.mem.swap(mut a.targets, mut ws.ahead.targets)
+        std.mem.swap(mut a.number, mut ws.ahead.number)
+        std.mem.swap(mut a.hunt, mut ws.ahead.hunt)
+        std.mem.swap(mut a.redo, mut ws.ahead.redo)
+        std.mem.swap(mut a.rows, mut ws.ahead.rows)
+        a.ready = ws.ahead.ready
+        let _ = a.rows.remove(f)
+        if !a.redo.contains(f) { a.redo.push(f) }
+        if a.hunt is .Some(h) && !h.left.contains(f) { let more = h.left.clone(); more.push(f); a.hunt = .Some(Hunt { from: h.from, to: h.to, left: more }) }
+    }
+    std.mem.swap(mut a.places, mut ws.ahead.places)
+    a.placed = ws.ahead.placed
+    let _ = a.places.remove(f)
+    ws.ahead = a
+}
+
+/// The open files or their neighbours changed, though no text did.
+pub fn Workspace.opened(mut ws: Workspace) { ws.ahead.seeded = false; ws.ahead.aimed = false; ws.ahead.spread = false }
+
+fn Ahead.at(a: Ahead, f: u32, pos: u32) -> Option<view Told> {
+    let l = a.told.get_view(f) ?? return .None
+    let lo: u64 = 0
+    let hi = l.len()
+    while lo < hi { let m = (lo + hi) / 2; if l[m].end <= pos { lo = m + 1 } else { hi = m } }
+    if lo < l.len() && l[lo].at <= pos { .Some(l[lo]) } else { .None }
+}
+
+/// Puts the names of `f` in line.
+priv fn Workspace.look_at(mut ws: Workspace, f: u32) needs { std.sys.Fs } {
+    let e = ws.w.x.files[f.to_u64()]
+    if e.file.lang.plain() || ws.ahead.told.contains(f) || ws.ahead.looks.any({ l => l.file == f }) { return }
+    let src = ws_read(ws.w, f) ?? return
+    let d = Doc.open(f, e.file.lang, move src)
+    let toks: Vec<u32> = []
+    for i in 0..d.toks.len() {
+        if d.toks[i].kind == T_IDENT || d.toks[i].kind == T_STR && d.lang is .Starlark { toks.push(i.to_u32()) }
+    }
+    ws.ahead.told.insert(f, [])
+    let i: u64 = 0
+    while i < toks.len() {
+        let end = if i + LOOK_TOKS < toks.len() { i + LOOK_TOKS } else { toks.len() }
+        ws.ahead.looks.push(Look { file: f, toks: toks[i..end].to_vec() })
+        i = end
+    }
+}
+
+/// One step of the work, cut short when `bell` rings. False when there is nothing left to do.
+/// `open`: the files on show, the one that matters most first. `all`: also what lies around them.
+pub fn Workspace.look_ahead(mut ws: Workspace, open: Vec<str>, all: bool, bell: Option<view Bell>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    if !(ws.w.perf is .Instant) || ws.mode is .Index { return false }
+    if bell is .Some(b) && b.rung() { return true }
+    if !ws.ahead.seeded {
+        ws.ahead.seeded = true
+        for p in open { if ws.w.x.find(p) is .Some(f) { ws.look_at(f) } }
+    }
+    if !ws.ahead.looks.is_empty() { ws.look_step(bell); return true }
+    if !all { return false }
+    if !ws.ahead.aimed {
+        ws.ahead.aimed = true
+        let a = Ahead {}
+        std.mem.swap(mut a, mut ws.ahead)
+        for p in open { if ws.w.x.find(p) is .Some(f) && a.told.get_view(f) is .Some(l) { for k in 0..l.len() {
+            let t: view Told = l[k]
+            if t.target.file == NONE || a.number.contains(t.target) { continue }
+            let y = ws.w.x.sym(t.target)
+            if y.kind == K_TARGET || ws.w.x.files[t.target.file.to_u64()].file.lang.plain() { continue }
+            a.number.insert(t.target, a.targets.len().to_u32())
+            a.targets.push(t.target)
+        } } }
+        std.mem.swap(mut a, mut ws.ahead)
+    }
+    if !ws.ahead.redo.is_empty() {
+        let fs = std.mem.take<Vec<u32>>(mut ws.ahead.redo)
+        let h = Hunt { from: 0, to: ws.ahead.ready, left: fs }
+        ws.hunt_step(mut h, bell)
+        ws.ahead.redo = h.left
+        return true
+    }
+    if std.mem.replace<Option<Hunt>>(mut ws.ahead.hunt, .None) is .Some(h) {
+        ws.hunt_step(mut h, bell)
+        if h.left.is_empty() { ws.ahead.ready = h.to } else { ws.ahead.hunt = .Some(h) }
+        return true
+    }
+    if ws.ahead.ready.to_u64() < ws.ahead.targets.len() {
+        let left: Vec<u32> = []
+        for i in 0..ws.w.x.files.len() {
+            let e = ws.w.x.files[i]
+            if !e.external && !e.shown && i.to_u32() != ws.w.x.hide && !e.file.lang.plain() && e.file.size > 0 { left.push(i.to_u32()) }
+        }
+        ws.ahead.hunt = .Some(Hunt { from: ws.ahead.ready, to: ws.ahead.targets.len().to_u32(), left })
+        return true
+    }
+    if ws.ahead.placed < ws.w.x.files.len() { ws.place_step(bell); return true }
+    if !ws.ahead.spread {
+        ws.ahead.spread = true
+        let n: u64 = 0
+        for p in open { for f in ws.w.x.dir_files(dir_of(p)) { if n < LOOK_NEAR && !ws.ahead.told.contains(f) { ws.look_at(f); n += 1 } } }
+        return true
+    }
+    false
+}
+
+priv fn Workspace.look_step(mut ws: Workspace, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let looks = std.mem.take<Vec<Look>>(mut ws.ahead.looks)
+    let rust = ws.rust_wide && looks.any({ l => ws.w.x.files[l.file.to_u64()].file.lang is .Rust })
+    if rust { ws.rust_widen() }
+    let w: World = ws.w
+    let wide = ws.rust_wide
+    let parts = std.tasks.par_map_dynamic(looks.view_of(), 1, { l =>
+        let out: Vec<Told> = []
+        let left: Vec<u32> = []
+        let want: Vec<Want> = []
+        let f = l.file
+        let rs = wide && w.x.files[f.to_u64()].file.lang is .Rust
+        let c = Carry { rs: RsMemo { std: Q.new(w).rs.std }, body: RsMemo {}, go: GoKept {}, open: .None }
+        let d = Doc.open(f, w.x.files[f.to_u64()].file.lang, if bell is .Some(b) && b.rung() { [] } else { ws_read(w, f) ?? [] })
+        for i in l.toks {
+            if bell is .Some(b) && b.rung() { left.push(i); continue }
+            let t = d.toks[i.to_u64()]
+            let had = want.len()
+            let hover = c.ask(w, rs, bell, mut want, { q => q.hover(f, t.at) })
+            let locs = if want.len() > had { [] } else { c.ask(w, rs, bell, mut want, { q => q.definition(f, t.at) }) }
+            // `symbol_at` asks without the Rust type checker.
+            let target = if want.len() > had { Ref { file: NONE, sym: NONE } } else { c.ask(w, false, bell, mut want, { q => q.use_target(f, t.at).0 }) }
+            if want.len() > had || bell is .Some(b) && b.rung() { left.push(i) } else { out.push(Told { at: t.at, end: t.end, hover, locs, target }) }
+        }
+        (out, left, want)
+    })
+    if rust && !ws.rust_reports { ws.w.x.hide = ws.w.x.find(RS_API) ?? NONE }
+    let want: Vec<Want> = []
+    let seen: Set<Want> = Set.new()
+    let cut = bell is .Some(b) && b.rung()
+    let i: u64 = 0
+    let done: Set<u32> = Set.new()
+    for p in move parts {
+        let (out, left, missing) = move p
+        let l = looks[i]
+        i += 1
+        let got = ws.ahead.told.remove(l.file) ?? []
+        got.append_move(move out)
+        ws.ahead.told.insert(l.file, got)
+        done.insert(l.file)
+        for n in missing { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
+        if !left.is_empty() && l.round < LOOK_ROUNDS { ws.ahead.looks.push(Look { file: l.file, toks: left, round: if cut { l.round } else { l.round + 1 } }) }
+    }
+    for f in done.items_view() { if ws.ahead.told.remove(f) is .Some(l) { l.sort_unstable_by { a, b => a.at.cmp(b.at) }; ws.ahead.told.insert(f, l) } }
+    ws.load_all(want, bell)
+}
+
+/// Looks for the uses of some declarations in some of the files left.
+priv fn Workspace.hunt_step(mut ws: Workspace, mut h: Hunt, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let by: Map<u32, Vec<u32>> = Map.new()
+    for n in h.from..h.to { by.push_entry(ws.w.x.sym(ws.ahead.targets[n.to_u64()]).h, n) }
+    let some: Vec<u32> = []
+    let most = std.tasks.Tasks.width() * 32
+    while some.len() < most { some.push(h.left.pop() ?? break) }
+    for round in 0..8 {
+        let groups: Vec<(u64, u64)> = []
+        let i: u64 = 0
+        while i < some.len() { let e = if i + 8 < some.len() { i + 8 } else { some.len() }; groups.push((i, e)); i = e }
+        let w: World = ws.w
+        let targets: Vec<Ref> = ws.ahead.targets
+        let utf8 = ws.ahead.utf8
+        let parts = std.tasks.par_map_dynamic(groups.view_of(), 1, { g =>
+            let out: Vec<(u32, Vec<UseAt>, Vec<Want>, bool)> = []
+            for k in g.0..g.1 {
+                let f = some[k]
+                if bell is .Some(b) && b.rung() { out.push((f, [], [], true)); continue }
+                let q = Q.new(w)
+                q.bell = bell
+                let rows = q.rows_in(f, by, targets, utf8)
+                let cut = bell is .Some(b) && b.rung()
+                out.push((f, rows, q.want.clone(), cut))
+            }
+            out
+        })
+        some = []
+        let cut = false
+        let want: Vec<Want> = []
+        let seen: Set<Want> = Set.new()
+        for p in move parts { for e in move p {
+            let (f, rows, missing, short) = move e
+            if short { h.left.push(f); cut = true; continue }
+            for n in missing { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
+            if !missing.is_empty() { some.push(f); continue }
+            if rows.is_empty() { continue }
+            let all = ws.ahead.rows.remove(f) ?? []
+            all.append_move(rows)
+            all.sort_unstable_by { a, b => if a.n != b.n { a.n.cmp(b.n) } else { a.at.cmp(b.at) } }
+            ws.ahead.rows.insert(f, all)
+        } }
+        if some.is_empty() { return }
+        if !cut { ws.load_all(want, bell) }
+        if cut || round < 7 && bell is .Some(b) && b.rung() { ws.owed.append_move(want); h.left.append_move(some); return }
+    }
+}
+
+/// The uses in file `f` of the declarations in `by`, which go by the hash of their name.
+priv fn Q.rows_in(mut q: Q, f: u32, by: Map<u32, Vec<u32>>, targets: Vec<Ref>, utf8: bool) -> Vec<UseAt> needs { std.sys.Fs } {
+    let out: Vec<UseAt> = []
+    let any = false
+    for h in q.w.x.files[f.to_u64()].file.uses { if by.contains(h) { any = true; break } }
+    if !any { return out }
+    let src = ws_read(q.w, f) ?? return out
+    q.near = q.w.x.path(f)
+    let d = Doc.open(f, q.w.x.files[f.to_u64()].file.lang, move src)
+    // Where the line of the last token starts.
+    let line: u32 = 0
+    let from: u64 = 0
+    let p: u64 = 0
+    for i in 0..d.toks.len() {
+        let t = d.toks[i]
+        if t.kind != T_IDENT { continue }
+        let ns = by.get_view(t.h) ?? continue
+        if q.rung() { return [] }
+        q.fuel = 4000
+        let u = q.at(d, i)
+        if t.at.to_u64() < p { line = 0; from = 0; p = 0 }
+        while p < t.at.to_u64() { if d.src[p] == '\n' { line += 1; from = p + 1 }; p += 1 }
+        let a: u32 = NONE
+        let b: u32 = 0
+        for k in 0..ns.len() {
+            let target = targets[ns[k].to_u64()]
+            let same = u.r == target || u.more.contains(target) || (u.def == DEF_SYM && q.kin(u.r, target))
+            if !same && !(u.def == DEF_NONE && q.plausible(d, i, target)) { continue }
+            if a == NONE { a = width_of(d.src, from, t.at.to_u64(), utf8); b = a + width_of(d.src, t.at.to_u64(), t.end.to_u64(), utf8) }
+            out.push(UseAt { n: ns[k], at: t.at, end: t.end, line, a, b, sure: same })
+        }
+    }
+    out
+}
+
+/// The length of `src[a..b]` as an editor counts.
+priv fn width_of(src: [u8], a: u64, b: u64, utf8: bool) -> u32 {
+    if utf8 { return (b - a).to_u32() }
+    let n: u32 = 0
+    for i in a..b { let c = src[i]; if c & 0xc0 != 0x80 { n += if c >= 0xf0 { 2 } else { 1 } } }
+    n
+}
+
+/// The uses of what is at `pos`, if they are known, by file in the order of their paths; and the
+/// declaration.
+pub fn Workspace.known_uses(ws: Workspace, path: str, pos: u32) -> Option<(Ref, Vec<(u32, Vec<UseAt>)>)> {
+    if !ws.ahead.redo.is_empty() { return .None }
+    let t = ws.ahead.at(ws.w.x.find(path) ?? return .None, pos) ?? return .None
+    let n = ws.ahead.number.lookup(t.target) ?? return .None
+    if n >= ws.ahead.ready { return .None }
+    let out: Vec<(u32, Vec<UseAt>)> = []
+    for f in ws.ahead.rows.keys_view() {
+        let l = ws.ahead.rows.get_view(f) ?? continue
+        let lo: u64 = 0
+        let hi = l.len()
+        while lo < hi { let m = (lo + hi) / 2; if l[m].n < n { lo = m + 1 } else { hi = m } }
+        let end = lo
+        while end < l.len() && l[end].n == n { end += 1 }
+        if end > lo { out.push((f, l[lo..end].to_vec())) }
+    }
+    out.sort_unstable_by { a, b => ws.w.x.files[a.0.to_u64()].path.cmp(ws.w.x.files[b.0.to_u64()].path) }
+    .Some((t.target, out))
+}
+
+/// The letters of `name`, whatever their case, as bits.
+priv fn letters_of(name: [u8]) -> u32 {
+    let m: u32 = 0
+    for i in 0..name.len { let c = low(name[i]); m |= if c >= 'a' && c <= 'z' { 1 << (c - 'a').to_u32() } else if c >= '0' && c <= '9' { 1 << 26 } else if c == '_' { 1 << 27 } else { 1 << 28 } }
+    m
+}
+
+priv fn Workspace.place_step(mut ws: Workspace, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let fs: Vec<u32> = []
+    let from = ws.ahead.placed
+    let i = from
+    while i < ws.w.x.files.len() && fs.len() < 512 { if !(ws.ahead.places.contains(i.to_u32())) && ws.w.x.files[i].file.syms.len() > 0 { fs.push(i.to_u32()) }; i += 1 }
+    let w: World = ws.w
+    let utf8 = ws.ahead.utf8
+    let parts = std.tasks.par_map_dynamic(fs.view_of(), 16, { f =>
+        let out: Option<(u32, Places)> = .None
+        if !(bell is .Some(b) && b.rung()) { out = .Some((f, places_of(w, f, utf8))) }
+        out
+    })
+    for p in move parts { if move p is .Some(e) { let (f, pl) = move e; ws.ahead.places.insert(f, pl) } }
+    if !(bell is .Some(b) && b.rung()) { ws.ahead.placed = i }
+}
+
+priv fn places_of(w: World, f: u32, utf8: bool) -> Places needs { std.sys.Fs } {
+    let e = w.x.files[f.to_u64()]
+    let src = ws_read(w, f) ?? []
+    let starts: Vec<u32> = [0]
+    for i in 0..src.len() { if src[i] == '\n' { starts.push((i + 1).to_u32()) } }
+    let letters: Vec<u32> = Vec.with_capacity(e.file.syms.len())
+    let spots: Vec<(u32, u32, u32)> = Vec.with_capacity(e.file.syms.len())
+    for y in e.file.syms {
+        letters.push(letters_of(e.file.bytes(y.name)))
+        let end = y.at.to_u64() + y.name.len.to_u64()
+        if end > src.len() { spots.push((NONE, 0, 0)); continue }
+        let lo: u64 = 0
+        let hi = starts.len()
+        while lo + 1 < hi { let m = (lo + hi) / 2; if starts[m] <= y.at { lo = m } else { hi = m } }
+        let a = width_of(src, starts[lo].to_u64(), y.at.to_u64(), utf8)
+        spots.push((lo.to_u32(), a, a + width_of(src, y.at.to_u64(), end, utf8)))
+    }
+    Places { gen: e.gen, letters, spots }
+}
+
+/// Where the declaration `r` is, if that is known: line and columns.
+pub fn Workspace.place(ws: Workspace, r: Ref) -> Option<(u32, u32, u32)> {
+    let p = ws.ahead.places.get_view(r.file) ?? return .None
+    if p.gen != ws.w.x.files[r.file.to_u64()].gen || r.sym.to_u64() >= p.spots.len() { return .None }
+    let s = p.spots[r.sym.to_u64()]
+    if s.0 == NONE { .None } else { .Some(s) }
+}
+
+/// `Index.search` with all workers.
+pub fn Workspace.search(ws: Workspace, query: str, limit: u64) -> Vec<Ref> needs { std.tasks.Tasks } {
+    let x: Index = ws.w.x
+    let a: Ahead = ws.ahead
+    let s = Sought.new(query)
+    let mask = letters_of(s.last())
+    let files: Vec<u32> = []
+    for i in 0..x.files.len() { if x.files[i].file.syms.len() > 0 { files.push(i.to_u32()) } }
+    let parts = std.tasks.par_map_dynamic(files.view_of(), 256, { f =>
+        let hits: Vec<Found2> = []
+        let p = a.places.get_view(f)
+        if p is .Some(l) && l.gen == x.files[f.to_u64()].gen { s.hits(x, f, mask, l.letters, mut hits) } else { s.hits(x, f, 0, [], mut hits) }
+        hits
+    })
+    let all: Vec<Found2> = []
+    for p in move parts { all.append_move(move p) }
+    best_of(move all, limit)
+}

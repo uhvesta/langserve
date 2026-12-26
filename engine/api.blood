@@ -54,6 +54,11 @@ pub struct Workspace {
     pub rust_wide: bool = false
     pub rust_reports: bool = false
     rust_kept: RsKept = RsKept {}
+    /// Files that were looked at once when a check was cut short: what is left to do and what was
+    /// found so far.
+    half: Map<u32, (Todo, Vec<Diag>)> = Map.new()
+    /// What was answered before it was asked.
+    pub ahead: Ahead = Ahead {}
     /// What the last question left for the next.
     go_kept: GoKept = GoKept {}
     open: Option<Doc> = .None
@@ -77,6 +82,12 @@ pub fn Workspace.put(mut ws: Workspace, path: str, text: str) -> bool { ws.put_b
 
 pub fn Workspace.put_bytes(mut ws: Workspace, path: str, move text: Vec<u8>, version: i64) -> bool {
     let lang = detect_text(base_of(path), text) ?? return false
+    // What is on the disk, now shown in an editor, is nothing new.
+    if ws.w.x.find(path) is .Some(o) && ws.w.x.files[o.to_u64()].same_as(lang, text) {
+        ws.w.x.files[o.to_u64()].text = .Some(text)
+        ws.w.x.files[o.to_u64()].version = version
+        return true
+    }
     let sc = Scratch.new()
     let f = parse(lang, text, false, mut sc)
     let same = false
@@ -89,7 +100,8 @@ pub fn Workspace.put_bytes(mut ws: Workspace, path: str, move text: Vec<u8>, ver
             ws.touch(o)
         } else { ws.note_file(path); ws.note(names_of(f)) }
     }
-    let _ = ws.w.x.put(path, move f, false, .Some(text), version, 0)
+    let id = ws.w.x.put(path, move f, false, .Some(text), version, 0)
+    ws.stirred(if same { id } else { NONE })
     if lang is .Python { ws.w.facts.clear() }
     if !same && (lang is .Java) { ws.w.unlink() }
     true
@@ -248,6 +260,17 @@ fn outline_of(f: File) -> Vec<(u32, u32, u8)> {
     out
 }
 
+/// Hands back what questions and checks left for later ones: all of it can be worked out again.
+pub fn Workspace.let_go(mut ws: Workspace) {
+    ws.go_kept = GoKept {}
+    ws.rust_kept = RsKept {}
+    ws.open = .None
+    ws.half = Map.new()
+    ws.ahead = Ahead {}
+    ws.w.texts = Map.new()
+    ws.w.facts.clear()
+}
+
 /// Runs a question that needs nothing but what is loaded.
 pub fn Workspace.ask<R>(ws: Workspace, f: |mut Q| -> R) -> R {
     let q = Q.new(ws.w)
@@ -378,6 +401,7 @@ pub fn Workspace.sync(mut ws: Workspace) -> u64 needs { std.sys.Fs, std.sys.Env,
     })
     let todo: Vec<str> = []
     for i in 0..sources.len() { if stale[i] { todo.push(sources[i].clone()) } }
+    ws.stirred()
     let gone: Vec<str> = []
     let here: Set<str> = Set.new()
     for s in sources { here.insert(s.clone()) }
@@ -404,6 +428,7 @@ pub fn Workspace.sync(mut ws: Workspace) -> u64 needs { std.sys.Fs, std.sys.Env,
 
 /// Reads the build files again.
 pub fn Workspace.rescan(mut ws: Workspace) needs { std.sys.Fs, std.sys.Env } {
+    ws.stirred()
     ws.known = Map.new()
     let p = scan_project(ws.root, ws.manifests, ws.w.x, ws.langs)
     ws.w.proj = p
@@ -647,7 +672,7 @@ pub fn Workspace.py_know(mut ws: Workspace, ids: Vec<u32>) needs { std.sys.Fs, s
 
 /// `load`, with class files and jar directories read on every core.
 /// With a `bell` it loads a little at a time and stops when it rings; the rest is asked for again.
-priv fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>, bell: Option<view Bell> = .None) needs { std.sys.Fs, std.tasks.Tasks } {
+fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>, bell: Option<view Bell> = .None) needs { std.sys.Fs, std.tasks.Tasks } {
     let rest: Vec<Want> = []
     let at: Vec<u64> = []
     for n in wants {
@@ -777,6 +802,17 @@ pub fn Workspace.refresh(mut ws: Workspace, path: str) needs { std.sys.Fs } {
     let name = base_of(path)
     if detect(name) is .None && !nameless(name) { return }
     let b = std.bytes.Bytes.new()
+    // Closed without a change.
+    if ws.w.x.find(path) is .Some(f) && ws.w.x.files[f.to_u64()].text is .Some(_) && !ws.w.x.files[f.to_u64()].external {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if (try std.sys.Fs.read_into(path, mut b)).is_ok() && ws.w.x.files[f.to_u64()].same_as(ws.w.x.files[f.to_u64()].file.lang, b) {
+            ws.w.x.files[f.to_u64()].text = .None
+            ws.w.x.files[f.to_u64()].version = if st is .Some(t) { stamp_of(t) } else { 1 }
+            return
+        }
+        b.clear()
+    }
+    ws.stirred()
     if ws.track { ws.note_file(path) }
     if ws.w.x.find(path) is .Some(f) { let _ = ws.w.texts.remove(f) }
     if (try std.sys.Fs.read_into(path, mut b)).is_err() || b.len() > MAX_FILE { ws.w.x.remove(path); ws.w.unlink(); ws.w.facts.clear(); return }
@@ -794,9 +830,10 @@ pub fn Workspace.refresh(mut ws: Workspace, path: str) needs { std.sys.Fs } {
     ws.w.unlink()
 }
 
+/// `prose`: also what Markdown files say, which is never sure.
 /// Every use of what is at `pos`, resolved in parallel over the files that mention its name.
 /// Uses that could not be resolved come back with `sure: false`.
-pub fn Workspace.references(mut ws: Workspace, path: str, pos: u32) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn Workspace.references(mut ws: Workspace, path: str, pos: u32, prose: bool = true) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } {
     let file = ws.w.x.find(path) ?? return []
     // A code span stands for what it names.
     if ws.settle({ q => q.md_symbol(file, pos) }) is .Some(r) && ws.w.x.sym(r).kind != K_HEADING { let us = ws.uses_of(r); us.append_move(ws.mentions(r)); return us }
@@ -805,7 +842,7 @@ pub fn Workspace.references(mut ws: Workspace, path: str, pos: u32) -> Vec<Use> 
     let target = got.0
     if target.file == NONE { return got.1 }
     let us = ws.uses_of(target)
-    us.append_move(ws.mentions(target))
+    if prose { us.append_move(ws.mentions(target)) }
     us
 }
 
@@ -813,7 +850,15 @@ pub fn Workspace.references(mut ws: Workspace, path: str, pos: u32) -> Vec<Use> 
 pub fn Q.use_target(mut q: Q, file: u32, pos: u32) -> (Ref, Vec<Use>) {
     let none = Ref { file: NONE, sym: NONE }
     let out: Vec<Use> = []
-    let d = q.doc(file) ?? return (none, out)
+    let d = q.doc_out(file) ?? return (none, out)
+    let r = q.target_in(d, pos, mut out)
+    q.doc_back(move d)
+    (r, out)
+}
+
+priv fn Q.target_in(mut q: Q, d: Doc, pos: u32, mut out: Vec<Use>) -> Ref {
+    let none = Ref { file: NONE, sym: NONE }
+    let file = d.file
     let h = q.at(d, d.tok_at(pos))
     if h.def == DEF_LOCAL {
         let l = d.f.locals[h.local.to_u64()]
@@ -833,13 +878,13 @@ pub fn Q.use_target(mut q: Q, file: u32, pos: u32) -> (Ref, Vec<Use>) {
             if d.lang is .Go && i + 1 < d.toks.len() && is_punct(d.toks[i + 1], COLON) && q.at(d, i).def != DEF_LOCAL { continue }
             { out.push(Use { loc: Loc { path: q.w.x.path(file), at: t.at, end: t.end }, sure: true }) }
         }
-        return (none, out)
+        return none
     }
     if h.def == DEF_AT {
         q.go_uses_at(d, h.r.sym, mut out)
-        return (none, out)
+        return none
     }
-    (h.r, out)
+    h.r
 }
 
 pub fn Workspace.uses_of(mut ws: Workspace, target: Ref) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } {
@@ -904,11 +949,13 @@ pub fn Workspace.complete(mut ws: Workspace, f: u32, pos: u32) -> Vec<Item> need
 
 pub fn Workspace.definition(mut ws: Workspace, path: str, pos: u32) -> Vec<Loc> needs { std.sys.Fs } {
     let f = ws.w.x.find(path) ?? return []
+    if ws.ahead.at(f, pos) is .Some(t) { return t.locs.clone() }
     ws.settle_in(f, { q => q.definition(f, pos) })
 }
 
 pub fn Workspace.hover(mut ws: Workspace, path: str, pos: u32) -> Option<Hover> needs { std.sys.Fs } {
     let f = ws.w.x.find(path) ?? return .None
+    if ws.ahead.at(f, pos) is .Some(t) { return t.hover.clone() }
     ws.settle_in(f, { q => q.hover(f, pos) })
 }
 
@@ -951,7 +998,11 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
             if !ds.is_empty() { found.insert(f, ds) }
             continue
         }
-        todo.push(Todo { file: f })
+        if ws.half.remove(f) is .Some(e) {
+            let (t, ds) = move e
+            if !ds.is_empty() { found.insert(f, ds) }
+            todo.push(t)
+        } else { todo.push(Todo { file: f }) }
         if ws.w.x.files[f.to_u64()].file.lang is .Java { java = true }
     } }
     // For a few files it is cheaper to work out the supertypes they need.
@@ -1006,7 +1057,10 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         } }
         if todo.len() == 0 && later.is_empty() { break }
         if bell is .Some(b) && b.rung() {
-            for t in todo { undone.insert(t.file) }
+            for t in todo {
+                undone.insert(t.file)
+                ws.half.insert(t.file, (t.clone(), if found.remove(t.file) is .Some(ds) { ds } else { [] }))
+            }
             for l in later { for t in l { undone.insert(t.file) } }
             ws.owed.append_move(move want)
             break
@@ -1243,6 +1297,7 @@ pub fn Workspace.symbol_at(mut ws: Workspace, path: str, pos: u32) -> Option<Ref
         for i in 0..ws.w.x.files[g.to_u64()].file.syms.len() { if ws.w.x.files[g.to_u64()].file.syms[i].at == ls[0].at && ls[0].end > ls[0].at { return .Some(Ref { file: g, sym: i.to_u32() }) } }
         return .None
     }
+    if ws.ahead.at(f, pos) is .Some(t) { return if t.target.file == NONE { .None } else { .Some(t.target) } }
     let r = ws.settle({ q => q.use_target(f, pos).0 })
     if r.file == NONE { .None } else { .Some(r) }
 }
