@@ -246,7 +246,7 @@ class Runner:
             explained = any(text in b for _, _, text in unlocated)
             if not explained and not ((got or unlocated) and SUMMARY.match(b)):
                 problems.append('unexplained error: ' + b[:600])
-        if r.returncode in (33, 36, 37) or r.returncode < 0:
+        if 'bazel crashed due to' in r.stderr or r.returncode < 0:
             problems.append('bazel stopped with status %d: %s' % (r.returncode, r.stderr[:2000]))
         elif r.returncode != 0 and not (errors or unlocated):
             problems.append('bazel failed (%d): %s' % (r.returncode, r.stderr[-900:]))
