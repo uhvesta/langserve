@@ -57,4 +57,4 @@ where your language needs it, with small local changes, since others edit them t
 When parser output or the snapshot layout changes, raise `SNAP_VERSION` in `engine/idx/cache.blood`.
 
 ## Who works on what
-Java and Rust: branch `java-rust`. Everything else: the main line. Each side merges the other often.
+Java: branch `java`. Everything else: the main line. Each side merges the other often.
