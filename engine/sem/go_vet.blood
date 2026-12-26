@@ -1,0 +1,587 @@
+/// What the Go compiler rejects beyond unknown names: statement by statement over a body's tokens.
+/// Everything here stays silent unless the types and declarations involved are certain.
+namespace langserve
+
+const GO_RETURN: u32 = hash(b"return")
+const GO_GOTO: u32 = hash(b"goto")
+const GO_BREAK: u32 = hash(b"break")
+const GO_CONTINUE: u32 = hash(b"continue")
+const GO_FALL: u32 = hash(b"fallthrough")
+const GO_GO: u32 = hash(b"go")
+const GO_DEFER: u32 = hash(b"defer")
+const GO_PANIC: u32 = hash(b"panic")
+
+/// A statement `break` can leave.
+struct Leave { loops: bool, label: u32, broke: bool }
+
+/// The function being walked.
+struct Vet {
+    frames: Vec<Leave>
+    /// Bodies of function literals, which are not the blocks of a statement.
+    lits: Vec<u32>
+    results: Vec<Ty>
+    named: bool
+    /// Tokens on the left of an assignment: written, not used.
+    lhs: Set<u32>
+    /// Labels something jumps to.
+    jumps: Set<u32>
+    out: Vec<Diag>
+}
+
+fn over(d: Doc, i: u64) -> u64 { d.go.mate[i].to_u64() + 1 }
+
+/// The end of the statement at `i`, at most `e`.
+fn go_stop(d: Doc, i: u64, e: u64) -> u64 {
+    let j = i
+    while j < e {
+        let t = d.toks[j]
+        if t.kind == T_PUNCT && (t.h == SEMI || t.h == RC || t.h == RP) { return j }
+        if j > i && t.flags & F_BOL != 0 {
+            let p = d.toks[j - 1]
+            if p.kind != T_PUNCT || is_close(p) || (p.h == PLUS || p.h == MINUS) && j > 1 && d.toks[j - 2].h == p.h && d.toks[j - 2].end == p.at { return j }
+        }
+        j = if is_open(t) { over(d, j) } else { j + 1 }
+    }
+    e
+}
+
+/// The first `h` in `[a, b)` outside brackets, or `b`.
+fn top_level(d: Doc, a: u64, b: u64, h: u32) -> u64 {
+    let i = a
+    while i < b {
+        if is_punct(d.toks[i], h) { return i }
+        i = if is_open(d.toks[i]) { over(d, i) } else { i + 1 }
+    }
+    b
+}
+
+/// An assignment's operator in `[a, b)`: its token, how many tokens it is, and whether it is plain
+/// `=` or `:=`.
+fn assign_op(d: Doc, a: u64, b: u64) -> (u64, u64, bool) {
+    let i = a
+    while i < b {
+        let t = d.toks[i]
+        if t.kind == T_PUNCT {
+            if t.h == EQ || t.h == WALRUS { return (i, 1, true) }
+            if t.h == pk("+=") || t.h == pk("-=") || t.h == pk("*=") || t.h == pk("/=") || t.h == pk("%=") || t.h == pk("&=") || t.h == pk("|=") || t.h == pk("^=") { return (i, 1, false) }
+            if i + 1 < b && d.toks[i + 1].kind == T_PUNCT && d.toks[i + 1].at == t.end && (t.h == LT && d.toks[i + 1].h == pk("<=") || t.h == GT && d.toks[i + 1].h == pk(">=") || t.h == AMP && d.toks[i + 1].h == pk("^=")) { return (i, 2, false) }
+        }
+        i = if is_open(t) { over(d, i) } else { i + 1 }
+    }
+    (b, 0, false)
+}
+
+fn say_at(d: Doc, a: u64, b: u64, code: str, move msg: str) -> Diag { Diag { at: d.toks[a].at, end: d.toks[if b > a { b - 1 } else { a }].end, sev: D_ERROR, code: code.clone(), msg } }
+
+fn plural(n: u64, one: str) -> str { if n == 1 { "$n $one" } else { "$n ${one}s" } }
+
+/// The type of `[a, b)`, or unknown when anything about it was a guess.
+priv fn Q.sure_ty(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
+    q.fuel = 4000
+    q.doubt = false
+    let t = q.go_expr(cx, a, b)
+    if q.doubt || q.fuel == 0 || q.want.len() > 0 { return Ty {} }
+    t
+}
+
+/// Walks every body of `d`. Returns the tokens that only write, for the check of unused variables.
+pub fn Q.go_vet(mut q: Q, d: Doc, mut out: Vec<Diag>) -> Set<u32> {
+    let v = Vet { frames: [], lits: [], results: [], named: false, lhs: Set.new(), jumps: Set.new(), out: [] }
+    // (body, first token of the result, whether results are named)
+    let bodies: Vec<(u64, u64, u64)> = []
+    for i in 0..d.toks.len() - 1 {
+        let t = d.toks[i]
+        if t.kind != T_IDENT || t.h != GO_FUNC || i + 2 >= d.toks.len() { continue }
+        let p = i + 1
+        let lit = is_punct(d.toks[p], LP)
+        if d.toks[p].kind == T_IDENT || lit && d.go.up[i] == NONE && (i == 0 || t.flags & F_BOL != 0) {
+            lit = false
+            if is_punct(d.toks[p], LP) { p = over(d, p) }
+            p += 1
+            if p < d.toks.len() && is_punct(d.toks[p], LB) { p = over(d, p) }
+        }
+        if p + 1 >= d.toks.len() || !is_punct(d.toks[p], LP) { continue }
+        let r = over(d, p)
+        if r >= d.toks.len() { continue }
+        let o = if is_punct(d.toks[r], LC) { r } else if d.toks[r].flags & F_BOL != 0 { continue } else { go_type_end(d.toks, r, d.toks.len() - 1) }
+        if o >= d.toks.len() || !is_punct(d.toks[o], LC) || d.toks[o].flags & F_BOL != 0 || !holds(d.go.blocks, o.to_u32()) { continue }
+        // `func f() func() int {`: the body is the outer one's.
+        let taken = false
+        for b in bodies { if b.0 == o { taken = true } }
+        if taken { continue }
+        if lit { v.lits.push(o.to_u32()) }
+        bodies.push((o, r, i))
+    }
+    v.lits.sort_unstable()
+    let cx = d.cx()
+    for b in bodies {
+        q.fuel = 4000
+        q.doubt = false
+        v.results = []
+        v.named = false
+        if b.1 < b.0 {
+            if is_punct(d.toks[b.1], LP) {
+                q.go_list(cx, b.1 + 1, b.0 - 1, mut v.results)
+                let ps = split_commas(d.toks, b.1 + 1, b.0 - 1)
+                for k in 0..ps.len() - 1 { if ps[k] < d.toks.len() && find_local_at(cx, d.toks[ps[k]].h, d.toks[ps[k]].at) != NONE || d.toks[ps[k]].h == UNDERSCORE { v.named = true } }
+            } else { v.results.push(q.go_type(cx, b.1, b.0)) }
+        }
+        v.frames.clear()
+        v.jumps = Set.new()
+        let done = q.vet_block(d, mut v, b.0)
+        if !done && v.results.len() > 0 {
+            let e = d.go.mate[b.0].to_u64()
+            if is_punct(d.toks[e], RC) { v.out.push(say_at(d, e, e + 1, "missing-return", "missing return")) }
+        }
+        vet_labels(d, mut v, b.0)
+    }
+    out.append_move(move v.out)
+    move v.lhs
+}
+
+/// Labels that nothing uses, and jumps to labels that do not exist.
+priv fn vet_labels(d: Doc, mut v: Vet, o: u64) {
+    let e = d.go.mate[o].to_u64()
+    let have: Map<u32, u64> = Map.new()
+    let i = o + 1
+    while i < e {
+        if holds(v.lits, i.to_u32()) { i = over(d, i); continue }
+        let t = d.toks[i]
+        if t.kind == T_IDENT && t.h != UNDERSCORE && is_punct(d.toks[i + 1], COLON) && !is_keyword(.Go, t.h) && is_label(d, i) {
+            if have.contains(t.h) { v.out.push(say_at(d, i, i + 1, "label", "label ${d.tok_text(i)} already defined")) } else { have.insert(t.h, i) }
+        }
+        i += 1
+    }
+    let used: Set<u32> = Set.new()
+    i = o + 1
+    while i < e {
+        if holds(v.lits, i.to_u32()) { i = over(d, i); continue }
+        let t = d.toks[i]
+        if t.kind == T_IDENT && (t.h == GO_GOTO || t.h == GO_BREAK || t.h == GO_CONTINUE) && d.toks[i + 1].kind == T_IDENT && d.toks[i + 1].flags & F_BOL == 0 {
+            used.insert(d.toks[i + 1].h)
+            if !have.contains(d.toks[i + 1].h) { v.out.push(say_at(d, i + 1, i + 2, "label", "label ${d.tok_text(i + 1)} not defined")) }
+        }
+        i += 1
+    }
+    for h in have.keys() { if !used.contains(h) { let k = have.lookup(h) ?? 0; v.out.push(say_at(d, k, k + 1, "label", "label ${d.tok_text(k)} defined and not used")) } }
+}
+
+/// Walks the block whose `{` is token `o`; whether control cannot run off its end.
+priv fn Q.vet_block(mut q: Q, d: Doc, mut v: Vet, o: u64) -> bool {
+    let e = d.go.mate[o].to_u64()
+    q.vet_list(d, mut v, o + 1, e)
+}
+
+priv fn Q.vet_list(mut q: Q, d: Doc, mut v: Vet, a: u64, e: u64) -> bool {
+    if q.depth > 200 { return true }
+    q.depth += 1
+    let i = a
+    let last = false
+    let label: u32 = 0
+    while i < e {
+        let t = d.toks[i]
+        if is_punct(t, SEMI) { i += 1; continue }
+        if t.kind == T_IDENT && i + 1 < e && is_punct(d.toks[i + 1], COLON) && !is_keyword(.Go, t.h) && is_label(d, i) {
+            label = t.h
+            last = false
+            i += 2
+            continue
+        }
+        let r = q.vet_stmt(d, mut v, i, e, label)
+        label = 0
+        last = r.1
+        i = if r.0 > i { r.0 } else { i + 1 }
+    }
+    q.depth -= 1
+    last
+}
+
+/// The body of the header at `i`: its `{`.
+priv fn body_of(d: Doc, v: Vet, i: u64, e: u64) -> u64 {
+    let k = i
+    while k < e {
+        if is_punct(d.toks[k], LC) && holds(d.go.blocks, k.to_u32()) && !holds(v.lits, k.to_u32()) { return k }
+        k = if is_open(d.toks[k]) { over(d, k) } else { k + 1 }
+    }
+    e
+}
+
+/// One statement: the token after it, and whether control never gets past it.
+priv fn Q.vet_stmt(mut q: Q, d: Doc, mut v: Vet, i: u64, e: u64, label: u32) -> (u64, bool) {
+    let t = d.toks[i]
+    if is_punct(t, LC) && holds(d.go.blocks, i.to_u32()) { return (over(d, i), q.vet_block(d, mut v, i)) }
+    if t.kind == T_IDENT && is_keyword(.Go, t.h) {
+        if t.h == GO_IF {
+            let o = body_of(d, v, i + 1, e)
+            if o >= e { return (e, true) }
+            q.vet_header(d, mut v, i + 1, o, true)
+            let one = q.vet_block(d, mut v, o)
+            let z = over(d, o)
+            if z < e && d.toks[z].kind == T_IDENT && d.toks[z].h == GO_ELSE {
+                let r = q.vet_stmt(d, mut v, z + 1, e, 0)
+                return (r.0, one && r.1)
+            }
+            return (z, false)
+        }
+        if t.h == GO_FOR {
+            let o = body_of(d, v, i + 1, e)
+            if o >= e { return (e, true) }
+            let ranged = false
+            for k in i + 1..o { if d.toks[k].kind == T_IDENT && d.toks[k].h == GO_RANGE { ranged = true } }
+            let cond = o > i + 1
+            if ranged {
+                // `for k, v = range x` writes to both.
+                let op = assign_op(d, i + 1, o)
+                if op.0 < o && is_punct(d.toks[op.0], EQ) { mark_lhs(d, mut v, i + 1, op.0) }
+            } else {
+                q.vet_header(d, mut v, i + 1, o, false)
+                let s1 = top_level(d, i + 1, o, SEMI)
+                if s1 < o {
+                    let s2 = top_level(d, s1 + 1, o, SEMI)
+                    cond = s2 > s1 + 1
+                    q.vet_cond(d, mut v, s1 + 1, s2)
+                } else { q.vet_cond(d, mut v, i + 1, o) }
+            }
+            v.frames.push(Leave { loops: true, label, broke: false })
+            let _ = q.vet_block(d, mut v, o)
+            let f = v.frames.pop() ?? Leave { loops: true, label: 0, broke: true }
+            return (over(d, o), !cond && !f.broke)
+        }
+        if t.h == GO_SWITCH || t.h == GO_SELECT {
+            let o = body_of(d, v, i + 1, e)
+            if o >= e { return (e, true) }
+            if t.h == GO_SWITCH { q.vet_header(d, mut v, i + 1, o, false) }
+            v.frames.push(Leave { loops: false, label, broke: false })
+            let done = q.vet_clauses(d, mut v, i, o)
+            let f = v.frames.pop() ?? Leave { loops: false, label: 0, broke: true }
+            return (over(d, o), done && !f.broke)
+        }
+        if t.h == GO_TYPE {
+            if is_punct(d.toks[i + 1], LP) { return (over(d, i + 1), false) }
+            return (go_stop(d, i, e), false)
+        }
+        if t.h == GO_VAR || t.h == GO_CONST {
+            if !is_punct(d.toks[i + 1], LP) {
+                let z = go_stop(d, i, e)
+                if t.h == GO_VAR { q.vet_var(d, mut v, i + 1, z) }
+                return (z, false)
+            }
+            let c = d.go.mate[i + 1].to_u64()
+            let k = i + 2
+            while t.h == GO_VAR && k < c {
+                let z = go_stop(d, k, c)
+                q.vet_var(d, mut v, k, z)
+                k = if z > k { z } else { k + 1 }
+            }
+            return (c + 1, false)
+        }
+        let z = go_stop(d, i, e)
+        if t.h == GO_RETURN { q.vet_return(d, mut v, i, z); return (z, true) }
+        if t.h == GO_GOTO { return (z, true) }
+        if t.h == GO_BREAK || t.h == GO_CONTINUE {
+            let to = if z > i + 1 && d.toks[i + 1].kind == T_IDENT { d.toks[i + 1].h } else { 0 }
+            let k = v.frames.len()
+            while k > 0 {
+                k -= 1
+                if to != 0 && v.frames[k].label != to || to == 0 && t.h == GO_CONTINUE && !v.frames[k].loops { continue }
+                if t.h == GO_BREAK { v.frames[k].broke = true }
+                return (z, false)
+            }
+            let word = d.tok_text(i)
+            if to == 0 { v.out.push(say_at(d, i, i + 1, "misplaced-jump", if t.h == GO_BREAK { "break is not in a loop, switch, or select" } else { "continue is not in a loop" })) }
+            else { for k in 0..d.toks.len() - 1 { if d.toks[k].h == to && d.toks[k].kind == T_IDENT && is_punct(d.toks[k + 1], COLON) && is_label(d, k) { v.out.push(say_at(d, i + 1, i + 2, "misplaced-jump", "invalid $word label ${d.tok_text(i + 1)}")); break } } }
+            return (z, false)
+        }
+        if t.h == GO_FALL { return (z, true) }
+        if t.h == GO_GO || t.h == GO_DEFER {
+            if z > i + 1 && !is_punct(d.toks[z - 1], RP) { v.out.push(say_at(d, i + 1, z, "bad-call", "expression in ${d.tok_text(i)} must be function call")) }
+            return (z, false)
+        }
+        if t.h == GO_FUNC || t.h == GO_MAP || t.h == GO_STRUCT || t.h == GO_INTERFACE || t.h == GO_CHAN {
+            q.vet_simple(d, mut v, i, z)
+            return (z, false)
+        }
+        return (z, false)
+    }
+    let z = go_stop(d, i, e)
+    q.vet_simple(d, mut v, i, z)
+    // `panic(x)`, whatever parentheses are around it.
+    let s = i
+    while s < z && is_punct(d.toks[s], LP) { s += 1 }
+    let p = d.toks[s]
+    let ends = s < z && p.kind == T_IDENT && p.h == GO_PANIC && z > i + 2 && is_punct(d.toks[z - 1], RP) && top_op(d, i, z) == 0 && q.go_ident(d.cx(), p.h, p.at).def == DEF_BUILTIN
+    (z, ends)
+}
+
+/// The clauses of a `switch` or `select`: whether every way through them ends, given no `break`.
+priv fn Q.vet_clauses(mut q: Q, d: Doc, mut v: Vet, at: u64, o: u64) -> bool {
+    let e = d.go.mate[o].to_u64()
+    let all = true
+    let other = d.toks[at].h == GO_SELECT
+    let seen: Map<str, u64> = Map.new()
+    let i = o + 1
+    let default_at: u64 = 0
+    while i < e {
+        let t = d.toks[i]
+        let c = top_level(d, i, e, COLON)
+        if t.kind != T_IDENT || t.h != GO_CASE && t.h != GO_DEFAULT || c >= e { return false }
+        if t.h == GO_DEFAULT {
+            if default_at > 0 { v.out.push(say_at(d, i, i + 1, "duplicate-case", "multiple defaults in ${d.tok_text(at)}")) }
+            other = true
+            default_at = i
+        } else if d.toks[at].h == GO_SELECT {
+            let op = assign_op(d, i + 1, c)
+            if op.0 < c && is_punct(d.toks[op.0], EQ) { mark_lhs(d, mut v, i + 1, op.0) }
+        } else {
+            let ps = split_commas(d.toks, i + 1, c)
+            for k in 0..ps.len() - 1 {
+                let s = ps[k]
+                let one = d.toks[s]
+                if ps[k + 1] - 1 != s + 1 || one.kind != T_STR && one.kind != T_NUM && one.kind != T_CHAR { continue }
+                let text = d.tok_text(s)
+                if seen.contains(text) { v.out.push(say_at(d, s, s + 1, "duplicate-case", "duplicate case $text in switch")) } else { seen.insert(text, s) }
+            }
+        }
+        // To the next clause of this block.
+        let z = c + 1
+        while z < e {
+            let k = d.toks[z]
+            if k.kind == T_IDENT && (k.h == GO_CASE || k.h == GO_DEFAULT) { break }
+            z = if is_open(k) { over(d, z) } else { z + 1 }
+        }
+        if !q.vet_list(d, mut v, c + 1, z) { all = false }
+        i = z
+    }
+    all && other
+}
+
+/// The simple statements of a header, and with `cond` the condition that ends it.
+priv fn Q.vet_header(mut q: Q, d: Doc, mut v: Vet, a: u64, o: u64, cond: bool) {
+    let i = a
+    while i < o {
+        let z = top_level(d, i, o, SEMI)
+        let op = assign_op(d, i, z)
+        if op.0 < z { q.vet_simple(d, mut v, i, z) }
+        else if cond && z == o { q.vet_cond(d, mut v, i, z) }
+        i = z + 1
+    }
+}
+
+priv fn Q.vet_cond(mut q: Q, d: Doc, mut v: Vet, a: u64, b: u64) {
+    if a >= b { return }
+    let cx = d.cx()
+    let t = q.sure_ty(cx, a, b)
+    if !t.known() || is_type(t) || t.k == TY_FUNC { return }
+    let u = q.go_under(cx, t)
+    if !u.known() || u.k == TY_TPARAM || u.is_b("bool") || u.is_b("untyped bool") { return }
+    if basic(u) || untyped(u) || u.ptr > 0 || q.go_shape(u) == K_STRUCT { v.out.push(say_at(d, a, b, "type-mismatch", "non-boolean condition: ${q.go_show(t)}")) }
+}
+
+/// Marks the plain names assigned to in `[a, b)`.
+priv fn mark_lhs(d: Doc, mut v: Vet, a: u64, b: u64) {
+    let ps = split_commas(d.toks, a, b)
+    for k in 0..ps.len() - 1 { if ps[k + 1] - 1 == ps[k] + 1 && d.toks[ps[k]].kind == T_IDENT { v.lhs.insert(ps[k].to_u32()) } }
+}
+
+/// `var a, b T = x, y`, from the first name.
+priv fn Q.vet_var(mut q: Q, d: Doc, mut v: Vet, a: u64, b: u64) {
+    let eq = top_level(d, a, b, EQ)
+    if eq >= b { return }
+    let names: u64 = 1
+    let i = a + 1
+    while i + 1 < eq && is_punct(d.toks[i], COMMA) { names += 1; i += 2 }
+    let cx = d.cx()
+    q.fuel = 4000
+    let ty = if i < eq { q.go_type(cx, i, eq) } else { Ty {} }
+    let ps = split_commas(d.toks, eq + 1, b)
+    q.vet_counts(d, mut v, a, names, ps, eq + 1, b)
+    if ty.known() { for k in 0..ps.len() - 1 { q.vet_fits(d, mut v, ps[k], ps[k + 1] - 1, ty, "variable declaration") } }
+}
+
+/// `names` targets against the values `ps` in `[a, b)`.
+priv fn Q.vet_counts(mut q: Q, d: Doc, mut v: Vet, at: u64, names: u64, ps: Vec<u64>, a: u64, b: u64) -> bool {
+    let n = ps.len() - 1
+    if n == names { 
+        if n < 2 { 
+            let t = q.sure_ty(d.cx(), a, b)
+            if t.is_b("tuple") && t.ptr == 0 && t.args.len() != 1 {
+                if t.args.len() == 0 { v.out.push(say_at(d, a, b, "no-value", "${text_of(d, a, b)} (no value) used as value")) }
+                else { v.out.push(say_at(d, at, b, "assign-count", "assignment mismatch: ${plural(names, "variable")} but ${text_of(d, a, b)} returns ${plural(t.args.len(), "value")}")) }
+                return false
+            }
+        }
+        return true
+    }
+    if n == 1 {
+        let t = q.sure_ty(d.cx(), a, b)
+        if !t.known() || t.k == TY_FUNC { return false }
+        if t.is_b("tuple") && t.ptr == 0 && is_punct(d.toks[b - 1], RP) {
+            if t.args.len() != names { v.out.push(say_at(d, at, b, "assign-count", "assignment mismatch: ${plural(names, "variable")} but ${text_of(d, a, b)} returns ${plural(t.args.len(), "value")}")) }
+            return false
+        }
+        // `v, ok := m[k]`, `x.(T)`, `<-ch`.
+        if names == 2 && (is_punct(d.toks[b - 1], RB) || is_punct(d.toks[b - 1], RP) || is_punct(d.toks[a], CHANOP) || is_punct(d.toks[a], LP)) {
+            if is_punct(d.toks[b - 1], RP) && !assertion(d, b - 1) && !is_punct(d.toks[a], CHANOP) && !is_punct(d.toks[a], LP) { v.out.push(say_at(d, at, b, "assign-count", "assignment mismatch: 2 variables but ${text_of(d, a, b)} returns 1 value")) }
+            return false
+        }
+        if d.toks[b - 1].kind == T_IDENT && is_punct(d.toks[a], CHANOP) { return false }
+    }
+    v.out.push(say_at(d, at, b, "assign-count", "assignment mismatch: ${plural(names, "variable")} but ${plural(n, "value")}"))
+    false
+}
+
+/// Whether the `)` at `i` closes `.(T)`.
+priv fn assertion(d: Doc, i: u64) -> bool { let o = d.go.mate[i].to_u64(); o > 0 && is_punct(d.toks[o - 1], DOT) }
+
+/// Source text for a message, cut when long.
+priv fn text_of(d: Doc, a: u64, b: u64) -> str {
+    let s = d.toks[a].at.to_u64()
+    let e = d.toks[b - 1].end.to_u64()
+    if e > s + 60 { return "value" }
+    std.text.from_utf8_lossy(d.src[s..e])
+}
+
+/// The value `[a, b)` against the type it is meant for.
+priv fn Q.vet_fits(mut q: Q, d: Doc, mut v: Vet, a: u64, b: u64, t: Ty, what: str) {
+    if a >= b || !t.known() { return }
+    let cx = d.cx()
+    let x = q.sure_ty(cx, a, b)
+    if !x.known() || is_type(x) { return }
+    q.fuel = 4000
+    if q.go_fits(cx, x, t) != NO || q.doubt || q.fuel == 0 || q.want.len() > 0 { return }
+    let u = q.go_under(cx, t)
+    let why = if q.go_shape(u) == K_INTERFACE { q.go_lacks(cx, x, t) } else { "" }
+    let kind = if untyped(x) { q.go_show(x) } else { "value of type ${q.go_show(x)}" }
+    v.out.push(say_at(d, a, b, "type-mismatch", "cannot use ${text_of(d, a, b)} ($kind) as ${q.go_show(t)} value in $what${if why == "" { "" } else { ": $why" }}"))
+}
+
+priv fn Q.vet_return(mut q: Q, d: Doc, mut v: Vet, i: u64, z: u64) {
+    let want = v.results.len()
+    if z == i + 1 {
+        if want > 0 && !v.named { v.out.push(say_at(d, i, z, "arity", "not enough return values: have (), want ${plural(want, "value")}")) }
+        return
+    }
+    let ps = split_commas(d.toks, i + 1, z)
+    let n = ps.len() - 1
+    if ps[n - 1] >= z { return }
+    let cx = d.cx()
+    if n == 1 {
+        let t = q.sure_ty(cx, i + 1, z)
+        if t.is_b("tuple") && t.ptr == 0 && is_punct(d.toks[z - 1], RP) {
+            if t.args.len() == 0 { v.out.push(say_at(d, i + 1, z, "no-value", "${text_of(d, i + 1, z)} (no value) used as value")); return }
+            if t.args.len() != want { v.out.push(say_at(d, i + 1, z, "arity", "${if t.args.len() > want { "too many" } else { "not enough" }} return values: have ${t.args.len()}, want $want")) }
+            else { for k in 0..want {
+                q.fuel = 4000
+                if q.go_fits(cx, t.args[k], v.results[k]) == NO && !q.doubt && q.want.len() == 0 { v.out.push(say_at(d, i + 1, z, "type-mismatch", "cannot use ${text_of(d, i + 1, z)} (value of type ${q.go_show(t.args[k])}) as ${q.go_show(v.results[k])} value in return statement")) }
+            } }
+            return
+        }
+        // A call whose results are unknown may yield several.
+        if want != 1 && !t.known() && is_punct(d.toks[z - 1], RP) { return }
+    }
+    if n != want { v.out.push(say_at(d, i + 1, z, "arity", "${if n > want { "too many" } else { "not enough" }} return values: have $n, want $want")); return }
+    for k in 0..n { let r = v.results[k].clone(); q.vet_fits(d, mut v, ps[k], ps[k + 1] - 1, r, "return statement") }
+}
+
+/// An assignment, `x++`, a send, or an expression on its own.
+priv fn Q.vet_simple(mut q: Q, d: Doc, mut v: Vet, a: u64, to: u64) {
+    let b = to
+    if a >= b { return }
+    let cx = d.cx()
+    let op = assign_op(d, a, b)
+    if op.0 < b {
+        if !op.2 || op.0 == a || op.0 + 1 >= b { return }
+        let walrus = is_punct(d.toks[op.0], WALRUS)
+        if b >= op.0 + 4 && d.toks[b - 2].kind == T_IDENT && d.toks[b - 2].h == GO_TYPE && is_punct(d.toks[b - 3], LP) { return }
+        let ls = split_commas(d.toks, a, op.0)
+        mark_lhs(d, mut v, a, op.0)
+        if walrus {
+            let fresh = false
+            let plain = true
+            for k in 0..ls.len() - 1 {
+                let t = d.toks[ls[k]]
+                if ls[k + 1] - 1 != ls[k] + 1 || t.kind != T_IDENT { plain = false; v.out.push(say_at(d, ls[k], ls[k + 1] - 1, "bad-assign", "non-name ${text_of(d, ls[k], ls[k + 1] - 1)} on left side of :=")) }
+                else if find_local_at(cx, t.h, t.at) != NONE && !again(d, ls[k]) { fresh = true }
+            }
+            if !fresh && plain { v.out.push(say_at(d, op.0, op.0 + 1, "redeclared", "no new variables on left side of :=")) }
+        }
+        let ps = split_commas(d.toks, op.0 + 1, b)
+        if !q.vet_counts(d, mut v, a, ls.len() - 1, ps, op.0 + 1, b) || ls.len() != ps.len() { return }
+        for k in 0..ls.len() - 1 {
+            if walrus && find_local_at(cx, d.toks[ls[k]].h, d.toks[ls[k]].at) != NONE || d.toks[ls[k]].h == UNDERSCORE && ls[k + 1] - 1 == ls[k] + 1 { continue }
+            let t = q.sure_ty(cx, ls[k], ls[k + 1] - 1)
+            if is_type(t) || t.k == TY_FUNC || untyped(t) { continue }
+            q.vet_fits(d, mut v, ps[k], ps[k + 1] - 1, t, "assignment")
+        }
+        return
+    }
+    let last = d.toks[b - 1]
+    if b > a + 2 && last.kind == T_PUNCT && (last.h == PLUS || last.h == MINUS) && d.toks[b - 2].h == last.h { return }
+    let send = top_level(d, a + 1, b, CHANOP)
+    if send < b && !is_punct(d.toks[a], CHANOP) {
+        if is_punct(d.toks[send - 1], EQ) { return }
+        let c = q.sure_ty(cx, a, send)
+        let u = q.go_core(cx, c)
+        if u.is_b("chan") { q.vet_fits(d, mut v, send + 1, b, u.arg(0), "send") }
+        return
+    }
+    // A statement has to do something: a call or a receive.
+    let k = a
+    while k < b && is_punct(d.toks[k], LP) && over(d, k) == b { k += 1; b -= 1 }
+    if k >= b || is_punct(d.toks[k], CHANOP) { return }
+    let calls = is_punct(d.toks[b - 1], RP) && !assertion(d, b - 1) && b > k + 2 && over_start(d, b - 1) > k
+    if !calls || top_op(d, k, b) > 0 {
+        // Broken code parses oddly; only what surely is an expression counts.
+        if d.toks[k].kind == T_IDENT && is_keyword(.Go, d.toks[k].h) { return }
+        v.out.push(say_at(d, a, b, "unused-value", "${text_of(d, a, b)} is not used"))
+        return
+    }
+    let o = over_start(d, b - 1)
+    let f = q.sure_ty(cx, k, o)
+    if is_type(f) { v.out.push(say_at(d, a, b, "unused-value", "${text_of(d, a, b)} is not used")); return }
+    if o == k + 1 && d.toks[k].kind == T_IDENT && has(GO_VALUES, d.toks[k].h) && q.go_ident(cx, d.toks[k].h, d.toks[k].at).def == DEF_BUILTIN { v.out.push(say_at(d, a, b, "unused-value", "${text_of(d, a, b)} (value) is not used")) }
+}
+
+priv fn over_start(d: Doc, i: u64) -> u64 { d.go.mate[i].to_u64() }
+
+const GO_VALUES: [u32; 11] = [hash(b"len"), hash(b"cap"), hash(b"append"), hash(b"make"), hash(b"new"), hash(b"complex"), hash(b"real"), hash(b"imag"), hash(b"min"), hash(b"max"), hash(b"unsafe")]
+
+/// The first binary operator of `[a, b)` outside brackets, or 0.
+priv fn top_op(d: Doc, a: u64, b: u64) -> u64 {
+    let i = a + 1
+    while i < b {
+        let t = d.toks[i]
+        if t.kind == T_PUNCT && binary(d.toks, i, b).0 > 0 && !(t.h == STAR && i > 0 && is_punct(d.toks[i - 1], RB)) {
+            let p = d.toks[i - 1]
+            if p.kind == T_IDENT && !is_keyword(.Go, p.h) || p.kind == T_NUM || p.kind == T_STR || p.kind == T_CHAR || is_close(p) { return i }
+        }
+        i = if is_open(t) { over(d, i) } else { i + 1 }
+    }
+    0
+}
+
+/// Whether the name at token `i` was declared before it in the same block and scope.
+fn again(d: Doc, i: u64) -> bool {
+    let t = d.toks[i]
+    let cx = d.cx()
+    let m = find_local_at(cx, t.h, t.at)
+    if m == NONE { return false }
+    let to = cx.locals[m.to_u64()].to
+    for l in cx.locals {
+        if l.h != t.h || l.at >= t.at || l.to != to || l.how == L_TPARAM || l.how == L_TYPESWITCH || l.param { continue }
+        let k = tok_index(d.toks, l.at)
+        if d.go.up[k] == d.go.up[i] && !clause_between(d, k, i) { return true }
+    }
+    false
+}
+
+/// Whether a `case` separates two tokens of one block.
+priv fn clause_between(d: Doc, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        let t = d.toks[i]
+        if t.kind == T_IDENT && (t.h == GO_CASE || t.h == GO_DEFAULT || t.h == GO_IF || t.h == GO_FOR || t.h == GO_SWITCH) { return true }
+        i = if is_open(t) && over(d, i) <= b { over(d, i) } else { i + 1 }
+    }
+    false
+}

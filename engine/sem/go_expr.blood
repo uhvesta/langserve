@@ -6,7 +6,7 @@ const GO_LEN: u32 = hash(b"len")
 const GO_ANDNOT: u32 = pk("&^")
 
 /// How many tokens the binary operator at `i` takes, and whether it compares; 0 when none is there.
-priv fn binary(toks: [Tok], i: u64, b: u64) -> (u64, bool, bool) {
+fn binary(toks: [Tok], i: u64, b: u64) -> (u64, bool, bool) {
     let t = toks[i]
     if t.kind != T_PUNCT { return (0, false, false) }
     let twin = i + 1 < b && toks[i + 1].kind == T_PUNCT && toks[i + 1].at == t.end
@@ -147,7 +147,10 @@ priv fn Q.go_builtin(mut q: Q, cx: Cx, a: u64, b: u64) -> (Ty, u64) {
     let first = parts[1] - 1
     if h == GO_LEN || h == hash(b"cap") || h == hash(b"copy") { return (Ty.builtin("int"), e) }
     if h == hash(b"recover") { return (Ty.builtin("any"), e) }
-    if h == hash(b"append") { return (q.go_expr(cx, a + 2, first), e) }
+    if h == hash(b"append") {
+        let t = q.go_expr(cx, a + 2, first)
+        return (if t.is_b("tuple") { t.arg(0) } else { t }, e)
+    }
     if h == hash(b"make") { return (q.go_type(cx, a + 2, first), e) }
     if h == hash(b"new") {
         let t = settled(q.go_expr(cx, a + 2, first).instance())
@@ -164,9 +167,15 @@ priv fn Q.go_builtin(mut q: Q, cx: Cx, a: u64, b: u64) -> (Ty, u64) {
     }
     if h == hash(b"real") || h == hash(b"imag") {
         let t = q.go_expr(cx, a + 2, first)
-        return (Ty.builtin(if t.is_b("complex64") { "float32" } else { "float64" }), e)
+        let u = q.go_core(cx, t)
+        return (if untyped(t) { Ty.builtin("untyped float") } else if u.is_b("complex64") { Ty.builtin("float32") } else if u.is_b("complex128") { Ty.builtin("float64") } else { Ty {} }, e)
     }
-    if h == hash(b"complex") { return (Ty.builtin("complex128"), e) }
+    if h == hash(b"complex") {
+        let t = q.go_expr(cx, a + 2, first)
+        if t.known() && untyped(t) && parts.len() > 2 { t = q.go_expr(cx, parts[1], parts[2] - 1) }
+        let u = q.go_core(cx, t)
+        return (if untyped(t) { Ty.builtin("untyped complex") } else if u.is_b("float32") { Ty.builtin("complex64") } else if u.is_b("float64") { Ty.builtin("complex128") } else { Ty {} }, e)
+    }
     (Ty.of("tuple", []), e)
 }
 
@@ -174,7 +183,7 @@ priv fn Q.go_builtin(mut q: Q, cx: Cx, a: u64, b: u64) -> (Ty, u64) {
 pub fn Cx.block(cx: Cx, i: u64) -> bool { if cx.go is .Some(g) { holds(g.blocks, i.to_u32()) } else { false } }
 
 /// Whether a `:` splits the index `[a, b)` into a slice expression.
-priv fn slices(cx: Cx, a: u64, b: u64) -> bool {
+fn slices(cx: Cx, a: u64, b: u64) -> bool {
     let i = a
     while i < b {
         if is_punct(cx.toks[i], COLON) { return true }
@@ -194,7 +203,17 @@ priv fn Q.go_postfix(mut q: Q, cx: Cx, move start: Ty, from: u64, b: u64) -> (Ty
             if i + 1 >= b { return (Ty {}, b) }
             let n = cx.toks[i + 1]
             if n.kind == T_IDENT {
-                ty = q.go_sel(cx, ty, n.h).ty
+                let on = ty
+                ty = q.go_sel(cx, on, n.h).ty
+                // `T.Method` takes the receiver first.
+                if is_type(on) && (ty.k == TY_FUNC || ty.is_b("func")) {
+                    let f = if ty.k == TY_FUNC { q.go_fn_type(ty) } else { ty }
+                    ty = f.clone()
+                    if f.args.len() > 0 {
+                        ty.args = [f.args[0].clone(), on.instance()]
+                        for k in 1..f.args.len() { ty.args.push(f.args[k].clone()) }
+                    }
+                }
                 i += 2
                 continue
             }
@@ -244,7 +263,6 @@ priv fn Q.go_call(mut q: Q, cx: Cx, f: Ty, i: u64, e: u64) -> Ty {
     if f.k == TY_FUNC {
         let g = q.w.x.files[f.r.file.to_u64()].file
         let y = g.syms[f.r.sym.to_u64()]
-        if y.tparams.len == 0 { return q.go_ret(f) }
         let parts = generic_parts(g, y.tparams)
         let need = go_params_of(g.bytes(parts[0])).len() + go_params_of(g.bytes(parts[1])).len()
         if parts[1].len == 0 || f.args.len() >= need { return q.go_ret(f) }
@@ -280,8 +298,18 @@ priv fn Q.go_infer(mut q: Q, cx: Cx, f: Ty, parts: [Txt; 3], need: u64, i: u64, 
     for k in 0..as.len() - 1 { if as[k] < as[k + 1] - 1 { actual.push(q.go_expr(cx, as[k], as[k + 1] - 1)) } }
     if actual.len() == 1 && actual[0].is_b("tuple") { let t = actual[0].args.clone(); actual = t }
     let spread = e >= 2 && is_punct(cx.toks[e - 2], ELLIPSIS)
-    // Typed arguments decide first, then constants.
+    // Typed arguments decide first, then constants: the largest kind among those for one parameter.
     for pass in 0..2 {
+        if pass == 1 {
+            let best: Vec<Ty> = Vec.filled<Ty>(got.len(), Ty {})
+            for k in 0..actual.len() {
+                let p = if k + 1 < n { sig.args[k + 1].clone() } else { sig.args[n - 1].clone() }
+                if variadic && k + 2 >= n && !spread { p = sig.args[n - 1].arg(0) }
+                let s = p.r.sym.to_u64()
+                if p.k == TY_SLOT && p.ptr == 0 && s < got.len() && !got[s].known() && untyped(actual[k]) { best[s] = if best[s].known() { wider(best[s], actual[k]) } else { actual[k].clone() } }
+            }
+            for k in 0..got.len() { if !got[k].known() && best[k].known() { got[k] = settled(best[k]) } }
+        }
         for k in 0..actual.len() {
             let c = actual[k].k == TY_BUILTIN && actual[k].name.starts_with("untyped ")
             if c != (pass == 1) { continue }
