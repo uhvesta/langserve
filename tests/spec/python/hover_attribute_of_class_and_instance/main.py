@@ -7,4 +7,4 @@ class F:
 def f(x: F) -> None:
     a = x.w
     print(a)
-         #^ type: int | type[T]
+         #^ type: type[T] | int
