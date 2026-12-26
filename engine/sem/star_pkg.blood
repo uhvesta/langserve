@@ -1,0 +1,839 @@
+/// Packages and rules when Starlark is run: the targets of a BUILD file, what may be given to their
+/// attributes, and the analysis of rules written in Starlark.
+namespace langserve
+
+struct StarTgt {
+    name: str
+    /// Its rule, or `native` when that is built into Bazel.
+    rule: StarV = StarV {}
+    native: str = ""
+    names: Vec<str> = []
+    vals: Vec<StarV> = []
+    /// Every attribute is known.
+    sure: bool = true
+    site: StarSite
+    /// The symbolic macro that made it.
+    by: str = ""
+    /// 0 not analysed, 1 being analysed, 2 done.
+    state: u8 = 0
+    out: StarV = StarV {}
+}
+struct StarGroup { name: str, specs: Vec<str>, includes: Vec<str>, sure: bool }
+struct StarPkg {
+    file: u32
+    fi: u64
+    tgts: Vec<StarTgt> = []
+    by: Map<str, u32> = Map.new()
+    /// Output files, and the target that makes each.
+    outs: Map<str, u32> = Map.new()
+    /// Files given to `exports_files`.
+    exported: Map<str, StarV> = Map.new()
+    groups: Vec<StarGroup> = []
+    vis: StarV = StarV { k: ST_V_NONE }
+    called: bool = false
+    /// There may be more targets.
+    open: bool = false
+}
+
+fn StarTgt.get(t: StarTgt, a: str) -> Option<StarV> { for i in 0..t.names.len() { if t.names[i] == a { return .Some(t.vals[i]) } }; .None }
+
+/// Runs the BUILD file `f` once.
+fn Q.sl_package(mut q: Q, f: u32) -> Option<u32> {
+    if q.star.live.pkg_of.lookup(f) is .Some(p) { return if p == NONE { .None } else { .Some(p) } }
+    let fi = q.slot(f) ?? return .None
+    q.star.live.pkg_of.insert(f, NONE)
+    if q.star.files[fi].ast.errs.len() > 0 || q.star.files[fi].ast.dialect != DIA_BUILD { return .None }
+    let p = q.star.live.pkgs.len().to_u32()
+    q.star.live.pkgs.push(StarPkg { file: f, fi })
+    let was = (q.star.live.mode, q.star.live.gone, q.star.live.pkg, q.star.live.stop, q.star.live.site)
+    let frames = std.mem.take(mut q.star.live.frames)
+    let name = std.mem.take(mut q.star.live.macro_name)
+    let steps = q.star.live.steps
+    q.star.live.steps = ST_LIVE_STEPS
+    q.star.live.mode = ST_IN_BUILD
+    q.star.live.pkg = p
+    q.star.live.stop = ST_GO
+    q.star.live.frames.push(StarFrame { fi, def: NONE })
+    let from = q.star.live.objs.len()
+    let top = q.sn(fi, q.star.files[fi].ast.top)
+    for i in 0..top.n.to_u64() {
+        let id = q.kid(fi, top, i)
+        if id == NONE { continue }
+        let n = q.sn(fi, id)
+        let e = if n.k == ST_EXPR || n.k == ST_ASSIGN && n.op == 0 { q.sn(fi, if n.k == ST_EXPR { n.a } else { n.b }) } else { n }
+        q.star.live.site = StarSite { fi, at: n.at, end: if e.k == SX_CALL { q.sn(fi, e.a).end } else { n.end } }
+        q.sl_step(fi, NONE, id)
+        if q.star.live.stop != ST_GO { q.star.live.pkgs[p.to_u64()].open = true; break }
+    }
+    let gone = q.star.live.gone
+    for i in from..q.star.live.objs.len() { if i < gone && !q.star.live.objs[i].frozen { q.star.live.objs[i].lost = true }; q.star.live.objs[i].frozen = true }
+    q.star.live.mode = was.0
+    q.star.live.gone = was.1
+    q.star.live.pkg = was.2
+    q.star.live.stop = was.3
+    q.star.live.steps = steps
+    q.star.live.site = was.4
+    q.star.live.frames = frames
+    q.star.live.macro_name = name
+    q.star.live.pkg_of.insert(f, p)
+    .Some(p)
+}
+
+// ---- Definitions
+
+fn Q.sl_define(mut q: Q, kind: str, a: StarArgs) -> StarV {
+    let mode = q.star.live.mode
+    if mode != ST_IN_BZL && (kind == "rule" || kind == "macro" || kind == "aspect") { return q.sl_bad(a, "misplaced", "$kind() can only be used during .bzl initialization (top-level evaluation)") }
+    let o = StarObj { k: ST_V_RULE, kind: kind.clone(), a: a.fi, b: a.t, frozen: true, open: a.vague, names: a.names.clone(), vals: a.vals.clone() }
+    if a.pos.len() > 0 { if a.pos.len() == 1 && kind != "tag_class" { o.names.push("implementation"); o.vals.push(a.pos[0]) } else if kind == "tag_class" { o.names.push("attrs"); o.vals.push(a.pos[0]) } else { o.open = true } }
+    if a.by("attrs") is .Some(d) && q.star.live.pairs(d) is .Some(ps) {
+        for p in ps {
+            if p.0.k != ST_V_STR || p.1.k == ST_V_NONE || p.1.k == ST_V_UNK { continue }
+            let w = q.star.live.text(p.0)
+            if p.1.k != ST_V_ATTR { if p.1.k <= ST_V_STRUCT { return q.sl_bad(a, "attribute-definition", "got dict<string, ${st_v_type(q.star.live, p.1)}> for 'attrs', want dict<string, Attribute>") }; continue }
+            if !plain_name(w) || w.byte(0) >= '0' && w.byte(0) <= '9' { return q.sl_bad(a, "attribute-definition", "attribute name `$w` is not a valid identifier") }
+            if w == "name" && (kind == "rule" || kind == "macro") { return q.sl_bad(a, "attribute-definition", "There is already a built-in attribute 'name' which cannot be overridden") }
+            let at = q.star.live.objs[p.1.i.to_u64()]
+            let has = at.names.contains("default")
+            let ty = at.kind.clone()
+            if kind == "subrule" && !w.starts_with("_") { return q.sl_bad(a, "attribute-definition", "illegal attribute name '$w': subrules may only define private attributes (whose names begin with '_')") }
+            if kind == "aspect" && !at.open {
+                if w.starts_with("_") { if !has { return q.sl_bad(a, "attribute-definition", "Aspect attribute '$w' has no default value") } }
+                else if ty != "string" && ty != "int" && ty != "bool" { return q.sl_bad(a, "attribute-definition", "Aspect parameter attribute '$w' must have type 'bool', 'int' or 'string'") }
+            }
+        }
+    }
+    for w in ["provides", "requires"] {
+        if a.by(w) is .Some(l) && q.star.live.items(l) is .Some(xs) { for i in 0..xs.len() {
+            let x = xs[i]
+            if x.k == ST_V_UNK || w == "requires" && kind != "aspect" { continue }
+            let bad = x.k <= ST_V_STRUCT || w == "requires" && (x.k == ST_V_PROV || x.k == ST_V_RULE && q.star.live.objs[x.i.to_u64()].kind != "aspect")
+            if bad && !(w == "provides" && x.k == ST_V_STR) { return q.sl_bad(a, "type", "at index $i of $w, got element of type ${st_v_type(q.star.live, x)}, want ${if w == "provides" { "Provider" } else { "Aspect" }}") }
+        } }
+    }
+    if kind == "transition" {
+        for w in ["inputs", "outputs"] { if a.by(w) is .Some(l) && q.star.live.items(l) is .Some(xs) { for x in xs {
+            if x.k != ST_V_STR { continue }
+            let s = q.star.live.text(x)
+            if s.starts_with("//") || s.starts_with("@") || s.starts_with(":") { continue }
+            return q.sl_bad(a, "transition", "invalid transition ${if w == "inputs" { "input" } else { "output" }} '$s'. If this is intended as a native option, it must begin with //command_line_option:")
+        } } }
+    }
+    q.star.live.obj(o)
+}
+
+fn Q.sl_attr(mut q: Q, kind: str, a: StarArgs) -> StarV {
+    let o = StarObj { k: ST_V_ATTR, kind: kind.clone(), a: a.fi, b: a.t, names: a.names.clone(), vals: a.vals.clone(), frozen: true, open: a.vague || a.pos.len() > 0 }
+    let yes = false
+    if a.by("executable") is .Some(e) && e.k == ST_V_BOOL && e.i == 1 { yes = true }
+    if kind == "label" && yes && a.by("cfg") is .None && !a.vague { return q.sl_bad(a, "attribute-definition", "cfg parameter is mandatory when executable=True is provided. Please see https://bazel.build/extending/rules#configurations for more details") }
+    if a.by("default") is .Some(d) && (kind == "string_dict" || kind == "string_list" || kind == "int_list" || kind == "string_list_dict") {
+        let w = q.sl_fit(kind, d)
+        if w != "" { return q.sl_bad(a, "attribute-definition", "in call to $kind(), parameter 'default': $w") }
+    }
+    q.star.live.obj(o)
+}
+
+/// Why `v` cannot be the value of an attribute of this kind; empty when it can, or nobody knows.
+fn Q.sl_fit(q: Q, kind: str, v: StarV) -> str {
+    if v.k == ST_V_UNK || v.k == ST_V_CTX || v.k == ST_V_API { return "" }
+    let got = st_v_type(q.star.live, v)
+    match kind {
+        "string" => { if v.k != ST_V_STR { return "expected value of type 'string', but got ${q.sl_show(v)} ($got)" } },
+        "int" => {
+            if v.k != ST_V_INT { return "expected value of type 'int', but got ${q.sl_show(v)} ($got)" }
+            if v.i > 2147483647 || v.i < -2147483648 { return "got ${v.i}, want value in signed 32-bit range" }
+        },
+        "bool" => { if v.k != ST_V_BOOL && v.k != ST_V_INT { return "expected value of type 'boolean', but got ${q.sl_show(v)} ($got)" }; if v.k == ST_V_INT && v.i != 0 && v.i != 1 { return "boolean is not one of [0, 1]" } },
+        "label" | "output" => {
+            if v.k != ST_V_STR && v.k != ST_V_LABEL { return "expected value of type 'string' for a label, but got ${q.sl_show(v)} ($got)" }
+            if v.k == ST_V_STR { let s = q.star.live.text(v); let w = st_bad_label(s); if w != "" { return "invalid label '$s': $w" } }
+        },
+        "string_list" | "int_list" | "label_list" | "output_list" => {
+            if v.k == ST_V_DEPSET || v.k == ST_V_RANGE { return "" }
+            if v.k != ST_V_LIST && v.k != ST_V_TUPLE && v.k != ST_V_SET && v.k != ST_V_DICT { return "expected value of type 'list(${kind[0..kind.len() - 5]})', but got ${q.sl_show(v)} ($got)" }
+            let xs = q.star.live.items(v) ?? return ""
+            for i in 0..xs.len() { let w = q.sl_fit(kind[0..kind.len() - 5].clone(), xs[i]); if w != "" { return "element $i: $w" } }
+        },
+        "string_dict" | "string_list_dict" | "label_keyed_string_dict" | "string_keyed_label_dict" | "label_list_dict" => {
+            if v.k != ST_V_DICT { return "expected value of type 'dict', but got ${q.sl_show(v)} ($got)" }
+            for p in (q.star.live.pairs(v) ?? return "") {
+                let w = q.sl_fit(if kind == "label_keyed_string_dict" { "label" } else { "string" }, p.0)
+                if w != "" { return "key: $w" }
+                w = q.sl_fit(match kind { "string_list_dict" => "string_list", "string_keyed_label_dict" => "label", "label_list_dict" => "label_list", _ => "string" }, p.1)
+                if w != "" { return "value of ${q.sl_show(p.0)}: $w" }
+            }
+        },
+        _ => {},
+    }
+    ""
+}
+fn Q.sl_show(q: Q, v: StarV) -> str { let w = q.star.live.show(v, true, 0) ?? return st_v_type(q.star.live, v); if w.len() > 80 { "${w[0..w.floor_char_boundary(80)]}..." } else { w } }
+
+fn st_letter_kind(l: u8) -> str { match l { 's' => "string", 'i' => "int", 'b' => "bool", 'l' => "label", 'L' => "label_list", 'S' => "string_list", 'o' => "output", 'O' => "output_list", 'D' => "label_keyed_string_dict", 'V' => "string_keyed_label_dict", _ => "" } }
+
+/// Attributes that `select` cannot be given to.
+const ST_FIXED: str = " name visibility deprecation tags testonly generator_name generator_function generator_location compatible_with restricted_to applicable_licenses package_metadata licenses distribs exec_compatible_with exec_group_compatible_with "
+
+/// Attributes of a rule: what `attrs` lists, when all of it is known.
+fn Q.sl_rule_attrs(q: Q, r: StarV) -> (Vec<(str, StarV)>, bool) {
+    let out: Vec<(str, StarV)> = []
+    let o = q.star.live.objs[r.i.to_u64()]
+    let sure = !o.open
+    for i in 0..o.names.len() {
+        if o.names[i] == "parent" || o.names[i] == "initializer" || o.names[i] == "inherit_attrs" { sure = false }
+        if o.names[i] != "attrs" { continue }
+        let ps = q.star.live.pairs(o.vals[i]) ?? { sure = false; [] }
+        for p in ps { if p.0.k == ST_V_STR { out.push((q.star.live.text(p.0), p.1)) } else { sure = false } }
+    }
+    (out, sure)
+}
+fn Q.sl_arg_of(q: Q, o: StarV, name: str) -> Option<StarV> { if o.k < ST_V_LIST { return .None }; let x = q.star.live.objs[o.i.to_u64()]; for i in 0..x.names.len() { if x.names[i] == name { return .Some(x.vals[i]) } }; .None }
+fn Q.sl_yes(q: Q, o: StarV, name: str) -> bool { if q.sl_arg_of(o, name) is .Some(v) { v.k == ST_V_BOOL && v.i == 1 } else { false } }
+
+/// A call of what `rule`, `macro` or their like made.
+fn Q.sl_call_rule(mut q: Q, f: StarV, a: StarArgs) -> StarV {
+    let o = q.star.live.objs[f.i.to_u64()]
+    let (kind, name) = (o.kind.clone(), o.s.clone())
+    let mode = q.star.live.mode
+    if kind == "rule" {
+        if mode == ST_IN_RULE { return q.sl_bad(a, "misplaced", "a rule can only be instantiated in a BUILD file, or a macro invoked from a BUILD file, not while a rule is analysed") }
+        if mode == ST_IN_BZL { return q.sl_bad(a, "misplaced", "a rule can only be instantiated in a BUILD file, or a macro called from a BUILD file") }
+        if mode == ST_IN_EXT { return StarV {} }
+        if name == "" { return q.sl_bad(a, "not-exported", "Invalid rule class hasn't been exported by a bzl file: a rule must be assigned to a global variable") }
+        if a.pos.len() > 0 { return q.sl_bad(a, "arity", "Unexpected positional arguments") }
+        q.sl_target(f, "", a)
+        return ST_NOTHING
+    }
+    if kind == "macro" { return q.sl_macro(f, name, a) }
+    if kind == "subrule" && mode == ST_IN_RULE {
+        // Only the subrules that the rule names may be called.
+        if q.star.live.subrules is .Some(l) { if !l.contains(f) { return q.sl_bad(a, "subrule", "subrule ${if name == "" { "" } else { "$name " }}must declare itself in 'subrules' of the rule that calls it") } }
+        q.sl_unknown(a)
+        return StarV {}
+    }
+    if kind == "repository_rule" {
+        let me = a.by("name") ?? StarV {}
+        if me.k == ST_V_STR { let w = q.star.live.text(me); q.star.live.made.push(w) } else { q.star.live.made_open = true }
+        return ST_NOTHING
+    }
+    q.sl_unknown(a)
+    StarV {}
+}
+
+/// A problem with the target being made: Bazel tells it where the BUILD file makes it.
+fn Q.sl_at_site(mut q: Q, code: str, msg: str) { let s = q.star.live.site; q.sl_note(s.fi, s.at, s.end, code, msg) }
+
+fn Q.sl_macro(mut q: Q, f: StarV, name: str, a: StarArgs) -> StarV {
+    if q.star.live.mode != ST_IN_BUILD && q.star.live.mode != ST_IN_MACRO { return StarV {} }
+    if q.star.live.running.contains(f) { return q.sl_bad(a, "recursion", "macro '$name' is a direct recursive call of itself") }
+    let (attrs, sure) = q.sl_rule_attrs(f)
+    let me = a.by("name") ?? StarV {}
+    let impl = q.sl_arg_of(f, "implementation") ?? StarV {}
+    let b = StarArgs { fi: a.fi, t: a.t, vague: a.vague || !sure }
+    let list = a.by("visibility") ?? q.star.live.obj(StarObj { k: ST_V_LIST, lost: true, frozen: true })
+    b.names = ["name", "visibility"]
+    b.vals = [me, list]
+    b.toks = [a.t, a.t]
+    for x in attrs {
+        let v = StarV {}
+        let got = a.by(x.0)
+        if x.1.k == ST_V_ATTR {
+            let kind = q.star.live.objs[x.1.i.to_u64()].kind.clone()
+            let fixed = false
+            if q.sl_arg_of(x.1, "configurable") is .Some(c) && c.k == ST_V_BOOL && c.i == 0 { fixed = true }
+            if got is .Some(g) {
+                if fixed && g.k == ST_V_SELECT { q.sl_at_site("attribute-type", "attribute \"${x.0}\" is not configurable") }
+                let w = if g.k == ST_V_SELECT || g.k == ST_V_NONE { "" } else { q.sl_fit(kind, g) }
+                if w != "" { q.sl_at_site("attribute-type", "attribute '${x.0}' of macro '$name': $w") }
+                // Labels come resolved, configurable values inside a `select`.
+                if fixed && (kind == "string" || kind == "int" || kind == "bool") { v = g }
+            } else if fixed && (kind == "string" || kind == "int" || kind == "bool") { v = q.sl_default(x.1, kind) }
+        }
+        b.names.push(x.0.clone())
+        b.vals.push(v)
+        b.toks.push(a.t)
+    }
+    if sure { for i in 0..a.names.len() { let w = a.names[i]; if w != "name" && w != "visibility" && !attrs.any({ x => x.0 == w }) { q.sl_at_site("unknown-attribute", "no such attribute '$w' in '$name' macro") } } }
+    let was = (q.star.live.mode, q.star.live.frames.len())
+    let outer = q.star.live.macro_name.clone()
+    q.star.live.mode = ST_IN_MACRO
+    q.star.live.macro_name = if me.k == ST_V_STR { q.star.live.text(me) } else { "?" }
+    q.star.live.running.push(f)
+    let _ = q.sl_invoke(impl, b)
+    let _ = (try q.star.live.running.pop()).ok()
+    q.star.live.mode = was.0
+    q.star.live.macro_name = outer
+    if q.star.live.stop == ST_GO { ST_NOTHING } else { StarV {} }
+}
+
+/// Makes a target of rule `f`, or of the built-in rule `native`.
+fn Q.sl_target(mut q: Q, f: StarV, native: str, a: StarArgs) {
+    let p = q.star.live.pkg.to_u64()
+    if q.star.live.pkg == NONE { return }
+    let site = q.star.live.site
+    let t = StarTgt { name: "", rule: f, native: native.clone(), site, sure: !a.vague, by: q.star.live.macro_name.clone() }
+    for i in 0..a.names.len() { t.names.push(a.names[i].clone()); t.vals.push(a.vals[i]) }
+    let me = a.by("name") ?? StarV {}
+    if me.k != ST_V_STR { q.star.live.pkgs[p].open = true; if me.k == ST_V_UNK { return }; q.sl_at_site("attribute-type", "'name' must be a string, got ${st_v_type(q.star.live, me)}"); return }
+    t.name = q.star.live.text(me)
+    let bad = st_bad_name(t.name)
+    if bad != "" { q.sl_at_site("attribute-value", bad); return }
+    let what = if native != "" { native.clone() } else { q.star.live.objs[f.i.to_u64()].s.clone() }
+    let row = if native != "" { st_row(STAR_RULES, native) } else { "" }
+    let own: Vec<(str, StarV)> = []
+    let sure = true
+    if native == "" { let (o, s) = q.sl_rule_attrs(f); own = o; sure = s }
+    let outs: Vec<str> = []
+    for i in 0..a.names.len() {
+        let (w, v) = (a.names[i].clone(), a.vals[i])
+        if w == "name" { continue }
+        let decl = StarV {}
+        let known = false
+        for x in own { if x.0 == w { decl = x.1; known = true } }
+        let kind = if decl.k == ST_V_ATTR { q.star.live.objs[decl.i.to_u64()].kind.clone() } else if known { "" } else { st_letter_kind(st_letter(row, w)) }
+        if native == "config_setting" && (w == "values" || w == "define_values") { kind = "string_dict" }
+        let common = !known && st_letter(row, w) == 0
+        if common { kind = st_letter_kind(st_letter(STAR_COMMON, w)); if kind == "" { kind = st_letter_kind(st_letter(STAR_RUNNABLE, w)) } }
+        if w == "build_setting_default" && (native == "label_flag" || native == "label_setting") { kind = "label" }
+        if common && w == "build_setting_default" && native == "" && q.sl_arg_of(f, "build_setting") is .Some(s) && s.k == ST_V_API {
+            let k = q.star.live.objs[s.i.to_u64()].s.clone()
+            kind = match k { "config.int" => "int", "config.bool" => "bool", "config.string" => "string", "config.string_list" => "string_list", _ => "" }
+        }
+        let fixed = common && ST_FIXED.contains(" $w ") || native == "config_setting" && w != "constraint_values" && !common || kind == "output" || kind == "output_list"
+        if decl.k == ST_V_ATTR && q.sl_arg_of(decl, "configurable") is .Some(c) && c.k == ST_V_BOOL && c.i == 0 { fixed = true }
+        if v.k == ST_V_NONE || kind == "" { continue }
+        if v.k == ST_V_SELECT {
+            if fixed { q.sl_at_site("attribute-type", "attribute \"$w\" is not configurable: 'select' cannot be used here") }
+            else {
+                let parts = q.star.live.objs[v.i.to_u64()].vals.clone()
+                for d in parts {
+                    // Only what `select` was given is a dictionary of conditions.
+                    if d.k != ST_V_DICT || kind.ends_with("dict") { continue }
+                    for z in (q.star.live.pairs(d) ?? []) { if z.1.k != ST_V_NONE { let m = q.sl_fit(kind, z.1); if m != "" { q.sl_at_site("attribute-type", "attribute '$w' of '$what': $m"); break } } }
+                }
+            }
+            continue
+        }
+        let m = q.sl_fit(kind, v)
+        if m != "" { q.sl_at_site(if m.starts_with("invalid label") { "label" } else { "attribute-type" }, "attribute '$w' of '$what': $m"); continue }
+        if w == "visibility" { for x in (q.star.live.items(v) ?? []) { if x.k == ST_V_STR { let s = q.star.live.text(x); let b = st_bad_label(s); if b != "" { q.sl_at_site("label", "invalid label '$s': $b") } } } }
+        if kind == "output" { outs.push(if v.k == ST_V_STR { q.star.live.text(v) } else { "" }) }
+        if kind == "output_list" { for x in (q.star.live.items(v) ?? { q.star.live.pkgs[p].open = true; [] }) { if x.k == ST_V_STR { outs.push(q.star.live.text(x)) } else { q.star.live.pkgs[p].open = true } } }
+        if decl.k != ST_V_ATTR { continue }
+        if q.sl_arg_of(decl, "values") is .Some(l) && q.star.live.items(l) is .Some(vs) && vs.len() > 0 {
+            let any = q.sl_within(site.fi, 0, v, l)
+            if any == .Some(false) { q.sl_at_site("attribute-value", "invalid value in '$w' attribute: has to be one of ${q.sl_show(l)} instead of ${q.sl_show(v)}") }
+        }
+        if q.sl_arg_of(decl, "allow_empty") is .Some(e) && e.k == ST_V_BOOL && e.i == 0 && q.star.live.truth(v) == .Some(false) { q.sl_at_site("attribute-value", "attribute '$w' of '$what' must be non empty") }
+    }
+    if native == "" && t.sure && a.by("build_setting_default") is .None && q.sl_arg_of(f, "build_setting") is .Some(s) && s.k == ST_V_API && sure { q.sl_at_site("missing-attribute", "missing value for mandatory attribute 'build_setting_default' in '$what' rule") }
+    // The names of the package.
+    let id = q.star.live.pkgs[p].tgts.len().to_u32()
+    let clash = ""
+    if q.star.live.pkgs[p].by.lookup_str(t.name) is .Some(_) { clash = "$what rule '${t.name}' in package conflicts with an existing target of that name" }
+    else if q.star.live.pkgs[p].outs.lookup_str(t.name) is .Some(o) { clash = "$what rule '${t.name}' conflicts with a generated file of '${q.star.live.pkgs[p].tgts[o.to_u64()].name}'" }
+    for i in 0..outs.len() {
+        let w = outs[i].clone()
+        if w == "" { q.star.live.pkgs[p].open = true; continue }
+        if w.starts_with("//") || w.starts_with("@") {
+            let l = q.label(q.star.live.pkgs[p].file, w)
+            let mine = q.label(q.star.live.pkgs[p].file, ":x")
+            if l.path != "" && (l.pkg != mine.pkg || l.root != mine.root) { q.sl_at_site("label", "label '$w' is not in the current package") }
+            w = l.name.clone()
+        } else if w.starts_with(":") { w = w[1..].clone() }
+        if clash == "" && q.star.live.pkgs[p].by.lookup_str(w) is .Some(_) { clash = "generated file '$w' in rule '${t.name}' conflicts with an existing rule" }
+        if clash == "" && q.star.live.pkgs[p].outs.lookup_str(w) is .Some(o) && o != id { clash = "generated file '$w' in rule '${t.name}' conflicts with one of '${q.star.live.pkgs[p].tgts[o.to_u64()].name}'" }
+        q.star.live.pkgs[p].outs.insert(w, id)
+    }
+    if clash != "" { q.sl_at_site("duplicate-target", clash) }
+    let (name, by) = (t.name.clone(), t.by.clone())
+    q.star.live.pkgs[p].by.insert(name.clone(), id)
+    q.star.live.pkgs[p].tgts.push(t)
+    if !st_macro_name_ok(name, by) && !q.sl_manual(p, id.to_u64()) { q.sl_at_site("macro-name", "target '$name' declared in symbolic macro '$by' violates macro naming rules and cannot be built: it must be '$by', or start with it and '_', '-' or '.'") }
+}
+
+// ---- What only packages have
+
+fn Q.sl_native(mut q: Q, name: str, a: StarArgs) -> StarV {
+    let mode = q.star.live.mode
+    if mode == ST_IN_BZL { return q.sl_bad(a, "misplaced", "the native module, and '$name' in it, can be used only while a BUILD file is evaluated, not when a .bzl file is loaded") }
+    if mode == ST_IN_RULE || mode == ST_IN_EXT || q.star.live.pkg == NONE { return StarV {} }
+    let p = q.star.live.pkg.to_u64()
+    let file = q.star.live.pkgs[p].file
+    if mode == ST_IN_MACRO && (name == "glob" || name == "existing_rules" || name == "existing_rule" || name == "subpackages") {
+        // A finalizer sees the rules before it.
+        if name == "glob" || name == "subpackages" || q.star.live.running.len() > 0 && !q.sl_yes(q.star.live.running[q.star.live.running.len() - 1], "finalizer") { return q.sl_bad(a, "misplaced", "$name() can only be used while evaluating a BUILD file or legacy macro, not in a symbolic macro") }
+        return StarV {}
+    }
+    match name {
+        "package_name" => { let l = q.label(file, ":x"); return q.star.live.str(l.pkg.clone()) },
+        "glob" => { return q.sl_glob(a, file) },
+        "existing_rule" => {
+            let x = a.of("name", 0) ?? StarV {}
+            if x.k != ST_V_STR { return StarV {} }
+            let w = q.star.live.text(x)
+            if q.star.live.pkgs[p].by.lookup_str(w) is .Some(_) { return q.star.live.obj(StarObj { k: ST_V_API, s: "rule view", frozen: true }) }
+            return if q.star.live.pkgs[p].open { StarV {} } else { ST_NOTHING }
+        },
+        "package" => {
+            if a.names.len() == 0 && !a.vague { return q.sl_bad(a, "package", "at least one argument must be given to the 'package' function") }
+            if q.star.live.pkgs[p].called { return q.sl_bad(a, "package", "'package' can only be used once per BUILD file") }
+            q.star.live.pkgs[p].called = true
+            q.star.live.pkgs[p].vis = a.by("default_visibility") ?? ST_NOTHING
+            return ST_NOTHING
+        },
+        "exports_files" => {
+            let fs = q.star.live.items(a.of("srcs", 0) ?? StarV {}) ?? { q.star.live.pkgs[p].open = true; return ST_NOTHING }
+            let vis = a.of("visibility", 1) ?? ST_NOTHING
+            for f in fs {
+                if f.k != ST_V_STR { q.star.live.pkgs[p].open = true; continue }
+                let w = q.star.live.text(f)
+                if q.star.live.pkgs[p].exported.lookup_str(w) is .Some(old) { if q.star.live.same(old, vis) == .Some(false) { return q.sl_bad(a, "package", "visibility for exported file '$w' declared twice") } }
+                q.star.live.pkgs[p].exported.insert(w, vis)
+            }
+            return ST_NOTHING
+        },
+        "package_group" => {
+            let g = StarGroup { name: "", specs: [], includes: [], sure: !a.vague }
+            if a.by("name") is .Some(n) && n.k == ST_V_STR { g.name = q.star.live.text(n) } else { q.star.live.pkgs[p].open = true }
+            for w in ["packages", "includes"] { if a.by(w) is .Some(l) {
+                for x in (q.star.live.items(l) ?? { g.sure = false; [] }) { if x.k == ST_V_STR { if w == "packages" { g.specs.push(q.star.live.text(x)) } else { g.includes.push(q.star.live.text(x)) } } else { g.sure = false } }
+            } }
+            q.star.live.pkgs[p].groups.push(g)
+            return ST_NOTHING
+        },
+        _ => {},
+    }
+    if st_row(STAR_RULES, name) != "" {
+        if a.pos.len() > 0 { return q.sl_bad(a, "arity", "$name() takes only named arguments") }
+        q.sl_target(StarV {}, name, a)
+        return ST_NOTHING
+    }
+    StarV {}
+}
+
+/// Whether `name` fits a glob pattern of one segment.
+fn st_glob_fits(p: str, name: str) -> bool {
+    if name.starts_with(".") && !p.starts_with(".") { return false }
+    let parts = std.text.split(p, "*")
+    if parts.len() == 1 { return p == name }
+    let at = parts[0].len()
+    let last = parts[parts.len() - 1].clone()
+    if !name.starts_with(parts[0]) || !name.ends_with(last) || name.len() < at + last.len() { return false }
+    for i in 1..parts.len() - 1 { let k = std.text.find_from(name, parts[i], at) ?? return false; at = k + parts[i].len() }
+    at + last.len() <= name.len()
+}
+
+/// The names in a directory, once they were asked for.
+fn Q.sl_names(mut q: Q, dir: str) -> Option<Vec<str>> {
+    if q.w.lists.get_view_str(dir) is .Some(v) { let out: Vec<str> = []; for n in v.view_of() { out.push(n.clone()) }; return .Some(out) }
+    q.need(.List(dir.clone()))
+    .None
+}
+
+/// Reports a pattern without any match, and a glob that excludes all it finds. Patterns with `**` and
+/// those with a wildcard for a directory are left alone.
+fn Q.sl_glob_empty(mut q: Q, a: StarArgs, file: u32) -> str {
+    if a.vague || a.by("allow_empty") is .Some(_) { return "" }
+    let own = q.star_owner(q.w.x.path(file)) ?? return ""
+    let rc = q.w.proj.mods[own].rc.clone()
+    // It is an error by default since Bazel 8.
+    let i = std.text.find(rc, " bazel=") ?? return ""
+    if rc.contains(" emptyglob ") || cmp_version(rc[i + 7..st_cut_at(rc, i + 7)], "8.0.0-0") is .Less { return "" }
+    let inc = q.star.live.items(a.of("include", 0) ?? return "") ?? return ""
+    let exc = if a.of("exclude", 1) is .Some(x) { q.star.live.items(x) ?? return "" } else { [] }
+    let dir = dir_of(q.w.x.path(file))
+    let found: Vec<str> = []
+    let whole = true
+    for p in inc {
+        if p.k != ST_V_STR { return "" }
+        let w = q.star.live.text(p)
+        let cut = w.len()
+        while cut > 0 && w.byte(cut - 1) != '/' { cut -= 1 }
+        let up = w[0..cut].clone()
+        if up.contains("*") || w.contains("**") || w == "" { whole = false; continue }
+        let names = q.sl_names(if up == "" { dir.clone() } else { "$dir/${up[0..cut - 1]}" }) ?? { whole = false; continue }
+        // Nothing there may also mean that it could not be read.
+        if names.len() == 0 && up == "" { whole = false; continue }
+        let any = false
+        for n in names { if st_glob_fits(w[cut..], n) { any = true; found.push("$up$n") } }
+        if !any { return "glob pattern '$w' didn't match anything, but allow_empty is set to False" }
+    }
+    if !whole || found.len() == 0 { return "" }
+    for f in found {
+        let out = false
+        for p in exc {
+            if p.k != ST_V_STR { return "" }
+            let w = q.star.live.text(p)
+            if w.contains("/") || w.contains("**") { return "" }
+            if !f.contains("/") && st_glob_fits(w, f) { out = true }
+        }
+        if !out { return "" }
+    }
+    "all files in the glob have been excluded, but allow_empty is set to False"
+}
+
+fn Q.sl_glob(mut q: Q, a: StarArgs, file: u32) -> StarV {
+    let why = q.sl_glob_empty(a, file)
+    if why != "" { return q.sl_bad(a, "glob", why) }
+    q.star.live.obj(StarObj { k: ST_V_LIST, lost: true })
+}
+
+// ---- Rules at work
+
+/// What an attribute has when nothing is given.
+fn Q.sl_default(mut q: Q, decl: StarV, kind: str) -> StarV {
+    if q.sl_arg_of(decl, "default") is .Some(d) { return if d.k == ST_V_DEF || d.k == ST_V_FN { StarV {} } else { d } }
+    if q.star.live.objs[decl.i.to_u64()].open { return StarV {} }
+    match kind {
+        "string" => q.star.live.str(""), "int" => st_v(ST_V_INT, 0), "bool" => st_bool(false), "label" | "output" => ST_NOTHING,
+        "string_list" | "int_list" | "label_list" | "output_list" => q.star.live.obj(StarObj { k: ST_V_LIST, frozen: true }),
+        "string_dict" | "string_list_dict" | "label_keyed_string_dict" | "string_keyed_label_dict" => q.star.live.obj(StarObj { k: ST_V_DICT, frozen: true }),
+        _ => StarV {},
+    }
+}
+
+/// The value of attribute `w` of a target as it was given or is by default, its declaration, and its kind.
+fn Q.sl_value(mut q: Q, p: u64, t: u64, w: str) -> (StarV, StarV, str) {
+    let r = q.star.live.pkgs[p].tgts[t].rule
+    let (own, _) = q.sl_rule_attrs(r)
+    for x in own { if x.0 == w && x.1.k == ST_V_ATTR {
+        let kind = q.star.live.objs[x.1.i.to_u64()].kind.clone()
+        let g = q.star.live.pkgs[p].tgts[t].get(w) ?? st_v(ST_V_API, -1)
+        if st_missing(g) || g.k == ST_V_NONE { return (if q.star.live.pkgs[p].tgts[t].sure || g.k == ST_V_NONE || w.starts_with("_") { q.sl_default(x.1, kind) } else { StarV {} }, x.1, kind) }
+        return (g, x.1, kind)
+    } }
+    (StarV {}, StarV {}, "")
+}
+
+/// The target or file a label names, seen from package `p`: a `Target`, or unknown.
+fn Q.sl_dep(mut q: Q, p: u64, v: StarV) -> StarV {
+    let l = q.sl_label_at(p, v)
+    if l.k != ST_V_LABEL { return StarV {} }
+    let (a, b, k) = q.sl_find(l)
+    if k == 1 { return q.sl_analyze(a, b) }
+    if k == 2 || k == 3 {
+        let n = q.star.live.names_of(l)[0].clone()
+        let f = q.star.live.obj(StarObj { k: ST_V_FILE, s: n, kind: if k == 2 { "source" } else { "made" }, open: true, frozen: true })
+        return q.star.live.obj(StarObj { k: ST_V_TARGET, kind: "file", names: [q.star.live.objs[l.i.to_u64()].s.clone()], a, env: f.i.to_u32(), frozen: true })
+    }
+    StarV {}
+}
+fn Q.sl_label_at(mut q: Q, p: u64, v: StarV) -> StarV {
+    if v.k == ST_V_LABEL { return v }
+    if v.k != ST_V_STR { return StarV {} }
+    let s = q.star.live.text(v)
+    let f = q.star.live.pkgs[p].file
+    if st_bad_label(s) != "" { StarV {} } else { q.sl_label(f, s) }
+}
+
+/// Where a label leads: 1 target `.1` of package `.0`, 2 a source file, 3 an output of target `.1`,
+/// 4 nothing, 0 nobody knows.
+fn Q.sl_find(mut q: Q, l: StarV) -> (u64, u64, u8) {
+    let o = q.star.live.objs[l.i.to_u64()]
+    let (name, pkg, path) = (o.names[0].clone(), o.names[1].clone(), o.names[2].clone())
+    let s = o.s.clone()
+    let root = s[0..s.len() - name.len() - 1 - pkg.len() - 2].clone()
+    let at = Label { repo: "", root, pkg, name: name.clone(), path }
+    let f = q.build_file(at) ?? return (0, 0, 0)
+    let p = q.sl_package(f) ?? return (0, 0, 0)
+    let i = p.to_u64()
+    if q.star.live.pkgs[i].by.lookup_str(name) is .Some(t) { return (i, t.to_u64(), 1) }
+    if q.star.live.pkgs[i].outs.lookup_str(name) is .Some(t) { return (i, t.to_u64(), 3) }
+    if at.path == "" || q.w.x.has_dir(at.path) { return (i, 0, 0) }
+    // A file may have the name of a target nobody saw being made.
+    if q.star.live.pkgs[i].open && q.star.live.pkgs[i].exported.lookup_str(name) is .None { return (i, 0, 0) }
+    if q.w.x.find(at.path) is .Some(_) || q.on_disk(at.path) == .Some(true) { return (i, 0, 2) }
+    if q.star.live.pkgs[i].open || q.on_disk(at.path) is .None || q.w.x.has_dir(at.path) { return (i, 0, 0) }
+    for g in q.star.live.pkgs[i].groups { if g.name == name { return (i, 0, 0) } }
+    (i, 0, 4)
+}
+
+/// A target as rules see it. Runs its implementation once.
+fn Q.sl_analyze(mut q: Q, p: u64, t: u64) -> StarV {
+    let s = q.star.live.pkgs[p].tgts[t].state
+    if s == 2 { return q.star.live.pkgs[p].tgts[t].out }
+    if s == 1 { return StarV {} }
+    q.star.live.pkgs[p].tgts[t].state = 1
+    // Only something that wants it analyses it, such as a test that expects it to fail.
+    let loud = q.star.live.mute
+    if q.sl_manual(p, t) { q.star.live.mute = true }
+    let me = StarObj { k: ST_V_TARGET, a: p, b: t.to_u32(), frozen: true, kind: "rule" }
+    let g = q.star.live.pkgs[p].tgts[t]
+    let (native, rule, site, name) = (g.native.clone(), g.rule, g.site, g.name.clone())
+    let file = q.star.live.pkgs[p].file
+    let lab = q.sl_label(file, ":$name")
+    if lab.k == ST_V_LABEL { me.names.push(q.star.live.objs[lab.i.to_u64()].s.clone()) }
+    let out = StarV {}
+    if native == "alias" {
+        let to = q.star.live.pkgs[p].tgts[t].get("actual") ?? StarV {}
+        out = q.sl_dep(p, to)
+    } else if native != "" {
+        me.open = !(native == "filegroup" || native == "genrule")
+        me.kind = native.clone()
+        out = q.star.live.obj(me)
+    } else {
+        let impl = q.sl_arg_of(rule, "implementation") ?? StarV {}
+        me.open = true
+        if impl.k == ST_V_DEF {
+            let ctx = q.star.live.obj(StarObj { k: ST_V_CTX, s: "ctx", a: p, b: t.to_u32(), frozen: true })
+            let r = q.sl_run_rule(rule, impl, [ctx], p, site)
+            if r is .Some(ps) { me.open = ps.1; me.vals = ps.0 }
+        }
+        out = q.star.live.obj(me)
+        if q.sl_arg_of(rule, "cfg") is .Some(c) && c.k == ST_V_RULE { q.sl_transition(c) }
+    }
+    q.star.live.mute = loud
+    q.star.live.pkgs[p].tgts[t].state = 2
+    q.star.live.pkgs[p].tgts[t].out = out
+    out
+}
+
+/// Runs an implementation function: the providers it returns with their values, and whether there may
+/// be more. `None` when that did not work out.
+fn Q.sl_run_rule(mut q: Q, rule: StarV, impl: StarV, args: Vec<StarV>, p: u64, site: StarSite) -> Option<(Vec<StarV>, bool)> {
+    if q.star.live.deep > 12 { return .None }
+    q.star.live.deep += 1
+    let was = (q.star.live.mode, q.star.live.gone, q.star.live.pkg, q.star.live.stop, q.star.live.site, q.star.live.acts_open)
+    let frames = std.mem.take(mut q.star.live.frames)
+    let acts = std.mem.take(mut q.star.live.acts)
+    let subs = q.star.live.subrules.clone()
+    let steps = q.star.live.steps
+    q.star.live.steps = ST_RULE_STEPS
+    q.star.live.acts_open = false
+    q.star.live.mode = ST_IN_RULE
+    q.star.live.pkg = p.to_u32()
+    q.star.live.site = site
+    q.star.live.stop = ST_GO
+    q.star.live.subrules = if q.sl_arg_of(rule, "subrules") is .Some(l) { q.star.live.items(l) } else if q.star.live.objs[rule.i.to_u64()].open || q.sl_arg_of(rule, "parent") is .Some(_) { .None } else { .Some([]) }
+    let fi = q.star.live.objs[impl.i.to_u64()].a
+    let def = q.sn(fi, q.star.live.objs[impl.i.to_u64()].b)
+    let res = q.sl_invoke(impl, StarArgs { pos: args.clone(), fi, t: def.t })
+    let ok = q.star.live.stop == ST_GO
+    let out: Option<(Vec<StarV>, bool)> = .None
+    if ok { out = q.sl_returned(res) }
+    if ok && out is .Some(_) && !q.star.live.acts_open {
+        for f in q.star.live.acts { if !q.star.live.objs[f.i.to_u64()].open { q.sl_note(site.fi, site.at, site.end, "unbuilt-output", "The following files have no generating action: '${q.star.live.objs[f.i.to_u64()].s}'"); break } }
+    }
+    q.star.live.mode = was.0
+    q.star.live.gone = was.1
+    q.star.live.pkg = was.2
+    q.star.live.stop = was.3
+    q.star.live.steps = steps
+    q.star.live.site = was.4
+    q.star.live.acts_open = was.5
+    q.star.live.frames = frames
+    q.star.live.acts = acts
+    q.star.live.subrules = subs
+    q.star.live.deep -= 1
+    out
+}
+
+/// Checks what an implementation returned.
+fn Q.sl_returned(mut q: Q, res: StarV) -> Option<(Vec<StarV>, bool)> {
+    if res.k == ST_V_NONE { return .Some(([], false)) }
+    if res.k == ST_V_UNK { return .None }
+    let its: Vec<StarV> = []
+    if res.k == ST_V_INST { its.push(res) }
+    else if res.k == ST_V_LIST || res.k == ST_V_TUPLE { its = q.star.live.items(res) ?? return .None }
+    else {
+        if res.k <= ST_V_DICT { q.sl_at_site("rule-result", "a rule's implementation must return a provider or a list of providers, not a value of type '${st_v_type(q.star.live, res)}'") }
+        return .None
+    }
+    let vals: Vec<StarV> = []
+    let open = false
+    for i in 0..its.len() {
+        let x = its[i]
+        if x.k == ST_V_INST {
+            let k = q.star.live.objs[x.i.to_u64()].vals[0]
+            for j in 0..vals.len() / 2 { if vals[2 * j] == k { q.sl_at_site("rule-result", "Multiple conflicting returned providers with key ${q.star.live.objs[k.i.to_u64()].s}"); return .None } }
+            vals.push(k)
+            vals.push(x)
+        } else if x.k <= ST_V_DICT && x.k != ST_V_UNK { q.sl_at_site("rule-result", "at index $i of the providers returned: got element of type ${st_v_type(q.star.live, x)}, want Info"); return .None }
+        else { open = true }
+    }
+    .Some((vals, open))
+}
+
+/// Runs a rule's transition to see whether it sets only what it declares.
+fn Q.sl_transition(mut q: Q, c: StarV) {
+    if q.star.live.objs[c.i.to_u64()].kind != "transition" || q.star.live.stop != ST_GO { return }
+    let impl = q.sl_arg_of(c, "implementation") ?? return
+    let outs = q.star.live.items(q.sl_arg_of(c, "outputs") ?? return) ?? return
+    if impl.k != ST_V_DEF { return }
+    let i = impl.i.to_u64()
+    let (fi, d) = (q.star.live.objs[i].a, q.star.live.objs[i].b)
+    let was = q.star.live.mode
+    q.star.live.mode = ST_IN_RULE
+    let set = q.star.live.obj(StarObj { k: ST_V_DICT, open: true, lost: true, frozen: true })
+    let r = q.sl_invoke(impl, StarArgs { pos: [set, StarV {}], fi, t: q.sn(fi, d).t })
+    q.star.live.mode = was
+    if q.star.live.stop != ST_GO { if q.star.live.stop == ST_ERR { q.star.live.stop = ST_GO }; return }
+    let names: Vec<str> = []
+    for o in outs { if o.k != ST_V_STR { return }; names.push(q.star.live.text(o)) }
+    let n = q.sn(fi, d)
+    let k = q.star.files[fi].ast.toks[n.t.to_u64()]
+    for x in (q.star.live.pairs(r) ?? return) {
+        if x.0.k != ST_V_STR { return }
+        let w = q.star.live.text(x.0)
+        if !w.starts_with("//command_line_option:") { continue }
+        if !names.contains(w) { q.sl_note(fi, k.at, k.end, "transition", "transition function returned undeclared output '$w'"); return }
+    }
+}
+
+/// Providers that the aspects on an attribute add to a target.
+fn Q.sl_aspects(mut q: Q, p: u64, t: StarV, list: StarV) -> StarV {
+    if t.k != ST_V_TARGET { return t }
+    let o = q.star.live.objs[t.i.to_u64()].clone()
+    let as = q.star.live.items(list) ?? { o.open = true; return q.star.live.obj(o) }
+    for x in as {
+        let impl = q.sl_arg_of(x, "implementation") ?? { o.open = true; continue }
+        if x.k != ST_V_RULE || impl.k != ST_V_DEF || q.sl_arg_of(x, "required_providers") is .Some(_) || q.sl_arg_of(x, "requires") is .Some(_) || o.kind == "file" { o.open = true; continue }
+        let was = q.star.live.mute
+        q.star.live.mute = true
+        let site = q.star.live.site
+        let r = q.sl_run_rule(x, impl, [t, StarV {}], p, site)
+        q.star.live.mute = was
+        if r is .Some(ps) { for v in ps.0 { o.vals.push(v) }; if ps.1 { o.open = true } } else { o.open = true }
+    }
+    q.star.live.obj(o)
+}
+
+/// `dep[Info]`
+fn Q.sl_provider_of(mut q: Q, fi: u64, t: u32, v: StarV, k: StarV) -> StarV {
+    if k.k == ST_V_UNK { return StarV {} }
+    if k.k != ST_V_PROV { return if k.k <= ST_V_STRUCT || k.k == ST_V_INST { q.sl_err_t(fi, t, "type", "Type Target only supports indexing by object constructors, got ${st_v_type(q.star.live, k)} instead") } else { StarV {} } }
+    let o = q.star.live.objs[v.i.to_u64()]
+    for i in 0..o.vals.len() / 2 { if o.vals[2 * i] == k { return o.vals[2 * i + 1] } }
+    let p = q.star.live.objs[k.i.to_u64()]
+    if o.open || p.kind != "" { return StarV {} }
+    let (name, who) = (p.s.clone(), if o.names.len() > 0 { st_shown(o.names[0]) } else { "" })
+    q.sl_err_t(fi, t, "missing-provider", "<target $who> doesn't contain declared provider '$name'")
+}
+/// A label object's text without the directory of its workspace.
+fn st_shown(s: str) -> str { let i = std.text.find(s, "//") ?? return s.clone(); s[i..].clone() }
+
+/// The files a target gives when it is built, when that is known.
+fn Q.sl_files(mut q: Q, v: StarV) -> Option<Vec<StarV>> {
+    if v.k != ST_V_TARGET { return .None }
+    let o = q.star.live.objs[v.i.to_u64()]
+    if o.kind == "file" { return .Some([st_v(ST_V_FILE, o.env.to_i64())]) }
+    if o.kind != "rule" || o.open { return .None }
+    let (p, b) = (o.a, o.b)
+    let di = q.sl_known("DefaultInfo")
+    let had = StarV {}
+    for i in 0..q.star.live.objs[v.i.to_u64()].vals.len() / 2 { if q.star.live.objs[v.i.to_u64()].vals[2 * i] == di { had = q.star.live.objs[v.i.to_u64()].vals[2 * i + 1] } }
+    let r = q.star.live.pkgs[p].tgts[b.to_u64()].rule
+    // Without `files`, what the rule's output attributes name.
+    let plain = q.sl_arg_of(r, "outputs") is .None && !q.sl_yes(r, "executable") && !q.sl_yes(r, "test")
+    for x in q.sl_rule_attrs(r).0 { if x.1.k != ST_V_ATTR || q.star.live.objs[x.1.i.to_u64()].kind.starts_with("output") { plain = false } }
+    if had.k == ST_V_INST { if q.sl_arg_of_inst(had, "files") is .Some(f) && f.k != ST_V_NONE { return if f.k == ST_V_DEPSET && !q.star.live.objs[f.i.to_u64()].open { .Some(q.star.live.objs[f.i.to_u64()].vals.clone()) } else { .None } }; if q.sl_arg_of_inst(had, "executable") is .Some(_) { return .None } }
+    if plain { .Some([]) } else { .None }
+}
+fn Q.sl_arg_of_inst(q: Q, v: StarV, name: str) -> Option<StarV> { let o = q.star.live.objs[v.i.to_u64()]; for i in 0..o.names.len() { if o.names[i] == name { return .Some(o.vals[i + 1]) } }; .None }
+
+fn Q.sl_target_field(mut q: Q, v: StarV, w: str) -> StarV {
+    if w == "label" && q.star.live.objs[v.i.to_u64()].names.len() > 0 {
+        let s = q.star.live.objs[v.i.to_u64()].names[0].clone()
+        let i = std.text.find(s, "//") ?? return StarV {}
+        let c = std.text.find_from(s, ":", i) ?? return StarV {}
+        return q.star.live.obj(StarObj { k: ST_V_LABEL, s: s.clone(), kind: s[i..].clone(), names: [s[c + 1..].clone(), s[i + 2..c].clone(), ""], frozen: true })
+    }
+    if w == "files" { let fs = q.sl_files(v); return if fs is .Some(l) { q.star.live.obj(StarObj { k: ST_V_DEPSET, vals: l, kind: "File", frozen: true, open: l.len() > 1 }) } else { q.star.live.obj(StarObj { k: ST_V_DEPSET, kind: "", open: true, frozen: true }) } }
+    StarV {}
+}
+
+/// Whether an attribute's label is built for one configuration, and so comes as one target.
+fn Q.sl_plain_cfg(q: Q, decl: StarV) -> bool {
+    let c = q.sl_arg_of(decl, "cfg") ?? return true
+    if c.k == ST_V_STR { return true }
+    c.k == ST_V_API && q.star.live.objs[c.i.to_u64()].s.starts_with("config.")
+}
+
+fn Q.sl_ctx_field(mut q: Q, fi: u64, t: u32, v: StarV, w: str) -> StarV {
+    let o = q.star.live.objs[v.i.to_u64()]
+    let (part, p, b) = (o.s.clone(), o.a, o.b)
+    if part == "module_ctx" || part == "bazel_module" || part == "module_tags" || part == "tag" {
+        for i in 0..o.names.len() { if o.names[i] == w { return o.vals[i] } }
+        if o.open { return StarV {} }
+        if part == "module_tags" { return q.sl_err_t(fi, t, "no-member", "unknown tag class $w") }
+        if part == "tag" { return q.sl_err_t(fi, t, "no-member", "unknown attribute $w") }
+        if part == "bazel_module" { return q.sl_err_t(fi, t, "no-member", "'bazel_module' value has no field or method '$w'") }
+        return if q.star.member("module_ctx", w) == NONE { StarV {} } else { q.star.live.obj(StarObj { k: ST_V_FN, s: w.clone(), vals: [v], frozen: true }) }
+    }
+    if part == "actions" { return if q.star.member("actions", w) == NONE { q.sl_err_t(fi, t, "no-member", "'actions' value has no field or method '$w'") } else { q.star.live.obj(StarObj { k: ST_V_FN, s: w.clone(), vals: [v], frozen: true }) } }
+    if part == "ctx" {
+        if w == "label" { let n = q.star.live.pkgs[p].tgts[b.to_u64()].name.clone(); let f = q.star.live.pkgs[p].file; return q.sl_label(f, ":$n") }
+        if w == "attr" || w == "file" || w == "files" || w == "outputs" || w == "actions" { return q.star.live.obj(StarObj { k: ST_V_CTX, s: w.clone(), a: p, b, frozen: true }) }
+        return if q.star.member("ctx", w) == NONE { q.sl_err_t(fi, t, "no-member", "'ctx' value has no field or method '$w'") } else { StarV {} }
+    }
+    if part == "attr" && w == "name" { let n = q.star.live.pkgs[p].tgts[b.to_u64()].name.clone(); return q.star.live.str(n) }
+    let (val, decl, kind) = q.sl_value(p, b.to_u64(), w)
+    if decl.k != ST_V_ATTR { return StarV {} }
+    if part == "outputs" {
+        if kind == "output" { return if val.k == ST_V_STR { let n = q.star.live.text(val); q.star.live.obj(StarObj { k: ST_V_FILE, s: if n.starts_with(":") { n[1..].clone() } else { n }, kind: "declared", frozen: true }) } else if val.k == ST_V_NONE { ST_NOTHING } else { StarV {} } }
+        if kind == "output_list" { return q.star.live.obj(StarObj { k: ST_V_LIST, lost: true, frozen: true }) }
+        let r = q.star.live.pkgs[p].tgts[b.to_u64()].rule
+        return if q.sl_arg_of(r, "outputs") is .None && q.star.live.objs[r.i.to_u64()].kind == "rule" && !q.star.live.objs[r.i.to_u64()].open { q.sl_err_t(fi, t, "no-member", "No attribute '$w' in outputs. Make sure you declared a rule output with this name.") } else { StarV {} }
+    }
+    if kind != "label" && kind != "label_list" { return if part != "attr" || val.k == ST_V_SELECT || kind == "" || kind.contains("label") || kind.starts_with("output") { StarV {} } else { q.sl_plain(val, kind) } }
+    let one = q.sl_plain_cfg(decl) && q.sl_arg_of(q.star.live.pkgs[p].tgts[b.to_u64()].rule, "for_dependency_resolution") is .None
+    let list = q.sl_arg_of(decl, "aspects")
+    if kind == "label" {
+        if part == "attr" && !one { return StarV {} }
+        if val.k == ST_V_NONE { return if part == "files" { q.star.live.obj(StarObj { k: ST_V_LIST, frozen: true }) } else { ST_NOTHING } }
+        let d = if val.k == ST_V_SELECT { StarV {} } else { q.sl_attr_label(p, w, val) }
+        if part == "attr" { return if list is .Some(l) { q.sl_aspects(p, d, l) } else { d } }
+        let fs = q.sl_files(d)
+        if part == "file" { return if fs is .Some(l) && l.len() == 1 { l[0] } else { StarV {} } }
+        return if fs is .Some(l) { q.star.live.obj(StarObj { k: ST_V_LIST, vals: l, frozen: true }) } else { q.star.live.obj(StarObj { k: ST_V_LIST, lost: true, frozen: true }) }
+    }
+    if part == "file" { return StarV {} }
+    let its: Option<Vec<StarV>> = if val.k == ST_V_SELECT { .None } else { q.star.live.items(val) }
+    let l = its ?? return q.star.live.obj(StarObj { k: ST_V_LIST, lost: true, frozen: true })
+    let out: Vec<StarV> = []
+    let lost = false
+    for x in l {
+        let d = q.sl_attr_label(p, w, x)
+        if part == "attr" { out.push(if !one { StarV {} } else if list is .Some(z) { q.sl_aspects(p, d, z) } else { d }) }
+        else if q.sl_files(d) is .Some(fs) { for f in fs { out.push(f) } } else { lost = true }
+    }
+    // With a transition there may be several targets for each label.
+    q.star.live.obj(StarObj { k: ST_V_LIST, vals: out, frozen: true, lost: lost || !one })
+}
+/// A label given in the BUILD file is seen from there; a default is a `Label` or seen from the rule's file.
+fn Q.sl_attr_label(mut q: Q, p: u64, w: str, v: StarV) -> StarV { if w.starts_with("_") && v.k == ST_V_STR { StarV {} } else { q.sl_dep(p, v) } }
+
+/// Values as rules get them: frozen copies.
+fn Q.sl_plain(mut q: Q, v: StarV, kind: str) -> StarV {
+    if kind == "bool" && v.k == ST_V_INT { return st_bool(v.i != 0) }
+    if v.k == ST_V_LIST || v.k == ST_V_TUPLE { return if q.star.live.items(v) is .Some(l) { q.star.live.obj(StarObj { k: ST_V_LIST, vals: l, frozen: true }) } else { q.star.live.obj(StarObj { k: ST_V_LIST, lost: true, frozen: true }) } }
+    if v.k == ST_V_DICT { return if q.star.live.objs[v.i.to_u64()].frozen { v } else { StarV {} } }
+    v
+}
+
+fn Q.sl_action(mut q: Q, me: StarV, name: str, a: StarArgs) -> StarV {
+    if q.star.live.objs[me.i.to_u64()].s == "module_ctx" { return StarV {} }
+    if name == "declare_file" || name == "declare_directory" || name == "declare_symlink" {
+        let x = a.of("filename", 0) ?? return StarV {}
+        if x.k != ST_V_STR { return StarV {} }
+        let w = q.star.live.text(x)
+        if a.by("sibling") is .None && a.pos.len() < 2 && (w == ".." || w.starts_with("../")) { return q.sl_bad(a, "value", "the output file '$w' is not under package directory: it goes up with '..'") }
+        let f = q.star.live.obj(StarObj { k: ST_V_FILE, s: w, kind: "declared", frozen: true })
+        q.star.live.acts.push(f)
+        return f
+    }
+    if name == "args" { return q.star.live.api("Args") }
+    if name == "run" || name == "run_shell" {
+        let o = a.by("outputs") ?? StarV {}
+        if q.star.live.items(o) is .Some(l) { if l.len() == 0 { return q.sl_bad(a, "value", "param 'outputs' may not be empty") }; for f in l { q.sl_made(f) } } else { q.star.live.acts_open = true }
+        return ST_NOTHING
+    }
+    if name == "write" || name == "symlink" || name == "expand_template" { let f = a.of("output", if name == "write" { 0 } else { 99 }) ?? StarV {}; q.sl_made(f); return ST_NOTHING }
+    if name == "do_nothing" { return ST_NOTHING }
+    q.star.live.acts_open = true
+    q.sl_unknown(a)
+    StarV {}
+}
+fn Q.sl_made(mut q: Q, f: StarV) { if f.k == ST_V_FILE { q.star.live.objs[f.i.to_u64()].open = true } else { q.star.live.acts_open = true } }
