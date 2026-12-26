@@ -20,6 +20,8 @@ pub struct Snapshot {
     pub focus: u64 = 0
     pub source: Vec<SourceLine> = []
     pub locals: Tree = Tree {}
+    /// Variables declared further down, which hold nothing yet.
+    pub unset: Vec<str> = []
     /// Printed since the last answer.
     pub output: str = ""
     pub exit_code: Option<i64> = .None
@@ -30,9 +32,13 @@ pub struct Snapshot {
 }
 
 /// Code that came with a toolchain or package rather than the user's own.
-fn foreign(file: str) -> bool {
-    for p in ["/usr/", "/rustc/", "/build/", "/lib/", "/opt/"] { if file.starts_with(p) { return true } }
-    for p in ["/rustlib/src/", "/.cargo/registry/", "/site-packages/", "/dist-packages/", "/lib/python3", "/pkg/mod/", "/go/src/runtime/", "/debugpy/"] { if file.contains(p) { return true } }
+/// Nothing under `base` is, but for packages installed there.
+fn foreign(file: str, base: str) -> bool {
+    for p in ["/site-packages/", "/dist-packages/", "/node_modules/", "/.cargo/registry/", "/pkg/mod/", "/debugpy/"] { if file.contains(p) { return true } }
+    if file.ends_with("/LangserveTest.java") { return true }
+    if base.len() > 1 && file.starts_with("$base/") { return false }
+    for p in ["/usr/", "/rustc/", "/build/", "/lib/", "/opt/", "./nptl/", "./stdlib/", "./signal/", "java/", "javax/", "jdk/", "sun/", "org/junit/", "junit/", "org/hamcrest/", "org/opentest4j/"] { if file.starts_with(p) { return true } }
+    for p in ["/rustlib/src/", "/lib/python3", "/go/src/runtime/", "/go/src/testing/"] { if file.contains(p) { return true } }
     false
 }
 
@@ -64,13 +70,17 @@ pub fn Session.load_stack(mut s: Session, thread: i64, from: u64, count: u64) ->
     out
 }
 
+/// Whether a frame is in the user's own code.
+fn Session.own(s: Session, f: Frame) -> bool { f.readable && !foreign(f.file, s.cwd) }
+
 fn Session.refocus(mut s: Session) {
     s.focus = 0
     if s.frames.len() == 0 { return }
     let died = s.reason != "step" && s.reason != "breakpoint" && s.reason != "function breakpoint" && s.reason != "entry"
     if s.breaks.any({ b => b.hidden && s.hits.contains(b.remote) }) { died = true }
-    if s.frames[0].readable && (!died || !foreign(s.frames[0].file)) { return }
-    for i in 0..s.frames.len() { if s.frames[i].readable && !foreign(s.frames[i].file) { s.focus = i; return } }
+    if s.frames[0].readable && (!died || !foreign(s.frames[0].file, s.cwd)) { return }
+    for i in 0..s.frames.len() { if s.frames[i].readable && !foreign(s.frames[i].file, s.cwd) { s.focus = i; return } }
+    if s.adapter.transport == "jdwp" { for i in 0..s.frames.len() { if s.frames[i].file != "" && !foreign(s.frames[i].file, s.cwd) { s.focus = i; return } }; return }
     for i in 0..s.frames.len() { if s.frames[i].readable { s.focus = i; return } }
 }
 
@@ -128,10 +138,11 @@ pub fn Session.snapshot(mut s: Session) -> Snapshot needs { std.sys.Host } {
     if s.phase is .Stopped { s.look(mut snap) }
     // Looking may have found the debugger gone.
     if s.phase is .Ended { s.finish() }
+    snap.notes.append_move(std.mem.replace(mut s.remarks, []))
     snap.phase = s.phase
     snap.ended = s.ended.clone()
     snap.exit_code = s.exit_code
-    snap.output = s.out.take()
+    snap.output = own_traceback(s.out.take())
     snap
 }
 
@@ -152,15 +163,16 @@ fn Session.look(mut s: Session, mut snap: Snapshot) needs { std.sys.Host } {
             if both != "" { s.detail = both }
         }
     }
-    for b in s.breaks { if s.hits.contains(b.remote) && !b.hidden { snap.hits.push(b.id) } }
-    if s.breaks.any({ b => b.hidden && s.hits.contains(b.remote) }) { snap.reason = "panic" }
+    for b in s.breaks { if s.hits.contains(b.remote) && !b.hidden && (!b.shared || s.picked.contains(b.id)) { snap.hits.push(b.id) } }
+    if s.breaks.any({ b => b.hidden && s.hits.contains(b.remote) }) { snap.reason = if s.adapter.languages.contains("go") { "test failure" } else { "panic" } }
     if s.frames.len() == 0 {
         let r = try s.load_stack(s.thread, 0, FRAMES)
         match r { .Ok(f) => s.frames = f.clone(), .Err(e) => snap.notes.push("no stack: ${e.msg}") }
-        if s.reason == "pause" && !s.frames.any({ f => f.readable && !foreign(f.file) }) { s.find_own_thread(); snap.thread = s.thread }
+        if s.reason == "pause" && !s.frames.any({ f => s.own(f) }) { s.find_own_thread(); snap.thread = s.thread }
         s.refocus()
     }
     if s.adapter.eager && s.reason == "signal" && s.detail == "" { s.detail = s.gdb_signal() }
+    s.explain(mut snap)
     // lldb repeats itself: `step over`, `breakpoint 2.1`.
     if snap.reason == "step" || (snap.hits.len() > 0 && s.detail.starts_with("breakpoint ")) { s.detail = "" }
     snap.detail = s.detail.clone()
@@ -171,8 +183,98 @@ fn Session.look(mut s: Session, mut snap: Snapshot) needs { std.sys.Host } {
         let f = s.frames[s.focus].clone()
         if f.readable { snap.source = source_lines(f.file, f.line, 3) }
         let r = try s.locals_of(f.id, "", Limits { depth: 3, width: 8, total: 160, lazy: true })
-        match r { .Ok(t) => snap.locals = t.clone(), .Err(e) => snap.notes.push("no locals: ${e.msg}") }
+        match r { .Ok(t) => { snap.locals = t.clone(); snap.locals.tidy(); snap.unset = drop_unset(mut snap.locals, f, snap.reason == "exception" || snap.reason == "signal") }, .Err(e) => snap.notes.push("no locals: ${e.msg}") }
     }
+}
+
+/// Puts right what debuggers report crudely: a condition that failed, a C++ exception, a watch that fired.
+fn Session.explain(mut s: Session, mut snap: Snapshot) needs { std.sys.Host } {
+    if s.adapter.languages.contains("go") && s.reason == "exception" && s.detail.contains("evaluating") {
+        snap.reason = "breakpoint"
+        snap.hits = []
+        let why = s.detail.clone()
+        s.detail = ""
+        let at = if s.frames.len() > 0 { s.frames[0].line } else { 0 }
+        for b in s.breaks { if b.condition != "" && (b.at == at || b.line == at) { snap.hits.push(b.id); let c = why.find("could not find symbol value for ") ?? why.len(); s.detail = "its condition '${b.condition}' could not be evaluated on this line${if c < why.len() { ": ${clip(why[c..].trim(), 80)}" } else { "" }}" } }
+        if snap.hits.len() == 0 { snap.reason = "step" }
+    }
+    if s.adapter.eager && snap.hits.len() == 0 && s.reason == "breakpoint" && s.filters.contains("throw") && s.frames.len() > 0 && s.frames[0].name.starts_with("__cxa_") { snap.reason = "exception"; s.detail = s.thrown_text() }
+    s.explain_watch(mut snap)
+}
+
+/// The type and message of the C++ exception that is being thrown, from the arguments of `__cxa_throw`.
+fn Session.thrown_text(mut s: Session) -> str needs { std.sys.Host } {
+    for (obj, info) in [("$$rdi", "$$rsi"), ("$$x0", "$$x1")] {
+        let t = s.gdb("info symbol $info") ?? continue
+        let at = t.find("typeinfo for ") ?? continue
+        let name = t[at + 13..].clone()
+        name = name[..name.find(" in section") ?? name.len()].clone()
+        name = name[..name.find("@") ?? name.len()].trim().clone()
+        // Slot 2 of the vtable of anything derived from std::exception.
+        let slot = "((long*)*(long*)$obj)[2]"
+        let what = s.gdb("info symbol $slot") ?? ""
+        if !what.contains("::what() const") { return name }
+        let m = s.gdb("p ((char*(*)(void*))($slot))($obj)") ?? ""
+        let q = m.find("\"") ?? return name
+        return "$name: ${m[q..].trim()}"
+    }
+    ""
+}
+
+/// Runs one command on gdb's own command line and answers what it printed.
+fn Session.gdb(mut s: Session, command: str) -> str needs { std.sys.Host } fails { Fault } {
+    let o = Obj.new()
+    o.s("expression", command)
+    o.s("context", "repl")
+    if s.focus < s.frames.len() { o.n("frameId", s.frames[s.focus].id) }
+    let phase = s.phase
+    let (reason, detail, hits) = (s.reason.clone(), s.detail.clone(), s.hits.clone())
+    let r = try s.ask("evaluate", o.done())
+    // A call into the program shows up as going on and stopping again.
+    if !(s.phase is .Ended) { s.phase = phase; s.reason = reason; s.detail = detail; s.hits = hits }
+    match r { .Ok(v) => text_of(v, "result"), .Err(e) => fail Fault { msg: e.msg.clone() } }
+}
+
+fn has_word(line: str, w: str) -> bool {
+    let i: u64 = 0
+    while (try line.find_from(w, i)).ok() is .Some(at) {
+        let e = at + w.len()
+        if (at == 0 || !is_word(line.byte(at - 1))) && (e >= line.len() || !is_word(line.byte(e))) { return true }
+        i = e
+    }
+    false
+}
+
+/// Takes out of the locals what says nothing: a compiler's own variables, results not returned yet,
+/// and those that C and C++ show before their declaration was reached. Answers the names of the last.
+/// After a crash the line itself has run in part, so what it declares counts too.
+fn drop_unset(mut t: Tree, f: Frame, crashed: bool) -> Vec<str> needs { std.sys.Host } {
+    let keep: Vec<u64> = []
+    for r in t.roots { if !(t.nodes[r].name.starts_with("~r") || t.nodes[r].name.starts_with("__for_") || t.nodes[r].name.starts_with("__range") || t.nodes[r].name.starts_with("__begin") || t.nodes[r].name.starts_with("__end")) { keep.push(r) } }
+    t.roots = keep
+    let out: Vec<str> = []
+    if !f.readable || ![".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp"].any({ e => f.file.ends_with(e) }) { return out }
+    // What is not mentioned between the start of the function and here is still to come.
+    let above: Vec<str> = []
+    let around: u64 = 400
+    let start = f.line <= 400
+    for l in source_lines(f.file, f.line, around) {
+        if l.number.to_i64() > f.line || (l.number.to_i64() == f.line && !crashed) { break }
+        let c: u8 = if l.text.len() > 0 { l.text.byte(0) } else { ' ' }
+        if c != ' ' && c != '\t' && c != '{' && c != '#' && c != ')' && c != '/' && c != '*' { above = []; start = true }
+        above.push(l.text.clone())
+    }
+    if !start { return out }
+    // Only the signature itself: nothing is known when the function starts here.
+    let first = source_lines(f.file, f.line, 0)
+    if first.len() > 0 && first[0].text != "" && first[0].text.byte(0) != ' ' && first[0].text.byte(0) != '\t' { above.push(first[0].text.clone()) }
+    let left: Vec<u64> = []
+    for r in t.roots {
+        let n = t.nodes[r].name.clone()
+        if n == "" || !is_word(n.byte(0)) || n == "this" || above.any({ l => has_word(l, n) }) { left.push(r) } else { out.push(n) }
+    }
+    t.roots = left
+    out
 }
 
 /// After a pause in a thread of the runtime or a library: moves to one that runs the user's code.
@@ -184,7 +286,7 @@ fn Session.find_own_thread(mut s: Session) needs { std.sys.Host } {
         if t == s.thread { continue }
         let kept = s.total_frames
         let fs: Vec<Frame> = s.load_stack(t, 0, FRAMES) ?? []
-        if fs.any({ f => f.readable && !foreign(f.file) }) { s.thread = t; s.frames = fs.clone(); return }
+        if fs.any({ f => s.own(f) }) { s.thread = t; s.frames = fs.clone(); return }
         s.total_frames = kept
     }
 }
@@ -195,9 +297,9 @@ fn Session.settle_pause(mut s: Session, wait: u64) needs { std.sys.Host } fails 
     for _ in 0..4 {
         if !(s.phase is .Stopped) || s.reason != "pause" { return }
         s.frames = s.load_stack(s.thread, 0, FRAMES)?
-        if s.frames.any({ f => f.readable && !foreign(f.file) }) { return }
+        if s.frames.any({ f => s.own(f) }) { return }
         s.find_own_thread()
-        if s.frames.any({ f => f.readable && !foreign(f.file) }) { return }
+        if s.frames.any({ f => s.own(f) }) { return }
         s.go("continue", s.thread)?
         if s.settle(15_000_000) { return }
         s.halt(wait)?
@@ -248,26 +350,12 @@ pub fn Snapshot.text(s: Snapshot) -> str {
                 let here = s.frames[s.focus].line == l.number.to_i64()
                 out.push("${if here { ">" } else { " " }}${pad(l.number, 5)} | ${l.text}\n")
             }
-            if s.frames.len() > 0 {
-                out.push("stack:\n")
-                let n: u64 = 0
-                // Below the program's own start there is only the runtime.
-                let last: u64 = s.frames.len()
-                for i in 0..s.frames.len() { if s.frames[i].readable { last = i + 1 } }
-                for i in 0..s.frames.len() { if s.frames[i].readable && !foreign(s.frames[i].file) { last = i + 1 } }
-                if last <= s.focus { last = s.focus + 1 }
-                for i in 0..last {
-                    if n >= 8 && i != s.focus { continue }
-                    n += 1
-                    out.push("${if i == s.focus { "* " } else { "  " }}#$i ${clip(s.frames[i].name, 160)}${place(s.frames[i], s.base)}\n")
-                }
-                let rest = s.frames.len() - n + s.more_frames
-                if rest > 0 { out.push("  ... $rest more\n") }
-            }
+            if s.frames.len() > 0 { out.push("stack:\n"); s.stack_text(mut out) }
             if s.locals.roots.len() > 0 {
                 out.push(if s.focus == 0 { "locals:\n" } else { "locals of #${s.focus}:\n" })
                 out.push(tree_text(s.locals, false, 4000))
             }
+            if s.unset.len() > 0 { out.push("not set yet: ${clip(std.text.join(s.unset, ", "), 200)}\n") }
         },
     }
     for n in s.notes { out.push("note: $n\n") }
@@ -278,6 +366,29 @@ pub fn Snapshot.text(s: Snapshot) -> str {
         if !t.ends_with("\n") { out.push("\n") }
     }
     out
+}
+
+/// The user's own frames, the top one and the one shown; a run of others is only counted.
+fn Snapshot.stack_text(s: Snapshot, mut out: str) {
+    let own: Vec<bool> = [f.readable && !foreign(f.file, s.base) for f in s.frames]
+    let any = own.contains(true)
+    let end = s.frames.len()
+    // Below the program's own start there is only the runtime.
+    if any { while end > 0 && !own[end - 1] { end -= 1 }; if end <= s.focus { end = s.focus + 1 } }
+    let shown: u64 = 0
+    let i: u64 = 0
+    while i < end {
+        if shown >= 10 && i < s.focus { i = s.focus; continue }
+        if shown >= 10 && i != s.focus { break }
+        let k = i
+        while any && k < end && k > 0 && !own[k] && k != s.focus { k += 1 }
+        if k > i + 1 { out.push("  ... ${k - i} library frames\n"); i = k; continue }
+        shown += 1
+        out.push("${if i == s.focus { "* " } else { "  " }}#$i ${clip(s.frames[i].name, 160)}${place(s.frames[i], s.base)}\n")
+        i += 1
+    }
+    let rest = end - i + s.more_frames
+    if rest > 0 { out.push("  ... $rest more\n") }
 }
 
 pub fn tree_text(t: Tree, wide: bool, max: u64) -> str {

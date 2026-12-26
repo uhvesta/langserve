@@ -1,0 +1,945 @@
+/// Markdown's block structure (CommonMark 0.31 with GitHub's tables and footnotes, and front
+/// matter): one pass over the lines. A shallow pass keeps headings, anchors and the names of linked
+/// files; a deep one also keeps code blocks, tables and the ranges that hold inline text, from
+/// which `markdown_inline` reads the links.
+namespace langserve
+
+@derive(Copy)
+pub struct MdHead {
+    /// The construct, and its text without the marks around it.
+    pub at: u32
+    pub end: u32
+    pub a: u32
+    pub b: u32
+    pub level: u8
+    /// Written as `<h2>`.
+    pub html: bool = false
+}
+
+@derive(Copy)
+pub struct MdCode {
+    pub at: u32
+    pub end: u32
+    /// The info string after the fence.
+    pub info_a: u32
+    pub info_b: u32
+    /// The lines inside.
+    pub a: u32
+    pub b: u32
+    pub fenced: bool
+    /// Columns that the lines inside may be indented by, at most, without it counting.
+    pub indent: u32
+}
+
+/// `[label]: destination`, or a footnote's `[^label]:`.
+@derive(Copy)
+pub struct MdDef {
+    pub at: u32
+    pub end: u32
+    pub la: u32
+    pub lb: u32
+    pub da: u32
+    pub db: u32
+    pub h: u64
+    pub note: bool
+}
+
+/// A run of bytes of the source.
+@derive(Copy)
+pub struct MdRun { pub a: u32, pub b: u32 }
+
+/// A block that holds others.
+@derive(Copy)
+struct MdBox { kind: u8, indent: u32, empty: bool }
+
+const BX_QUOTE: u8 = 1
+const BX_ITEM: u8 = 2
+const BX_NOTE: u8 = 3
+
+const LF_NONE: u8 = 0
+const LF_PARA: u8 = 1
+const LF_FENCE: u8 = 2
+const LF_HTML: u8 = 3
+const LF_ICODE: u8 = 4
+const LF_TABLE: u8 = 5
+
+pub struct MdDoc {
+    pub heads: Vec<MdHead>
+    pub defs: Vec<MdDef>
+    /// Values of `id` and `name` attributes and of `{#id}` after a heading.
+    pub anchors: Vec<MdRun>
+    /// Shallow: hashes of the stems and directories of linked files.
+    pub uses: Vec<u32>
+    pub codes: Vec<MdCode>
+    pub flows: Vec<MdRun>
+    pub htmls: Vec<MdRun>
+    pub tables: Vec<MdRun>
+    pub front: MdRun
+    /// Deep: quote marks that stand inside running text.
+    pub marks: Vec<u32>
+    /// Deep, from the running text: links, code spans, and references to labels nothing defines.
+    pub links: Vec<MdLink>
+    pub spans: Vec<MdRun>
+    pub misses: Vec<MdLink>
+}
+
+pub fn MdDoc.new() -> MdDoc { MdDoc { heads: [], defs: [], anchors: [], uses: [], codes: [], flows: [], htmls: [], tables: [], front: MdRun { a: 0, b: 0 }, marks: [], links: [], spans: [], misses: [] } }
+
+struct MdP {
+    src: [u8]
+    n: u64
+    deep: bool
+    d: MdDoc
+    boxes: Vec<MdBox>
+    leaf: u8
+    /// Paragraph or table: where it starts, where its last line starts and ends.
+    pa: u32
+    pl: u32
+    pe: u32
+    quoted: bool
+    /// Fence: its character, length and indent. HTML: which kind of block.
+    ch: u8
+    len: u64
+    find: u32
+    code: MdCode
+    /// The cursor within the line: byte, column, end of the line without its break.
+    i: u64
+    col: u32
+    e: u64
+    /// The next byte that is not a space, and how many columns away.
+    nn: u64
+    ind: u32
+}
+
+/// First bytes of a line that can only begin or continue a paragraph.
+priv fn md_plain_bytes() -> [bool; 256] {
+    let t: [bool; 256] = [false; 256]
+    for i in 0..256u64 {
+        let c = i.to_u8()
+        t[i] = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 128 || c == '(' || c == ')' || c == '"' || c == '\'' || c == '.' || c == ',' || c == ';' || c == '!' || c == '?' || c == '$' || c == '%' || c == '&' || c == '/' || c == '@' || c == '\\' || c == ']' || c == '^' || c == '{' || c == '}'
+    }
+    t
+}
+const MD_PLAIN: [bool; 256] = md_plain_bytes()
+
+@inline fn md_space(c: u8) -> bool { c == ' ' || c == '\t' }
+@inline fn md_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 }
+@inline fn md_alpha(c: u8) -> bool { let l = c | 32; l >= 'a' && l <= 'z' }
+@inline fn md_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline fn md_punct(c: u8) -> bool { c >= 33 && c <= 47 || c >= 58 && c <= 64 || c >= 91 && c <= 96 || c >= 123 && c <= 126 }
+
+pub fn md_blocks(src: [u8], deep: bool) -> MdDoc {
+    let zero = MdCode { at: 0, end: 0, info_a: 0, info_b: 0, a: 0, b: 0, fenced: false, indent: 0 }
+    let p = MdP { src, n: src.len(), deep, d: MdDoc.new(), boxes: [], leaf: LF_NONE, pa: 0, pl: 0, pe: 0, quoted: false, ch: 0, len: 0, find: 0, code: zero, i: 0, col: 0, e: 0, nn: 0, ind: 0 }
+    let i = p.front_matter()
+    // A byte order mark.
+    if i == 0 && src.len() > 2 && src[0] == 239 && src[1] == 187 && src[2] == 191 { i = 3 }
+    while i < p.n {
+        let c = src[i]
+        if p.leaf <= LF_PARA && p.boxes.is_empty() {
+            if MD_PLAIN[c.to_u64()] {
+                if p.leaf == LF_NONE { p.leaf = LF_PARA; p.pa = i.to_u32(); p.quoted = false }
+                p.pl = i.to_u32()
+                let e = p.look(i)
+                p.pe = p.trim(e, i)
+                i = e + 1
+                continue
+            }
+            if c == '\n' { p.close(); i += 1; continue }
+        }
+        let e = std.bytes.find_byte(src, i, p.n, '\n')
+        p.line(i, e)
+        i = e + 1
+    }
+    p.close()
+    let MdP { d, .. } = move p
+    d
+}
+
+/// `e` without a carriage return, never before `from`.
+@inline fn MdP.trim(p: MdP, e: u64, from: u64) -> u32 { if e > from && p.src[e - 1] == '\r' { (e - 1).to_u32() } else { e.to_u32() } }
+
+/// Skips `---` or `+++` front matter. Answers where the text starts.
+priv fn MdP.front_matter(mut p: MdP) -> u64 {
+    if p.n < 8 || !(p.src[0] == '-' || p.src[0] == '+') || p.src[1] != p.src[0] || p.src[2] != p.src[0] { return 0 }
+    let i = std.bytes.find_byte(p.src, 0, p.n, '\n')
+    if p.trim(i, 0) != 3 || i + 1 >= p.n { return 0 }
+    // A rule is followed by a blank line or prose; metadata by a key, a comment or the end.
+    let first = true
+    i += 1
+    while i < p.n {
+        let e = std.bytes.find_byte(p.src, i, p.n, '\n')
+        let t = p.trim(e, i).to_u64()
+        if t == i + 3 && p.src[i] == p.src[i + 1] && p.src[i] == p.src[i + 2] && (p.src[i] == p.src[0] || p.src[0] == '-' && p.src[i] == '.') {
+            p.d.front = MdRun { a: 0, b: t.to_u32() }
+            return if e < p.n { e + 1 } else { p.n }
+        }
+        if first {
+            if t == i { return 0 }
+            let k = i
+            while k < t && p.src[k] != ':' && p.src[k] != '=' { k += 1 }
+            if k == t && p.src[i] != '#' && p.src[i] != '[' { return 0 }
+            first = false
+        }
+        i = e + 1
+    }
+    0
+}
+
+/// Goes over running text from `i` to the end of its line, which it answers. Takes note of tags
+/// and, in a shallow pass, of the files that links name.
+fn MdP.look(mut p: MdP, from: u64) -> u64 {
+    let i = from
+    loop {
+        i = if p.deep { std.bytes.find_byte2(p.src, i, p.n, '\n', '<') } else { std.bytes.find_byte3(p.src, i, p.n, '\n', ']', '<') }
+        if i >= p.n { return p.n }
+        let c = p.src[i]
+        if c == '\n' { return i }
+        if c == '<' { p.tag(i, from); i += 1; continue }
+        i += 1
+        if i >= p.n { return p.n }
+        if p.src[i] == '(' { p.names(i + 1) }
+        else if p.src[i] == ':' { i += 1; while i < p.n && md_space(p.src[i]) { i += 1 }; p.names(i) }
+    }
+}
+
+/// Keeps the stem and the directory of the local path that starts at `i`: the names by which a
+/// file that comes or goes is known.
+fn MdP.names(mut p: MdP, from: u64) {
+    let i = from
+    if i < p.n && p.src[i] == '<' { i += 1 }
+    if i + 4 < p.n && p.src[i] == 'h' && p.src[i + 1] == 't' && p.src[i + 2] == 't' && p.src[i + 3] == 'p' { return }
+    let a = i
+    let stem = i
+    let dir = i
+    let dot: u64 = 0
+    while i < p.n {
+        let c = p.src[i]
+        if c == '#' {
+            // The anchor, whose heading may change.
+            let e = i + 1
+            while e < p.n && p.src[e] > ' ' && p.src[e] != ')' && p.src[e] != '>' && p.src[e] != '"' && p.src[e] != '\'' { e += 1 }
+            let h = md_anchor_hash(std.bytes.of_str(md_percent(p.src[i + 1..e])))
+            p.d.uses.push(h)
+        }
+        if c <= ' ' || c == ')' || c == '#' || c == '?' || c == '>' || c == '"' || c == '\'' { break }
+        if c == ':' { return }
+        if c == '/' { dir = stem; stem = i + 1; dot = 0 } else if c == '.' && dot == 0 && i > stem { dot = i }
+        i += 1
+    }
+    if i == a { return }
+    let file = if stem < i { md_word(p.src[stem..if dot > 0 { dot } else { i }]) } else { 0 }
+    let up = if stem > dir + 1 { md_word(p.src[dir..stem - 1]) } else { 0 }
+    if file != 0 { p.d.uses.push(file) }
+    if up != 0 { p.d.uses.push(up) }
+}
+
+/// `hash` of a path segment, with `%20` read as what it stands for.
+fn md_word(s: [u8]) -> u32 {
+    for c in s { if c == '%' { return hash(std.bytes.of_str(md_percent(s))) } }
+    hash(s)
+}
+
+/// Attributes of the tag that opens at `i` that others refer to.
+fn MdP.tag(mut p: MdP, i: u64, from: u64) {
+    if i + 3 >= p.n || !md_alpha(p.src[i + 1]) || i > from && p.src[i - 1] == '`' { return }
+    let k = i + 1
+    while k < p.n && (md_alpha(p.src[k]) || md_digit(p.src[k]) || p.src[k] == '-') { k += 1 }
+    let head = k == i + 3 && (p.src[i + 1] | 32) == 'h' && p.src[i + 2] >= '1' && p.src[i + 2] <= '6'
+    if k >= p.n || !(md_blank(p.src[k]) || head && p.src[k] == '>') { return }
+    let ids: Vec<MdRun> = []
+    let refs: Vec<u64> = []
+    let deep = p.deep
+    let end = md_attrs(p.src, k, p.n, { na, nb, va, vb =>
+        if md_is(p.src[na..nb], "id") || md_is(p.src[na..nb], "name") { if vb > va { ids.push(MdRun { a: va.to_u32(), b: vb.to_u32() }) } }
+        else if !deep && (md_is(p.src[na..nb], "href") || md_is(p.src[na..nb], "src")) { refs.push(va) }
+    })
+    for r in ids { p.d.anchors.push(r) }
+    for r in refs { p.names(r) }
+    if !head || end == 0 { return }
+    let z = end
+    let stop = if z + 2000 < p.n { z + 2000 } else { p.n }
+    while z + 3 < stop && !(p.src[z] == '<' && p.src[z + 1] == '/' && (p.src[z + 2] | 32) == 'h' && p.src[z + 3] == p.src[i + 2]) { z += 1 }
+    if z + 3 >= stop { return }
+    p.d.heads.push(MdHead { at: i.to_u32(), end: z.to_u32(), a: end.to_u32(), b: z.to_u32(), level: p.src[i + 2] - '0', html: true })
+}
+
+/// Whether `a` is the lower-case word `b`, whatever its case.
+fn md_is(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if (a[i] | 32) != b.byte(i) { return false } }
+    true
+}
+
+/// Gives `each` the range of every attribute's name and value in the tag whose name ends at `k`.
+/// Answers the position after its `>`, or 0 when it does not end.
+fn md_attrs(s: [u8], k: u64, n: u64, each: |u64, u64, u64, u64| -> ()) -> u64 {
+    let i = k
+    let count: u64 = 0
+    while i < n && count < 200 {
+        count += 1
+        while i < n && (md_blank(s[i]) || s[i] == '/') { i += 1 }
+        if i >= n { return 0 }
+        if s[i] == '>' { return i + 1 }
+        let a = i
+        while i < n && !md_blank(s[i]) && s[i] != '=' && s[i] != '>' && s[i] != '<' && s[i] != '`' && !(s[i] == '/' && i + 1 < n && s[i + 1] == '>') { i += 1 }
+        if i == a { return 0 }
+        let b = i
+        while i < n && md_blank(s[i]) { i += 1 }
+        if i >= n || s[i] != '=' { continue }
+        i += 1
+        while i < n && md_blank(s[i]) { i += 1 }
+        if i >= n { return 0 }
+        let q = s[i]
+        if q == '"' || q == '\'' {
+            let e = std.bytes.find_byte(s, i + 1, if i + 5000 < n { i + 5000 } else { n }, q)
+            if e >= n || s[e] != q { return 0 }
+            each(a, b, i + 1, e)
+            i = e + 1
+        } else {
+            let v = i
+            while i < n && !md_blank(s[i]) && s[i] != '>' { i += 1 }
+            each(a, b, v, i)
+        }
+    }
+    0
+}
+
+/// Moves the cursor `count` columns on, which may end inside a tab.
+fn MdP.step(mut p: MdP, count: u32) {
+    let left = count
+    while left > 0 && p.i < p.e {
+        if p.src[p.i] == '\t' {
+            let w = 4 - p.col % 4
+            if w > left { p.col += left; return }
+            p.col += w
+            left -= w
+        } else { p.col += 1; left -= 1 }
+        p.i += 1
+    }
+}
+
+/// Finds the next byte that is not a space.
+fn MdP.ahead(mut p: MdP) {
+    let k = p.i
+    let c = p.col
+    while k < p.e {
+        if p.src[k] == ' ' { c += 1 } else if p.src[k] == '\t' { c += 4 - c % 4 } else { break }
+        k += 1
+    }
+    p.nn = k
+    p.ind = c - p.col
+}
+
+@inline fn MdP.go(mut p: MdP) { p.i = p.nn; p.col += p.ind; p.ind = 0 }
+
+fn MdP.open(mut p: MdP, kind: u8, indent: u32) {
+    if p.boxes.len() < 200 { p.boxes.push(MdBox { kind, indent, empty: true }) }
+}
+
+/// Ends the open leaf and every box past the first `keep`, and notes that something follows in the
+/// last one left.
+fn MdP.shut(mut p: MdP, keep: u64) {
+    p.close()
+    if keep < p.boxes.len() { p.boxes.truncate(keep) }
+    if keep > 0 && p.boxes.len() > 0 { p.boxes[p.boxes.len() - 1].empty = false }
+}
+
+fn MdP.in_quote(p: MdP) -> bool { for b in p.boxes { if b.kind == BX_QUOTE { return true } }; false }
+
+/// One line, `[from, to)` without its break.
+fn MdP.line(mut p: MdP, from: u64, to: u64) {
+    p.i = from
+    p.col = 0
+    p.e = p.trim(to, from).to_u64()
+    let kept: u64 = 0
+    let marks0 = p.d.marks.len()
+    while kept < p.boxes.len() {
+        let b = p.boxes[kept]
+        p.ahead()
+        if b.kind == BX_QUOTE {
+            if p.ind > 3 || p.nn >= p.e || p.src[p.nn] != '>' { break }
+            if p.deep { p.d.marks.push(p.nn.to_u32()) }
+            p.go()
+            p.step(1)
+            if p.i < p.e && md_space(p.src[p.i]) { p.step(1) }
+        } else if p.nn >= p.e {
+            if b.empty && b.kind == BX_ITEM { break }
+            p.go()
+        } else if p.ind >= b.indent { p.step(b.indent) } else { break }
+        kept += 1
+    }
+    p.ahead()
+    let all = kept == p.boxes.len()
+    let blank = p.nn >= p.e
+    if all && p.leaf == LF_FENCE {
+        if p.ind <= 3 && !blank && p.src[p.nn] == p.ch {
+            let k = p.nn
+            while k < p.e && p.src[k] == p.ch { k += 1 }
+            let run = k - p.nn
+            while k < p.e && md_space(p.src[k]) { k += 1 }
+            if run >= p.len && k == p.e { p.code.end = p.e.to_u32(); p.close(); return }
+        }
+        p.code.b = p.e.to_u32()
+        p.code.end = p.e.to_u32()
+        return
+    }
+    if all && p.leaf == LF_HTML {
+        if !(p.ch >= 6 && blank) {
+            p.pe = p.e.to_u32()
+            p.tags(p.i)
+            if p.ch < 6 && md_html_ends(p.src[p.i..p.e], p.ch) { p.close() }
+            return
+        }
+        p.close()
+        return
+    }
+    if all && p.leaf == LF_ICODE {
+        if blank { return }
+        if p.ind >= 4 { p.code.b = p.e.to_u32(); p.code.end = p.e.to_u32(); return }
+        p.close()
+    }
+    // What starts here.
+    while p.nn < p.e {
+        if p.ind >= 4 {
+            if p.leaf == LF_PARA || p.leaf == LF_TABLE && kept == p.boxes.len() { break }
+            p.shut(kept)
+            p.leaf = LF_ICODE
+            p.step(4)
+            let a = p.i.to_u32()
+            p.code = MdCode { at: a, end: p.e.to_u32(), info_a: a, info_b: a, a, b: p.e.to_u32(), fenced: false, indent: 0 }
+            return
+        }
+        let c = p.src[p.nn]
+        let here = p.leaf == LF_PARA && kept == p.boxes.len()
+        if c == '>' {
+            p.shut(kept)
+            p.go()
+            p.step(1)
+            if p.i < p.e && md_space(p.src[p.i]) { p.step(1) }
+            p.open(BX_QUOTE, 0)
+        } else if c == '#' && p.atx(kept) { return }
+        else if (c == '`' || c == '~') && p.fence(kept) { return }
+        else if c == '<' && p.html(kept) { return }
+        else if here && (c == '=' || c == '-') && p.setext() { return }
+        else if (c == '-' || c == '*' || c == '_') && p.rule() { p.shut(kept); return }
+        else if (c == '-' || c == '*' || c == '+' || md_digit(c)) && p.item(kept, here) {}
+        else if c == '[' && p.note(kept) {}
+        else if here && (c == '|' || c == '-' || c == ':') && p.table() { return }
+        else { break }
+        kept = p.boxes.len()
+        p.ahead()
+    }
+    if p.nn >= p.e {
+        // Blank. An item that starts with a blank line may still get its text on the next.
+        if kept < p.boxes.len() { p.shut(kept) } else if p.leaf == LF_PARA || p.leaf == LF_TABLE { p.close() }
+        return
+    }
+    if p.leaf == LF_PARA {
+        // A line that leaves a box out may still continue its paragraph.
+        p.pl = p.nn.to_u32()
+        p.pe = p.e.to_u32()
+    } else if p.leaf == LF_TABLE && kept == p.boxes.len() {
+        p.row(p.nn.to_u32(), p.e.to_u32())
+        p.pe = p.e.to_u32()
+    } else {
+        p.shut(kept)
+        p.leaf = LF_PARA
+        p.quoted = p.in_quote()
+        if p.deep { p.d.marks.truncate(marks0) }
+        p.pa = p.nn.to_u32()
+        p.pl = p.pa
+        p.pe = p.e.to_u32()
+    }
+    let _ = p.look(p.nn)
+}
+
+/// Looks at the tags of a line of HTML.
+fn MdP.tags(mut p: MdP, from: u64) {
+    let i = from
+    while i < p.e {
+        i = std.bytes.find_byte(p.src, i, p.e, '<')
+        if i >= p.e { return }
+        p.tag(i, from)
+        i += 1
+    }
+}
+
+fn MdP.close(mut p: MdP) {
+    let was = p.leaf
+    p.leaf = LF_NONE
+    if was == LF_PARA {
+        let a = p.definitions()
+        if a < p.pe && p.deep { p.d.flows.push(MdRun { a, b: p.pe }) }
+    } else if was == LF_FENCE || was == LF_ICODE { if p.deep { p.d.codes.push(p.code) } }
+    else if was == LF_HTML { if p.deep { p.d.htmls.push(MdRun { a: p.pa, b: p.pe }) } }
+    else if was == LF_TABLE { if p.deep { p.d.tables.push(MdRun { a: p.pa, b: p.pe }) } }
+}
+
+/// Takes the link reference definitions off the front of the open paragraph. Answers where the
+/// rest starts.
+fn MdP.definitions(mut p: MdP) -> u32 {
+    let i = p.pa.to_u64()
+    let e = p.pe.to_u64()
+    while i < e && p.src[i] == '[' {
+        let d = md_definition(p.src, i, e, p.quoted) ?? break
+        p.d.defs.push(d.0)
+        i = md_skip(p.src, d.1, e, p.quoted)
+    }
+    i.to_u32()
+}
+
+/// Past spaces, line breaks and, in a quotation, its marks after a break.
+fn md_skip(s: [u8], from: u64, e: u64, quoted: bool) -> u64 {
+    let i = from
+    let nl = false
+    while i < e && (md_blank(s[i]) || quoted && nl && s[i] == '>') { if s[i] == '\n' { nl = true }; i += 1 }
+    i
+}
+
+/// Reads one definition at `i`. Answers it and where its last line ends.
+fn md_definition(s: [u8], i: u64, e: u64, quoted: bool) -> Option<(MdDef, u64)> {
+    let lb = md_label(s, i, e) ?? return .None
+    if lb + 1 >= e || s[lb + 1] != ':' { return .None }
+    let k = md_skip(s, lb + 2, e, quoted)
+    let (da, db, after) = md_dest(s, k, e) ?? return .None
+    if after == k { return .None }
+    let d = MdDef { at: i.to_u32(), end: after.to_u32(), la: (i + 1).to_u32(), lb: lb.to_u32(), da: da.to_u32(), db: db.to_u32(), h: md_label_hash(s[i + 1..lb]), note: false }
+    // The rest of this line must be blank, unless a title follows.
+    let z = after
+    while z < e && (md_space(s[z]) || s[z] == '\r') { z += 1 }
+    let ends = z >= e || s[z] == '\n'
+    let t = md_skip(s, after, e, quoted)
+    if t < e && t > after && md_title(s, t, e) is .Some(x) {
+        let y = x
+        while y < e && (md_space(s[y]) || s[y] == '\r') { y += 1 }
+        if y >= e || s[y] == '\n' { d.end = x.to_u32(); return .Some((d, y)) }
+    }
+    if ends { .Some((d, z)) } else { .None }
+}
+
+/// The `]` that ends the label which opens at `i`.
+fn md_label(s: [u8], i: u64, e: u64) -> Option<u64> {
+    let k = i + 1
+    let some = false
+    while k < e && k - i < 1001 {
+        let c = s[k]
+        if c == '\\' && k + 1 < e && md_punct(s[k + 1]) { k += 2; some = true; continue }
+        if c == '[' { return .None }
+        if c == ']' { return if some { .Some(k) } else { .None } }
+        if !md_blank(c) { some = true }
+        k += 1
+    }
+    .None
+}
+
+/// A link's destination at `i`: its range, and the position after it.
+fn md_dest(s: [u8], i: u64, e: u64) -> Option<(u64, u64, u64)> {
+    if i >= e { return .None }
+    let k = i
+    if s[i] == '<' {
+        k += 1
+        while k < e {
+            if s[k] == '\\' { k += 2; continue }
+            if s[k] == '>' { return .Some((i + 1, k, k + 1)) }
+            if s[k] == '<' || s[k] == '\n' { return .None }
+            k += 1
+        }
+        return .None
+    }
+    let d: u64 = 0
+    while k < e {
+        let c = s[k]
+        if c == '\\' && k + 1 < e && md_punct(s[k + 1]) { k += 2; continue }
+        if c <= ' ' || c == 127 { break }
+        if c == '(' { d += 1; if d > 32 { return .None } }
+        else if c == ')' { if d == 0 { break }; d -= 1 }
+        k += 1
+    }
+    if d != 0 { return .None }
+    .Some((i, k, k))
+}
+
+/// The position after the title at `i`.
+fn md_title(s: [u8], i: u64, e: u64) -> Option<u64> {
+    if i >= e { return .None }
+    let o = s[i]
+    if o != '"' && o != '\'' && o != '(' { return .None }
+    let c = if o == '(' { ')' } else { o }
+    let k = i + 1
+    while k < e {
+        if s[k] == '\\' { k += 2; continue }
+        if s[k] == c { return .Some(k + 1) }
+        if s[k] == '(' && o == '(' { return .None }
+        k += 1
+    }
+    .None
+}
+
+/// Labels match without regard to case and to how their words are spaced.
+@overflow(wrap)
+pub fn md_label_hash(l: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    let gap = false
+    let any = false
+    let i: u64 = 0
+    while i < l.len() {
+        let c = l[i]
+        if md_blank(c) { gap = any; i += 1; continue }
+        if gap { h = (h ^ 32) * 1099511628211; gap = false }
+        any = true
+        if c < 128 {
+            h = (h ^ (if c >= 'A' && c <= 'Z' { c | 32 } else { c }).to_u64()) * 1099511628211
+            i += 1
+            continue
+        }
+        let (ch, n) = md_char(l, i)
+        i += n
+        // Both sharp s fold to `ss`.
+        if ch == 223 || ch == 7838 { h = (h ^ 's') * 1099511628211; h = (h ^ 's') * 1099511628211; continue }
+        h = (h ^ (md_fold(ch).to_u64() + 256)) * 1099511628211
+    }
+    h
+}
+
+/// The character at `i` and its length in bytes.
+fn md_char(s: [u8], i: u64) -> (u32, u64) {
+    let c = s[i].to_u32()
+    let n: u64 = if c < 0xC0 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    if n == 1 || i + n > s.len() { return (if c < 128 { c } else { 0xFFFD }, 1) }
+    let v = c & (if n == 2 { 0x1F } else if n == 3 { 0x0F } else { 0x07 })
+    for k in 1..n {
+        let x = s[i + k].to_u32()
+        if x & 0xC0 != 0x80 { return (0xFFFD, 1) }
+        v = (v << 6) | (x & 0x3F)
+    }
+    if v > 0x10FFFF || v >= 0xD800 && v < 0xE000 { return (0xFFFD, 1) }
+    (v, n)
+}
+
+fn MdP.atx(mut p: MdP, kept: u64) -> bool {
+    let k = p.nn
+    while k < p.e && p.src[k] == '#' { k += 1 }
+    let level = k - p.nn
+    if level > 6 || k < p.e && !md_space(p.src[k]) { return false }
+    while k < p.e && md_space(p.src[k]) { k += 1 }
+    let b = p.e
+    while b > k && md_space(p.src[b - 1]) { b -= 1 }
+    // Closing marks count when a space, or nothing, comes before them.
+    let z = b
+    while z > k && p.src[z - 1] == '#' { z -= 1 }
+    if z == k { b = z } else if z < b && md_space(p.src[z - 1]) { b = z; while b > k && md_space(p.src[b - 1]) { b -= 1 } }
+    let at = p.nn
+    p.shut(kept)
+    p.heading(at.to_u32(), k.to_u32(), b.to_u32(), level.to_u8())
+    let _ = p.look(k)
+    true
+}
+
+fn MdP.heading(mut p: MdP, at: u32, a: u32, b: u32, level: u8) {
+    p.d.heads.push(MdHead { at, end: p.e.to_u32(), a, b, level })
+    if p.deep { p.d.flows.push(MdRun { a, b }) }
+    // `{#id}` or `{: #id .class}`, which site generators read.
+    if b > a && p.src[b.to_u64() - 1] == '}' {
+        let k = b.to_u64() - 1
+        while k > a.to_u64() && p.src[k] != '{' { k -= 1 }
+        while k < b.to_u64() && p.src[k] != '#' { k += 1 }
+        let e = k + 1
+        while e < b.to_u64() && !md_space(p.src[e]) && p.src[e] != '}' { e += 1 }
+        if e > k + 1 && e < b.to_u64() { p.d.anchors.push(MdRun { a: (k + 1).to_u32(), b: e.to_u32() }) }
+    }
+}
+
+fn MdP.setext(mut p: MdP) -> bool {
+    let c = p.src[p.nn]
+    let k = p.nn
+    while k < p.e && p.src[k] == c { k += 1 }
+    while k < p.e && md_space(p.src[k]) { k += 1 }
+    if k < p.e { return false }
+    let a = p.definitions()
+    if a >= p.pe {
+        // Nothing but definitions: the marks are text, or a rule.
+        p.leaf = LF_NONE
+        return false
+    }
+    p.leaf = LF_NONE
+    let b = p.pe.to_u64()
+    while b > a.to_u64() && md_blank(p.src[b - 1]) { b -= 1 }
+    p.heading(a, a, b.to_u32(), if c == '=' { 1 } else { 2 })
+    true
+}
+
+/// Three or more of the same mark and nothing else.
+fn MdP.rule(p: MdP) -> bool {
+    let c = p.src[p.nn]
+    let n: u64 = 0
+    for k in p.nn..p.e { if p.src[k] == c { n += 1 } else if !md_space(p.src[k]) { return false } }
+    n >= 3
+}
+
+fn MdP.fence(mut p: MdP, kept: u64) -> bool {
+    let c = p.src[p.nn]
+    let k = p.nn
+    while k < p.e && p.src[k] == c { k += 1 }
+    let len = k - p.nn
+    if len < 3 { return false }
+    while k < p.e && md_space(p.src[k]) { k += 1 }
+    let b = p.e
+    while b > k && md_space(p.src[b - 1]) { b -= 1 }
+    if c == '`' { for x in k..b { if p.src[x] == '`' { return false } } }
+    p.shut(kept)
+    p.leaf = LF_FENCE
+    p.ch = c
+    p.len = len
+    let next = std.bytes.find_byte(p.src, p.e, p.n, '\n')
+    let from = if next < p.n { next + 1 } else { p.n }
+    p.code = MdCode { at: p.nn.to_u32(), end: p.e.to_u32(), info_a: k.to_u32(), info_b: b.to_u32(), a: from.to_u32(), b: from.to_u32(), fenced: true, indent: p.ind }
+    true
+}
+
+fn MdP.html(mut p: MdP, kept: u64) -> bool {
+    let k = md_html_start(p.src, p.nn, p.e)
+    if k == 0 || k == 7 && p.leaf == LF_PARA { return false }
+    p.shut(kept)
+    p.leaf = LF_HTML
+    p.ch = k
+    p.pa = p.nn.to_u32()
+    p.pe = p.e.to_u32()
+    p.tags(p.nn)
+    if k < 6 && md_html_ends(p.src[p.nn..p.e], k) { p.close() }
+    true
+}
+
+/// Which of the seven kinds of HTML block starts at `i`; 0 for none.
+fn md_html_start(s: [u8], i: u64, e: u64) -> u8 {
+    if i + 1 >= e { return 0 }
+    let c = s[i + 1]
+    if c == '!' {
+        if i + 3 < e && s[i + 2] == '-' && s[i + 3] == '-' { return 2 }
+        if i + 8 < e && std.bytes.eq(s[i + 2..i + 9], b"[CDATA[") { return 5 }
+        return if i + 2 < e && md_alpha(s[i + 2]) { 4 } else { 0 }
+    }
+    if c == '?' { return 3 }
+    let k = i + 1
+    let closing = c == '/'
+    if closing { k += 1 }
+    let a = k
+    while k < e && (md_alpha(s[k]) || md_digit(s[k])) { k += 1 }
+    if k == a || k - a > 12 { return 0 }
+    let after = if k < e { s[k] } else { ' ' }
+    let w = s[a..k]
+    if !closing && (md_space(after) || after == '>') && (md_is(w, "pre") || md_is(w, "script") || md_is(w, "style") || md_is(w, "textarea")) { return 1 }
+    if md_space(after) || after == '>' || after == '/' && k + 1 < e && s[k + 1] == '>' { if md_known_tag(w) { return 6 } }
+    let t = md_tag_end(s, i, e)
+    if t == 0 { return 0 }
+    while t < e && md_space(s[t]) { t += 1 }
+    if t == e { 7 } else { 0 }
+}
+
+priv fn md_known_tag(w: [u8]) -> bool {
+    let l: [u8; 14] = [32u8; 14]
+    for i in 0..w.len() { l[i + 1] = w[i] | 32 }
+    // `| 32` leaves digits as they are.
+    let t = b" address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul "
+    let n = w.len() + 2
+    let i: u64 = 0
+    while i + n <= t.len() {
+        if t[i + 1] == l[1] && std.bytes.eq(t[i..i + n], l[0..n]) { return true }
+        i += 1
+        while i < t.len() && t[i] != ' ' { i += 1 }
+    }
+    false
+}
+
+/// Whether a line ends the HTML block of kind `k`.
+fn md_html_ends(l: [u8], k: u8) -> bool {
+    let i: u64 = 0
+    while i < l.len() {
+        let c = l[i]
+        if k == 1 && c == '<' && i + 1 < l.len() && l[i + 1] == '/' {
+            for w in ["pre>", "script>", "style>", "textarea>"] {
+                let a = i + 2
+                if a + w.len() <= l.len() && md_is(l[a..a + w.len() - 1], w[0..w.len() - 1]) && l[a + w.len() - 1] == '>' { return true }
+            }
+        } else if c == '>' {
+            if k == 4 || k == 2 && i >= 2 && l[i - 1] == '-' && l[i - 2] == '-' || k == 3 && i >= 1 && l[i - 1] == '?' || k == 5 && i >= 2 && l[i - 1] == ']' && l[i - 2] == ']' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The position after the tag, comment, declaration or instruction that opens at `i`; 0 for none.
+fn md_tag_end(s: [u8], i: u64, e: u64) -> u64 {
+    if i + 2 >= e { return 0 }
+    let c = s[i + 1]
+    let k = i + 2
+    if c == '?' { while k + 1 < e { if s[k] == '?' && s[k + 1] == '>' { return k + 2 }; k += 1 }; return 0 }
+    if c == '!' {
+        if k + 1 < e && s[k] == '-' && s[k + 1] == '-' {
+            if k + 2 < e && s[k + 2] == '>' { return k + 3 }
+            if k + 3 < e && s[k + 2] == '-' && s[k + 3] == '>' { return k + 4 }
+            k += 2
+            while k + 2 < e { if s[k] == '-' && s[k + 1] == '-' && s[k + 2] == '>' { return k + 3 }; k += 1 }
+            return 0
+        }
+        if k + 6 < e && std.bytes.eq(s[k..k + 7], b"[CDATA[") {
+            while k + 2 < e { if s[k] == ']' && s[k + 1] == ']' && s[k + 2] == '>' { return k + 3 }; k += 1 }
+            return 0
+        }
+        if !md_alpha(s[k]) { return 0 }
+        while k < e { if s[k] == '>' { return k + 1 }; k += 1 }
+        return 0
+    }
+    let closing = c == '/'
+    if !closing { k = i + 1 }
+    if !md_alpha(s[k]) { return 0 }
+    while k < e && (md_alpha(s[k]) || md_digit(s[k]) || s[k] == '-') { k += 1 }
+    if closing {
+        while k < e && md_blank(s[k]) { k += 1 }
+        return if k < e && s[k] == '>' { k + 1 } else { 0 }
+    }
+    loop {
+        let sp = k
+        while k < e && md_blank(s[k]) { k += 1 }
+        if k >= e { return 0 }
+        if s[k] == '>' { return k + 1 }
+        if s[k] == '/' { return if k + 1 < e && s[k + 1] == '>' { k + 2 } else { 0 } }
+        if k == sp || !(md_alpha(s[k]) || s[k] == '_' || s[k] == ':') { return 0 }
+        while k < e && (md_alpha(s[k]) || md_digit(s[k]) || s[k] == '_' || s[k] == ':' || s[k] == '.' || s[k] == '-') { k += 1 }
+        let v = k
+        while v < e && md_blank(s[v]) { v += 1 }
+        if v >= e || s[v] != '=' { continue }
+        v += 1
+        while v < e && md_blank(s[v]) { v += 1 }
+        if v >= e { return 0 }
+        let q = s[v]
+        if q == '"' || q == '\'' {
+            v = std.bytes.find_byte(s, v + 1, e, q)
+            if v >= e { return 0 }
+            v += 1
+        } else {
+            let a = v
+            while v < e && !md_blank(s[v]) && s[v] != '"' && s[v] != '\'' && s[v] != '=' && s[v] != '<' && s[v] != '>' && s[v] != '`' { v += 1 }
+            if v == a { return 0 }
+        }
+        k = v
+    }
+}
+
+/// Opens the list item that starts here, if one does.
+fn MdP.item(mut p: MdP, kept: u64, here: bool) -> bool {
+    let k = p.nn
+    let one = true
+    if md_digit(p.src[k]) {
+        let v: u64 = 0
+        while k < p.e && md_digit(p.src[k]) && k - p.nn < 10 { v = v * 10 + (p.src[k] - '0').to_u64(); k += 1 }
+        if k - p.nn > 9 || k >= p.e || p.src[k] != '.' && p.src[k] != ')' { return false }
+        one = v == 1
+    }
+    k += 1
+    if k < p.e && !md_space(p.src[k]) { return false }
+    if here {
+        let z = k
+        while z < p.e && md_space(p.src[z]) { z += 1 }
+        if z == p.e || !one { return false }
+    }
+    let width = (k - p.nn).to_u32()
+    let shift = p.ind
+    p.shut(kept)
+    p.go()
+    p.step(width)
+    let (i0, c0) = (p.i, p.col)
+    loop {
+        p.step(1)
+        if p.col - c0 >= 5 || p.i >= p.e || !md_space(p.src[p.i]) { break }
+    }
+    let gap = p.col - c0
+    if gap >= 5 || gap < 1 || p.i >= p.e {
+        p.i = i0
+        p.col = c0
+        if p.i < p.e && md_space(p.src[p.i]) { p.step(1) }
+        gap = 1
+    }
+    p.open(BX_ITEM, shift + width + gap)
+    true
+}
+
+/// Opens the footnote that starts here, if one does.
+fn MdP.note(mut p: MdP, kept: u64) -> bool {
+    let k = p.nn + 2
+    if k >= p.e || p.src[k - 1] != '^' { return false }
+    while k < p.e && !md_blank(p.src[k]) && p.src[k] != ']' && p.src[k] != '[' { k += 1 }
+    if k == p.nn + 2 || k + 1 >= p.e || p.src[k] != ']' || p.src[k + 1] != ':' { return false }
+    let at = p.nn
+    p.shut(kept)
+    p.d.defs.push(MdDef { at: at.to_u32(), end: p.e.to_u32(), la: (at + 2).to_u32(), lb: k.to_u32(), da: 0, db: 0, h: md_label_hash(p.src[at + 2..k]), note: true })
+    p.go()
+    p.step((k + 2 - at).to_u32())
+    p.ahead()
+    p.go()
+    p.open(BX_NOTE, 4)
+    true
+}
+
+/// How many cells the row `[a, b)` has.
+fn md_cells(s: [u8], a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    md_each_cell(s, a, b, { _, _ => n += 1 })
+    n
+}
+
+fn md_each_cell(s: [u8], from: u64, to: u64, each: |u64, u64| -> ()) {
+    let a = from
+    let b = to
+    while b > a && md_blank(s[b - 1]) { b -= 1 }
+    while a < b && md_blank(s[a]) { a += 1 }
+    if a < b && s[a] == '|' { a += 1 }
+    let i = a
+    while i < b {
+        if s[i] == '\\' { i += 2; continue }
+        if s[i] == '|' { each(a, i); a = i + 1 }
+        i += 1
+    }
+    if a < b { each(a, b) }
+}
+
+/// Turns the last line of the open paragraph into a table's head when this line is its rule.
+fn MdP.table(mut p: MdP) -> bool {
+    let good = true
+    let n: u64 = 0
+    for k in p.nn..p.e { let c = p.src[k]; if c != '|' && c != '-' && c != ':' && !md_space(c) { return false } }
+    md_each_cell(p.src, p.nn, p.e, { a, b =>
+        let x = a
+        let y = b
+        while x < y && md_space(p.src[x]) { x += 1 }
+        while y > x && md_space(p.src[y - 1]) { y -= 1 }
+        if x < y && p.src[x] == ':' { x += 1 }
+        if y > x && p.src[y - 1] == ':' { y -= 1 }
+        if x == y { good = false }
+        for k in x..y { if p.src[k] != '-' { good = false } }
+        n += 1
+    })
+    if !good || n == 0 || md_cells(p.src, p.pl.to_u64(), p.pe.to_u64()) != n { return false }
+    // One column needs a bar somewhere, else a list or a heading was meant.
+    if n == 1 && p.src[p.nn] != '|' && p.src[p.e - 1] != '|' && p.src[p.pl.to_u64()] != '|' { return false }
+    let (head, end) = (p.pl, p.pe)
+    if p.pa < p.pl {
+        let e = p.pl
+        while e > p.pa && p.src[e.to_u64() - 1] != '\n' { e -= 1 }
+        p.pe = if e > p.pa { e - 1 } else { p.pa }
+        p.close()
+    }
+    p.leaf = LF_TABLE
+    p.pa = head
+    p.pe = p.e.to_u32()
+    p.row(head, end)
+    true
+}
+
+fn MdP.row(mut p: MdP, a: u32, b: u32) {
+    if !p.deep { return }
+    let cells: Vec<MdRun> = []
+    md_each_cell(p.src, a.to_u64(), b.to_u64(), { x, y => cells.push(MdRun { a: x.to_u32(), b: y.to_u32() }) })
+    for c in cells { p.d.flows.push(c) }
+}

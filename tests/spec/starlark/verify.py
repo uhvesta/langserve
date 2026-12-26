@@ -30,7 +30,7 @@ BOILERPLATE = re.compile(
 
 # summaries Bazel prints next to an error it has already located
 SUMMARY = re.compile(r'^ERROR: (package contains errors|error loading package \'[^\']*\': malformed load statements|'
-                     r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping |'
+                     r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping |Error computing the main repository mapping: error executing MODULE|Error computing the main repository mapping: syntax error in MODULE|error evaluating module extension |'
                      r'error loading package \'[^\']*\': file \S+ contains \.bzl load visibility violations|/\S+/BUILD(\.bazel)?: no such target |no such package )')
 
 
@@ -98,6 +98,8 @@ class Files(http.server.SimpleHTTPRequestHandler):
 
     def translate_path(self, path):
         parts = [p for p in path.split('?')[0].split('/') if p not in ('', '.', '..')]
+        if parts and parts[0].startswith('case-'):
+            parts[0] = 'case'
         if not parts or parts[0] not in self.roots:
             return '/nonexistent'
         return os.path.join(self.roots[parts[0]], *parts[1:])
@@ -110,6 +112,7 @@ class Runner:
     def __init__(self, tmp):
         self.tmp = os.path.realpath(tmp)
         self.ws = os.path.join(self.tmp, 'ws')
+        self.run_id = os.urandom(6).hex()
         # Registries are served over HTTP: Bazel 9.1 crashes (URI.getHost() is null) when a read
         # from a file:// registry is slow enough to report progress, as on a busy machine.
         self.url = None
@@ -129,7 +132,8 @@ class Runner:
             cmd.append('--lockfile_mode=off')
             if self.url:
                 if os.path.isdir(os.path.join(self.ws, 'registry')):
-                    cmd.append('--registry=' + self.url + '/case')
+                    # a URL of its own per run: the server remembers registry files by URL
+                    cmd.append('--registry=%s/case-%s' % (self.url, self.case_id))
                 cmd.append('--registry=' + self.url + '/bcr')
             if REPO_CACHE:
                 cmd.append('--repository_cache=' + REPO_CACHE)
@@ -148,6 +152,7 @@ class Runner:
             else:
                 os.remove(entry.path)
         shutil.copytree(case, self.ws, symlinks=True, dirs_exist_ok=True)
+        self.case_id = '%s-%s' % (nonce, self.run_id)
         # the flags of this script name the registries instead; local_path sources need an
         # absolute base path when the registry is not a file:// one
         conf = os.path.join(self.ws, 'registry', 'bazel_registry.json')
@@ -162,7 +167,7 @@ class Runner:
         # a different trailing comment per case, so no cached evaluation is reused between cases
         for rel in sources(self.ws):
             with open(os.path.join(self.ws, rel), 'a', encoding='utf-8') as f:
-                f.write('\n# %s\n' % nonce)
+                f.write('\n# %s %s\n' % (nonce, self.run_id))
 
     def locate(self, path, line):
         p = os.path.realpath(path)
@@ -194,7 +199,8 @@ class Runner:
             frames.pop()
         if frames:
             return frames[-1]
-        for f, n in re.findall(r'(/[^\s:"\']+):(\d+):\d+', block):
+        # "... is attempted at FILE" names the use; an earlier position in the text is the definition
+        for f, n in re.findall(r' at (/[^\s:"\']+):(\d+):\d+', block)[::-1] + re.findall(r'(/[^\s:"\']+):(\d+):\d+', block):
             at = self.locate(f, n)
             if at:
                 return at
@@ -213,6 +219,8 @@ class Runner:
                 m = re.search(r'@T(\d+)@ (\S+)', b)
                 if m:
                     seen_types[int(m.group(1))] = m.group(2)
+            # some errors of an analysis only come as the detail of a warning
+            b = re.sub(r'^WARNING: errors encountered while analyzing target .*\n(?=\S)', 'ERROR: ', b)
             if not b.startswith('ERROR: ') or re.search(r'previously declared[\w -]* here$', b.rstrip()):
                 continue
             if BOILERPLATE.match(re.sub(r'^ERROR: /\S+:\d+:\d+: ', 'ERROR: ', b)):
@@ -238,7 +246,7 @@ class Runner:
             explained = any(text in b for _, _, text in unlocated)
             if not explained and not ((got or unlocated) and SUMMARY.match(b)):
                 problems.append('unexplained error: ' + b[:600])
-        if r.returncode in (33, 36, 37) or r.returncode < 0:
+        if 'bazel crashed due to' in r.stderr or r.returncode < 0:
             problems.append('bazel stopped with status %d: %s' % (r.returncode, r.stderr[:2000]))
         elif r.returncode != 0 and not (errors or unlocated):
             problems.append('bazel failed (%d): %s' % (r.returncode, r.stderr[-900:]))
