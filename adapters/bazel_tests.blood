@@ -1,0 +1,107 @@
+namespace adapters
+
+// No Bazel and no network here: a script stands in for it, and says what a real one said.
+
+/// Answers `--version`, then plays `bep` into the event file asked for, `err` to standard error.
+const FAKE_BAZEL: str = r#"#!/bin/sh
+here=$(cd "$(dirname "$0")" && pwd)
+if [ "$1" = --version ]; then echo "bazel $(cat "$here/version")"; exit 0; fi
+printf '%s\n' "$@" >> "$here/args"
+for a in "$@"; do
+    case $a in
+        --build_event_json_file=*) sed "s|@R|$here|g" "$here/bep" > "${a#*=}" ;;
+    esac
+done
+sed "s|@R|$here|g" "$here/err" >&2
+exit 1
+"#
+
+/// A workspace whose Bazel is the script; also the environment that finds it.
+fn fake_workspace(version: str, bep: str, err: str, more: Vec<(str, str)>) -> (str, std.sys.EnvMap) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let files: Vec<(str, str)> = [("fake-bazel", FAKE_BAZEL.clone()), ("version", version.clone()), ("bep", bep.clone()), ("err", err.clone())]
+    for f in more { files.push((f.0.clone(), f.1.clone())) }
+    let r = sandbox(files)
+    let _ = tool(["chmod", "+x", "$r/fake-bazel"], r, 10000000000)
+    let e = env_of(r)
+    let c = e.clone()
+    (r.clone(), e.set("LANGSERVE_BAZEL", "$r/fake-bazel") ?? c)
+}
+
+const BEP_FAILING: str = r#"{"id":{"pattern":{"pattern":["//..."]}},"children":[{"targetConfigured":{"label":"//a:a"}},{"targetConfigured":{"label":"//b:b"}},{"targetConfigured":{"label":"//c:c"}}],"expanded":{}}
+{"id":{"workspace":{}},"workspaceInfo":{"localExecRoot":"@R/out/execroot/_main"}}
+{"id":{"progress":{"opaqueCount":1}},"progress":{"stderr":"\u001b[31mERROR: \u001b[0m@R/b/BUILD:2:13: Building b/libb.jar (1 source file) failed: (Exit 1): java failed\nb/B.java:3: error: incompatible types: int cannot be converted to String\n  String s = 1;\n             ^\n"}}
+{"id":{"targetCompleted":{"label":"//a:a"}},"completed":{"success":true,"outputGroup":[{"name":"langserve_facts","fileSets":[{"id":"1"}]}]}}
+{"id":{"namedSet":{"id":"0"}},"namedSetOfFiles":{"files":[{"name":"a","uri":"file://@R/facts/a%20b.jsonl"}]}}
+{"id":{"namedSet":{"id":"1"}},"namedSetOfFiles":{"files":[{"name":"g","uri":"file://@R/facts/g.jsonl"}],"fileSets":[{"id":"0"}]}}
+{"id":{"targetCompleted":{"label":"//b:b"}},"completed":{"failureDetail":{"message":"x"},"outputGroup":[{"name":"langserve_facts","incomplete":true,"fileSets":[{"id":"0"}]}]}}
+this line was cut off by a crash {"id
+"#
+
+test "bazel: facts of what was built, and the errors of what was not" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let (r, vars) = fake_workspace("8.4.2", BEP_FAILING, "ERROR: Build did NOT complete successfully\n", [
+            ("MODULE.bazel", "module(name = \"w\")\n"), ("a/BUILD", ""), ("b/BUILD", "\njava_library(name = \"b\")\n"),
+            ("b/B.java", "package b;\nclass B {\n  String s = 1;\n}\n"),
+            ("facts/a b.jsonl", "{\"label\":\"@@//a:a\",\"srcs\":[{\"path\":\"a/A.java\",\"gen\":false}],\"java\":{\"jars\":[\"bazel-out/k8/bin/a/liba.jar\"],\"headers\":[\"bazel-out/k8/bin/a/liba-hjar.jar\"],\"generated\":[]}}\n{\"compile\":[\"bazel-out/k8/bin/a/liba-hjar.jar\",\"external/dep+/dep-ijar.jar\",\"external/dep+/only-ijar.jar\",\"bazel-out/k8/bin/a/libgen-hjar.jar\"]}\n{\"runtime\":[\"bazel-out/k8/bin/a/liba.jar\",\"external/dep+/dep.jar\",\"external/dep+/gone.jar\"]}\n"),
+            ("facts/g.jsonl", "{\"label\":\"@@//g:g\",\"srcs\":[],\"go\":{\"importpath\":\"ex.com/w/g\",\"srcs\":[\"g/g.go\"]},\"python\":{\"imports\":[\"_main/p/src\",\"dep+/lib\"]}}\n{\"label\":\"@@//r:r\",\"srcs\":[],\"rust\":{\"name\":\"r\",\"root\":\"r/lib.rs\",\"deps\":[{\"name\":\"dd\",\"root\":\"external/d+/src/lib.rs\"}]}}\n{\"label\":\"@@d+//:d\",\"srcs\":[],\"rust\":{\"name\":\"d\",\"root\":\"external/d+/src/lib.rs\",\"deps\":[]}}\nnot json\n"),
+            ("out/execroot/_main/bazel-out/k8/bin/a/liba.jar", "x"), ("out/execroot/_main/bazel-out/k8/bin/a/liba-hjar.jar", "x"), ("out/execroot/_main/bazel-out/k8/bin/a/libgen-hjar.jar", "x"),
+            ("out/external/dep+/dep.jar", "x"), ("out/external/dep+/dep-ijar.jar", "x"), ("out/external/dep+/only-ijar.jar", "x"),
+        ])
+        provide { std.sys.Env.Fixed(vars) } {
+            let q = sandbox_ask(r, ["MODULE.bazel"])
+            q.diagnose = true
+            let o = run_bazel(q)
+            // Its own jar is left out: the sources say more. Interface jars only stand in for missing ones.
+            let jars: Vec<str> = []
+            for c in o.classpath { jars.push(c.replace(r, "")) }
+            assert std.text.join(jars, " ") == "/out/external/dep+/dep.jar /out/external/dep+/only-ijar.jar /out/execroot/_main/bazel-out/k8/bin/a/libgen-hjar.jar"
+            let mods: Vec<str> = []
+            for m in o.mods { mods.push("${m.lang.id()}:${m.name}:${m.dir.replace(r, "")}:${m.external}:${m.deps.len()}") }
+            let want: Vec<str> = []
+            let (go, py, rs) = (langserve.Lang.Go.id(), langserve.Lang.Python.id(), langserve.Lang.Rust.id())
+            for w in ["$go:ex.com/w/g:/g:false:0", "$py::/p/src:false:0", "$py::/out/external/dep+/lib:true:0", "$rs:r:/r:false:1", "$rs:d:/out/external/d+/src:true:0"] { want.push(w.clone()) }
+            assert std.text.join(mods, "\n") == std.text.join(want, "\n")
+            assert o.problems.len() == 1 && o.problems[0].path == "$r/b/B.java" && o.problems[0].at == 3 && o.problems[0].end == 14
+            assert !o.status.ok && o.status.detail.contains("4 targets described") && o.status.detail.contains("1 failed: //b:b") && o.status.detail.contains("1 not analysed")
+            // The user's own server and lock file are left alone, and nothing is fetched.
+            let args = std.sys.Fs.read_text("$r/args")?
+            assert args.contains("--output_base=$r/cache/") && args.contains("--lockfile_mode=off") && args.contains("--repository_disable_download") && args.contains("--keep_going") && args.contains("--experimental_convenience_symlinks=ignore") && args.contains("--inject_repository=")
+        }
+        std.sys.Fs.remove_tree(r)?
+    }
+}
+
+test "bazel: repositories that did not arrive, versions, and an aspect that does not load" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let bep = "{\"id\":{\"progress\":{}},\"progress\":{\"stderr\":\"ERROR: @R/x/aspects.bzl:1:1: cannot load '@@langserve_aspects//:go.bzl'\\n\"}}\n"
+        let (r, vars) = fake_workspace("7.6.1", bep, "", [("MODULE.bazel", "module(name = \"w\")\n")])
+        provide { std.sys.Env.Fixed(vars) } {
+            let o = run_bazel(sandbox_ask(r, ["MODULE.bazel"]))
+            assert !o.status.ok && o.status.detail.contains("0 targets described") && o.status.detail.contains("cannot load")
+            // Asked twice: the second time without the rule sets.
+            let args = std.sys.Fs.read_text("$r/args")?
+            assert args.contains("--override_repository=") && std.text.split(args, "--keep_going").len() == 3
+        }
+        std.sys.Fs.remove_tree(r)?
+    }
+    let log = "ERROR: /o/http.bzl:155:45: An error occurred during the fetch of repository 'jdk+21':\n   x\nERROR: /o/http.bzl:1:1: An error occurred during the fetch of repository 'jdk+21':\nERROR: other\n"
+    assert why_missed(log) == "could not fetch jdk+21"
+    assert why_missed("INFO: x\nERROR: no such package 'a'\n") == "ERROR: no such package 'a'"
+    let ps = read_errors("ERROR: /w/a/BUILD:2:1: name 'x' is not defined\nerror[E0308]: mismatched types\n --> r/lib.rs:4:5\nc/c.cc:3:1: error: expected ';'\nc/c.cc:4:1: note: here\nexternal/z/z.go:1:1: undefined: y\n/elsewhere/BUILD:1:1: bad\n", "/w", "/o/execroot/_main")
+    let got: Vec<str> = []
+    for p in ps { got.push("${p.path}:${p.at}:${p.end}:${p.msg}") }
+    assert std.text.join(got, "|") == "/w/a/BUILD:2:1:name 'x' is not defined|/w/r/lib.rs:4:5:error[E0308]: mismatched types|/w/c/c.cc:3:1:expected ';'|/w/external/z/z.go:1:1:undefined: y"
+}
+
+test "bazel: no Bazel at all" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let r = sandbox([("MODULE.bazel", "module(name = \"w\")\n"), ("sub/MODULE.bazel", "module(name = \"s\")\n")])
+        let e = env_of(r)
+        let c = e.clone()
+        provide { std.sys.Env.Fixed((e.set("PATH", "$r/none") ?? c).unset("LANGSERVE_BAZEL")) } {
+            let o = run_bazel(sandbox_ask(r, ["sub/MODULE.bazel", "MODULE.bazel"]))
+            assert o.status.detail.contains("no bazel on PATH") && o.mods.len() == 0 && o.status.dir == r
+        }
+        std.sys.Fs.remove_tree(r)?
+    }
+}
