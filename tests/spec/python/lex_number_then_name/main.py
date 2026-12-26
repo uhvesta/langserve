@@ -1,0 +1,9 @@
+x = .1.is_integer()
+x = 0b1011.bit_length()
+x = 0x1F.real
+x = 1e5.real
+x = 5j.real
+x = 1..real
+x = .5e3
+x = 0XF.bit_count()
+x = 0b1.nope  # ERROR

@@ -243,6 +243,8 @@ pub fn Ck.begin(mut c: Ck, key: u32) -> u32 {
     c.cut = CUT_NONE
     c.busy += 1
     c.busy_at.insert(key, c.busy)
+    c.begun += 1
+    c.levels.push(c.begun)
     o
 }
 
@@ -250,15 +252,33 @@ pub fn Ck.begin(mut c: Ck, key: u32) -> u32 {
 pub fn Ck.end(mut c: Ck, key: u32, outer: u32) -> bool {
     let me = c.busy
     c.busy -= 1
+    c.levels.truncate(c.busy.to_u64())
     let _ = c.busy_at.remove(key)
     let cut = c.cut
     c.cut = outer
-    if cut >= me { return true }
-    if cut < outer { c.cut = cut }
+    let fine = cut >= me
+    if !fine && cut < outer { c.cut = cut }
+    if me == 1 { c.unforce(key) }
+    if fine { return true }
     let n = c.tries.lookup(key) ?? 0
     c.tries.insert(key, n + 1)
     // Deep inside other work the answer may only have run out of depth.
-    n >= 14 || n >= 5 && c.infers <= 1
+    let last = n >= 14 || n >= 5 && c.infers <= 1
+    if last && me > 1 { c.forced.push(key) }
+    last
+}
+
+/// What was called final only to come to an end, inside work on `key` that is now done, is worked
+/// out again when something asks for it.
+priv fn Ck.unforce(mut c: Ck, key: u32) {
+    if c.forced.is_empty() { return }
+    for k in std.mem.take(mut c.forced) {
+        if k == key { continue }
+        let i = (k >> 1).to_u64()
+        if k & 0x80000000 != 0 { c.fds[(k & 0x7FFFFFFF).to_u64()].ran = 0 }
+        else if k & 1 != 0 { c.fds[i].state = 0 }
+        else { c.syms[i].state = 0 }
+    }
 }
 
 priv fn Ck.sym_work(mut c: Ck, y: u32) -> u32 needs { std.sys.Fs } {
@@ -276,6 +296,10 @@ priv fn Ck.sym_work(mut c: Ck, y: u32) -> u32 needs { std.sys.Fs } {
         }
     }
     let last = ds[ds.len() - 1]
+    if c.guess && !c.q.w.py_all && last.k == DK_ASSIGN && c.scopes[s.scope.to_u64()].kind == SC_CLASS {
+        let t = c.inherited(y)
+        if t.0 != 0 { c.syms[y.to_u64()].declared = true; c.from_base.insert(y, t); return t.0 }
+    }
     if c.guess {
         // The last definition that says what it is, whatever else is assigned.
         let i = ds.len()
@@ -294,7 +318,9 @@ priv fn Ck.sym_work(mut c: Ck, y: u32) -> u32 needs { std.sys.Fs } {
         if d.k == DK_DEL || d.k == DK_AUG { continue }
         let t = c.decl_type(y, d)
         if t == NONE_T { sawnone = true }
-        if t == UNK || t == 0 { if c.guess { continue }; return UNK }
+        if t == 0 || t == NEVER { continue }
+        // What else it may be is kept, so that a start value of `None` is not all there is.
+        if t == UNK { if c.p.keep { if !out.contains(UNK) { out.push(UNK) }; continue }; if c.guess { continue }; return UNK }
         if !out.contains(t) { out.push(t) }
         if out.len() > 8 && !c.guess { return UNK }
     }
@@ -306,6 +332,24 @@ priv fn Ck.sym_work(mut c: Ck, y: u32) -> u32 needs { std.sys.Fs } {
     for t in out { let k2 = c.p.kind(t); if k2 != V_INST && k2 != PY_V_TUPLE && k2 != V_LIT { return UNK } }
     let _ = s
     c.p.union(out)
+}
+
+/// The type that a base class declares for `y`, which its own class assigns without saying, and the entry
+/// there; or 0.
+priv fn Ck.inherited(mut c: Ck, y: u32) -> (u32, u32) needs { std.sys.Fs } {
+    let s = c.syms[y.to_u64()]
+    let k = c.scopes[s.scope.to_u64()].cls
+    if k == 0 || c.classes[k.to_u64()].state != 2 { return (0, 0) }
+    for i in 1..c.classes[k.to_u64()].mro.len() {
+        let g = c.p.g(c.classes[k.to_u64()].mro[i])
+        if g.k != V_INST { return (0, 0) }
+        let z = c.scopes[c.classes[g.a.to_u64()].scope.to_u64()].syms.lookup(s.name) ?? (c.inst_attr(g.a, s.name) ?? 0)
+        if z == 0 { continue }
+        let t = c.want_sym(z)
+        if t == 0 || c.p.unk(t) { return (0, 0) }
+        return (if c.p.fl(t) & TF_TV == 0 { t } else { c.p.subst(t, c.tps_at(g.a.to_u64()), c.p.items(g.c)) }, z)
+    }
+    (0, 0)
 }
 
 pub fn Ck.decls_of(c: Ck, y: u32) -> Vec<Decl> {
@@ -354,6 +398,21 @@ pub fn Ck.declared(mut c: Ck, y: u32, d: Decl) -> u32 needs { std.sys.Fs } {
 /// Annotations in the body of a TypedDict take qualifiers of their own.
 pub fn Ck.item_flag(c: Ck, s: u32) -> u32 { let k = c.scopes[s.to_u64()]; if k.kind == SC_CLASS && c.classes[k.cls.to_u64()].fl & CF_TD != 0 { AF_TDITEM } else { 0 } }
 
+/// The class that `typing.List` and its like stand for; 0 for other names.
+priv fn Ck.typing_name(mut c: Ck, h: u32) -> u32 needs { std.sys.Fs } {
+    if h == hash(b"List") { return c.bc(B_LIST) }
+    if h == hash(b"Dict") { return c.bc(B_DICT) }
+    if h == hash(b"Set") { return c.bc(B_SET) }
+    if h == hash(b"FrozenSet") { return c.bc(B_FROZENSET) }
+    let n = if h == hash(b"DefaultDict") { "defaultdict" } else if h == hash(b"OrderedDict") { "OrderedDict" } else if h == hash(b"Counter") { "Counter" } else if h == hash(b"Deque") { "deque" } else if h == hash(b"ChainMap") { "ChainMap" } else { return 0 }
+    let m = c.open_shed("collections", "collections")
+    if m == 0 { return 0 }
+    let s = c.mods[m.to_u64()].scope
+    let y = c.scopes[s.to_u64()].syms.lookup(hash(std.bytes.of_str(n))) ?? return 0
+    let d = c.decls[c.syms[y.to_u64()].last.to_u64()]
+    if d.k == DK_CLASS { c.class_of(m, d.node, s) } else { 0 }
+}
+
 /// The type a declaration gives its name.
 pub fn Ck.decl_type(mut c: Ck, y: u32, d: Decl) -> u32 needs { std.sys.Fs } {
     let x = c.decl_at(y, d)
@@ -361,6 +420,8 @@ pub fn Ck.decl_type(mut c: Ck, y: u32, d: Decl) -> u32 needs { std.sys.Fs } {
         DK_ANN | DK_PARAM => c.declared(y, d)
         DK_DEF => c.def_upto(y, d.node)
         DK_CLASS => {
+            // The native integers of mypyc take part in arithmetic with `int`, which the package's own source does not say.
+            if !c.p.keep && c.mods[x.m.to_u64()].name == "mypy_extensions" { let nm = c.syms[y.to_u64()].name; if nm == hash(b"i64") || nm == hash(b"i32") || nm == hash(b"i16") || nm == hash(b"u8") { return UNK } }
             let k = c.class_of(x.m, d.node, x.s)
             if x.m != 0 && c.mods[x.m.to_u64()].shed && c.syms[y.to_u64()].name == N_ANY { return c.p.mk(V_SPECIAL, N_ANY, 0, 0) }
             let i = c.classes[k.to_u64()].inst
@@ -386,17 +447,25 @@ pub fn Ck.decl_type(mut c: Ck, y: u32, d: Decl) -> u32 needs { std.sys.Fs } {
             if c.mods[x.m.to_u64()].shed && c.scopes[x.s.to_u64()].kind == SC_MOD {
                 // `Any = object()` and the like in older stubs.
                 if name == N_ANY && c.mods[x.m.to_u64()].name == "typing" { return c.p.mk(V_SPECIAL, N_ANY, 0, 0) }
+                if c.mods[x.m.to_u64()].name == "typing" { let k = c.typing_name(name); if k != 0 { return c.p.mk(V_TYPE, c.classes[k.to_u64()].inst, 0, 0) } }
             }
             let v = c.assigned_enum(y, x, st.b)
             if v != 0 { return v }
-            let t = c.expr_quiet(x, st.b)
-            let t2 = c.piece(x.m, c.kids(x.m, st.a), d.node, t)
+            let got = c.landing(x, d.node, st.b)
+            let t2 = if got != 0 { got } else { let t = c.expr_quiet(x, st.b); c.piece(x.m, c.kids(x.m, st.a), d.node, t) }
+            if t2 == NEVER { return if got != 0 { 0 } else { NEVER } }
             // An empty list or a mixed one says little about what it will hold.
             if !c.guess && c.p.g(t2).fl & TF_UNK != 0 && c.p.kind(t2) != V_TYPE && c.p.kind(t2) != V_FUNC && c.p.kind(t2) != V_OVER && c.p.kind(t2) != V_INST { return UNK }
+            // `handler = Handler` in a class or a module is another name for the class.
+            let al = c.class_alias(x, y, st.b, t2)
+            if al != 0 { return al }
             c.widen(t2)
         }
+        DK_MEMBER => { let k = c.scopes[c.syms[y.to_u64()].scope.to_u64()].cls; let l = c.enum_lit(k, (y, 0)); if l == 0 { UNK } else { l } }
         DK_FOR => {
             let n = c.nd(x.m, d.aux)
+            let got = c.landing(x, d.node, n.b)
+            if got != 0 { return if got == NEVER { 0 } else { c.widen(got) } }
             let it = c.expr_quiet(x, n.b)
             let e = if n.op == 1 { UNK } else { c.iterate(it) }
             let t = c.piece(x.m, [n.a], d.node, e)
@@ -404,6 +473,8 @@ pub fn Ck.decl_type(mut c: Ck, y: u32, d: Decl) -> u32 needs { std.sys.Fs } {
         }
         DK_WITH => {
             let n = c.nd(x.m, d.aux)
+            let got = c.landing(x, d.node, n.a)
+            if got != 0 { return if got == NEVER { 0 } else { c.widen(got) } }
             let v = c.expr_quiet(x, n.a)
             let e = c.enter(v, false)
             let t = c.piece(x.m, [n.b], d.node, e)
@@ -415,6 +486,56 @@ pub fn Ck.decl_type(mut c: Ck, y: u32, d: Decl) -> u32 needs { std.sys.Fs } {
         _ => UNK
     }
 }
+
+/// What target `n` gets from `from` where it stands in the body of a function, whose names may be
+/// narrowed there: 0 when that says no more than the expression, NEVER when it does not run.
+priv fn Ck.landing(mut c: Ck, x: PAt, n: u32, from: u32) -> u32 needs { std.sys.Fs } {
+    let s = c.scopes[x.s.to_u64()]
+    if s.kind != SC_FUNC || c.mods[x.m.to_u64()].stub || c.nd(x.m, s.node).k != PY_ST_DEF || !c.uses_local(x, from) { return 0 }
+    let up = s.parent
+    if c.scopes[up.to_u64()].kind == SC_TP { up = c.scopes[up.to_u64()].parent }
+    let f = c.fd_of(x.m, s.node, up)
+    let i = f.to_u64()
+    let key = n.to_u64() | x.m.to_u64() << 32
+    if c.fds[i].ran == 0 {
+        if c.infers > 4 || c.depth > 45 { return 0 }
+        c.fds[i].ran = 1
+        let o = c.begin(f | 0x80000000)
+        let _ = c.run_body(f)
+        let keep = c.end(f | 0x80000000, o)
+        c.fds[i].ran = if keep { 2 } else { 0 }
+        if !keep { return c.landed.lookup(key) ?? 0 }
+    }
+    let t = c.landed.lookup(key) ?? 0
+    if c.fds[i].ran == 1 { c.cut_at(f | 0x80000000); return t }
+    if t == 0 { return NEVER }
+    if !c.p.keep && c.p.kind(t) == V_UNION && c.p.has(t, UNK) { UNK } else { t }
+}
+
+/// Whether the text of expression `n` names something the function around it may have narrowed.
+priv fn Ck.uses_local(c: Ck, x: PAt, n: u32) -> bool {
+    let d = c.nd(x.m, n)
+    let src = c.mods[x.m.to_u64()].tree.src.view_of()
+    let i = d.at.to_u64()
+    let end = d.end.to_u64()
+    while i < end {
+        if !py_word(src[i]) { i += 1; continue }
+        let a = i
+        while i < end && py_word(src[i]) { i += 1 }
+        if a > 0 && src[a - 1] == '.' || src[a] >= '0' && src[a] <= '9' { continue }
+        if c.scopes[x.s.to_u64()].syms.lookup(hash(src[a..i])) is .Some(_) {
+            // A method of `self` is what it is; what `self` holds may have been looked at.
+            if src[a..i] != b"self" && src[a..i] != b"cls" { return true }
+            if i >= end || src[i] != '.' { continue }
+            i += 1
+            while i < end && py_word(src[i]) { i += 1 }
+            if i >= end || src[i] != '(' { return true }
+        }
+    }
+    false
+}
+
+priv fn py_word(b: u8) -> bool { b == '_' || b >= '0' && b <= '9' || b | 32 >= 'a' && b | 32 <= 'z' || b >= 128 }
 
 /// Evaluates an expression apart from the flow of what is being checked.
 pub fn Ck.expr_quiet(mut c: Ck, x: PAt, n: u32) -> u32 needs { std.sys.Fs } {
@@ -503,10 +624,12 @@ pub fn Ck.widen(mut c: Ck, t: u32) -> u32 needs { std.sys.Fs } {
         V_LITSTR => c.b0(B_STR)
         V_UNION | PY_V_TUPLE => {
             let v: Vec<u32> = []
-            for x in c.p.items(g.c) { let y = c.widen(x); v.push(y) }
+            let same = true
+            for x in c.p.items(g.c) { let y = c.widen(x); if y != x { same = false }; v.push(y) }
+            if same { return t }
             if g.k == V_UNION { c.p.union(v) } else { c.p.tuple(v) }
         }
-        V_MANY => { let a = c.widen(g.a); c.p.mk(V_MANY, a, 0, 0) }
+        V_MANY => { let a = c.widen(g.a); c.p.mk(V_MANY, a, g.b, 0) }
         _ => t
     }
 }
@@ -620,9 +743,10 @@ priv fn Ck.ann_at(mut c: Ck, x: PAt, n: u32, own: u32, fl: u32) -> u32 needs { s
             c.bad_ann(x, n, "a value is not a type")
         }
         E_STR => {
-            if d.op != 0 || c.kn(x.m, d.a) != 2 { return c.bad_ann(x, n, "not a valid type") }
+            if d.op != 8 && (d.op != 0 || c.kn(x.m, d.a) != 2) { return c.bad_ann(x, n, "not a valid type") }
             let q = c.quoted_ann(x.m, n)
-            if q == 0 { return c.bad_ann(x, n, "not a valid type") }
+            // A comment that is no type says something else.
+            if q == 0 { return if d.op == 8 { UNK } else { c.bad_ann(x, n, "not a valid type") } }
             c.ann(x, q, own, fl)
         }
         PY_E_BIN => {
@@ -660,7 +784,7 @@ priv fn Ck.ann_at(mut c: Ck, x: PAt, n: u32, own: u32, fl: u32) -> u32 needs { s
 /// `T` in `*T`.
 priv fn Ck.as_many(mut c: Ck, x: PAt, n: u32, t: u32) -> u32 {
     let g = c.p.g(t)
-    if g.k == V_TVAR && c.tvars[g.a.to_u64()].kind == TV_TUPLE { return c.p.mk(V_MANY, t, 0, 0) }
+    if g.k == V_TVAR && c.tvars[g.a.to_u64()].kind == TV_TUPLE { return c.p.mk(V_MANY, t, 1, 0) }
     if g.k == PY_V_TUPLE || g.k == V_MANY || c.p.unk(t) { return t }
     c.bad_ann(x, n, "only a tuple or a TypeVarTuple can be unpacked")
 }
@@ -670,7 +794,7 @@ pub fn Ck.quoted_ann(mut c: Ck, m: u32, n: u32) -> u32 {
     let key = n.to_u64() | m.to_u64() << 32 | 1 << 62
     if c.class_at.lookup(key) is .Some(v) { return v }
     let d = c.nd(m, n)
-    let s = str_inner(c.mods[m.to_u64()].tree.src, c.kid(m, d.a, 0), c.kid(m, d.a, 1))
+    let s = if d.op == 8 { (d.at, d.end, false) } else { str_inner(c.mods[m.to_u64()].tree.src, c.kid(m, d.a, 0), c.kid(m, d.a, 1)) }
     let r = c.mods[m.to_u64()].tree.parse_at(s.0, s.1)
     c.class_at.insert(key, r)
     r
@@ -730,6 +854,42 @@ priv fn Ck.ann_ref_at(mut c: Ck, x: PAt, n: u32) -> (u32, u32) needs { std.sys.F
 
 /// Reads the value of a name as a type.
 priv fn Ck.as_type(mut c: Ck, x: PAt, n: u32, v: u32, y: u32, own: u32, fl: u32) -> u32 needs { std.sys.Fs } {
+    let t = c.as_type_at(x, n, v, y, own, fl)
+    if !c.guess || c.q.w.py_all { return t }
+    let t = c.p.real(t)
+    if y == 0 || fl & AF_BASE != 0 { return t }
+    let l = c.syms[y.to_u64()].last
+    if l == 0 { return t }
+    let k = c.decls[l.to_u64()].k
+    if k != DK_ASSIGN && k != DK_ANN && k != DK_TYPE { return t }
+    c.named(t, c.syms[y.to_u64()].name)
+}
+
+/// `handler = Handler` in a class or a module, where `t` is the type of the value `v`: what is
+/// made from it is shown by the new name, where it is made by an `__init__`. 0 for anything else.
+pub fn Ck.class_alias(mut c: Ck, x: PAt, y: u32, v: u32, t: u32) -> u32 needs { std.sys.Fs } {
+    if !c.guess || c.q.w.py_all || v == 0 || c.p.kind(t) != V_TYPE || c.p.kind(c.p.g(t).a) != V_INST { return 0 }
+    let vk = c.nd(x.m, v).k
+    // A parameter that holds a class is not the class.
+    if vk == E_NAME { let q = c.lookup(x.s, c.nd(x.m, v).a); if q != 0 && c.syms[q.to_u64()].last != 0 && c.decls[c.syms[q.to_u64()].last.to_u64()].k == DK_PARAM { return 0 } }
+    if vk != E_NAME && vk != E_ATTR || c.syms[y.to_u64()].n != 1 || c.scopes[c.syms[y.to_u64()].scope.to_u64()].kind == SC_FUNC { return 0 }
+    let k = c.p.g(c.p.g(t).a).a
+    let made = c.cls_sym(k, N_INIT)
+    if made.0 == 0 || c.scope_is(made.0, B_OBJECT) { return 0 }
+    let i = c.named(c.p.g(t).a, c.syms[y.to_u64()].name)
+    c.p.mk(V_TYPE, i, 0, 0)
+}
+
+/// `t` as something called `name` stands for it.
+pub fn Ck.named(mut c: Ck, t: u32, name: u32) -> u32 {
+    let g = c.p.g(t)
+    if g.k != V_INST && g.k != V_UNION && g.k != V_FUNC && g.k != PY_V_TUPLE && g.k != V_TYPE && g.k != V_LIT { return t }
+    let s = c.nm(name)
+    if g.k == V_INST && g.c == 0 && c.classes[g.a.to_u64()].name == s { return t }
+    c.p.aka(t, s)
+}
+
+priv fn Ck.as_type_at(mut c: Ck, x: PAt, n: u32, v: u32, y: u32, own: u32, fl: u32) -> u32 needs { std.sys.Fs } {
     let g = c.p.g(v)
     let d = c.nd(x.m, n)
     match g.k {
@@ -742,7 +902,7 @@ priv fn Ck.as_type(mut c: Ck, x: PAt, n: u32, v: u32, y: u32, own: u32, fl: u32)
             let i = c.p.g(g.a)
             if i.k == V_INST {
                 let ps = c.classes[i.a.to_u64()].tps.len()
-                if ps > 0 && (g.a == c.classes[i.a.to_u64()].inst) {
+                if ps > 0 && (c.p.same(g.a, c.classes[i.a.to_u64()].inst)) {
                     if i.a == c.bi[B_TUPLE] { return c.p.tuple_of(UNK) }
                     if fl & AF_BASE != 0 || true { return c.bare(i.a) }
                 }
@@ -1017,7 +1177,7 @@ priv fn Ck.arg_bound(mut c: Ck, x: PAt, n: u32, p: u32, t: u32) needs { std.sys.
     let cons = c.tv_cons(v)
     if cons != 0 {
         if c.p.kind(t) == V_TVAR || c.p.unk(t) { return }
-        for i in 0..c.p.n(cons) { let z = c.p.at(cons, i); if z == t || c.p.unk(z) || c.asg(z, t) && c.asg(t, z) { return } }
+        for i in 0..c.p.n(cons) { let z = c.p.at(cons, i); if c.p.same(z, t) || c.p.unk(z) || c.asg(z, t) && c.asg(t, z) { return } }
         let a = c.show(t)
         c.err(x.m, n, "invalid-type-args", "'$a' is not one of the constraints")
     }
@@ -1119,8 +1279,10 @@ priv fn Ck.literal_ann(mut c: Ck, x: PAt, n: u32) -> u32 needs { std.sys.Fs } {
 }
 
 /// The literal type of an integer.
-pub fn Ck.int_lit(mut c: Ck, m: u32, n: u32, neg: bool) -> u32 {
+pub fn Ck.int_lit(mut c: Ck, m: u32, n: u32, neg: bool) -> u32 needs { std.sys.Fs } {
     let s = c.txt(m, n).replace("_", "")
+    // `0XF_L` of Python 2 and the like.
+    for i in 0..s.len() { let ch = s.byte(i) | 32; if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || i == 1 && (ch == 'x' || ch == 'o')) { return c.b0(B_INT) } }
     let v: u64 = 0
     let ok = s.len() < 19
     if s.len() > 2 && s.byte(0) == '0' && s.byte(1) > '9' {

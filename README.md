@@ -104,6 +104,7 @@ Every setting is optional, and a mistake in one table is reported without losing
 
 ```toml
 mode = "auto"
+performance = "balanced"        # or "efficient", "instant"
 languages = ["go", "python"]    # default: all
 disable = ["gradle"]            # built-in adapters not to run
 offline = true                  # do not let build tools download
@@ -128,6 +129,11 @@ python = ["black", "-q", "-"]   # reads standard input; {path} is the file
 # outside provides, attributes that start as None, names bound on some paths only.
 # Also `--checks` on the command line and the LSP option `python.checks`.
 [python]
+checks = "certain"
+
+# "certain" (default) reports what the Rust type checker finds; "off" leaves that out, for a check
+# that costs less. Hover and definitions are the same. Also the LSP option `rust.checks`.
+[rust]
 checks = "certain"
 
 # What `langserve dead` must take for used, besides what it knows itself.
@@ -178,4 +184,4 @@ per checkout. Files are matched by content, so a second checkout of the same rep
 the first one's snapshot. `LANGSERVE_NO_CACHE=1` turns it off. It is always safe to delete.
 
 `LANGSERVE_RUST_TYPES=0` turns the Rust type checker off, for its reports and for hover and
-definitions; a check then costs less.
+definitions, and the cache with it.
