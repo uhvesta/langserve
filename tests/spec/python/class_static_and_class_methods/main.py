@@ -18,5 +18,5 @@ class Tool:
 Tool.add(1, 2)
 Tool().add(1, 2)
 Tool.label("a").upper()
-Tool.label()  # ERROR missing argument
-Tool.run()  # ERROR missing self
+Tool.label()  # ERROR! missing argument
+Tool.run()  # ERROR! missing self

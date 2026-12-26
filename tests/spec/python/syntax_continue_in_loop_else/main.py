@@ -2,4 +2,4 @@
 while False:
     pass
 else:
-    continue  # ERROR continue outside loop
+    continue  # ERROR! continue outside loop

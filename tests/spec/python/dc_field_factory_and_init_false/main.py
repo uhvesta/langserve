@@ -10,7 +10,7 @@ class Bag:
 
 Bag().items.append(1)
 Bag([1, 2]).total.bit_length()
-Bag(total=3)  # ERROR total is not an init parameter
+Bag(total=3)  # ERROR! total is not an init parameter
 Bag(["a"])  # ERROR list of str
 
 

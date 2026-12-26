@@ -3,4 +3,4 @@ from lib import *
 
 _listed().upper()
 public()
-unlisted()  # ERROR not exported by __all__
+unlisted()  # ERROR! not exported by __all__

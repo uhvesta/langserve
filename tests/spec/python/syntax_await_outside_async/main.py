@@ -4,4 +4,4 @@ async def g() -> int:
 
 
 def f() -> None:
-    await g()  # ERROR await outside async function
+    await g()  # ERROR! await outside async function

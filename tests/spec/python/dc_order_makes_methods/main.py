@@ -11,4 +11,4 @@ class A(Ordered):
 class B(Ordered):
     x: int
 A(1)
-B(1)  # ERROR
+B(1)  # ERROR!
