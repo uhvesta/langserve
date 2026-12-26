@@ -290,7 +290,7 @@ impl<'tcx> D<'tcx> {
         let mut inh: Vec<DefId> = vec![];
         let mut simp: Vec<rustc_middle::ty::fast_reject::SimplifiedType> = vec![];
         for d in adts {
-            if matches!(self.tcx.def_kind(d), DefKind::Struct | DefKind::Enum | DefKind::Union) { inh.extend(self.tcx.inherent_impls(d)); }
+            if matches!(self.tcx.def_kind(d), DefKind::Struct | DefKind::Enum | DefKind::Union) { inh.extend(self.tcx.inherent_impls(d)); simp.push(rustc_middle::ty::fast_reject::SimplifiedType::Adt(d)) }
             // `impl dyn Any`.
             if matches!(self.tcx.def_kind(d), DefKind::Trait) { inh.extend(self.tcx.inherent_impls(d)); simp.push(rustc_middle::ty::fast_reject::SimplifiedType::Trait(d)) }
         }
