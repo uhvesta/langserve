@@ -23,6 +23,17 @@ pub struct Span32 { pub at: u32, pub end: u32 }
 /// What a name in a body stands for: a declaration, or the local bound at token `local`.
 pub struct RsSeen { pub r: Ref, pub local: u32 = NONE, pub ty: str = "" }
 
+pub struct RsEager { pub key: RsKey, pub hit: Hit, pub leans: u64 }
+/// How many modules a name is followed through.
+const RS_FAR: u32 = 60
+/// Stands in `leans` for an answer that was cut short.
+const RS_CUT: u64 = 9223372036854775808
+
+/// What follows from the index alone, whatever was missing: which macros only pass items through; the
+/// files whose macros write declarations; which names are only of structs and enums; the root of a
+/// file's crate, and whether some crate has the file at all.
+pub struct RsFacts { pub plain: Map<u32, bool> = Map.new(), pub roots: Map<u32, (u32, bool)> = Map.new(), pub harm: Map<(u32, u16), bool> = Map.new(), pub makers: Map<u16, Vec<u32>> = Map.new(), pub written: Map<(u32, u16, bool), bool> = Map.new() }
+
 pub struct RsMemo {
     /// Only the bodies around this byte are looked at.
     pub only: u32 = NONE
@@ -42,7 +53,6 @@ pub struct RsMemo {
     /// Whether all of the crate a file is in was read.
     pub wholes: Map<u32, bool> = Map.new()
     /// Whether a file belongs to no crate; see `rs_stray`.
-    pub strays: Map<u32, bool> = Map.new()
     pub crates: Map<(u64, u32), Hit> = Map.new()
     pub std_at: Option<u64> = .None
     /// The inline module around each import of a file.
@@ -50,8 +60,11 @@ pub struct RsMemo {
     pub names: Map<RsKey, Hit> = Map.new()
     /// Lookups in progress; one that meets itself through globs adds nothing.
     pub busy: Vec<RsKey> = []
-    /// The outermost lookup in progress that an answer since took for granted.
-    pub low: u64 = 4294967296
+    /// The lookups in progress, a bit for each, that the one at hand took for finding nothing; and
+    /// the answers that rest on some.
+    pub leans: u64 = 0
+    pub eager: Vec<RsEager> = []
+    pub eager_at: Map<RsKey, u64> = Map.new()
     /// What each impl block is for, and the trait it implements.
     pub impls: Map<Ref, Ref> = Map.new()
     pub traits: Map<Ref, Ref> = Map.new()
@@ -90,7 +103,6 @@ pub struct RsMemo {
     pub plain_names: Map<u32, bool> = Map.new()
     pub tr_impls: Map<RsKey, Vec<u32>> = Map.new()
     pub tr_count: Map<Ref, u32> = Map.new()
-    pub impl_heads: Map<Ref, u32> = Map.new()
     pub langs: Map<u32, Ref> = Map.new()
     pub picks: Map<u64, RsSel> = Map.new()
     pub kids: Map<RsKey, Ref> = Map.new()
@@ -111,11 +123,8 @@ pub struct RsMemo {
     /// What was worked out while a file was missing, by kind (`M_`) or name space. Using it again
     /// lacks that file again.
     pub short: Set<RsKey> = Set.new()
-    /// Where a file's globs lead, by import; which macros only pass items through; and the files whose
-    /// macros write declarations.
+    /// Where a file's globs lead, by import.
     pub globs: Map<(u32, u32), Hit> = Map.new()
-    pub harm: Map<(u32, u16), bool> = Map.new()
-    pub makers: Map<u16, Vec<u32>> = Map.new()
     /// Other names that `use a::Trait as Other;` gives things, by their own.
     pub also: Map<u32, Vec<u32>> = Map.new(), pub also_read: bool = false
     pub near_file: u32 = NONE
@@ -133,6 +142,7 @@ pub struct RsMemo {
     /// The token being looked at, for problems found later.
     pub here_tok: u32 = NONE
     pub closures: u32 = 0
+    pub macs: RsMacs = RsMacs {}
 }
 
 /// Whether items may be written in the body of a declaration.
@@ -275,7 +285,7 @@ priv fn Q.rust_parent_now(mut q: Q, file: u32) -> Ref {
 
 /// The scope in `f` that holds a file module named `h`, itself inside inline module `inside`.
 priv fn Q.rust_declares(q: Q, f: u32, h: u32, inside: str) -> Ref {
-    for r in q.rust_within(f, h) {
+    for r in q.w.x.named_in(f, h) {
         let y = q.w.x.sym(r)
         if y.kind != K_MODULE || y.ty.len > 0 { continue }
         let s = q.rust_scope(f, y.parent)
@@ -286,18 +296,27 @@ priv fn Q.rust_declares(q: Q, f: u32, h: u32, inside: str) -> Ref {
 
 /// The crate root whose module tree holds a file; the file itself when nothing declares it.
 pub fn Q.rust_root(mut q: Q, file: u32) -> u32 {
+    q.rust_rooted_at(file).0
+}
+
+priv fn Q.rust_rooted_at(mut q: Q, file: u32) -> (u32, bool) {
+    if q.facts.roots.lookup(file) is .Some(v) { return v }
+    let missed = q.missed
     let f = file
     for _i in 0..32 {
         let p = q.rust_parent(f)
-        if p.file == NONE { return f }
+        if p.file == NONE { break }
         f = p.file
     }
-    f
+    let v = (f, q.rust_root_ok(f))
+    if q.missed == missed { q.facts.roots.insert(file, v) }
+    v
 }
 
 /// Whether the crate root of `file` is one cargo would build, so its module tree is complete.
-pub fn Q.rust_rooted(mut q: Q, file: u32) -> bool {
-    let r = q.rust_root(file)
+pub fn Q.rust_rooted(mut q: Q, file: u32) -> bool { q.rust_rooted_at(file).1 }
+
+priv fn Q.rust_root_ok(mut q: Q, r: u32) -> bool {
     let path = q.w.x.path(r)
     if q.rust_is_root(path) { return true }
     let b = base_of(path)
@@ -337,6 +356,9 @@ fn Q.rust_import_scopes(mut q: Q, file: u32) {
 
 priv fn Q.rust_mod_hit(q: Q, r: Ref) -> Hit { Hit { def: DEF_FILE, path: q.w.x.path(r.file), r: if r.sym == NONE { Ref { file: NONE, sym: NONE } } else { r }, ty: Ty { k: TY_PKG, r } } }
 
+const RS_STD_: u32 = hash(b"std")
+const RS_CORE: u32 = hash(b"core")
+const RS_ALLOC: u32 = hash(b"alloc")
 const M_PARENT: u8 = 10
 const M_CLOSED: u8 = 11
 const M_GEN: u8 = 12
@@ -364,21 +386,53 @@ fn Q.rs_again(mut q: Q, k: u8, file: u32, sym: u32, h: u32) { if q.rs.short.len(
 pub fn Q.rust_in(mut q: Q, m: Ref, h: u32, ns: u8, depth: u32) -> Hit {
     let key = RsKey { file: m.file, sym: m.sym, h, ns }
     if q.rs.names.lookup(key) is .Some(hit) { q.rs_again(ns, m.file, m.sym, h); return hit }
-    if depth > 24 || q.rs.busy.len() > 60 || q.burn() { q.rs.low = 0; return Hit.none() }
     let n = q.rs.busy.len()
+    if n > 0 && q.rs.eager_at.lookup(key) is .Some(i) {
+        q.rs_again(ns, m.file, m.sym, h)
+        q.rs.leans |= q.rs.eager[i].leans
+        return q.rs.eager[i].hit.clone()
+    }
+    if depth > RS_FAR || n > 60 || q.burn() { q.rs.leans |= RS_CUT; return Hit.none() }
     let missed = q.missed
-    for i in 0..n { if q.rs.busy[i] == key { if i < q.rs.low { q.rs.low = i }; return Hit.absent() } }
-    let before = q.rs.low
-    q.rs.low = 4294967296
+    let wants = q.want.len()
+    for i in 0..n { if q.rs.busy[i] == key { q.rs.leans |= 1u64 << i; return Hit.absent() } }
+    let before = q.rs.leans
+    q.rs.leans = 0
     q.rs.busy.push(key)
     let hit = q.rust_in_now(m, h, ns, depth)
     q.rs.busy.truncate(n)
     q.rs_fell(ns, m.file, m.sym, h, missed)
-    if n == 0 && q.missed > missed && q.rs_cut.len() < 4096 { q.rs_cut.push(key) }
-    // An answer holds for later unless it was cut short, or met a lookup that waits for this one.
-    if (n == 0 || q.rs.low >= n || hit.def == DEF_SYM) && q.fuel > 0 { q.rs.names.insert(key, hit.clone()) }
-    if q.rs.low >= n || before < q.rs.low { q.rs.low = before }
+    // One name for each file it was first to ask for is enough to follow where that leads.
+    if n == 0 && q.want.len() > wants && q.rs_cut.len() < 4096 { q.rs_cut.push(key) }
+    let me = 1u64 << n
+    let leans = q.rs.leans & ~me
+    // What took this one for absent stands if it is.
+    if q.rs.leans & me != 0 { q.rust_settled(me, hit.def == DEF_ABSENT) }
+    // An answer holds for later. One that was cut short, or that rests on a lookup in progress, holds
+    // until the outermost one is over or what it rests on turns out otherwise.
+    if q.fuel > 0 {
+        if n == 0 || leans == 0 || hit.def == DEF_SYM { q.rs.names.insert(key, hit.clone()) }
+        else { q.rs.eager_at.insert(key, q.rs.eager.len()); q.rs.eager.push(RsEager { key, hit: hit.clone(), leans }) }
+    }
+    if n == 0 { q.rs.leans = 0; if q.rs.eager.len() > 0 { q.rs.eager.clear(); q.rs.eager_at.clear() } } else { q.rs.leans = before | leans }
     hit
+}
+
+/// Goes through what rests on the lookup with bit `me`, now that it is over: `kept` when that found
+/// nothing, as was assumed.
+priv fn Q.rust_settled(mut q: Q, me: u64, kept: bool) {
+    if q.rs.eager.len() == 0 { return }
+    let all = std.mem.replace<Vec<RsEager>>(mut q.rs.eager, [])
+    q.rs.eager_at.clear()
+    for e in move all {
+        if e.leans & me != 0 {
+            if !kept { continue }
+            e.leans &= ~me
+            if e.leans == 0 { let RsEager { key, hit, .. } = move e; q.rs.names.insert(key, hit); continue }
+        }
+        q.rs.eager_at.insert(e.key, q.rs.eager.len())
+        q.rs.eager.push(e)
+    }
 }
 
 priv fn Q.rust_in_now(mut q: Q, m: Ref, h: u32, ns: u8, depth: u32) -> Hit {
@@ -391,7 +445,7 @@ priv fn Q.rust_in_now(mut q: Q, m: Ref, h: u32, ns: u8, depth: u32) -> Hit {
     let shown = q.w.x.files[m.file.to_u64()].shown
     let own: Vec<Ref> = []
     if shown { for i in 0..q.w.x.files[m.file.to_u64()].file.syms.len() { if q.w.x.files[m.file.to_u64()].file.syms[i].h == h { own.push(Ref { file: m.file, sym: i.to_u32() }) } } }
-    for r in if shown { own } else if deep { q.rust_children(m, h) } else { q.rust_within(m.file, h) } {
+    for r in if shown { own } else if deep { q.rust_children(m, h) } else { q.w.x.named_in(m.file, h) } {
         let y = q.w.x.sym(r)
         if y.parent != m.sym { continue }
         let k = ns_rank(y, ns)
@@ -484,7 +538,9 @@ priv fn Q.rust_in_now(mut q: Q, m: Ref, h: u32, ns: u8, depth: u32) -> Hit {
     if ns == NS_MAC && m.sym == NONE {
         // `#[macro_export]` puts a macro at the crate's root from wherever it is.
         let home = q.rust_home(m.file)
-        for r in q.w.x.named(h) { if q.w.x.sym(r).kind == K_MACRO && r.file != q.rust_std() && q.rust_home(r.file) == home { return q.sym_hit(r, []) } }
+        let off = NOREF
+        for r in q.w.x.named(h) { if q.w.x.sym(r).kind == K_MACRO && r.file != q.rust_std() && q.rust_home(r.file) == home { if q.w.x.sym(r).flags & S_OFF == 0 { return q.sym_hit(r, []) }; if off.file == NONE { off = r } } }
+        if off.file != NONE { return q.sym_hit(off, []) }
         if q.w.x.files[m.file.to_u64()].external { q.rust_macro_files(m.file) }
         return Hit.none()
     }
@@ -538,7 +594,7 @@ pub fn Q.rust_harmless(mut q: Q, file: u32, u: Imp, what: u16 = S_OPAQUE) -> boo
     let h = hash(q.w.x.files[file.to_u64()].file.bytes(u.path))
     // The library's own is empty there, but brings in a file.
     if h == hash(b"include") { return false }
-    if q.rs.harm.lookup((h, what)) is .Some(b) { return b }
+    if q.facts.harm.lookup((h, what)) is .Some(b) { return b }
     let any = false
     for r in q.w.x.named(h) {
         let y = q.w.x.sym(r)
@@ -546,12 +602,9 @@ pub fn Q.rust_harmless(mut q: Q, file: u32, u: Imp, what: u16 = S_OPAQUE) -> boo
         any = y.flags & what == 0
         if !any { break }
     }
-    q.rs.harm.insert((h, what), any)
+    q.facts.harm.insert((h, what), any)
     any
 }
-
-/// Declarations named `h` in `file` that the name table has.
-fn Q.rust_within(q: Q, file: u32, h: u32) -> Vec<Ref> { if file == q.w.x.hide || q.w.x.files[file.to_u64()].shown { [] } else { q.w.x.within(file, h) } }
 
 /// Whether trait `tr` is declared or imported in the file the question came from.
 fn Q.rust_scoped(mut q: Q, tr: Ref) -> bool {
@@ -634,13 +687,18 @@ pub fn Q.rust_step(mut q: Q, m: Hit, h: u32, ns: u8, depth: u32) -> Hit {
 /// Resolves `a::b::c` as written in `file` inside inline module `scope`; the last segment in
 /// namespace `ns`.
 pub fn Q.rust_path(mut q: Q, file: u32, scope: u32, path: str, ns: u8, depth: u32) -> Hit {
-    if depth > 24 || q.burn() { return Hit.none() }
-    let segs = std.text.split(path, "::")
+    if depth > RS_FAR || q.burn() { return Hit.none() }
     let hit = Hit.none()
-    for i in 0..segs.len() {
-        let last = i + 1 == segs.len()
-        hit = q.rust_seg(file, scope, hit, i == 0, hash(std.bytes.of_str(segs[i])), if last { ns } else { NS_TYPE }, depth)
-        if !hit.found() { return if last { hit } else if hit.def == DEF_ABSENT && i > 0 { hit } else { Hit.none() } }
+    let b: [u8] = path
+    let at: u64 = 0
+    loop {
+        let e = at
+        while e < b.len() && !(b[e] == ':' && e + 1 < b.len() && b[e + 1] == ':') { e += 1 }
+        let last = e >= b.len()
+        hit = q.rust_seg(file, scope, hit, at == 0, hash(b[at..e]), if last { ns } else { NS_TYPE }, depth)
+        if !hit.found() { return if last { hit } else if hit.def == DEF_ABSENT && at > 0 { hit } else { Hit.none() } }
+        if last { break }
+        at = e + 2
     }
     hit
 }
@@ -676,7 +734,7 @@ pub fn Q.rust_first(mut q: Q, file: u32, scope: u32, h: u32, ns: u8, depth: u32)
     let s = q.rust_std()
     if s == NONE { return Hit.none() }
     if file != s || scope != NONE {
-        for r in q.rust_within(s, hash(b"prelude")) { if q.w.x.sym(r).parent == NONE {
+        for r in q.w.x.named_in(s, hash(b"prelude")) { if q.w.x.sym(r).parent == NONE {
             // The full library has one for each edition; the newest has all of the others.
             let v = if s == q.rs.std { q.rs_child(r, hash(b"rust_2024"), 0) } else { r }
             let p = q.rust_in(if v.file == NONE { r } else { v }, h, ns, depth + 1)
@@ -717,7 +775,7 @@ pub fn Q.rust_whole(mut q: Q, file: u32) -> bool {
 /// binaries the package's own library. One that is not on this machine is found without a type.
 pub fn Q.rust_extern(mut q: Q, file: u32, h: u32) -> Hit {
     let s = q.rust_std()
-    if s != NONE { for m in ["std", "core", "alloc"] { if hash(std.bytes.of_str(m)) == h { return Hit { def: DEF_FILE, path: RS_STUB, ty: Ty { k: TY_PKG, r: Ref { file: s, sym: NONE } } } } } }
+    if s != NONE { if h == RS_CORE || h == RS_ALLOC || h == RS_STD_ { return Hit { def: DEF_FILE, path: RS_STUB, ty: Ty { k: TY_PKG, r: Ref { file: s, sym: NONE } } } } }
     if h == hash(b"proc_macro") || h == hash(b"test") { return Hit { def: DEF_FILE } }
     let i = q.rust_home(file) ?? return Hit.none()
     if q.rs.crates.lookup((i, h)) is .Some(r) { q.rs_again(M_CRATE, i.to_u32(), NONE, h); return r }
@@ -769,7 +827,7 @@ pub fn Q.rust_macro(mut q: Q, file: u32, scope: u32, h: u32) -> Hit {
     let all = q.w.x.named(h)
     let std_ = q.rust_std()
     // The last one above would win; which file it is in matters more.
-    for i in 0..q.w.x.files[file.to_u64()].file.syms.len() { let y = q.w.x.files[file.to_u64()].file.syms[i]; if y.h == h && y.kind == K_MACRO { return q.sym_hit(Ref { file, sym: i.to_u32() }, []) } }
+    for i in 0..q.w.x.files[file.to_u64()].file.syms.len() { let y = q.w.x.files[file.to_u64()].file.syms[i]; if y.h == h && y.kind == K_MACRO && y.flags & S_OFF == 0 { return q.sym_hit(Ref { file, sym: i.to_u32() }, []) } }
     let hit = q.rust_in(Ref { file, sym: scope }, h, NS_MAC, 0)
     if hit.found() { return hit }
     let home = q.rust_home(file)
@@ -777,7 +835,7 @@ pub fn Q.rust_macro(mut q: Q, file: u32, scope: u32, h: u32) -> Hit {
     for r in all {
         if q.w.x.sym(r).kind != K_MACRO { continue }
         if r.file == std_ { if far.file == NONE { far = r } }
-        else if q.rust_home(r.file) == home { return q.sym_hit(r, []) }
+        else if q.rust_home(r.file) == home { if q.w.x.sym(r).flags & S_OFF == 0 { return q.sym_hit(r, []) }; far = r }
     }
     if far.file != NONE { return q.sym_hit(far, []) }
     Hit.none()
@@ -941,6 +999,11 @@ priv fn Q.rust_in_body(mut q: Q, file: u32, s: u32, h: u32, ns: u8) -> Hit {
             hit = q.rust_from(g, h, ns, 1)
         } else { hit = q.rust_use_hit(file, s, q.rust_import_path(file, u), ns) }
         q.rs.busy.truncate(q.rs.busy.len() - 1)
+        // What was found meanwhile and took this one for finding nothing is worked out again.
+        let me = 1u64 << q.rs.busy.len()
+        if q.rs.leans & me != 0 { q.rs.leans = q.rs.leans & ~me | RS_CUT }
+        q.rust_settled(me, false)
+        if q.rs.busy.len() == 0 { q.rs.leans = 0; q.rs.eager.clear(); q.rs.eager_at.clear() }
         if hit.found() { return hit }
         if hit.def == DEF_NONE { out = hit }
     }
@@ -980,6 +1043,24 @@ fn Q.rust_2015(mut q: Q, file: u32) -> bool {
     q.w.proj.mods[i].edition == 2015
 }
 
+/// Whether only Bazel knows how `file` is built. Its edition, features and what its crates are called
+/// are not read, so nothing that depends on them is certain.
+fn Q.rust_by_bazel(mut q: Q, file: u32) -> bool {
+    let i = q.rust_home(file) ?? return q.star_owner(q.w.x.path(file)) is .Some(_)
+    // Made from a `rust_library` or its like.
+    q.w.proj.mods[i].edition == 0 && q.star_owner(q.w.x.path(file)) is .Some(_)
+}
+
+/// Whether calling `r` of the standard library was safe before the edition of 2024, and `file` is, or
+/// may be, of such an edition.
+fn Q.rust_once_safe(mut q: Q, file: u32, r: Ref) -> bool {
+    if r.file != q.rust_std() { return false }
+    let w = q.w.x.name(r)
+    if w != "set_var" && w != "remove_var" { return false }
+    let i = q.rust_home(file) ?? return true
+    q.w.proj.mods[i].edition < 2024
+}
+
 fn ident_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
 
 /// Members named `h` of the types named `own`. Some names have thousands, so they are put in order once.
@@ -998,7 +1079,9 @@ pub fn RsMemo.next_file(mut m: RsMemo, most: u64) {
     m.here = NONE
     m.scoped = Map.new()
     m.busy = []
-    m.low = 4294967296
+    m.leans = 0
+    m.eager = []
+    m.eager_at = Map.new()
 }
 
 /// After text changed that declares the same as before: what goes by places in it is void.
@@ -1018,4 +1101,4 @@ pub fn Q.rust_again(mut q: Q, cut: [RsKey]) {
 }
 
 /// What questions about Rust worked out, kept for the next one while the index stays as it was.
-pub struct RsKept { pub decls: u64 = 0, pub edits: u64 = 0, pub rs: RsMemo = RsMemo {}, pub body: RsMemo = RsMemo {} }
+pub struct RsKept { pub facts: RsFacts = RsFacts {}, pub decls: u64 = 0, pub edits: u64 = 0, pub rs: RsMemo = RsMemo {}, pub body: RsMemo = RsMemo {} }

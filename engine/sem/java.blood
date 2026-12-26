@@ -52,18 +52,93 @@ fn shared(a: str, b: str) -> u64 {
     n
 }
 
+/// The Maven module index owning `file`, or `NONE` if not in a Maven module.
+priv fn Q.java_file_mod(mut q: Q, file: u32) -> u32 {
+    if !q.w.proj.has_maven || file == NONE { return NONE }
+    if q.jt.file_mod.lookup(file) is .Some(m) { return m }
+    let res = NONE
+    if !q.w.x.files[file.to_u64()].external {
+        if q.w.proj.owner(.Java, q.w.x.files[file.to_u64()].path) is .Some(mi) {
+            if q.w.proj.mods[mi].root == "maven" { res = mi.to_u32() }
+        }
+    }
+    q.jt.file_mod.insert(file, res)
+    res
+}
+
+/// Whether a file in Maven module `nm` may see a file in Maven module `cm`.
+priv fn Q.java_mod_ok(mut q: Q, nm: u32, cm: u32) -> bool {
+    if nm == NONE || cm == NONE || nm == cm { return true }
+    let key = (nm.to_u64() << 32) | cm.to_u64()
+    if q.jt.mod_ok.lookup(key) is .Some(ok) { return ok }
+    let seen: Vec<u32> = [nm]
+    let head: u64 = 0
+    let ok = false
+    while head < seen.len() && seen.len() < 64 {
+        let cur = seen[head]
+        head += 1
+        let dn = q.w.proj.mods[cur.to_u64()].deps.len()
+        for k in 0..dn {
+            let dep_dir = q.w.proj.mods[cur.to_u64()].deps[k].to.clone()
+            if q.w.proj.owner(.Java, dep_dir) is .Some(di) {
+                let d32 = di.to_u32()
+                if d32 == cm { ok = true; break }
+                if !seen.contains(d32) { seen.push(d32) }
+            }
+        }
+        if ok { break }
+    }
+    q.jt.mod_ok.insert(key, ok)
+    ok
+}
+
 /// A top-level type of a package, both by hash. Several source trees may declare it; the one
 /// nearest to file `near`, which mentions it, is meant.
 priv fn Q.java_top(mut q: Q, pkg_h: u32, h: u32, near: u32) -> Ref {
-    let rs = q.w.x.java_tops(pkg_h, h)
-    if rs.len() == 0 { return NOWHERE }
-    if rs.len() == 1 { return rs[0] }
+    let nm = q.java_file_mod(near)
+    let mod_key = FindKey { pkg_h, h, near: if nm == NONE { NONE } else { nm | 2147483648 } }
+    if q.jt.find_memo.lookup(mod_key) is .Some(cached) {
+        if cached.file != NONE { return cached }
+        if q.w.closed || q.w.jars_known { return cached }
+    }
+    if near != NONE {
+        let near_key = FindKey { pkg_h, h, near }
+        if q.jt.find_memo.lookup(near_key) is .Some(cached) { return cached }
+    }
+    let rs0 = q.w.x.java_tops(pkg_h, h)
+    if rs0.len() == 0 {
+        if q.w.closed || (q.w.jars_known && !q.w.jar_classes.contains(class_key(pkg_h, h))) {
+            q.jt.find_memo.insert(mod_key, NOWHERE)
+        }
+        return NOWHERE
+    }
+    let rs: Vec<Ref> = []
+    if nm != NONE {
+        for i in 0..rs0.len() {
+            let cm = q.java_file_mod(rs0[i].file)
+            if q.java_mod_ok(nm, cm) { rs.push(rs0[i]) }
+        }
+    } else {
+        for i in 0..rs0.len() { rs.push(rs0[i]) }
+    }
+    if rs.len() == 0 {
+        if q.w.closed || (q.w.jars_known && !q.w.jar_classes.contains(class_key(pkg_h, h))) {
+            q.jt.find_memo.insert(mod_key, NOWHERE)
+        }
+        return NOWHERE
+    }
+    if rs.len() == 1 {
+        q.jt.find_memo.insert(mod_key, rs[0])
+        return rs[0]
+    }
     let best = rs[0]
     let score: u64 = 0
     let tie = false
     for i in 0..rs.len() {
+        let same_m = nm != NONE && q.java_file_mod(rs[i].file) == nm
         let e = q.w.x.files[rs[i].file.to_u64()]
         let s = if near == NONE { if e.external { 1u64 } else { 0 } } else { shared(e.path, q.w.x.files[near.to_u64()].path) }
+        if same_m { s += 1000 }
         if i == 0 || s > score {
             best = rs[i]
             score = s
@@ -75,6 +150,7 @@ priv fn Q.java_top(mut q: Q, pkg_h: u32, h: u32, near: u32) -> Ref {
         }
     }
     if tie { q.doubt = true }
+    else { q.jt.find_memo.insert(FindKey { pkg_h, h, near }, best) }
     best
 }
 
@@ -110,8 +186,12 @@ pub fn Q.java_class(mut q: Q, dotted: str, near: u32) -> Ref {
 }
 
 pub fn Q.java_lang(mut q: Q, n: str) -> Ty {
-    let r = q.java_find(JAVA_LANG, hash(std.bytes.of_str(n)), NONE)
-    if r.file == NONE { Ty {} } else { Ty { k: TY_INST, r } }
+    let h = hash(std.bytes.of_str(n))
+    if q.jt.lang_ref.lookup(h) is .Some(r) { return Ty { k: TY_INST, r } }
+    let r = q.java_find(JAVA_LANG, h, NONE)
+    if r.file == NONE { return Ty {} }
+    q.jt.lang_ref.insert(h, r)
+    Ty { k: TY_INST, r }
 }
 
 /// Whether a class name must resolve: the JDK and declared dependencies are all loaded.
@@ -157,33 +237,39 @@ fn tparam_at(b: [u8], h: u32) -> Option<(u8, u64, u64)> {
 }
 
 /// Type parameter `h` of the class or method `r`.
-priv fn Q.java_tparam(q: Q, r: Ref, h: u32) -> Ty {
+priv fn Q.java_tparam(mut q: Q, r: Ref, h: u32) -> Ty {
     let y = q.w.x.sym(r)
     if y.tparams.len == 0 { return Ty {} }
-    let b = q.w.x.files[r.file.to_u64()].file.bytes(y.tparams)
-    if tparam_at(b, h) is .Some(p) { Ty { k: TY_VAR, r, name: std.text.from_utf8_lossy(b[p.1..p.2]), ptr: p.0 } } else { Ty {} }
+    let rng = q.java_tparams_range(r)
+    for i in rng.0.to_u64()..(rng.0 + rng.1).to_u64() {
+        let p = q.jt.tps[i]
+        if p.h == h {
+            return Ty { k: TY_VAR, r, name: q.jt.names[p.name.to_u64()].clone(), ptr: p.idx }
+        }
+    }
+    Ty {}
 }
 
 /// How many type parameters `r` declares.
-priv fn Q.java_arity(q: Q, r: Ref) -> u64 {
+priv fn Q.java_arity(mut q: Q, r: Ref) -> u64 {
     let y = q.w.x.sym(r)
     if y.tparams.len == 0 { return 0 }
-    let n: u64 = 1
-    let d: u64 = 0
-    for c in q.w.x.files[r.file.to_u64()].file.bytes(y.tparams) {
-        if c == '<' || c == '(' { d += 1 } else if (c == '>' || c == ')') && d > 0 { d -= 1 } else if c == ',' && d == 0 { n += 1 }
-    }
-    n
+    q.java_tparams_range(r).1.to_u64()
 }
 
 /// Class `r` as seen from inside: every parameter stands for itself.
-pub fn Q.java_self(q: Q, r: Ref) -> Ty {
-    let t = Ty { k: TY_INST, r }
+pub fn Q.java_self(mut q: Q, r: Ref) -> Ty {
     let y = q.w.x.sym(r)
-    if y.tparams.len > 0 {
-        let b = q.w.x.files[r.file.to_u64()].file.bytes(y.tparams)
-        for h in tparam_names(q.w.x.files[r.file.to_u64()].file, y.tparams) { if tparam_at(b, h) is .Some(p) { t.args.push(Ty { k: TY_VAR, r, name: std.text.from_utf8_lossy(b[p.1..p.2]), ptr: p.0 }) } }
+    if y.tparams.len == 0 { return Ty { k: TY_INST, r } }
+    if q.jt.self_ty_memo.lookup(r) is .Some(t) { return t }
+    let rng = q.java_tparams_range(r)
+    let args: Vec<Ty> = []
+    for i in rng.0.to_u64()..(rng.0 + rng.1).to_u64() {
+        let p = q.jt.tps[i]
+        args.push(Ty { k: TY_VAR, r, name: q.jt.names[p.name.to_u64()].clone(), ptr: p.idx })
     }
+    let t = Ty { k: TY_INST, r, args }
+    q.jt.self_ty_memo.insert(r, t.clone())
     t
 }
 
@@ -247,8 +333,10 @@ pub fn Q.java_written(mut q: Q, r: Ref) -> (Vec<Ty>, bool) {
     let sure = true
     let y = q.w.x.sym(r)
     if y.ty.len > 0 {
-        let src = q.w.x.files[r.file.to_u64()].file.bytes(y.ty).to_vec()
-        let toks: Vec<Tok> = []
+        let src = std.mem.take(mut q.jt.scratch_bytes)
+        src.clear()
+        src.push_bytes(q.w.x.files[r.file.to_u64()].file.bytes(y.ty))
+        let toks = std.mem.take(mut q.jt.scratch_toks)
         lex(.Java, src, mut toks)
         let env = Env {}
         if y.tparams.len > 0 { for v in q.java_self(r).args { env.hs.push(hash(std.bytes.of_str(v.name))); env.ts.push(v.clone()) } }
@@ -262,13 +350,25 @@ pub fn Q.java_written(mut q: Q, r: Ref) -> (Vec<Ty>, bool) {
             let k = toks[i]
             if i == n || is_punct(k, COMMA) || (k.kind == T_IDENT && k.h == JV_IMPLEMENTS) {
                 if i > a {
+                    let missed0 = q.missed
                     let b = q.java_type_at(cx, a, i)
-                    if b.k == TY_INST { out.push(b) } else { sure = false }
+                    if b.k == TY_INST { out.push(b) }
+                    else {
+                        let known_missing = q.missed == missed0 && (
+                            q.java_sure(r.file) ||
+                            (q.w.proj.java_home.len() > 0 && std.text.from_utf8_lossy(src[toks[a].at.to_u64()..toks[i - 1].end.to_u64()]).starts_with("java.") && !std.text.from_utf8_lossy(src[toks[a].at.to_u64()..toks[i - 1].end.to_u64()]).starts_with("java.awt"))
+                        )
+                        if !known_missing { sure = false }
+                    }
                 }
                 a = i + 1
             }
             i = if is_punct(k, LT) { past_angles(toks, i) } else { i + 1 }
         }
+        toks.clear()
+        q.jt.scratch_toks = toks
+        src.clear()
+        q.jt.scratch_bytes = src
     }
     if y.flags & S_RECORD != 0 {
         let e = q.java_lang("Record")
@@ -307,7 +407,7 @@ pub fn Q.java_line(mut q: Q, r: Ref) -> u32 {
     q.argc = NONE
     q.doubt = false
     let w = q.java_written(r)
-    let o = Line { kin: [], direct: 0, sure: w.1, doubt: false, missed: false }
+    let o = Line { kin: [], direct: 0, sure: w.1 && q.w.x.files[r.file.to_u64()].file.diags.len() == 0, doubt: false, missed: false }
     let seen: Set<Ref> = Set.new()
     seen.insert(r)
     let object = q.java_find(JAVA_LANG, JV_OBJECT, NONE)
@@ -315,6 +415,7 @@ pub fn Q.java_line(mut q: Q, r: Ref) -> u32 {
     for b in w.0 { if !seen.contains(b.r) { seen.insert(b.r); o.kin.push(Kin { r: b.r, args: b.args.clone() }) } }
     o.direct = o.kin.len()
     for b in w.0 {
+        if q.w.x.files[b.r.file.to_u64()].file.diags.len() > 0 { o.sure = false }
         let up = q.java_line(b.r)
         let l = q.line(up)
         if !l.sure { o.sure = false }
@@ -412,9 +513,13 @@ pub fn Q.java_as(mut q: Q, t: Ty, up: Ref) -> Option<Ty> {
 
 pub fn Q.java_is_sub(mut q: Q, a: Ref, b: Ref) -> bool {
     if a == b { return true }
+    let key = SubKey { a, b }
+    if q.jt.sub_memo.lookup(key) is .Some(v) { return v }
     let id = q.java_line(a)
-    for k in q.line(id).kin { if k.r == b { return true } }
-    false
+    let hit = false
+    for k in q.line(id).kin { if k.r == b { hit = true; break } }
+    if !q.line(id).missed { q.jt.sub_memo.insert(key, hit) }
+    hit
 }
 
 pub fn Q.java_super(mut q: Q, t: Ty) -> Ty {
@@ -447,17 +552,36 @@ priv fn java_rank(want: u32, y: Sym, inherited: bool) -> u64 {
     if inherited && fit < 9 && y.flags & S_PRIVATE != 0 { 0 } else { fit }
 }
 
-priv fn Q.java_here(q: Q, r: Ref, h: u32, want: u32, inherited: bool) -> Pick {
-    let p = Pick { best: NOWHERE, rank: 0, vague: false, more: [] }
-    let e = q.w.x.files[r.file.to_u64()]
+/// Cached range `(start, len)` in `q.jt.refs` of direct members of `r` named `h`.
+priv fn Q.java_here_range(mut q: Q, r: Ref, h: u32) -> (u32, u32) {
+    let key = HereKey { file: r.file, sym: r.sym, h }
+    if q.jt.here_memo.lookup(key) is .Some(rng) { return rng }
+    let start = q.jt.refs.len().to_u32()
     let (a, b) = q.w.x.name_range(r.file, h)
+    let tmp: Vec<Ref> = []
     for k in a..b {
-        let i = e.by_name[k]
-        let y = e.file.syms[i.to_u64()]
-        if y.parent != r.sym { continue }
+        let i = q.w.x.files[r.file.to_u64()].by_name[k]
+        if q.w.x.files[r.file.to_u64()].file.syms[i.to_u64()].parent == r.sym {
+            tmp.push(Ref { file: r.file, sym: i })
+        }
+    }
+    for x in tmp { q.jt.refs.push(x) }
+    let rng = (start, (q.jt.refs.len().to_u32() - start))
+    q.jt.here_memo.insert(key, rng)
+    rng
+}
+
+priv fn Q.java_here(mut q: Q, r: Ref, h: u32, want: u32, inherited: bool) -> Pick {
+    let p = Pick { best: NOWHERE, rank: 0, vague: false, more: [] }
+    let (start, len) = q.java_here_range(r, h)
+    if len == 0 { return p }
+    let e = q.w.x.files[r.file.to_u64()]
+    for k in start.to_u64()..(start + len).to_u64() {
+        let me = q.jt.refs[k]
+        let y = e.file.syms[me.sym.to_u64()]
         let fit = java_rank(want, y, inherited)
+        if inherited && fit < 9 && fit > 0 && q.at_file != NONE && !q.java_open(q.at_file, r, y, true) { fit = 0 }
         if fit == 9 { continue }
-        let me = Ref { file: r.file, sym: i }
         if p.best.file == NONE || fit > p.rank {
             if p.best.file != NONE { p.more.push(p.best) }
             p.best = me
@@ -650,13 +774,10 @@ pub fn Q.java_name(mut q: Q, file: u32, owner: u32, h: u32, pos: u32) -> Hit {
     let weak = Hit.none()
     if want == NONE {
         // A variable hides a type of the same name wherever each is declared.
-        for i in 0..q.w.x.files[file.to_u64()].file.imports.len() {
-            let m = q.w.x.files[file.to_u64()].file.imports[i]
-            if m.alias_h != h || m.flags & I_STATIC == 0 || m.flags & I_STAR != 0 { continue }
+        if q.java_imports(file).static_exact.contains(h) {
             q.argc = VAR_ONLY
             let v = q.java_name(file, owner, h, pos)
             if v.found() && !v.weak { return v }
-            break
         }
     }
     let inside = false
@@ -713,18 +834,20 @@ pub fn Q.java_name(mut q: Q, file: u32, owner: u32, h: u32, pos: u32) -> Hit {
         if m.found() { return m }
         sure = false
     }
-    let imports = q.w.x.files[file.to_u64()].file.imports.len()
-    let stars = false
-    for i in 0..imports {
-        let m = q.w.x.files[file.to_u64()].file.imports[i]
-        if m.flags & I_STAR != 0 { stars = true; continue }
-        if m.alias_h != h { continue }
-        if m.flags & I_STATIC == 0 {
-            if !types { continue }
-            let r = q.java_find(hash(q.w.x.files[file.to_u64()].file.bytes(m.path)), h, file)
-            if r.file == NONE { r = q.java_class("${q.w.x.str_of(file, m.path)}.${q.w.x.str_of(file, m.name)}", file) }
-            return if r.file == NONE { Hit.none() } else { q.sym_hit(r, []) }
-        }
+    let type_imp: Option<u32> = if types { q.java_imports(file).type_exact.lookup(h) } else { .None }
+    if type_imp is .Some(ti) {
+        let m = q.w.x.files[file.to_u64()].file.imports[ti.to_u64()]
+        let r = q.java_find(hash(q.w.x.files[file.to_u64()].file.bytes(m.path)), h, file)
+        if r.file == NONE { r = q.java_class("${q.w.x.str_of(file, m.path)}.${q.w.x.str_of(file, m.name)}", file) }
+        if r.file != NONE { return q.sym_hit(r, []) }
+        return if q.java_sure(file) { Hit.absent() } else { Hit.none() }
+    }
+    let static_imps: Vec<u32> = []
+    if q.java_imports(file).static_exact.get_view(h) is .Some(v) {
+        for k in 0..v.len() { static_imps.push(v[k]) }
+    }
+    for si in static_imps {
+        let m = q.w.x.files[file.to_u64()].file.imports[si.to_u64()]
         // Several static imports may bring in the same name.
         let c = q.java_class(q.w.x.str_of(file, m.path), file)
         if c.file == NONE { sure = false; continue }
@@ -740,37 +863,47 @@ pub fn Q.java_name(mut q: Q, file: u32, owner: u32, h: u32, pos: u32) -> Hit {
         r = q.java_find(JAVA_LANG, h, NONE)
         if r.file != NONE { return q.sym_hit(r, []) }
     }
-    if stars {
+    let tstar_n = if types { q.java_imports(file).type_stars.len() } else { 0 }
+    let sstar_n = q.java_imports(file).static_stars.len()
+    if tstar_n > 0 || sstar_n > 0 {
         let star_hit = Hit.none()
         let star_is_type = false
-        for i in 0..imports {
-            let m = q.w.x.files[file.to_u64()].file.imports[i]
-            if m.flags & I_STAR == 0 { continue }
+        for si in 0..tstar_n {
+            let pk_h = q.java_imports(file).type_stars[si].pkg_h
+            let cand = Hit.none()
+            let r = q.java_find(pk_h, h, file)
+            if r.file != NONE { cand = q.sym_hit(r, []) }
+            // `import a.Outer.*` brings in nested types.
+            else if q.java_imports(file).type_stars[si].not_pkg {
+                let path = q.java_imports(file).type_stars[si].path.clone()
+                let o = q.java_class(path, file)
+                if o.file != NONE {
+                    q.argc = TYPE_ONLY
+                    let hit = q.java_member_of(Ty { k: TY_TYPE, r: o }, h)
+                    if hit.found() { cand = hit }
+                }
+            }
+            if cand.found() {
+                if !star_hit.found() {
+                    star_hit = cand
+                    star_is_type = true
+                } else if star_is_type && star_hit.def == DEF_SYM && cand.def == DEF_SYM && star_hit.r != cand.r && !q.same_name(star_hit.r, cand.r) {
+                    if !star_hit.weak && !cand.weak { star_hit.ambig = true }
+                }
+            }
+        }
+        for si in 0..sstar_n {
+            let path = q.java_imports(file).static_stars[si].clone()
             let cand = Hit.none()
             let cand_is_type = false
-            if m.flags & I_STATIC == 0 {
-                if !types { continue }
-                let r = q.java_find(hash(q.w.x.files[file.to_u64()].file.bytes(m.path)), h, file)
-                if r.file != NONE { cand = q.sym_hit(r, []); cand_is_type = true }
-                // `import a.Outer.*` brings in nested types.
-                else if !q.w.x.has_pkg(q.w.x.str_of(file, m.path)) {
-                    let o = q.java_class(q.w.x.str_of(file, m.path), file)
-                    if o.file != NONE {
-                        q.argc = TYPE_ONLY
-                        let hit = q.java_member_of(Ty { k: TY_TYPE, r: o }, h)
-                        if hit.found() { cand = hit; cand_is_type = true }
-                    }
-                }
-            } else {
-                let c = q.java_class(q.w.x.str_of(file, m.path), file)
-                if c.file == NONE { sure = false; continue }
-                q.argc = want
-                let hit = q.java_member_of(Ty { k: TY_TYPE, r: c }, h)
-                if hit.found() {
-                    cand = hit
-                    cand_is_type = cand.def == DEF_SYM && is_type_kind(q.w.x.sym(cand.r).kind)
-                } else if hit.def == DEF_NONE { sure = false }
-            }
+            let c = q.java_class(path, file)
+            if c.file == NONE { sure = false; continue }
+            q.argc = want
+            let hit = q.java_member_of(Ty { k: TY_TYPE, r: c }, h)
+            if hit.found() {
+                cand = hit
+                cand_is_type = cand.def == DEF_SYM && is_type_kind(q.w.x.sym(cand.r).kind)
+            } else if hit.def == DEF_NONE { sure = false }
             if cand.found() {
                 if !star_hit.found() {
                     star_hit = cand
@@ -904,8 +1037,12 @@ pub fn Q.java_params_of(mut q: Q, r: Ref) -> Vec<Ty> {
     let out: Vec<Ty> = []
     if y.params.len > 0 {
         let missed = q.missed
-        let src = q.w.x.files[r.file.to_u64()].file.bytes(y.params).to_vec()
-        let toks: Vec<Tok> = []
+        let prev_file = q.at_file
+        q.at_file = r.file
+        let src = std.mem.take(mut q.jt.scratch_bytes)
+        src.clear()
+        src.push_bytes(q.w.x.files[r.file.to_u64()].file.bytes(y.params))
+        let toks = std.mem.take(mut q.jt.scratch_toks)
         lex(.Java, src, mut toks)
         let none: Vec<Local> = []
         let ord: Vec<u32> = []
@@ -914,7 +1051,7 @@ pub fn Q.java_params_of(mut q: Q, r: Ref) -> Vec<Ty> {
         while n + 1 < toks.len() && !is_punct(toks[n], RP) { n = if is_open(toks[n]) { past_group(toks, n) } else { n + 1 } }
         let a: u64 = 0
         let i: u64 = 0
-        if n == 0 { return out }
+        if n == 0 { toks.clear(); q.jt.scratch_toks = toks; src.clear(); q.jt.scratch_bytes = src; q.at_file = prev_file; return out }
         let fuel = q.fuel
         q.fuel = 4000
         while i <= n {
@@ -930,6 +1067,11 @@ pub fn Q.java_params_of(mut q: Q, r: Ref) -> Vec<Ty> {
             }
             i = if is_punct(toks[i], LT) { past_angles(toks, i) } else if is_open(toks[i]) { past_group(toks, i) } else { i + 1 }
         }
+        toks.clear()
+        q.jt.scratch_toks = toks
+        src.clear()
+        q.jt.scratch_bytes = src
+        q.at_file = prev_file
         if q.fuel == 0 { q.tired = true }
         q.fuel = fuel
         if q.missed == missed { q.psigs.insert(r, out.clone()) }
@@ -943,10 +1085,15 @@ pub fn Q.java_throws(mut q: Q, r: Ref) -> (Vec<Ty>, bool) {
     let y = q.w.x.sym(r)
     let sure = y.params.len > 0 || y.pmax == 0 || !is_callable(y.kind)
     if y.params.len == 0 { return (out, sure) }
-    let src = q.w.x.files[r.file.to_u64()].file.bytes(y.params).to_vec()
+    let raw = q.w.x.files[r.file.to_u64()].file.bytes(y.params)
     // Most declare none.
-    if src[src.len() - 1] == ')' { return (out, true) }
-    let toks: Vec<Tok> = []
+    if raw[raw.len() - 1] == ')' { return (out, true) }
+    let prev_file = q.at_file
+    q.at_file = r.file
+    let src = std.mem.take(mut q.jt.scratch_bytes)
+    src.clear()
+    src.push_bytes(q.w.x.files[r.file.to_u64()].file.bytes(y.params))
+    let toks = std.mem.take(mut q.jt.scratch_toks)
     lex(.Java, src, mut toks)
     let none: Vec<Local> = []
     let ord: Vec<u32> = []
@@ -963,6 +1110,11 @@ pub fn Q.java_throws(mut q: Q, r: Ref) -> (Vec<Ty>, bool) {
         if t.known() { out.push(t) } else { sure = false }
         i += 1
     }
+    toks.clear()
+    q.jt.scratch_toks = toks
+    src.clear()
+    q.jt.scratch_bytes = src
+    q.at_file = prev_file
     if q.missed != missed { sure = false }
     (out, sure)
 }
@@ -970,8 +1122,12 @@ pub fn Q.java_throws(mut q: Q, r: Ref) -> (Vec<Ty>, bool) {
 /// Evaluates a type written in `file` inside `owner`.
 priv fn Q.java_text(mut q: Q, file: u32, owner: u32, move env: Env, t: Txt) -> Ty {
     if t.len == 0 || q.depth > 24 { return Ty {} }
-    let src = q.w.x.files[file.to_u64()].file.bytes(t).to_vec()
-    let toks: Vec<Tok> = []
+    let prev_file = q.at_file
+    q.at_file = file
+    let src = std.mem.take(mut q.jt.scratch_bytes)
+    src.clear()
+    src.push_bytes(q.w.x.files[file.to_u64()].file.bytes(t))
+    let toks = std.mem.take(mut q.jt.scratch_toks)
     lex(.Java, src, mut toks)
     let none: Vec<Local> = []
     let ord: Vec<u32> = []
@@ -979,6 +1135,11 @@ priv fn Q.java_text(mut q: Q, file: u32, owner: u32, move env: Env, t: Txt) -> T
     q.depth += 1
     let r = q.java_type_at(cx, 0, toks.len() - 1)
     q.depth -= 1
+    toks.clear()
+    q.jt.scratch_toks = toks
+    src.clear()
+    q.jt.scratch_bytes = src
+    q.at_file = prev_file
     r
 }
 
@@ -1577,7 +1738,7 @@ pub fn Q.java_target(mut q: Q, cx: Cx, s0: u64) -> Ty {
     }
     if cx.toks[c].kind != T_IDENT { return Ty {} }
     let hit = q.java_ref(cx, c)
-    if hit.def != DEF_SYM || !is_callable(q.w.x.sym(hit.r).kind) { return Ty {} }
+    if hit.def != DEF_SYM || hit.vague || hit.ambig || !is_callable(q.w.x.sym(hit.r).kind) { return Ty {} }
     let y = q.w.x.sym(hit.r)
     let ps = q.java_params_of(hit.r)
     if ps.len() == 0 { return Ty {} }
@@ -1604,8 +1765,8 @@ pub fn Q.java_call(mut q: Q, cx: Cx, f: Ty, lp: u64) -> Ty {
                 q.self_ty(cx.file, q.enclosing(cx.file, cx.toks[lp - 1].at))
             }
             let e = if t.known() { q.java_erased(q.java_value(t)) } else { q.java_lang("Object") }
-            if e.k != TY_INST { e = q.java_lang("Object") }
-            e.args = []
+            if e.k == TY_INST { e.args = [] }
+            else if !e.is_b("array") { e = q.java_lang("Object"); e.args = [] }
             e.ptr = 0
             e.w = W_EXTENDS
             r.args = [e]
@@ -1816,6 +1977,27 @@ priv fn java_pattern_name(cx: Cx, i: u64) -> bool {
 
 /// What the identifier at token `i` refers to.
 pub fn Q.java_ref(mut q: Q, cx: Cx, i: u64) -> Hit {
+    let use_cache = cx.doc && cx.file == q.jt.jref_file && q.argc == NONE && q.lam_given.len() == 0 && q.busy.len() == 0 && q.shared == 0 && q.nesting == 0
+    let key = i.to_u32()
+    if use_cache {
+        if q.jt.jrefs.lookup(key) is .Some(entry) {
+            if entry.1 { q.doubt = true }
+            return entry.0
+        }
+    }
+    let missed = q.missed
+    let doubt = q.doubt
+    q.doubt = false
+    let h = q.java_ref_in(cx, i)
+    let got_doubt = q.doubt
+    if doubt { q.doubt = true }
+    if use_cache && q.missed == missed && q.shared == 0 {
+        q.jt.jrefs.insert(key, (h.clone(), got_doubt))
+    }
+    h
+}
+
+priv fn Q.java_ref_in(mut q: Q, cx: Cx, i: u64) -> Hit {
     q.at_file = cx.file
     q.at_sym = q.enclosing(cx.file, cx.toks[i].at)
     let t = cx.toks[i]
@@ -1958,6 +2140,7 @@ priv fn Q.java_ctor(mut q: Q, cx: Cx, mut c: Hit, lp: u64) {
     let is_raw = q.w.x.sym(class).tparams.len > 0 && !is_punct(cx.toks[lp - 1], GT) && cx.toks[lp - 1].h != KW_THIS && cx.toks[lp - 1].h != KW_SUPER
     let fits: Vec<JCand> = []
     let f = q.w.x.files[class.file.to_u64()].file
+    if f.diags.len() > 0 { c.vague = true; return }
     for i in class.sym.to_u64() + 1..f.syms.len() {
         let y = f.syms[i]
         if y.start > f.syms[class.sym.to_u64()].end { break }
@@ -2186,14 +2369,14 @@ pub fn Q.java_type_at(mut q: Q, cx: Cx, a0: u64, b: u64) -> Ty {
 pub fn Q.java_show(q: Q, t: Ty) -> str { t.java_show(q.w.x) }
 
 /// The type parameter list of `r`'s enclosing type declaration.
-pub fn Q.java_self_args_of_parent(q: Q, r: Ref) -> Vec<Ty> {
+pub fn Q.java_self_args_of_parent(mut q: Q, r: Ref) -> Vec<Ty> {
     let p = q.w.x.sym(r).parent
     if p == NONE { return [] }
     q.java_self(Ref { file: r.file, sym: p }).args
 }
 
 /// Resolves a Java `L_TPARAM` local to its `TY_VAR`.
-pub fn Q.java_local_tparam(q: Q, cx: Cx, l: Local) -> Ty {
+pub fn Q.java_local_tparam(mut q: Q, cx: Cx, l: Local) -> Ty {
     let f = q.w.x.files[cx.file.to_u64()].file
     let best = NONE
     for i in 0..f.syms.len() {
@@ -2391,21 +2574,52 @@ pub fn Q.java_lub_obj(mut q: Q, a: Ty, b: Ty) -> Ty {
     if q.line(id).missed { q.missed += 1; return Ty {} }
     let n = q.line(id).kin.len()
     let cls_r = NOWHERE
-    let if_r = NOWHERE
+    let ifs: Vec<Ref> = []
     for k in 0..n {
         let cr = q.line(id).kin[k].r
         if !q.java_is_sub(b.r, cr) { continue }
         let ck = q.w.x.sym(cr).kind
         if ck != K_INTERFACE {
             if cls_r.file == NONE { cls_r = cr }
-        } else if if_r.file == NONE {
+        } else {
             let nm = q.w.x.name(cr)
-            if nm != "Serializable" && nm != "Comparable" && nm != "Cloneable" && nm != "Constable" && nm != "ConstantDesc" {
-                if_r = cr
+            if nm == "Serializable" || nm == "Comparable" || nm == "Cloneable" || nm == "Constable" || nm == "ConstantDesc" { continue }
+            if cls_r.file != NONE && q.java_is_sub(cls_r, cr) { continue }
+            let covered = false
+            for e in ifs { if q.java_is_sub(e, cr) { covered = true; break } }
+            if !covered {
+                let keep: Vec<Ref> = []
+                for e in ifs { if !q.java_is_sub(cr, e) { keep.push(e) } }
+                keep.push(cr)
+                ifs = keep
             }
         }
     }
-    let pick_r = if if_r.file != NONE && (cls_r.file == NONE || !q.java_is_sub(cls_r, if_r)) { if_r } else { cls_r }
+    let obj = q.java_lang("Object")
+    let has_cls = cls_r.file != NONE && (obj.k != TY_INST || cls_r != obj.r)
+    if ifs.len() > 1 || (ifs.len() == 1 && has_cls) {
+        let parts: Vec<Ty> = []
+        if has_cls {
+            let u = Ty { k: TY_INST, r: cls_r }
+            if q.java_as(a, cls_r) is .Some(ua) && q.java_as(b, cls_r) is .Some(ub) && ua.args.len() == ub.args.len() {
+                let same = true
+                for i in 0..ua.args.len() { if q.java_same(ua.args[i], ub.args[i]) != FITS { same = false; break } }
+                if same { u = ua }
+            }
+            parts.push(u)
+        }
+        for ir in ifs {
+            let u = Ty { k: TY_INST, r: ir }
+            if q.java_as(a, ir) is .Some(ua) && q.java_as(b, ir) is .Some(ub) && ua.args.len() == ub.args.len() {
+                let same = true
+                for i in 0..ua.args.len() { if q.java_same(ua.args[i], ub.args[i]) != FITS { same = false; break } }
+                if same { u = ua }
+            }
+            parts.push(u)
+        }
+        return Ty.of("&", move parts)
+    }
+    let pick_r = if ifs.len() == 1 { ifs[0] } else { cls_r }
     if pick_r.file != NONE {
         if q.java_as(a, pick_r) is .Some(ua) {
             if q.java_as(b, pick_r) is .Some(ub) {

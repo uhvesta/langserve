@@ -12,6 +12,6 @@ def conv(x: int | str) -> int | str:
 
 def f(v: int | str, w: int | str | None) -> None:
     r = conv(v)
-   #^ type: int | str
+   #^ type: str | int
     print(r)
     conv(w)  # ERROR None matches no overload
