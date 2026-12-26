@@ -2,4 +2,4 @@
 load("@maker//:defs.bzl", "mine", "theirs")
 
 mine(name = "ok")
-theirs(name = "bad")  # ERROR c is not visible here (unlocated: "No repository visible as '@c'")
+theirs(name = "bad")  # ERROR c is not visible here

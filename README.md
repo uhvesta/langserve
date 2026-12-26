@@ -34,6 +34,21 @@ build/langserve ask failures symbol=Session.send --root ~/src/requests
 `langserve tools` lists every question; `langserve check` prints diagnostics and
 `langserve status` says what was indexed and what the build files gave.
 
+### Dead code
+
+```
+$ langserve dead --root ~/src/hugo
+tpl/internal/go_templates/texttemplate/exec.go:772:1: 107 lines, certain: method state.evalCallOld: private, and nothing uses it
+    with ...
+```
+
+`langserve dead [path]` lists what can be deleted, most lines first: declarations that no entry point,
+test or public interface of a library reaches (rings that only name themselves included), with what
+goes along when they go, and unused imports, variables, parameters, dependencies and statements that
+never run. `certain`: the language lets nobody else use it. `likely`: nothing in the project does, but
+reflection or another repository might. `only tests use it`: what it says. In an editor, the certain
+ones in open files appear faded.
+
 ### Editors
 
 Run `langserve serve` on stdin/stdout. It supports hover, definition, type definition,
@@ -103,6 +118,14 @@ replaces = ["python"]
 
 [format]                        # default: gofmt, rustfmt, ruff or black, google-java-format, buildifier
 python = ["black", "-q", "-"]   # reads standard input; {path} is the file
+
+[schemas]                       # JSON Schemas for YAML, JSON and TOML files, by glob from the root
+"deploy/**/*.yaml" = "schemas/deploy.json"
+
+# What `langserve dead` must take for used, besides what it knows itself.
+[dead_code]
+library = false                 # public names are nobody else's business; default: seen from the build files
+roots = { paths = ["plugins/**"], names = ["handle_*"], annotations = ["Scheduled"] }
 
 [[debugger]]
 name = "my-debugger"

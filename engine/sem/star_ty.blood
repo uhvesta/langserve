@@ -28,9 +28,9 @@ const Y_COUNT: u32 = 16
 
 const G_PRIM: u8 = 0
 /// `a` is the element.
-const G_LIST: u8 = 1
+const ST_G_LIST: u8 = 1
 /// `kids` are the elements.
-const G_TUPLE: u8 = 2
+const ST_G_TUPLE: u8 = 2
 /// Any number of `a`.
 const G_TUPLES: u8 = 3
 const G_DICT: u8 = 4
@@ -42,7 +42,7 @@ const G_DEF: u8 = 8
 /// Built-in function or method: member `a`, bound to a value of type `b`.
 const G_FN: u8 = 9
 /// `kids` by `names`.
-const G_STRUCT: u8 = 10
+const ST_G_STRUCT: u8 = 10
 /// `provider(...)` at node `b` of slot `a`; `kids[0]` is 1 for the raw constructor.
 const G_PROV: u8 = 11
 const G_INST: u8 = 12
@@ -69,6 +69,10 @@ struct SConst { int: bool = false, n: i64 = 0, s: str = "", node: u32 = NONE, fi
 struct SPar { name: str, spec: str, opt: bool, by_name: bool, by_place: bool }
 struct SMember { name: str, field: bool, pars: Vec<SPar>, star: bool, kw: bool, ret: str }
 
+/// What is known about the name at a token: its type, and where it is declared.
+@derive(Copy)
+pub struct SFact { pub ty: u32 = Y_NEVER, pub fi: u32 = NONE, pub tok: u32 = NONE, pub fun: u32 = NONE, pub many: bool = false }
+
 struct SFile {
     file: u32
     ast: SAst
@@ -78,6 +82,8 @@ struct SFile {
     loose: Set<u32>
     /// `rule(implementation = f)`: the name of `f`, and the call.
     impls: Vec<(u32, u32)>
+    /// Calls that name a function and `attrs`, as `unittest.make(_impl, attrs = {...})`: likely rules.
+    likely: Vec<(u32, u32)>
     uses: Map<u32, u32>
 }
 
@@ -104,10 +110,22 @@ pub struct StarMemo {
     state: Map<u32, u8> = Map.new()
     /// Results of functions for arguments of these types.
     with: Map<str, SVal> = Map.new()
-    /// The token whose type is asked for, and the answer.
-    ask: u32 = NONE
-    ask_fi: u64 = 0
-    got: Option<u32> = .None
+    /// What was learned about each name of file `fact_file`, while `keep` is set.
+    keep: bool = false
+    facts: Map<u32, SFact> = Map.new()
+    fact_file: u32 = NONE
+    /// While `keep`: what functions are called with and what fields of providers hold, as seen in the
+    /// round before (`given`) and in this one (`seen`), and files that would tell more.
+    given: Map<u64, u32> = Map.new()
+    seen: Map<u64, u32> = Map.new()
+    blind: Set<u64> = Set.new()
+    tools: bool = false
+    names: Set<str> = Set.new()
+    /// Files whose functions' callers matter.
+    chain: Vec<u32> = []
+    /// Where fields of providers without `fields` are first given a value.
+    first: Map<u64, SFact> = Map.new()
+    more: Vec<u32> = []
 }
 
 const STEPS: u32 = 400000
@@ -134,6 +152,7 @@ struct SRun {
 }
 
 fn sv(t: u32) -> SVal { SVal { t } }
+fn key3(a: u64, b: u32, h: u32) -> u64 { std.hash.wymix((a << 32 | b.to_u64()) ^ 0x9e3779b97f4a7c15, h.to_u64() + 0x632be59bd9b4e019) }
 fn key2(a: u64, b: u32) -> u64 { a << 32 | b.to_u64() }
 
 // ---- Types
@@ -141,7 +160,7 @@ fn key2(a: u64, b: u32) -> u64 { a << 32 | b.to_u64() }
 fn StarMemo.start(mut m: StarMemo) {
     if m.tys.len() > 0 { return }
     for _i in 0..11 { m.tys.push(STy {}) }
-    m.tys.push(STy { k: G_LIST })
+    m.tys.push(STy { k: ST_G_LIST })
     m.tys.push(STy { k: G_TUPLES })
     m.tys.push(STy { k: G_DICT })
     m.tys.push(STy { k: G_SET })
@@ -183,7 +202,7 @@ fn StarMemo.join(mut m: StarMemo, a: u32, b: u32) -> u32 {
         let j = i + 1
         while j < ids.len() {
             let k = m.k(ids[i])
-            if m.k(ids[j]) == k && (k == G_LIST || k == G_SET || k == G_DEPSET || k == G_TUPLES || k == G_DICT) {
+            if m.k(ids[j]) == k && (k == ST_G_LIST || k == G_SET || k == G_DEPSET || k == G_TUPLES || k == G_DICT) {
                 let e = m.join(m.a(ids[i]), m.a(ids[j]))
                 let v = if k == G_DICT { m.join(m.b(ids[i]), m.b(ids[j])) } else { 0 }
                 ids[i] = m.mk(STy { k, a: e, b: v })
@@ -193,7 +212,12 @@ fn StarMemo.join(mut m: StarMemo, a: u32, b: u32) -> u32 {
         }
         i += 1
     }
-    if ids.len() > 12 { return Y_ANY }
+    if ids.len() > 12 {
+        // Of functions handed to one place there may be many.
+        let other: u64 = 0
+        for x in ids { if m.k(x) != G_DEF { other += 1 } }
+        if other > (if m.keep { 32 } else { 12 }) || ids.len() > 200 { return Y_ANY }
+    }
     ids.sort()
     if ids.len() == 1 { return ids[0] }
     m.mk(STy { k: G_UNION, kids: ids })
@@ -226,28 +250,30 @@ fn StarMemo.show(m: StarMemo, t: u32) -> str {
         for x in y.kids { let w = m.show(x); if !s.contains(w) { s.push(w) } }
         return std.text.join(s, " or ")
     }
-    if y.k == G_LIST { return "list" }
-    if y.k == G_TUPLE || y.k == G_TUPLES { return "tuple" }
+    if y.k == ST_G_LIST { return "list" }
+    if y.k == ST_G_TUPLE || y.k == G_TUPLES { return "tuple" }
     if y.k == G_DICT { return "dict" }
     if y.k == G_SET { return "set" }
     if y.k == G_DEPSET { return "depset" }
     if y.k == G_DEF || y.k == G_RULE { return "function" }
     if y.k == G_FN { return "builtin_function_or_method" }
-    if y.k == G_STRUCT || y.k == G_INST { return "struct" }
+    if y.k == ST_G_STRUCT || y.k == G_INST { return "struct" }
     if y.k == G_PROV { return "Provider" }
     if y.k == G_API { return y.s.clone() }
-    if y.k == G_CTX { return if y.s == "ctx" { "ctx" } else { "struct" } }
+    if y.k == G_CTX { return match y.s { "ctx" | "module_ctx" | "repository_ctx" => y.s.clone(), "module" => "bazel_module", "tags" => "bazel_module_tags", "tag" => "bazel_module_tag", "toolchains" => "ToolchainContext", _ => "struct" } }
     match t { Y_NONE => "NoneType", Y_BOOL => "bool", Y_INT => "int", Y_FLOAT => "float", Y_STR => "string", Y_RANGE => "range", Y_FUNC => "function", Y_SELECT => "select", Y_OBJ => "struct", _ => "unknown" }
 }
 
 /// Lists inside another value may change through other names: what they hold is not known.
 fn StarMemo.loosen(mut m: StarMemo, t: u32) -> u32 {
     let k = m.k(t)
-    if k == G_LIST { return Y_LIST }
+    // For names, what was put there first is a better answer than none.
+    if m.keep { return if k == ST_G_LIST && m.a(t) == Y_NEVER { Y_LIST } else if k == G_DICT && m.a(t) == Y_NEVER { Y_DICT } else { t } }
+    if k == ST_G_LIST { return Y_LIST }
     if k == G_DICT { return Y_DICT }
     if k == G_SET { return Y_SET }
     if k == G_UNION { let o = Y_NEVER; for x in m.each(t) { let l = m.loosen(x); o = m.join(o, l) }; return o }
-    if k == G_TUPLE { let ks: Vec<u32> = []; for x in m.tys[t.to_u64()].kids.clone() { ks.push(m.loosen(x)) }; return m.mk(STy { k: G_TUPLE, kids: ks }) }
+    if k == ST_G_TUPLE { let ks: Vec<u32> = []; for x in m.tys[t.to_u64()].kids.clone() { ks.push(m.loosen(x)) }; return m.mk(STy { k: ST_G_TUPLE, kids: ks }) }
     t
 }
 
@@ -274,16 +300,19 @@ fn StarMemo.parse(mut m: StarMemo, s: str) -> u32 {
         let arg = if head.len() < w.len() { w[head.len() + 1..w.len() - 1].clone() } else { "" }
         let t = match head {
             "None" => Y_NONE, "bool" => Y_BOOL, "int" => Y_INT, "float" => Y_FLOAT, "string" => Y_STR, "function" => Y_FUNC, "range" => Y_RANGE, "tuple" => Y_TUPLE,
-            "list" | "seq" => if arg == "" { Y_LIST } else { let a = m.parse(arg); m.of(G_LIST, a) },
-            "set" => Y_SET, "depset" => if arg == "" { Y_DEPSET } else { let a = m.parse(arg); m.of(G_DEPSET, a) },
+            "list" | "seq" => if arg == "" { Y_LIST } else { let a = m.parse(arg); m.of(ST_G_LIST, a) },
+            "struct" if m.keep => Y_OBJ, "set" => Y_SET, "depset" => if arg == "" { Y_DEPSET } else { let a = m.parse(arg); m.of(G_DEPSET, a) },
             "dict" => if arg == "" { Y_DICT } else { let c = type_end(arg, 0); let k = m.parse(arg[0..c]); let v = if c < arg.len() { m.parse(arg[c + 1..]) } else { Y_ANY }; m.mk(STy { k: G_DICT, a: k, b: v }) },
-            _ => if api_row(head) < STAR_API.len() { m.api(head) } else { Y_ANY },
+            _ => if api_row(head) < STAR_API.len() || S_OPAQUE_TYPES.contains(" $head ") { m.api(head) } else { Y_ANY },
         }
         o = m.join(o, t)
         i = e + 1
     }
     if o == Y_NEVER { Y_ANY } else { o }
 }
+
+/// Types without members people use, but worth naming.
+const S_OPAQUE_TYPES: str = " Attribute Aspect transition Provider Subrule tag_class ModuleExtension "
 
 fn api_row(name: str) -> u64 { for i in 0..STAR_API.len() { if STAR_API[i].0 == name { return i } }; STAR_API.len() }
 
@@ -359,8 +388,8 @@ fn StarMemo.fits_one(m: StarMemo, t: u32, w: str) -> bool {
     if head == "?" || t == Y_ANY { return true }
     if head == "seq" || head == "iter" || head == "list" {
         if t == Y_RANGE { return head != "list" }
-        if k == G_LIST || k == G_TUPLES && head != "list" { return cut == w.len() || m.fits(m.a(t), w[cut + 1..w.len() - 1]) }
-        if k == G_TUPLE && head != "list" { if cut < w.len() { for x in m.tys[t.to_u64()].kids { if !m.fits(x, w[cut + 1..w.len() - 1]) { return false } } }; return true }
+        if k == ST_G_LIST || k == G_TUPLES && head != "list" { return cut == w.len() || m.fits(m.a(t), w[cut + 1..w.len() - 1]) }
+        if k == ST_G_TUPLE && head != "list" { if cut < w.len() { for x in m.tys[t.to_u64()].kids { if !m.fits(x, w[cut + 1..w.len() - 1]) { return false } } }; return true }
         return head == "iter" && (k == G_DICT || k == G_SET)
     }
     let mine = m.show(t)
@@ -368,11 +397,11 @@ fn StarMemo.fits_one(m: StarMemo, t: u32, w: str) -> bool {
     if head == "None" { return t == Y_NONE }
     if head == "rule" || head == "macro" { return k == G_RULE || t == Y_FUNC || k == G_DEF }
     if head == "function" { return k == G_DEF || k == G_FN || k == G_RULE || k == G_PROV || t == Y_FUNC }
-    if head == "struct" { return k == G_STRUCT || k == G_INST || k == G_CTX || t == Y_OBJ || k == G_API }
+    if head == "struct" { return k == ST_G_STRUCT || k == G_INST || k == G_CTX || t == Y_OBJ || k == G_API }
     if head == "dict" || head == "set" || head == "tuple" || head == "depset" || head == "int" || head == "bool" || head == "string" || head == "float" { return mine == head || head == "dict" && k == G_API || head == "tuple" && k == G_TUPLES }
     if k == G_API || k == G_CTX { return mine == head || !SURE_TYPES.contains(" $mine ") || !SURE_TYPES.contains(" $head ") }
     // Providers written in Starlark stand in for the native ones.
-    k == G_INST || k == G_STRUCT || t == Y_OBJ || k == G_PROV || t == Y_FUNC
+    k == G_INST || k == ST_G_STRUCT || t == Y_OBJ || k == G_PROV || t == Y_FUNC
 }
 
 // ---- Files
@@ -388,7 +417,7 @@ fn Q.slot(mut q: Q, file: u32) -> Option<u64> {
 }
 
 fn StarMemo.add_file(mut m: StarMemo, file: u32, move ast: SAst) -> u64 {
-    let f = SFile { file, ast, tops: Map.new(), loose: Set.new(), impls: [], uses: Map.new() }
+    let f = SFile { file, ast, tops: Map.new(), loose: Set.new(), impls: [], likely: [], uses: Map.new() }
     let top = f.ast.node(f.ast.top)
     for i in 0..top.n.to_u64() {
         let id = f.ast.kid(top, i)
@@ -413,6 +442,11 @@ fn StarMemo.add_file(mut m: StarMemo, file: u32, move ast: SAst) -> u64 {
                 if !safe { see.push(a.a) }
                 if c.k == SX_NAME && (a.op == 1 && f.ast.text(a.t) == "implementation" || a.op == 0 && j == 0) && f.ast.node(a.a).k == SX_NAME && MAKERS.contains(" ${f.ast.text(c.t)} ") { f.impls.push((f.ast.toks[f.ast.node(a.a).t.to_u64()].h, i.to_u32())) }
             }
+        }
+        if n.k == SX_CALL && !MAKERS.contains(" ${f.ast.text(f.ast.node(n.a).t)} ") {
+            let attrs = false
+            for j in 0..n.n.to_u64() { let a = f.ast.node(f.ast.kid(n, j)); if a.op == 1 && f.ast.text(a.t) == "attrs" { attrs = true } }
+            if attrs { for j in 0..n.n.to_u64() { let v = f.ast.node(f.ast.node(f.ast.kid(n, j)).a); if v.k == SX_NAME { f.likely.push((f.ast.toks[v.t.to_u64()].h, i.to_u32())) } } }
         }
         if n.k == ST_ASSIGN {
             see.push(n.b)
@@ -501,7 +535,7 @@ fn Q.item(mut q: Q, t: u32, i: u64) -> u32 {
     let o = Y_NEVER
     for x in q.star.each(t) {
         let k = q.star.k(x)
-        let e = if k == G_TUPLE { let ks = q.star.tys[x.to_u64()].kids.clone(); if i < ks.len() { ks[i] } else { Y_NEVER } } else { q.elem(x) }
+        let e = if k == ST_G_TUPLE { let ks = q.star.tys[x.to_u64()].kids.clone(); if i < ks.len() { ks[i] } else { Y_NEVER } } else { q.elem(x) }
         o = q.star.join(o, e)
     }
     if o == Y_NEVER { Y_ANY } else { o }
@@ -565,8 +599,8 @@ fn Q.elem(mut q: Q, t: u32) -> u32 {
     let o = Y_NEVER
     for x in q.star.each(t) {
         let k = q.star.k(x)
-        let e = if k == G_LIST || k == G_SET || k == G_TUPLES || k == G_DICT { if q.star.a(x) == Y_NEVER { Y_ANY } else { q.star.a(x) } }
-            else if k == G_TUPLE { let u = Y_NEVER; for y in q.star.tys[x.to_u64()].kids.clone() { u = q.star.join(u, y) }; if u == Y_NEVER { Y_ANY } else { u } }
+        let e = if k == ST_G_LIST || k == G_SET || k == G_TUPLES || k == G_DICT { if q.star.a(x) == Y_NEVER { Y_ANY } else { q.star.a(x) } }
+            else if k == ST_G_TUPLE { let u = Y_NEVER; for y in q.star.tys[x.to_u64()].kids.clone() { u = q.star.join(u, y) }; if u == Y_NEVER { Y_ANY } else { u } }
             else if x == Y_RANGE { Y_INT } else if x == Y_ANY || k == G_API || k == G_CTX || k == G_INST { Y_ANY } else { Y_NEVER }
         o = q.star.join(o, e)
     }
@@ -593,10 +627,90 @@ fn Q.ex(mut q: Q, mut r: SRun, e: u32) -> SVal {
     v
 }
 
-/// Remembers the type of the token someone asked about.
+/// Remembers the type of a name.
 fn Q.note(mut q: Q, r: SRun, t: u32, ty: u32) {
-    if q.star.ask != t || q.star.ask_fi != r.fi || r.dead { return }
-    q.star.got = .Some(if q.star.got is .Some(o) { q.star.join(o, ty) } else { ty })
+    if !q.star.keep || r.dead || !r.say || q.star.files[r.fi].file != q.star.fact_file { return }
+    let f = q.star.facts.lookup(t) ?? SFact {}
+    f.ty = q.star.join(f.ty, ty)
+    q.star.facts.insert(t, f)
+}
+
+/// Remembers where the name at token `t` is declared: a token of a file, or a built-in member.
+fn Q.note_def(mut q: Q, r: SRun, t: u32, to: SFact) {
+    if !q.star.keep || r.dead || !r.say || q.star.files[r.fi].file != q.star.fact_file || to.tok == NONE && to.fun == NONE { return }
+    let f = q.star.facts.lookup(t) ?? SFact {}
+    if f.tok == NONE && f.fun == NONE { f.fi = to.fi; f.tok = to.tok; f.fun = to.fun } else if f.fi != to.fi || f.tok != to.tok || f.fun != to.fun { f.many = true }
+    q.star.facts.insert(t, f)
+}
+
+/// Where member `name` of a value of one type is declared.
+fn Q.member_place(mut q: Q, t: u32, name: str) -> SFact {
+    let k = q.star.k(t)
+    let y = q.star.tys[t.to_u64()]
+    if k == ST_G_STRUCT {
+        let (fi, node, h) = (y.a.to_u64(), y.b, hash(std.bytes.of_str(name)))
+        for i in 0..y.names.len() { if y.names[i] == h {
+            let v = y.kids[i]
+            // A function under another name is that function.
+            if q.star.k(v) == G_DEF && q.sn(q.star.a(v).to_u64(), q.star.b(v)).k == ST_DEF { let g = q.star.a(v); return SFact { fi: g, tok: q.sn(g.to_u64(), q.star.b(v)).t } }
+        } }
+        let c = q.sn(fi, node)
+        for i in 0..c.n.to_u64() { let a = q.sn(fi, q.kid(fi, c, i)); if a.op == 1 && q.sh(fi, a.t) == h { return SFact { fi: fi.to_u32(), tok: a.t } } }
+        return SFact {}
+    }
+    if k == G_INST { return q.field_place(y.a, name) }
+    if k == G_CTX {
+        let (fi, h, what) = (y.a.to_u64(), y.b, y.s.clone())
+        if what == "rattr" || what == "tag" { return q.rule_attr_place(fi, h, name) }
+        if what == "tags" { let c = q.tag_class_of(fi, h, name) ?? return SFact {}; return SFact { fi: c.1, tok: c.3 } }
+        if what == "attr" || what == "file" || what == "files" || what == "executable" || what == "outputs" { return q.attr_place(fi, h, name) }
+    }
+    let ty = if k == G_CTX { if y.s == "module" { "bazel_module" } else { y.s.clone() } } else { q.star.table_of(t) }
+    if ty == "" { return SFact {} }
+    let g = q.star.member(ty, name)
+    SFact { fun: g }
+}
+
+/// The row of `STAR_API` with the members of a type.
+fn StarMemo.table_of(m: StarMemo, t: u32) -> str {
+    let k = m.k(t)
+    if k == ST_G_LIST { "list" } else if k == G_DICT { "dict" } else if k == G_SET { "set" } else if k == G_DEPSET { "depset" } else if t == Y_STR { "string" }
+    else if k == G_API { let s = m.tys[t.to_u64()].s.clone(); if s == "native" { "BUILD" } else { s } } else { "" }
+}
+
+/// Where `provider(fields = ...)` declares a field.
+fn Q.field_place(mut q: Q, prov: u32, name: str) -> SFact {
+    let fi = q.star.a(prov).to_u64()
+    let n = q.sn(fi, q.star.b(prov))
+    let e = q.arg_of(fi, n, "fields", 1)
+    if e == NONE { return q.star.first.lookup(key3(fi, q.star.b(prov), hash(std.bytes.of_str(name)))) ?? SFact {} }
+    let l = q.sn(fi, e)
+    if l.k == SX_NAME {
+        let s = q.star.files[fi].tops.lookup(q.sh(fi, l.t)) ?? NONE
+        if s != NONE && q.sn(fi, s).k == ST_ASSIGN { l = q.sn(fi, q.sn(fi, s).b) }
+    }
+    if l.k != SX_LIST && l.k != SX_DICT && l.k != SX_TUPLE { return SFact {} }
+    let j: u64 = 0
+    while j < l.n.to_u64() {
+        let x = q.sn(fi, q.kid(fi, l, j))
+        if x.k == SX_STR && q.star.files[fi].ast.string(x.t) == name { return SFact { fi: fi.to_u32(), tok: x.t } }
+        j += if l.k == SX_DICT { 2 } else { 1 }
+    }
+    SFact {}
+}
+
+/// Where the rules implemented by the function named `h` declare attribute `name`.
+fn Q.attr_place(mut q: Q, fi: u64, h: u32, name: str) -> SFact {
+    let calls: Vec<u32> = []
+    for i in q.star.files[fi].impls { if i.0 == h { calls.push(i.1) } }
+    if q.star.keep { for i in q.star.files[fi].likely { if i.0 == h { calls.push(i.1) } } }
+    for c in calls { let p = q.rule_attr_place(fi, c, name); if p.tok != NONE { return p } }
+    SFact {}
+}
+fn Q.rule_attr_place(mut q: Q, fi: u64, call: u32, name: str) -> SFact {
+    let as = q.rule_attrs(fi, call).0
+    for x in as { if x.0 == name { return SFact { fi: x.1.to_u32(), tok: x.3 } } }
+    SFact {}
 }
 
 fn Q.ex_kind(mut q: Q, mut r: SRun, e: u32, n: SNode) -> SVal {
@@ -609,12 +723,13 @@ fn Q.ex_kind(mut q: Q, mut r: SRun, e: u32, n: SNode) -> SVal {
         let u = Y_NEVER
         for i in 0..n.n.to_u64() { let v = q.ex(mut r, q.kid(fi, n, i)); let l = q.star.loosen(v.t); u = q.star.join(u, l) }
         // An empty list is one of anything.
-        return q.star.lit(q.star.of(G_LIST, u), fi, e)
+        return q.star.lit(q.star.of(ST_G_LIST, u), fi, e)
     }
     if n.k == SX_TUPLE {
         let ks: Vec<u32> = []
         for i in 0..n.n.to_u64() { let v = q.ex(mut r, q.kid(fi, n, i)); ks.push(q.star.loosen(v.t)) }
-        return sv(if ks.len() > 16 { Y_TUPLE } else { q.star.mk(STy { k: G_TUPLE, kids: ks }) })
+        if ks.len() > 16 && q.star.keep { let u = Y_NEVER; for k in ks { u = q.star.join(u, k) }; return sv(q.star.of(G_TUPLES, u)) }
+        return sv(if ks.len() > 16 { Y_TUPLE } else { q.star.mk(STy { k: ST_G_TUPLE, kids: ks }) })
     }
     if n.k == SX_DICT { let v = q.ex_dict(mut r, n); return q.star.lit(v.t, fi, e) }
     if n.k == SX_COMP { return q.ex_comp(mut r, n) }
@@ -668,7 +783,7 @@ fn Q.ex_kind(mut q: Q, mut r: SRun, e: u32, n: SNode) -> SVal {
         let o = Y_NEVER
         for x in q.star.each(v.t) {
             let k = q.star.k(x)
-            o = q.star.join(o, if x == Y_STR || x == Y_RANGE || k == G_LIST || k == G_TUPLES || x == Y_ANY { x } else if k == G_TUPLE { Y_TUPLE } else if k == G_API || k == G_CTX || k == G_INST { Y_ANY } else { Y_NEVER })
+            o = q.star.join(o, if x == Y_STR || x == Y_RANGE || k == ST_G_LIST || k == G_TUPLES || x == Y_ANY { x } else if k == ST_G_TUPLE { Y_TUPLE } else if k == G_API || k == G_CTX || k == G_INST { Y_ANY } else { Y_NEVER })
         }
         if o == Y_NEVER && v.t != Y_NEVER { q.wrong_t(r, n.t, "operator", "invalid slice operand: ${q.star.show(v.t)}"); return sv(Y_ANY) }
         return sv(o)
@@ -723,6 +838,7 @@ fn Q.ex_name(mut q: Q, mut r: SRun, n: SNode) -> SVal {
     }
     let g = q.star.member("*", w)
     if g != NONE { return sv(q.star.mk(STy { k: G_FN, a: g })) }
+    if dia == DIA_BUILD && STAR_FAMOUS.contains(" $w ") && q.star_builtin(w) { return sv(if w.starts_with("sh_") { q.star.mk(STy { k: G_RULE, a: NONE, b: 1, s: w }) } else { Y_FUNC }) }
     if (dia == DIA_BZL || dia == DIA_BUILD) && !q.star_builtin(w) && w != "_builtins" { q.wrong_t(r, n.t, "undefined", "'$w' is not defined") }
     sv(Y_ANY)
 }
@@ -740,8 +856,8 @@ fn Q.locals_of(mut q: Q, fi: u64, def: u32) -> Vec<u32> {
 fn Q.hashable(q: Q, t: u32) -> bool {
     for x in q.star.each(t) {
         let k = q.star.k(x)
-        let bad = k == G_LIST || k == G_DICT || k == G_SET
-        if k == G_TUPLE { for y in q.star.tys[x.to_u64()].kids { if !q.hashable(y) { bad = true } } }
+        let bad = k == ST_G_LIST || k == G_DICT || k == G_SET
+        if k == ST_G_TUPLE { for y in q.star.tys[x.to_u64()].kids { if !q.hashable(y) { bad = true } } }
         if !bad { return true }
     }
     t == Y_NEVER
@@ -775,7 +891,7 @@ fn Q.bind(mut q: Q, mut r: SRun, target: u32, v: SVal) {
     if n.k == SX_NAME {
         let h = q.sh(fi, n.t)
         let x = v
-        if q.star.files[fi].loose.contains(h) && !v.frozen { x = SVal { t: q.star.loosen(v.t), c: if q.literal(v) is .Some(_) { 0 } else { v.c } } }
+        if q.star.files[fi].loose.contains(h) && (q.star.keep || !v.frozen) { x = SVal { t: if q.star.keep { v.t } else { q.star.loosen(v.t) }, c: if q.literal(v) is .Some(_) { 0 } else { v.c } } }
         if r.say { q.note(r, n.t, x.t) }
         r.set(h, x)
         return
@@ -786,7 +902,7 @@ fn Q.bind(mut q: Q, mut r: SRun, target: u32, v: SVal) {
         let got: u64 = 0
         for x in q.star.each(v.t) {
             let k = q.star.k(x)
-            if k == G_TUPLE { got = q.star.tys[x.to_u64()].kids.len(); if got == want { bad = false } } else if q.elem(x) != Y_NEVER || k == G_LIST { bad = false }
+            if k == ST_G_TUPLE { got = q.star.tys[x.to_u64()].kids.len(); if got == want { bad = false } } else if q.elem(x) != Y_NEVER || k == ST_G_LIST { bad = false }
         }
         if bad {
             if q.elem(v.t) == Y_NEVER { q.wrong(r, n.at, n.end, "unpack", "got '${q.star.show(v.t)}' in sequence assignment (want $want-element sequence)") }
@@ -800,11 +916,12 @@ fn Q.bind(mut q: Q, mut r: SRun, target: u32, v: SVal) {
         let i = q.ex(mut r, n.b)
         let ok = b.t == Y_NEVER
         let keyed = false
-        for x in q.star.each(b.t) { let k = q.star.k(x); if k == G_DICT { ok = true; keyed = true } else if x == Y_ANY || k == G_API || k == G_CTX || k == G_INST { ok = true; keyed = true } else if k == G_LIST { ok = true } }
+        for x in q.star.each(b.t) { let k = q.star.k(x); if k == G_DICT { ok = true; keyed = true } else if x == Y_ANY || k == G_API || k == G_CTX || k == G_INST { ok = true; keyed = true } else if k == ST_G_LIST { ok = true } }
         if !ok { q.wrong(r, n.at, n.end, "operator", "can only assign an element in a dictionary or a list, not in a '${q.star.show(b.t)}'") }
         else if q.sn(fi, n.a).k == SX_NAME && r.iters.contains(q.sh(fi, q.sn(fi, n.a).t)) { q.wrong(r, n.at, n.end, "frozen", "${q.star.show(b.t)} value is temporarily immutable due to active for-loop iteration") }
         else if b.frozen { q.wrong(r, n.at, n.end, "frozen", "trying to mutate a frozen ${q.star.show(b.t)} value") }
         else if !keyed && !q.star.fits(i.t, "int") { let m = q.sn(fi, n.b); q.wrong(r, m.at, m.end, "type", "got ${q.star.show(i.t)} for list index, want int") }
+        else if q.star.keep && q.star.k(b.t) == G_DICT && q.sn(fi, n.a).k == SX_NAME { q.widen(mut r, q.sh(fi, q.sn(fi, n.a).t), b.t, i.t, v.t) }
         else if !q.hashable(i.t) && q.star.k(b.t) == G_DICT { let m = q.sn(fi, n.b); q.wrong(r, m.at, m.end, "unhashable", "unhashable type: '${q.star.show(i.t)}'") }
         return
     }
@@ -856,7 +973,7 @@ fn Q.ex_comp(mut q: Q, mut r: SRun, n: SNode) -> SVal {
         let v = q.ex(mut r, n.b)
         let l = q.star.loosen(v.t)
         out = q.star.mk(STy { k: G_DICT, a: k.t, b: l })
-    } else { let l = q.star.loosen(k.t); out = q.star.of(G_LIST, l) }
+    } else { let l = q.star.loosen(k.t); out = q.star.of(ST_G_LIST, l) }
     r.env = was
     r.dead = dead
     r.maybe = maybe
@@ -868,6 +985,16 @@ fn Q.ex_index(mut q: Q, mut r: SRun, n: SNode) -> SVal {
     let b = q.ex(mut r, n.a)
     let i = q.ex(mut r, n.b)
     if b.t == Y_NEVER || i.t == Y_NEVER { return sv(Y_NEVER) }
+    if q.star.k(b.t) == G_CTX && q.star.tys[b.t.to_u64()].s == "toolchains" { return sv(q.toolchains()) }
+    // `dep[Info]`
+    let key = q.star.k(i.t)
+    if key == G_PROV && q.star.k(b.t) != G_DICT { return sv(q.star.of(G_INST, i.t)) }
+    if key == G_FN && q.star.k(b.t) != G_DICT {
+        let g = q.star.a(i.t).to_u64()
+        let w = q.star.members[g].name.clone()
+        if q.star.members[g].ret == w && api_row(w) < STAR_API.len() { return sv(q.star.api(w)) }
+        return sv(Y_ANY)
+    }
     let o = Y_NEVER
     let ints = false
     for x in q.star.each(b.t) {
@@ -875,15 +1002,15 @@ fn Q.ex_index(mut q: Q, mut r: SRun, n: SNode) -> SVal {
         let e = Y_NEVER
         if x == Y_ANY || k == G_API || k == G_CTX { e = Y_ANY }
         else if k == G_DICT { if q.hashable(i.t) { e = if q.star.b(x) == Y_NEVER { Y_ANY } else { q.star.b(x) } } }
-        else if x == Y_STR || x == Y_RANGE || k == G_LIST || k == G_TUPLE || k == G_TUPLES {
+        else if x == Y_STR || x == Y_RANGE || k == ST_G_LIST || k == ST_G_TUPLE || k == G_TUPLES {
             if q.star.fits(i.t, "int") {
                 e = if x == Y_STR { Y_STR } else if x == Y_RANGE { Y_INT } else { q.elem(x) }
                 if e == Y_NEVER { e = Y_ANY }
-                if k == G_TUPLE && q.star.as_int(i) is .Some(z) {
+                if k == ST_G_TUPLE && q.star.as_int(i) is .Some(z) {
                     let ks = q.star.tys[x.to_u64()].kids.clone()
                     let len = ks.len().to_i64()
                     if z >= len || z < 0 - len {
-                        if q.star.k(b.t) == G_TUPLE { q.wrong_t(r, n.t, "index", "index out of range (index is $z, but sequence has $len elements)") }
+                        if q.star.k(b.t) == ST_G_TUPLE { q.wrong_t(r, n.t, "index", "index out of range (index is $z, but sequence has $len elements)") }
                         e = Y_ANY
                     } else { e = ks[(if z < 0 { z + len } else { z }).to_u64()] }
                 }
@@ -934,31 +1061,31 @@ fn Q.op_type(mut q: Q, op: u8, x: u32, y: u32) -> u32 {
     let num = (x == Y_INT || x == Y_FLOAT) && (y == Y_INT || y == Y_FLOAT)
     if op == OP_IN || op == OP_NOT_IN {
         if y == Y_STR { return if x == Y_STR { Y_BOOL } else { Y_NEVER } }
-        return if b == G_LIST || b == G_TUPLE || b == G_TUPLES || b == G_SET || y == Y_RANGE { Y_BOOL } else if b == G_DICT { if q.hashable(x) { Y_BOOL } else { Y_NEVER } } else { Y_NEVER }
+        return if b == ST_G_LIST || b == ST_G_TUPLE || b == G_TUPLES || b == G_SET || y == Y_RANGE { Y_BOOL } else if b == G_DICT { if q.hashable(x) { Y_BOOL } else { Y_NEVER } } else { Y_NEVER }
     }
     if op >= OP_LT && op <= OP_GE {
-        let seq = (a == G_TUPLE || a == G_TUPLES) && (b == G_TUPLE || b == G_TUPLES)
-        return if num || seq || a == G_LIST && b == G_LIST || a == G_SET && b == G_SET || x == y && (x == Y_STR || x == Y_BOOL) { Y_BOOL } else { Y_NEVER }
+        let seq = (a == ST_G_TUPLE || a == G_TUPLES) && (b == ST_G_TUPLE || b == G_TUPLES)
+        return if num || seq || a == ST_G_LIST && b == ST_G_LIST || a == G_SET && b == G_SET || x == y && (x == Y_STR || x == Y_BOOL) { Y_BOOL } else { Y_NEVER }
     }
     if x == Y_SELECT || y == Y_SELECT { return if op == OP_ADD || op == OP_PIPE { Y_SELECT } else { Y_NEVER } }
     let math = if x == Y_FLOAT || y == Y_FLOAT { Y_FLOAT } else { Y_INT }
     if op == OP_ADD {
         if num { return math }
         if x == Y_STR && y == Y_STR { return Y_STR }
-        if a == G_LIST && b == G_LIST { let e = q.star.join(q.star.a(x), q.star.a(y)); return q.star.of(G_LIST, e) }
-        if a == G_TUPLE && b == G_TUPLE {
+        if a == ST_G_LIST && b == ST_G_LIST { let e = q.star.join(q.star.a(x), q.star.a(y)); return q.star.of(ST_G_LIST, e) }
+        if a == ST_G_TUPLE && b == ST_G_TUPLE {
             let ks = q.star.tys[x.to_u64()].kids.clone()
             for z in q.star.tys[y.to_u64()].kids.clone() { ks.push(z) }
-            return if ks.len() > 16 { Y_TUPLE } else { q.star.mk(STy { k: G_TUPLE, kids: ks }) }
+            return if ks.len() > 16 { Y_TUPLE } else { q.star.mk(STy { k: ST_G_TUPLE, kids: ks }) }
         }
-        return if (a == G_TUPLE || a == G_TUPLES) && (b == G_TUPLE || b == G_TUPLES) { Y_TUPLE } else { Y_NEVER }
+        return if (a == ST_G_TUPLE || a == G_TUPLES) && (b == ST_G_TUPLE || b == G_TUPLES) { Y_TUPLE } else { Y_NEVER }
     }
     if op == OP_SUB { return if num { math } else if a == G_SET && b == G_SET { x } else { Y_NEVER } }
     if op == OP_MUL {
         if num { return math }
         let s = if x == Y_INT { y } else if y == Y_INT { x } else { return Y_NEVER }
         let k = q.star.k(s)
-        return if s == Y_STR || k == G_LIST || k == G_TUPLES { s } else if k == G_TUPLE { Y_TUPLE } else { Y_NEVER }
+        return if s == Y_STR || k == ST_G_LIST || k == G_TUPLES { s } else if k == ST_G_TUPLE { Y_TUPLE } else { Y_NEVER }
     }
     if op == OP_MOD { return if x == Y_STR { Y_STR } else if num { math } else { Y_NEVER } }
     if op == OP_DIV { return if num { Y_FLOAT } else { Y_NEVER } }
@@ -969,6 +1096,7 @@ fn Q.op_type(mut q: Q, op: u8, x: u32, y: u32) -> u32 {
 }
 
 fn Q.binary_type(mut q: Q, op: u8, x: u32, y: u32) -> u32 {
+    if q.star.keep && (op == OP_IN || op == OP_NOT_IN || op == OP_EQ || op == OP_NE) { return Y_BOOL }
     if x == Y_ANY || y == Y_ANY { return Y_ANY }
     let o = Y_NEVER
     for a in q.star.each(x) { for b in q.star.each(y) { let t = q.op_type(op, a, b); o = q.star.join(o, t) } }
@@ -1043,7 +1171,7 @@ fn Q.percent(mut q: Q, r: SRun, n: SNode, f: str, y: SVal) {
         kinds.push(c)
     }
     let k = q.star.k(y.t)
-    let args: Vec<u32> = if k == G_TUPLE { q.star.tys[y.t.to_u64()].kids.clone() } else if k == G_TUPLES || k == G_UNION || y.t == Y_ANY || k == G_API { return } else { [y.t] }
+    let args: Vec<u32> = if k == ST_G_TUPLE { q.star.tys[y.t.to_u64()].kids.clone() } else if k == G_TUPLES || k == G_UNION || y.t == Y_ANY || k == G_API { return } else { [y.t] }
     if args.len() < kinds.len() { q.wrong_t(r, n.t, "format", "not enough arguments for format pattern: it takes ${kinds.len()}, got ${args.len()}"); return }
     if args.len() > kinds.len() { q.wrong_t(r, n.t, "format", "not all arguments converted during string formatting: it takes ${kinds.len()}, got ${args.len()}"); return }
     for j in 0..kinds.len() {
@@ -1060,22 +1188,42 @@ fn Q.percent(mut q: Q, r: SRun, n: SNode, f: str, y: SVal) {
 fn Q.field(mut q: Q, t: u32, name: str) -> u32 {
     let k = q.star.k(t)
     if t == Y_ANY || t == Y_OBJ || t == Y_FUNC || k == G_PROV || k == G_RULE { return Y_ANY }
-    if k == G_STRUCT {
+    if k == ST_G_STRUCT {
         let h = hash(std.bytes.of_str(name))
         let y = q.star.tys[t.to_u64()]
         for i in 0..y.names.len() { if y.names[i] == h { return y.kids[i] } }
-        return if y.b == 1 { Y_ANY } else { Y_NEVER }
+        return if y.s == "" { Y_NEVER } else { Y_ANY }
     }
-    if k == G_INST { return if q.prov_fields(q.star.a(t)) is .Some(fs) && !fs.contains(name) && name != "to_json" && name != "to_proto" { Y_NEVER } else { Y_ANY } }
+    if k == G_INST { return if q.prov_fields(q.star.a(t)) is .Some(fs) && !fs.contains(name) && name != "to_json" && name != "to_proto" { Y_NEVER } else { q.from_makers(q.star.a(t), name) } }
     if k == G_CTX {
         let y = q.star.tys[t.to_u64()]
         let (a, b, s) = (y.a, y.b, y.s.clone())
-        if s == "ctx" { if name == "attr" || name == "file" || name == "files" || name == "executable" { return q.star.mk(STy { k: G_CTX, a, b, s: name.clone() }) }; return q.field(q.star.api("ctx"), name) }
+        if s == "ctx" && name == "toolchains" { return q.star.mk(STy { k: G_CTX, s: "toolchains" }) }
+        if s == "ctx" { if name == "attr" || name == "file" || name == "files" || name == "executable" || name == "outputs" || name == "toolchains" { return q.star.mk(STy { k: G_CTX, a, b, s: name.clone() }) }; return q.field(q.star.api("ctx"), name) }
+        if s == "toolchains" { return Y_ANY }
+        if s == "module_ctx" && name == "modules" { let m = q.star.mk(STy { k: G_CTX, a, b, s: "module" }); return q.star.of(ST_G_LIST, m) }
+        if s == "module" { return if name == "tags" { q.star.mk(STy { k: G_CTX, a, b, s: "tags" }) } else { q.field(q.star.api("bazel_module"), name) } }
+        if s == "repository_ctx" && name == "attr" { return q.star.mk(STy { k: G_CTX, a, b, s: "rattr" }) }
+        if s == "module_ctx" || s == "repository_ctx" { return q.field(q.star.api(s), name) }
+        if s == "tags" {
+            let c = q.tag_class_of(a.to_u64(), b, name) ?? return Y_ANY
+            let v = q.follow(c.1.to_u64(), c.2)
+            let t = q.star.mk(STy { k: G_CTX, a: v.0.to_u32(), b: v.1, s: "tag" })
+            return q.star.of(ST_G_LIST, t)
+        }
+        if s == "tag" || s == "rattr" {
+            if name == "name" { return Y_STR }
+            let o = Y_NEVER
+            for x in q.rule_attrs(a.to_u64(), b).0 { if x.0 == name { o = q.attr_value(x.1, x.2, "rattr") } }
+            return if o == Y_NEVER { Y_ANY } else { o }
+        }
         return q.ctx_field(a, b, s, name)
     }
-    let ty = if k == G_LIST { "list" } else if k == G_DICT { "dict" } else if k == G_SET { "set" } else if k == G_DEPSET { "depset" } else if t == Y_STR { "string" } else if k == G_API { q.star.tys[t.to_u64()].s.clone() } else { "" }
+    let ty = if k == G_API { q.star.tys[t.to_u64()].s.clone() } else { q.star.table_of(t) }
+    if q.star.keep && ty == "platform_common" && name == "ToolchainInfo" { let g = q.star.member("*", name); return q.star.mk(STy { k: G_FN, a: g }) }
+    if q.star.keep && ty == "ctx" && name == "toolchains" { return q.star.mk(STy { k: G_CTX, s: "toolchains" }) }
     if ty == "" { return Y_NEVER }
-    let line = if ty == "native" { "BUILD" } else { ty.clone() }
+    let line = q.star.table_of(t)
     let g = q.star.member(line, name)
     if g == NONE {
         if ty == "native" { let known = row(STAR_RULES, name); return if known != "" { q.star.mk(STy { k: G_RULE, a: NONE, b: 1, s: name.clone() }) } else { Y_ANY } }
@@ -1092,9 +1240,82 @@ fn Q.ex_dot(mut q: Q, r: SRun, n: SNode, v: SVal) -> SVal {
     if v.t == Y_NEVER { return v }
     let name = q.st(r.fi, n.t)
     let o = Y_NEVER
-    for x in q.star.each(v.t) { let f = q.field(x, name); o = q.star.join(o, f) }
+    for x in q.star.each(v.t) {
+        let f = q.field(x, name)
+        o = q.star.join(o, f)
+        if q.star.keep && r.say && f != Y_NEVER { let p = q.member_place(x, name); q.note_def(r, n.t, p) }
+    }
     if o == Y_NEVER { q.wrong_t(r, n.t, "unknown-member", "'${q.star.show(v.t)}' value has no field or method '$name'"); return sv(Y_ANY) }
     SVal { t: o, frozen: v.frozen }
+}
+
+/// What a field of a provider is given wherever it is made, as far as it was seen.
+fn Q.from_makers(mut q: Q, prov: u32, name: str) -> u32 {
+    if !q.star.keep { return Y_ANY }
+    let fi = q.star.a(prov).to_u64()
+    let f = q.star.files[fi].file
+    if !q.star.more.contains(f) { q.star.more.push(f) }
+    q.star.told(key3(fi, q.star.b(prov), hash(std.bytes.of_str(name))))
+}
+
+/// What `ctx.toolchains[...]` may be: whatever the workspace makes with `ToolchainInfo`.
+fn Q.toolchains(mut q: Q) -> u32 {
+    if !q.star.keep { return Y_ANY }
+    let h = hash(b"ToolchainInfo")
+    if !q.star.tools { q.star.tools = true; for f in q.w.x.mentioning(h, false) { if q.star.more.len() < 40 && q.w.x.files[f.to_u64()].file.lang is .Starlark && !q.star.more.contains(f) { q.star.more.push(f) } } }
+    q.star.told(TOOLS)
+}
+const TOOLS: u64 = 1
+
+/// What a list or dictionary bound to a name holds once `name(args)` ran on it.
+fn Q.grow(mut q: Q, mut r: SRun, h: u32, on: u32, name: str, args: Vec<SArg>) {
+    let k = q.star.k(on)
+    let t = Y_NEVER
+    let v = Y_NEVER
+    let n = args.len()
+    if n == 0 || args[0].op >= 2 { return }
+    if k == ST_G_LIST {
+        if name == "append" { t = args[0].v.t } else if name == "insert" && n > 1 { t = args[1].v.t } else if name == "extend" { t = q.elem(args[0].v.t) }
+    } else if k == G_SET {
+        if name == "add" { t = args[0].v.t } else if name == "update" { t = q.elem(args[0].v.t) }
+    } else if k == G_DICT {
+        if name == "setdefault" && n > 1 { t = args[0].v.t; v = args[1].v.t }
+        else if name == "update" { for x in q.star.each(args[0].v.t) { if args[0].op == 0 && q.star.k(x) == G_DICT { t = q.star.join(t, q.star.a(x)); v = q.star.join(v, q.star.b(x)) } } }
+    }
+    q.widen(mut r, h, on, t, v)
+}
+
+fn Q.widen(mut q: Q, mut r: SRun, h: u32, on: u32, t: u32, v: u32) {
+    if t == Y_NEVER { return }
+    let k = q.star.k(on)
+    let a = q.star.join(q.star.a(on), t)
+    let y = STy { k, a }
+    if k == G_DICT { y.b = q.star.join(q.star.b(on), v) }
+    // `x.append([x])` for ever.
+    if q.star.deep(a, 0) || k == G_DICT && q.star.deep(y.b, 0) { return }
+    r.set(h, SVal { t: q.star.mk(y) })
+}
+
+fn StarMemo.deep(m: StarMemo, t: u32, d: u32) -> bool {
+    if d > 5 { return true }
+    let y = m.tys[t.to_u64()]
+    if y.k == ST_G_LIST || y.k == G_SET || y.k == G_DEPSET || y.k == G_TUPLES { return m.deep(y.a, d + 1) }
+    if y.k == G_DICT { return m.deep(y.a, d + 1) || m.deep(y.b, d + 1) }
+    for x in y.kids { if (y.k == G_UNION || y.k == ST_G_TUPLE) && m.deep(x, d + 1) { return true } }
+    false
+}
+
+/// Keeps a type for the next round.
+fn StarMemo.tell(mut m: StarMemo, k: u64, t: u32) {
+    let o = m.seen.lookup(k) ?? Y_NEVER
+    // One caller nobody knows about does not take away what the others say, unless that is nothing.
+    if t == Y_ANY { m.blind.insert(k); if o == Y_NEVER { m.seen.insert(k, Y_ANY) }; return }
+    m.seen.insert(k, if o == Y_ANY { t } else { m.join(o, t) })
+}
+
+/// What was told in the round before.
+fn StarMemo.told(m: StarMemo, k: u64) -> u32 {
+    m.given.lookup(k) ?? Y_ANY
 }
 
 /// The fields of the provider made by `provider(...)`; none when they cannot be told.
@@ -1128,8 +1349,8 @@ fn Q.arg_of(q: Q, fi: u64, n: SNode, name: str, place: u64) -> u32 {
 fn Q.has_star(q: Q, fi: u64, n: SNode) -> bool { for i in 0..n.n.to_u64() { if q.sn(fi, q.kid(fi, n, i)).op >= 2 { return true } }; false }
 
 /// The attributes a `rule(...)` call declares, as `(name, the attr.x() call)`, and whether all are known.
-fn Q.rule_attrs(mut q: Q, fi: u64, call: u32) -> (Vec<(str, u64, u32)>, bool) {
-    let out: Vec<(str, u64, u32)> = []
+fn Q.rule_attrs(mut q: Q, fi: u64, call: u32) -> (Vec<(str, u64, u32, u32)>, bool) {
+    let out: Vec<(str, u64, u32, u32)> = []
     let n = q.sn(fi, call)
     if q.has_star(fi, n) { return (out, false) }
     for w in ["parent", "initializer", "extends", "inherit_attrs"] { if q.arg_of(fi, n, w, 99) != NONE { return (out, false) } }
@@ -1140,7 +1361,7 @@ fn Q.rule_attrs(mut q: Q, fi: u64, call: u32) -> (Vec<(str, u64, u32)>, bool) {
 }
 
 /// Collects the entries of a dictionary written out in the source. False when some are not.
-fn Q.dict_of(mut q: Q, fi: u64, e: u32, mut out: Vec<(str, u64, u32)>, depth: u32) -> bool {
+fn Q.dict_of(mut q: Q, fi: u64, e: u32, mut out: Vec<(str, u64, u32, u32)>, depth: u32) -> bool {
     if depth > 12 { return false }
     let n = q.sn(fi, e)
     if n.k == SX_DICT {
@@ -1148,10 +1369,22 @@ fn Q.dict_of(mut q: Q, fi: u64, e: u32, mut out: Vec<(str, u64, u32)>, depth: u3
         while i + 1 < n.n.to_u64() {
             let k = q.sn(fi, q.kid(fi, n, i))
             if k.k != SX_STR { return false }
-            out.push((q.star.files[fi].ast.string(k.t), fi, q.kid(fi, n, i + 1)))
+            out.push((q.star.files[fi].ast.string(k.t), fi, q.kid(fi, n, i + 1), k.t))
             i += 2
         }
         return true
+    }
+    // `dict(BASE, x = ...)`, `dicts.add(A, B)`
+    if n.k == SX_CALL {
+        let c = q.sn(fi, n.a)
+        let w = q.st(fi, c.t)
+        if !(c.k == SX_NAME && w == "dict" || c.k == SX_DOT && w == "add") { return false }
+        let all = w == "dict"
+        for i in 0..n.n.to_u64() {
+            let a = q.sn(fi, q.kid(fi, n, i))
+            if a.op == 1 { out.push((q.st(fi, a.t), fi, a.a, a.t)) } else if a.op == 2 { all = false } else if !q.dict_of(fi, a.a, mut out, depth + 1) { all = false }
+        }
+        return all
     }
     if n.k == SX_BINARY && n.op == OP_PIPE { return q.dict_of(fi, n.a, mut out, depth + 1) && q.dict_of(fi, n.b, mut out, depth + 1) }
     if n.k == SX_NAME {
@@ -1204,16 +1437,28 @@ fn Q.ctx_field(mut q: Q, a: u32, h: u32, what: str, name: str) -> u32 {
     let o = Y_NEVER
     let calls: Vec<u32> = []
     for i in q.star.files[fi].impls { if i.0 == h { calls.push(i.1) } }
+    if q.star.keep { for i in q.star.files[fi].likely { if i.0 == h { calls.push(i.1) } } }
     for c in calls {
         let (as, all) = q.rule_attrs(fi, c)
         let got = false
+        if what == "outputs" {
+            if name == "executable" { return q.star.api("File") }
+            // `rule(outputs = {"jar": "%{name}.jar"})`
+            let n = q.sn(fi, c)
+            if q.arg_of(fi, n, "outputs", 99) != NONE { got = true; o = q.star.join(o, q.star.api("File")) }
+        }
         for x in as {
             if x.0 != name { continue }
             got = true
             let t = q.attr_value(x.1, x.2, what)
             o = q.star.join(o, t)
         }
+        if !got && q.star.keep && what == "attr" { let t = q.common_attr(name); if t != Y_ANY { return t } }
         if !got && (!all || letter(STAR_COMMON, name) != 0 || letter(STAR_RUNNABLE, name) != 0 || name == "build_setting_default" || name == "expect_failure") { return Y_ANY }
+    }
+    if q.star.keep && what == "attr" && (o == Y_NEVER || o == Y_ANY) {
+        let t = q.common_attr(name)
+        if t != Y_ANY { return t }
     }
     // Other files may use this function for rules of their own.
     if o == Y_NEVER && !q.impl_private(fi, h) { return Y_ANY }
@@ -1225,24 +1470,112 @@ fn Q.impl_private(q: Q, fi: u64, h: u32) -> bool {
     s != NONE && q.sn(fi, s).k == ST_DEF && q.st(fi, q.sn(fi, s).t).starts_with("_")
 }
 
+fn Q.surely(mut q: Q, fi: u64, n: SNode, flag: str) -> bool {
+    let e = q.arg_of(fi, n, flag, 99)
+    if e != NONE { let v = q.sn(fi, e); if v.k == SX_NAME && q.st(fi, v.t) == "True" { return true } }
+    // `default = "//x"`, but not one computed or `None`.
+    let d = q.arg_of(fi, n, "default", 99)
+    if d == NONE { return false }
+    let v = q.sn(fi, d)
+    v.k == SX_STR || v.k == SX_CALL && q.sn(fi, v.a).k == SX_NAME && q.st(fi, q.sn(fi, v.a).t) == "Label"
+}
+
+/// `cfg = "exec"`, `"target"`, `config.exec(...)`: the attribute keeps its shape.
+fn Q.plain_cfg(q: Q, fi: u64, e: u32) -> bool {
+    let n = q.sn(fi, e)
+    if n.k == SX_STR { return true }
+    n.k == SX_CALL && q.sn(fi, n.a).k == SX_DOT && q.sn(fi, q.sn(fi, n.a).a).k == SX_NAME && q.st(fi, q.sn(fi, q.sn(fi, n.a).a).t) == "config"
+}
+
+/// The entry of `module_extension(tag_classes = {...})` for `name`.
+fn Q.tag_class_of(mut q: Q, fi: u64, call: u32, name: str) -> Option<(str, u32, u32, u32)> {
+    let e = q.arg_of(fi, q.sn(fi, call), "tag_classes", 99)
+    if e == NONE { return .None }
+    let out: Vec<(str, u64, u32, u32)> = []
+    let _ = q.dict_of(fi, e, mut out, 0)
+    for x in out { if x.0 == name { return .Some((x.0, x.1.to_u32(), x.2, x.3)) } }
+    .None
+}
+
+/// The expression a global name stands for, here or in the file it is loaded from.
+fn Q.follow(mut q: Q, file: u64, from: u32) -> (u64, u32) {
+    let fi = file
+    let e = from
+    for _i in 0..8 {
+        let n = q.sn(fi, e)
+        if n.k != SX_NAME { break }
+        let h = q.sh(fi, n.t)
+        let s = q.star.files[fi].tops.lookup(h) ?? break
+        if s == NONE { break }
+        let d = q.sn(fi, s)
+        if d.k == ST_ASSIGN && d.op == 0 && q.sn(fi, d.a).k == SX_NAME { e = d.b; continue }
+        if d.k != ST_LOAD { break }
+        let l = q.label(q.star.files[fi].file, q.star.files[fi].ast.string(d.a))
+        let f = q.w.x.find(l.path) ?? break
+        let g = q.slot(f) ?? break
+        let to = NONE
+        for i in 0..d.n.to_u64() {
+            let a = q.sn(fi, q.kid(fi, d, i))
+            let nh = hash(std.bytes.of_str(q.star.files[fi].ast.string(if a.op == 1 { a.a } else { a.t })))
+            if (if a.op == 1 { q.sh(fi, a.t) } else { nh }) == h { let t = q.star.files[g].tops.lookup(nh) ?? NONE; if t != NONE { let x = q.sn(g, t); if x.k == ST_ASSIGN && x.op == 0 && q.sn(g, x.a).k == SX_NAME { to = x.b } } }
+        }
+        if to == NONE { break }
+        fi = g
+        e = to
+    }
+    (fi, e)
+}
+
+/// What attributes every rule has give.
+fn Q.common_attr(mut q: Q, name: str) -> u32 {
+    match name {
+        "name" | "deprecation" => Y_STR, "testonly" => Y_BOOL, "tags" | "features" => q.star.of(ST_G_LIST, Y_STR),
+        "visibility" | "compatible_with" | "restricted_to" | "target_compatible_with" | "exec_compatible_with" => { let l = q.star.api("Label"); q.star.of(ST_G_LIST, l) },
+        "exec_properties" => q.star.mk(STy { k: G_DICT, a: Y_STR, b: Y_STR }), _ => Y_ANY,
+    }
+}
+
 /// The value of attribute `e` as seen through `ctx.<what>`.
-fn Q.attr_value(mut q: Q, fi: u64, e: u32, what: str) -> u32 {
+fn Q.attr_value(mut q: Q, at: u64, node: u32, what: str) -> u32 {
+    let (fi, e) = q.follow(at, node)
     let k = q.attr_kind(fi, e)
     if k == "" { return Y_ANY }
     let n = q.sn(fi, e)
-    if what != "attr" {
+    if what == "outputs" {
+        let file = q.star.api("File")
+        return if k == "output" { if q.surely(fi, n, "mandatory") { file } else { q.star.join(file, Y_NONE) } } else if k == "output_list" { q.star.of(ST_G_LIST, file) } else { Y_ANY }
+    }
+    // What must be given, or has a default, is there.
+    let there = q.surely(fi, n, "mandatory")
+    let none = if there { Y_NEVER } else { Y_NONE }
+    if what == "macro" {
+        let v = q.attr_value(fi, e, "rattr")
+        // Anything may be a `select` unless the attribute says otherwise.
+        let c = q.arg_of(fi, n, "configurable", 99)
+        return if v == Y_ANY || c != NONE && q.sn(fi, c).k == SX_NAME && q.st(fi, q.sn(fi, c).t) == "False" { v } else { q.star.join(v, Y_SELECT) }
+    }
+    if what == "rattr" {
+        // Rules of repositories see labels, not what they stand for.
+        let l = q.star.api("Label")
+        if k == "label" { return q.star.join(l, none) }
+        if k == "label_list" { return q.star.of(ST_G_LIST, l) }
+        if k == "label_keyed_string_dict" { return q.star.mk(STy { k: G_DICT, a: l, b: Y_STR }) }
+        if k == "string_keyed_label_dict" { return q.star.mk(STy { k: G_DICT, a: Y_STR, b: l }) }
+    }
+    if what != "attr" && what != "rattr" {
         if k != "label" && k != "label_list" && k != "label_keyed_string_dict" { return if k == "string" || k == "string_list" || k == "bool" || k == "int" || k == "string_dict" { Y_NEVER } else { Y_ANY } }
         let file = q.star.api("File")
-        if what == "files" { return q.star.of(G_LIST, file) }
+        if what == "files" { return q.star.of(ST_G_LIST, file) }
         // `file` needs allow_single_file, `executable` needs executable.
         let need = if what == "file" { "allow_single_file" } else { "executable" }
         if q.arg_of(fi, n, need, 99) == NONE && !q.has_star(fi, n) { return Y_NEVER }
-        return q.star.join(file, Y_NONE)
+        return q.star.join(file, none)
     }
     // With a transition of its own, a label is a list of what it splits into.
     match k {
-        "string" => Y_STR, "bool" => Y_BOOL, "int" => Y_INT, "string_list" => q.star.of(G_LIST, Y_STR), "int_list" => q.star.of(G_LIST, Y_INT),
-        "string_dict" => q.star.mk(STy { k: G_DICT, a: Y_STR, b: Y_STR }), "label_list" => Y_LIST, "string_list_dict" => q.star.mk(STy { k: G_DICT, a: Y_STR, b: Y_LIST }),
-        "label_keyed_string_dict" => q.star.mk(STy { k: G_DICT, a: Y_ANY, b: Y_STR }), _ => Y_ANY,
+        "string" => Y_STR, "bool" => Y_BOOL, "int" => Y_INT, "string_list" => q.star.of(ST_G_LIST, Y_STR), "int_list" => q.star.of(ST_G_LIST, Y_INT),
+        "string_dict" => q.star.mk(STy { k: G_DICT, a: Y_STR, b: Y_STR }), "label" | "label_list" | "label_keyed_string_dict" if q.arg_of(fi, n, "cfg", 99) != NONE && !q.plain_cfg(fi, q.arg_of(fi, n, "cfg", 99)) => if k == "label" && q.star.keep { let t = q.star.api("Target"); q.star.of(ST_G_LIST, t) } else { Y_ANY },
+        "label" => { let t = q.star.api("Target"); q.star.join(t, none) }, "label_list" => { let t = q.star.api("Target"); q.star.of(ST_G_LIST, t) }, "output" => { let t = q.star.api("Label"); q.star.join(t, none) }, "string_list_dict" => q.star.mk(STy { k: G_DICT, a: Y_STR, b: Y_LIST }),
+        "string_keyed_label_dict" => { let t = q.star.api("Target"); q.star.mk(STy { k: G_DICT, a: Y_STR, b: t }) }, "label_keyed_string_dict" => { let t = q.star.api("Target"); q.star.mk(STy { k: G_DICT, a: t, b: Y_STR }) }, _ => Y_ANY,
     }
 }
