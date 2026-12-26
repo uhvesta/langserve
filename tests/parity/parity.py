@@ -238,6 +238,35 @@ def ask_java(root, files, opt):
     return a
 
 
+JAVA_SYNTAX_CODES = {
+    "illegal.start.of.type", "illegal.start.of.expr", "expected", "expected2", "expected4",
+    "invalid.meth.decl.ret.type.req", "unnamed.class.should.not.have.package.declaration",
+    "unclosed.str.lit", "illegal.char", "premature.eof", "not.stmt", "dot.class.expected",
+    "illegal.dot", "illegal.esc.char", "unclosed.char.lit", "unclosed.comment",
+}
+
+
+def java_apart(a, repo, root, files, edits, opt):
+    """Files with syntax errors make javac recover and cascade follow-on errors inside the file and
+    into subclasses/callers, whereas langserve stops at the syntax error and treats broken supertypes
+    as uncertain. Those follow-on lines are kept apart in `after`, like `go_apart`."""
+    bad = {}
+    for f in sorted({e["file"] for e in edits}):
+        syn = {l: m for l, m in a.at.get(f, {}).items() if any(x.split(":")[0] in JAVA_SYNTAX_CODES for x in m)}
+        if syn: bad[f] = syn
+    if not bad: return {}
+    again = os.path.join(tempfile.mkdtemp(prefix="parity-"), "p")
+    try:
+        copy(repo, again)
+        apply(again, [e for e in edits if e["file"] not in bad])
+        b = ask_java(again, files, opt)
+    finally: shutil.rmtree(os.path.dirname(again), ignore_errors=True)
+    for f, v in bad.items(): b.at[f] = v
+    after = {f: {l: m for l, m in v.items() if l not in b.at.get(f, {})} for f, v in a.at.items()}
+    a.at = b.at
+    return {f: v for f, v in after.items() if v}
+
+
 def rust_crates(root):
     m = json.loads(run(["cargo", "metadata", "--format-version", "1", "--no-deps"], root)[0])
     names = {p["name"]: os.path.dirname(p["manifest_path"]) for p in m["packages"]}
@@ -326,7 +355,7 @@ def record(lang, repo, opt):
         edits = choose(lang, root, pool, count, rnd)
         apply(root, edits)
         a = {"go": ask_go, "java": ask_java, "rust": ask_rust, "python": ask_python}[lang](root, files, opt)
-        after = go_apart(a, repo, root, files, edits, opt) if lang == "go" else {}
+        after = go_apart(a, repo, root, files, edits, opt) if lang == "go" else java_apart(a, repo, root, files, edits, opt) if lang == "java" else {}
         git = lambda *c: run(["git", *c], repo)[0].strip()
         snap = {"lang": lang, "url": git("remote", "get-url", "origin"), "commit": git("rev-parse", "HEAD"), "seed": seed, "only": only,
                 "edits": edits, "checked": sorted(a.files), "errors": {f: {l: m[:2] for l, m in sorted(v.items(), key=lambda x: int(x[0]))} for f, v in sorted(a.at.items())}}

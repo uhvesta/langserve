@@ -1,0 +1,556 @@
+/// Interned Java types, flat argument lists, per-file import maps, and memo tables.
+///
+/// Every Java type is a `u32` id into `JPool` (0 = unknown), so equal types share equal ids,
+/// copying/comparing/hashing a type is a single integer op, and type argument lists live as ranges
+/// in one flat `Vec<u32>`. Shared `Ty` in `engine/sem/ty.blood` is left untouched for Rust/Go/Python.
+namespace langserve
+
+pub const JT_UNK: u32 = 0
+pub const JT_INT: u32 = 1
+pub const JT_LONG: u32 = 2
+pub const JT_BOOL: u32 = 3
+pub const JT_BYTE: u32 = 4
+pub const JT_CHAR: u32 = 5
+pub const JT_SHORT: u32 = 6
+pub const JT_FLOAT: u32 = 7
+pub const JT_DOUBLE: u32 = 8
+pub const JT_VOID: u32 = 9
+pub const JT_NULL: u32 = 10
+
+pub const JK_UNK: u8 = 0
+pub const JK_PRIM: u8 = 1
+pub const JK_VOID: u8 = 2
+pub const JK_NULL: u8 = 3
+pub const JK_INST: u8 = 4
+pub const JK_TYPE: u8 = 5
+pub const JK_FUNC: u8 = 6
+pub const JK_VAR: u8 = 7
+pub const JK_ARRAY: u8 = 8
+pub const JK_INTER: u8 = 9
+
+/// Contains a type variable somewhere inside.
+pub const JTF_VAR: u8 = 1
+/// Contains an unknown type somewhere inside.
+pub const JTF_UNK: u8 = 2
+
+/// Compact 16-byte interned Java type node.
+@derive(Copy, Eq, Hash)
+pub struct JTyNode {
+    pub k: u8 = JK_UNK
+    /// Wildcard flag: W_EXTENDS, W_SUPER, W_LOWER, W_MIXED (0 = invariant/plain).
+    pub w: u8 = 0
+    /// JTF_* summary bits.
+    pub fl: u8 = 0
+    /// Primitive index (0..8 for JK_PRIM), or type parameter ordinal (ptr) for JK_VAR.
+    pub aux: u8 = 0
+    pub file: u32 = NONE
+    pub sym: u32 = NONE
+    /// List id in `JPool.lists` (0 = empty). For JK_ARRAY, the element type id directly.
+    pub list: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+pub struct HereKey { pub file: u32, pub sym: u32, pub h: u32 }
+
+@derive(Copy, Eq, Hash)
+pub struct FindKey { pub pkg_h: u32, pub h: u32, pub near: u32 }
+
+@derive(Copy, Eq, Hash)
+pub struct SubKey { pub a: Ref, pub b: Ref }
+
+@derive(Copy, Eq, Hash)
+pub struct BoundKey { pub r: Ref, pub idx: u8 }
+
+@derive(Copy, Eq, Hash)
+pub struct MemberKey { pub ty: u32, pub h: u32, pub want: u32, pub at_key: u32 }
+
+/// Cached non-call member lookup result (all `Copy` scalars).
+@derive(Copy)
+pub struct JMemHit {
+    pub def: u8
+    pub r: Ref
+    pub list: u32
+    pub flags: u8 // 1 = ambig, 2 = weak, 4 = vague
+    pub more_at: u32
+    pub more_len: u32
+}
+
+/// One star type import (`import pkg.*;` or `import Outer.*;`).
+pub struct JStarImp { pub pkg_h: u32, pub not_pkg: bool, pub path: str }
+
+/// Pre-indexed imports for one Java file so `java_name` never scans imports or rebuilds path strings.
+pub struct JavaImports {
+    /// Non-star static imports: alias hash -> import indices.
+    pub static_exact: Map<u32, Vec<u32>>
+    /// Non-star type imports: alias hash -> import index.
+    pub type_exact: Map<u32, u32>
+    /// Star type imports (`import pkg.*;`).
+    pub type_stars: Vec<JStarImp>
+    /// Star static imports (`import static Foo.*;`).
+    pub static_stars: Vec<str>
+}
+
+pub fn JavaImports.new() -> JavaImports {
+    JavaImports {
+        static_exact: Map.new(),
+        type_exact: Map.new(),
+        type_stars: [],
+        static_stars: [],
+    }
+}
+
+/// One type parameter of a Java class or method: `(name_hash, ordinal, interned_name_id)`.
+@derive(Copy)
+pub struct JTParam { pub h: u32, pub idx: u8, pub name: u32, pub a: u32, pub b: u32 }
+
+/// Per-worker pool of interned Java types, flat lists, import maps, and memo tables.
+pub struct JPool {
+    pub nodes: Vec<JTyNode>
+    ix: Map<JTyNode, u32>
+    pub lists: Vec<u32>
+    lix: Map<u64, u32>
+    pub refs: Vec<Ref>
+    pub tps: Vec<JTParam>
+    pub names: Vec<str>
+    name_ix: Map<str, u32>
+
+    // Declaration / hierarchy caches (cleared when sources change / worker resets).
+    pub self_ty_memo: Map<Ref, Ty>
+    pub tp_memo: Map<Ref, (u32, u32)>
+    pub lang_ref: Map<u32, Ref>
+    pub find_memo: Map<FindKey, Ref>
+    pub file_mod: Map<u32, u32>
+    pub mod_ok: Map<u64, bool>
+    pub here_memo: Map<HereKey, (u32, u32)>
+    pub imp_memo: Map<u32, JavaImports>
+
+    // Relation memo tables keyed by packed `(a_id << 32) | b_id` or `SubKey`.
+    pub sub_memo: Map<SubKey, bool>
+    pub goes_memo: Map<u64, u8>
+    pub same_memo: Map<u64, u8>
+    pub contains_memo: Map<u64, u8>
+    pub same_erased_memo: Map<u64, bool>
+
+    // Reusable scratch buffers (cleared, not freed).
+    pub scratch_toks: Vec<Tok>
+    pub scratch_bytes: Vec<u8>
+    pub scratch_tree: JTree
+
+    // Per-file shared name resolution cache (shared between `check_name` and `java_deep`).
+    pub jref_file: u32 = NONE
+    pub jrefs: Map<u32, (Hit, bool)>
+
+    // Whether any memoized entry might be stale due to missed loads/fuel exhaustion.
+    pub tired: bool = false
+    pub empty_imps: JavaImports
+}
+
+pub fn JPool.new() -> JPool {
+    let p = JPool {
+        nodes: [],
+        ix: Map.new(),
+        lists: [0],
+        lix: Map.new(),
+        refs: [],
+        tps: [],
+        names: [""],
+        name_ix: Map.new(),
+        self_ty_memo: Map.new(),
+        tp_memo: Map.new(),
+        lang_ref: Map.new(),
+        find_memo: Map.new(),
+        file_mod: Map.new(),
+        mod_ok: Map.new(),
+        here_memo: Map.new(),
+        imp_memo: Map.new(),
+        sub_memo: Map.new(),
+        goes_memo: Map.new(),
+        same_memo: Map.new(),
+        contains_memo: Map.new(),
+        same_erased_memo: Map.new(),
+        scratch_toks: [],
+        scratch_bytes: [],
+        scratch_tree: JTree {},
+        jref_file: NONE,
+        jrefs: Map.new(),
+        tired: false,
+        empty_imps: JavaImports.new(),
+    }
+    let seeds: [JTyNode; 11] = [
+        JTyNode { k: JK_UNK, fl: JTF_UNK },
+        JTyNode { k: JK_PRIM, aux: 0 },
+        JTyNode { k: JK_PRIM, aux: 1 },
+        JTyNode { k: JK_PRIM, aux: 2 },
+        JTyNode { k: JK_PRIM, aux: 3 },
+        JTyNode { k: JK_PRIM, aux: 4 },
+        JTyNode { k: JK_PRIM, aux: 5 },
+        JTyNode { k: JK_PRIM, aux: 6 },
+        JTyNode { k: JK_PRIM, aux: 7 },
+        JTyNode { k: JK_VOID },
+        JTyNode { k: JK_NULL },
+    ]
+    for s in seeds {
+        let id = p.nodes.len().to_u32()
+        p.ix.insert(s, id)
+        p.nodes.push(s)
+    }
+    p
+}
+
+/// Clears only per-file resolution cache (keeps type pool & declaration memos).
+pub fn JPool.next_file(mut p: JPool, file: u32) {
+    if p.jref_file != file {
+        p.jref_file = file
+        p.jrefs.clear()
+    }
+}
+
+/// Clears transient relation/member caches if they grow large while keeping interned types.
+pub fn JPool.trim(mut p: JPool, limit: u64) {
+    if p.goes_memo.len() > limit { p.goes_memo.clear() }
+    if p.same_memo.len() > limit { p.same_memo.clear() }
+    if p.contains_memo.len() > limit { p.contains_memo.clear() }
+    if p.same_erased_memo.len() > limit { p.same_erased_memo.clear() }
+    if p.find_memo.len() > limit { p.find_memo.clear() }
+    if p.here_memo.len() > limit { p.here_memo.clear(); p.refs.clear() }
+    if p.sub_memo.len() > limit { p.sub_memo.clear() }
+    if p.imp_memo.len() > 64 { p.imp_memo.clear() }
+}
+
+@inline pub fn JPool.g(p: JPool, id: u32) -> JTyNode { p.nodes[id.to_u64()] }
+@inline pub fn JPool.len_of(p: JPool, list: u32) -> u32 { if list == 0 { 0 } else { p.lists[list.to_u64()] } }
+@inline pub fn JPool.at(p: JPool, list: u32, i: u32) -> u32 { p.lists[(list + 1 + i).to_u64()] }
+
+@inline pub fn jpair_key(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+
+pub fn JPool.text(mut p: JPool, s: str) -> u32 {
+    if s.len() == 0 { return 0 }
+    if p.name_ix.lookup_str(s) is .Some(i) { return i }
+    let i = p.names.len().to_u32()
+    p.names.push(s.clone())
+    p.name_ix.insert(s.clone(), i)
+    i
+}
+
+@overflow(wrap)
+pub fn JPool.list(mut p: JPool, v: [u32]) -> u32 {
+    if v.len() == 0 { return 0 }
+    let h: u64 = 14695981039346656037
+    for x in v { h = (h ^ x.to_u64()) * 1099511628211; h ^= h >> 29 }
+    loop {
+        if p.lix.lookup(h) is .Some(l) {
+            if p.lists[l.to_u64()].to_u64() == v.len() {
+                let same = true
+                for i in 0..v.len() {
+                    if p.lists[l.to_u64() + 1 + i] != v[i] { same = false; break }
+                }
+                if same { return l }
+            }
+            h += 1
+            continue
+        }
+        let l = p.lists.len().to_u32()
+        p.lists.push(v.len().to_u32())
+        for x in v { p.lists.push(x) }
+        p.lix.insert(h, l)
+        return l
+    }
+    0
+}
+
+pub fn JPool.mk(mut p: JPool, n: JTyNode) -> u32 {
+    if p.ix.lookup(n) is .Some(i) { return i }
+    let id = p.nodes.len().to_u32()
+    p.ix.insert(n, id)
+    p.nodes.push(n)
+    id
+}
+
+pub fn JPool.list_flags(p: JPool, list: u32) -> u8 {
+    let fl: u8 = 0
+    let n = p.len_of(list)
+    for i in 0..n { fl |= p.nodes[p.at(list, i).to_u64()].fl }
+    fl
+}
+
+pub fn JPool.inst(mut p: JPool, r: Ref, list: u32, w: u8) -> u32 {
+    let fl = p.list_flags(list)
+    p.mk(JTyNode { k: JK_INST, w, fl, file: r.file, sym: r.sym, list })
+}
+
+pub fn JPool.ty_of(mut p: JPool, r: Ref) -> u32 {
+    p.mk(JTyNode { k: JK_TYPE, file: r.file, sym: r.sym })
+}
+
+pub fn JPool.func(mut p: JPool, r: Ref, list: u32) -> u32 {
+    let fl = p.list_flags(list)
+    p.mk(JTyNode { k: JK_FUNC, fl, file: r.file, sym: r.sym, list })
+}
+
+pub fn JPool.var(mut p: JPool, r: Ref, idx: u8, w: u8) -> u32 {
+    p.mk(JTyNode { k: JK_VAR, w, fl: JTF_VAR, aux: idx, file: r.file, sym: r.sym })
+}
+
+pub fn JPool.array(mut p: JPool, elem: u32, w: u8) -> u32 {
+    let fl = p.nodes[elem.to_u64()].fl
+    p.mk(JTyNode { k: JK_ARRAY, w, fl, list: elem })
+}
+
+pub fn JPool.inter(mut p: JPool, list: u32, w: u8) -> u32 {
+    let fl = p.list_flags(list)
+    p.mk(JTyNode { k: JK_INTER, w, fl, list })
+}
+
+pub fn JPool.with_w(mut p: JPool, id: u32, w: u8) -> u32 {
+    if id == JT_UNK { return JT_UNK }
+    let n = p.nodes[id.to_u64()]
+    if n.w == w { return id }
+    n.w = w
+    p.mk(n)
+}
+
+@inline pub fn JPool.plain(mut p: JPool, id: u32) -> u32 { p.with_w(id, 0) }
+
+pub fn JPool.has_var(p: JPool, id: u32, of: Ref) -> bool {
+    let n = p.nodes[id.to_u64()]
+    if n.fl & JTF_VAR == 0 { return false }
+    if n.k == JK_VAR { return n.file == of.file && n.sym == of.sym }
+    if n.k == JK_ARRAY { return p.has_var(n.list, of) }
+    let len = p.len_of(n.list)
+    for i in 0..len { if p.has_var(p.at(n.list, i), of) { return true } }
+    false
+}
+
+pub fn JPool.subst(mut p: JPool, id: u32, of: Ref, args_list: u32) -> u32 {
+    let n = p.nodes[id.to_u64()]
+    if n.fl & JTF_VAR == 0 { return id }
+    if n.k == JK_VAR && n.file == of.file && n.sym == of.sym {
+        let idx = n.aux.to_u32()
+        if idx >= p.len_of(args_list) { return JT_UNK }
+        let a = p.at(args_list, idx)
+        if n.w != 0 && a != JT_UNK {
+            let aw = p.nodes[a.to_u64()].w
+            let nw = if aw == 0 || aw == n.w || (aw == W_LOWER && (n.w == W_EXTENDS || n.w == W_SUPER)) { n.w } else { W_MIXED }
+            return p.with_w(a, nw)
+        }
+        return a
+    }
+    if n.k == JK_ARRAY {
+        let e = p.subst(n.list, of, args_list)
+        return if e == n.list { id } else { p.array(e, n.w) }
+    }
+    let len = p.len_of(n.list)
+    if len == 0 { return id }
+    let changed = false
+    let buf: Vec<u32> = []
+    for i in 0..len {
+        let old = p.at(n.list, i)
+        let nw = p.subst(old, of, args_list)
+        if nw != old { changed = true }
+        buf.push(nw)
+    }
+    if !changed { return id }
+    let nl = p.list(buf.view_of())
+    n.list = nl
+    n.fl = p.list_flags(nl)
+    p.mk(n)
+}
+
+/// Converts a shared `Ty` into an interned `JTy` id in `q.jt`.
+pub fn Q.jty_from(mut q: Q, t: Ty) -> u32 {
+    match t.k {
+        TY_UNKNOWN => JT_UNK
+        TY_INST => {
+            if t.r.file == NONE { return JT_UNK }
+            let list = q.jty_list_from(t.args)
+            q.jt.inst(t.r, list, t.w)
+        }
+        TY_TYPE => {
+            if t.r.file == NONE { return JT_UNK }
+            q.jt.ty_of(t.r)
+        }
+        TY_FUNC => {
+            if t.r.file == NONE { return JT_UNK }
+            let list = q.jty_list_from(t.args)
+            q.jt.func(t.r, list)
+        }
+        TY_VAR => {
+            if t.r.file == NONE { return JT_UNK }
+            q.jt.var(t.r, t.ptr, t.w)
+        }
+        TY_BUILTIN => {
+            if t.name == "array" {
+                let elem = if t.args.len() > 0 { q.jty_from(t.args[0]) } else { JT_UNK }
+                return q.jt.array(elem, t.w)
+            }
+            if t.name == "&" {
+                let list = q.jty_list_from(t.args)
+                return q.jt.inter(list, t.w)
+            }
+            if t.name == "void" { return JT_VOID }
+            if t.name == "null" { return JT_NULL }
+            for i in 0..8u32 { if t.name == JV_PRIM_NAMES[i.to_u64()] { return JT_INT + i } }
+            JT_UNK
+        }
+        _ => JT_UNK
+    }
+}
+
+pub fn Q.jty_list_from(mut q: Q, args: [Ty]) -> u32 {
+    if args.len() == 0 { return 0 }
+    let buf: Vec<u32> = []
+    for a in args { buf.push(q.jty_from(a)) }
+    q.jt.list(buf.view_of())
+}
+
+/// Converts an interned `JTy` id back to a shared `Ty` (for boundaries like `Hit.ty`, `Q.expr`).
+pub fn Q.jty_to(q: Q, id: u32) -> Ty {
+    if id == JT_UNK { return Ty {} }
+    let n = q.jt.g(id)
+    match n.k {
+        JK_PRIM => Ty.builtin(JV_PRIM_NAMES[n.aux.to_u64()])
+        JK_VOID => Ty.builtin("void")
+        JK_NULL => Ty.builtin("null")
+        JK_INST => {
+            let t = Ty { k: TY_INST, r: Ref { file: n.file, sym: n.sym }, w: n.w }
+            let len = q.jt.len_of(n.list)
+            for i in 0..len { t.args.push(q.jty_to(q.jt.at(n.list, i))) }
+            t
+        }
+        JK_TYPE => Ty { k: TY_TYPE, r: Ref { file: n.file, sym: n.sym }, w: n.w }
+        JK_FUNC => {
+            let t = Ty { k: TY_FUNC, r: Ref { file: n.file, sym: n.sym } }
+            let len = q.jt.len_of(n.list)
+            for i in 0..len { t.args.push(q.jty_to(q.jt.at(n.list, i))) }
+            t
+        }
+        JK_VAR => {
+            let r = Ref { file: n.file, sym: n.sym }
+            let nm = q.jty_var_name(r, n.aux)
+            Ty { k: TY_VAR, r, name: nm, ptr: n.aux, w: n.w }
+        }
+        JK_ARRAY => Ty { k: TY_BUILTIN, name: "array", args: [q.jty_to(n.list)], w: n.w }
+        JK_INTER => {
+            let t = Ty { k: TY_BUILTIN, name: "&", w: n.w }
+            let len = q.jt.len_of(n.list)
+            for i in 0..len { t.args.push(q.jty_to(q.jt.at(n.list, i))) }
+            t
+        }
+        _ => Ty {}
+    }
+}
+
+pub fn Q.jty_var_name(q: Q, r: Ref, idx: u8) -> str {
+    if q.jt.tp_memo.lookup(r) is .Some(rng) {
+        for i in rng.0.to_u64()..(rng.0 + rng.1).to_u64() {
+            if q.jt.tps[i].idx == idx { return q.jt.names[q.jt.tps[i].name.to_u64()].clone() }
+        }
+    }
+    let y = q.w.x.sym(r)
+    if y.tparams.len == 0 { return "" }
+    let b = q.w.x.files[r.file.to_u64()].file.bytes(y.tparams)
+    let d: u64 = 0
+    let n: u8 = 0
+    let want = true
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c == '@' {
+            i += 1
+            while i < b.len && (ident_byte(b[i]) || b[i] == '.') { i += 1 }
+            continue
+        }
+        if ident_byte(c) {
+            let a = i
+            while i < b.len && ident_byte(b[i]) { i += 1 }
+            if want && d == 0 {
+                want = false
+                if n == idx { return std.text.from_utf8_lossy(b[a..i]) }
+            }
+            continue
+        }
+        if c == '<' || c == '(' { d += 1 }
+        else if (c == '>' || c == ')') && d > 0 { d -= 1 }
+        else if c == ',' && d == 0 {
+            want = true
+            if n < 200 { n += 1 }
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Parses and memoizes all type parameters of class/method `r` once into flat `q.jt.tps`.
+pub fn Q.java_tparams_range(mut q: Q, r: Ref) -> (u32, u32) {
+    if q.jt.tp_memo.lookup(r) is .Some(rng) { return rng }
+    let raw: Vec<(u32, u8, u32, u32, str)> = []
+    let y = q.w.x.sym(r)
+    if y.tparams.len > 0 {
+        let b = q.w.x.files[r.file.to_u64()].file.bytes(y.tparams)
+        let d: u64 = 0
+        let n: u8 = 0
+        let want = true
+        let i: u64 = 0
+        while i < b.len {
+            let c = b[i]
+            if c == '@' {
+                i += 1
+                while i < b.len && (ident_byte(b[i]) || b[i] == '.') { i += 1 }
+                continue
+            }
+            if ident_byte(c) {
+                let a = i
+                while i < b.len && ident_byte(b[i]) { i += 1 }
+                if want && d == 0 {
+                    want = false
+                    let h = hash(b[a..i])
+                    raw.push((h, n, a.to_u32(), i.to_u32(), std.text.from_utf8_lossy(b[a..i])))
+                }
+                continue
+            }
+            if c == '<' || c == '(' { d += 1 }
+            else if (c == '>' || c == ')') && d > 0 { d -= 1 }
+            else if c == ',' && d == 0 {
+                want = true
+                if n < 200 { n += 1 }
+            }
+            i += 1
+        }
+    }
+    let start = q.jt.tps.len().to_u32()
+    for x in raw {
+        let nm = q.jt.text(x.4)
+        q.jt.tps.push(JTParam { h: x.0, idx: x.1, name: nm, a: x.2, b: x.3 })
+    }
+    let rng = (start, q.jt.tps.len().to_u32() - start)
+    q.jt.tp_memo.insert(r, rng)
+    rng
+}
+
+/// Builds and caches the compact import lookup maps for Java file `file` once.
+pub fn Q.java_imports(mut q: Q, file: u32) -> view JavaImports {
+    if !q.jt.imp_memo.contains(file) {
+        let imps = JavaImports.new()
+        let n = q.w.x.files[file.to_u64()].file.imports.len()
+        for i in 0..n {
+            let m = q.w.x.files[file.to_u64()].file.imports[i]
+            let idx = i.to_u32()
+            if m.flags & I_STAR != 0 {
+                if m.flags & I_STATIC != 0 {
+                    imps.static_stars.push(q.w.x.str_of(file, m.path))
+                } else {
+                    let ps = q.w.x.str_of(file, m.path)
+                    let pk_h = hash(q.w.x.files[file.to_u64()].file.bytes(m.path))
+                    let np = !q.w.x.has_pkg(ps)
+                    imps.type_stars.push(JStarImp { pkg_h: pk_h, not_pkg: np, path: ps })
+                }
+            } else if m.flags & I_STATIC != 0 {
+                imps.static_exact.push_entry(m.alias_h, idx)
+            } else if !imps.type_exact.contains(m.alias_h) {
+                imps.type_exact.insert(m.alias_h, idx)
+            }
+        }
+        q.jt.imp_memo.insert(file, imps)
+    }
+    q.jt.imp_memo.get_view(file) ?? q.jt.empty_imps
+}
