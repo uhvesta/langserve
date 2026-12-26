@@ -136,6 +136,12 @@ checks = "certain"
 [rust]
 checks = "certain"
 
+# Write into the code what can go wrong, as inlay hints, the way editors show inferred types:
+# "functions": after a signature, the errors it does not declare; "calls": after each call as well.
+# Default "off". An editor can set it itself: the LSP option `hints.errors`, or a change of settings.
+[hints]
+errors = "calls"
+
 # What `langserve dead` must take for used, besides what it knows itself.
 [dead_code]
 library = false                 # public names are nobody else's business; default: seen from the build files
