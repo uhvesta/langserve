@@ -17,6 +17,7 @@ const JV_OBJECT: u32 = hash(b"Object")
 const JV_LENGTH: u32 = hash(b"length")
 const JV_CLONE: u32 = hash(b"clone")
 const JV_VALUES: u32 = hash(b"values")
+const JV_GETCLASS: u32 = hash(b"getClass")
 const JV_VALUEOF: u32 = hash(b"valueOf")
 
 /// A supertype of a class, its arguments written in terms of the class's own parameters.
@@ -188,9 +189,15 @@ pub fn Q.java_self(q: Q, r: Ref) -> Ty {
 
 /// `t` with the parameters of `of` replaced by `args`; those without an argument are unknown.
 pub fn java_subst(t: Ty, of: Ref, args: [Ty]) -> Ty {
-    if t.k == TY_VAR && t.r == of { return if t.ptr.to_u64() < args.len { args[t.ptr.to_u64()].clone() } else { Ty {} } }
+    if t.k == TY_VAR && t.r == of {
+        if t.ptr.to_u64() >= args.len { return Ty {} }
+        let a = args[t.ptr.to_u64()].clone()
+        // `? extends T` of a wildcard: outward it is one bound, inward nothing certain.
+        if t.w != 0 && a.known() { a.w = if a.w == 0 || a.w == t.w { t.w } else { W_MIXED } }
+        return a
+    }
     if t.args.len() == 0 { return t.clone() }
-    let o = Ty { k: t.k, r: t.r, name: t.name.clone(), ptr: t.ptr }
+    let o = Ty { k: t.k, r: t.r, name: t.name.clone(), ptr: t.ptr, w: t.w }
     for a in t.args { o.args.push(java_subst(a, of, args)) }
     o
 }
@@ -387,6 +394,8 @@ pub fn Q.java_as(mut q: Q, t: Ty, up: Ref) -> Option<Ty> {
     for k in q.line(id).kin {
         if k.r != up { continue }
         let u = Ty { k: TY_INST, r: up }
+        // The supertypes of a raw type are raw.
+        if t.args.len() == 0 && q.w.x.sym(t.r).tparams.len > 0 { return .Some(u) }
         for a in k.args { u.args.push(java_subst(a, t.r, t.args)) }
         return .Some(u)
     }
@@ -496,7 +505,7 @@ pub fn Q.java_member_of(mut q: Q, t: Ty, h: u32) -> Hit {
         if h == JV_VALUEOF { return Hit.builtin("valueOf(String)", Ty.of("func", [me])) }
     }
     // What is known only by a bound may have more members.
-    if q.line(id).sure && t.ptr == 0 { Hit.absent() } else { Hit.none() }
+    if q.line(id).sure && t.w == 0 { Hit.absent() } else { Hit.none() }
 }
 
 priv fn Q.java_found(mut q: Q, t: Ty, id: u32, k: u64, p: Pick) -> Hit {
@@ -668,13 +677,56 @@ pub fn Q.java_name(mut q: Q, file: u32, owner: u32, h: u32) -> Hit {
 
 // ---- Types
 
+/// The erasure of `t` (JLS 4.6).
+pub fn Q.java_erased(mut q: Q, t: Ty) -> Ty {
+    if t.k == TY_VAR {
+        if q.nesting > 14 { return Ty {} }
+        q.nesting += 1
+        let b = q.java_bounds(t)
+        q.nesting -= 1
+        return if b.len() > 0 { q.java_erased(b[0]) } else { q.java_lang("Object") }
+    }
+    if t.is_b("array") { return Ty.of("array", [q.java_erased(t.arg(0))]) }
+    let u = Ty { k: t.k, r: t.r, name: t.name.clone() }
+    u
+}
+
+/// Whether `own` is an inner class of a generic one.
+pub fn Q.java_inner(q: Q, own: Ref) -> bool {
+    let s = q.w.x.sym(own).parent
+    while s != NONE { let y = q.w.x.sym(Ref { file: own.file, sym: s }); if y.tparams.len > 0 { return true }; s = y.parent }
+    false
+}
+
+/// `t` without the type parameters of the classes around `own`, which stand for something else
+/// outside of it.
+pub fn Q.java_foreign(mut q: Q, t: Ty, own: Ref, m: Ref) -> Ty {
+    if t.args.len() == 0 && t.k != TY_VAR || !q.java_inner(own) || q.java_inside(own) { return t.clone() }
+    q.java_local(t, own, m)
+}
+priv fn Q.java_local(q: Q, t: Ty, own: Ref, m: Ref) -> Ty {
+    if t.k == TY_VAR {
+        // One of a class around the declaration, seen from elsewhere.
+        if t.r.file != own.file || t.r == m || t.r == own { return t.clone() }
+        let s = q.w.x.sym(own).parent
+        while s != NONE { if s == t.r.sym { return Ty {} }; s = q.w.x.sym(Ref { file: own.file, sym: s }).parent }
+        return t.clone()
+    }
+    if t.args.len() == 0 { return t.clone() }
+    let o = Ty { k: t.k, r: t.r, name: t.name.clone(), ptr: t.ptr, w: t.w }
+    for a in t.args { o.args.push(q.java_local(a, own, m)) }
+    o
+}
+
 pub fn Q.java_sym_ty(mut q: Q, r: Ref, args: Vec<Ty>) -> Ty {
     let y = q.w.x.sym(r)
     if is_type_kind(y.kind) { return Ty { k: TY_TYPE, r } }
     if is_callable(y.kind) { return Ty { k: TY_FUNC, r, args: args.clone() } }
     if y.kind == K_VARIANT { return Ty { k: TY_INST, r: Ref { file: r.file, sym: y.parent } } }
     if y.kind != K_FIELD { return Ty {} }
-    let t = java_subst(q.java_sig(r), Ref { file: r.file, sym: y.parent }, args)
+    let own = Ref { file: r.file, sym: y.parent }
+    if args.len() == 0 && y.flags & S_STATIC == 0 && q.w.x.sym(own).tparams.len > 0 && !q.java_inside(own) { let e = q.java_sig(r); return q.java_erased(e) }
+    let t = q.java_foreign(java_subst(q.java_sig(r), own, args), own, r)
     q.java_value(t)
 }
 
@@ -781,7 +833,8 @@ pub fn Q.java_result(mut q: Q, f: Ty, binds: Vec<Ty>) -> Ty {
     let own = Ref { file: f.r.file, sym: y.parent }
     if y.kind == K_CTOR { return Ty { k: TY_INST, r: own, args: f.args.clone() } }
     let t = java_subst(q.java_sig(f.r), own, f.args)
-    let r = if y.tparams.len > 0 { java_subst(t, f.r, binds) } else { t }
+    if f.args.len() == 0 && y.flags & S_STATIC == 0 && y.kind == K_METHOD && q.w.x.sym(own).tparams.len > 0 && !q.java_inside(own) { let e = q.java_sig(f.r); return q.java_erased(e) }
+    let r = q.java_foreign(if y.tparams.len > 0 { java_subst(t, f.r, binds) } else { t }, own, f.r)
     q.java_value(r)
 }
 
@@ -822,20 +875,25 @@ fn arg_shape(toks: [Tok], a: u64, b: u64) -> u8 {
 
 /// Matches a parameter type against an argument's to learn the method's type parameters.
 priv fn Q.java_unify(mut q: Q, p: Ty, a: Ty, of: Ref, mut binds: Vec<Ty>, depth: u32) {
-    if depth > 6 || !a.known() || a.is_b("null") { return }
+    if depth > 6 || !a.known() || a.is_b("null") || a.is_b("void") { return }
     if p.k == TY_VAR {
         if p.r != of { return }
         while binds.len() <= p.ptr.to_u64() { binds.push(Ty {}) }
-        if !binds[p.ptr.to_u64()].known() {
-            let u = java_boxed(mut q, a)
-            // Other arguments and the target may want a supertype.
-            if u.k == TY_INST && depth > 0 { u.ptr = W_LOWER }
-            binds[p.ptr.to_u64()] = u
-        }
+        let u = java_boxed(mut q, a)
+        // `List<T>` against `List<X>` says what T is; `? super T` and a value only bound it.
+        if p.w == W_SUPER { u.w = W_MIXED } else if u.w == 0 && (depth == 0 || p.w != 0) || u.w == W_EXTENDS && p.w == W_EXTENDS { u.w = W_LOWER }
+        let o = binds[p.ptr.to_u64()].clone()
+        if !o.known() || o.w == W_MIXED && u.w != W_MIXED || o.w == W_LOWER && u.w == 0 { binds[p.ptr.to_u64()] = u; return }
+        if o.w != W_LOWER || u.w != W_LOWER || o.k == u.k && o.r == u.r && o.name == u.name && o.args.len() == 0 { return }
+        // Two values: the wider of their types, or something above both.
+        if q.java_goes(java_plain(o), java_plain(u)) == FITS { return }
+        if q.java_goes(java_plain(u), java_plain(o)) == FITS { binds[p.ptr.to_u64()] = u; return }
+        binds[p.ptr.to_u64()].w = W_MIXED
         return
     }
     if p.args.len() == 0 { return }
-    if p.is_b("array") { if a.is_b("array") { q.java_unify(p.arg(0), a.arg(0), of, mut binds, depth + 1) }; return }
+    // Arrays are covariant.
+    if p.is_b("array") { if a.is_b("array") { q.java_unify(p.arg(0), a.arg(0), of, mut binds, depth) }; return }
     let x = java_boxed(mut q, a)
     if p.k != TY_INST || x.k != TY_INST { return }
     if q.java_as(x, p.r) is .Some(u) { for i in 0..p.args.len() { if i < u.args.len() { q.java_unify(p.args[i], u.args[i], of, mut binds, depth + 1) } } }
@@ -869,7 +927,8 @@ priv fn Q.java_binds(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<Ty>
         if q.java_sam(java_subst(ps[k], own, f.args)) is .Some(m) {
             let own2 = Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }
             let z = past_group(cx.toks, a) - 1
-            let at = java_commas(cx.toks, a + 1, z)
+            let at = java_lambda_params(cx.toks, a)
+            let _ = z
             let qs = q.java_params_of(m.r)
             for i in 0..at.len() - 1 { if i < qs.len() && at[i + 1] - 2 > at[i] { let t = q.java_type_at(cx, at[i], at[i + 1] - 2); q.java_unify(java_subst(qs[i], own2, m.args), t, f.r, mut binds, 0) } }
         }
@@ -891,7 +950,9 @@ priv fn Q.java_binds(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<Ty>
             let p = java_subst(p0, own, f.args)
             if shape == ARG_VALUE {
                 let t = q.expr(cx, a, b)
-                q.java_unify(if v && !t.is_b("array") { p.arg(0) } else { p }, t, f.r, mut binds, 0)
+                // One array may be all of `T...`, unless it is of primitives.
+                let whole = v && n == ps.len() && (t.is_b("array") && !(t.arg(0).k == TY_BUILTIN && !t.arg(0).is_b("array") && p.arg(0).k == TY_VAR) || !t.known())
+                q.java_unify(if v && !whole { p.arg(0) } else { p }, t, f.r, mut binds, 0)
             } else if q.java_sam(p) is .Some(m) {
                 // What the body yields fixes the parameter its result has.
                 let own2 = Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }
@@ -936,7 +997,7 @@ priv fn Q.java_want(mut q: Q, cx: Cx, f: Ty, lp: u64, e: u64, mut binds: Vec<Ty>
             if i >= t.args.len() { break }
             let w = t.args[i]
             // `?` says nothing of what it stands for.
-            if w.k == TY_INST && w.ptr == W_EXTENDS && q.w.x.sym(w.r).h == JV_OBJECT { continue }
+            if w.k == TY_INST && w.w == W_EXTENDS && q.w.x.sym(w.r).h == JV_OBJECT { continue }
             q.java_unify(u.args[i], java_plain(w), f.r, mut binds, 0)
         }
     }
@@ -948,24 +1009,25 @@ priv fn java_unbound(t: Ty, of: Ref, binds: Vec<Ty>) -> bool {
     false
 }
 
-/// How `Ty.ptr` marks a type argument: `? extends X`, `? super X`, or inferred from a value, so
-/// that a supertype may be meant.
+/// How `Ty.w` marks a type argument: `? extends X`, `? super X`, inferred from a value, so that
+/// a supertype may be meant, or inferred from values that disagree or only bound it.
 pub const W_EXTENDS: u8 = 1
 pub const W_SUPER: u8 = 2
 pub const W_LOWER: u8 = 3
+pub const W_MIXED: u8 = 4
 
 /// A type argument without its mark.
 pub fn java_plain(t: Ty) -> Ty {
-    if t.ptr == 0 || t.k == TY_VAR { return t.clone() }
+    if t.w == 0 || t.w == W_MIXED { return t.clone() }
     let u = t.clone()
-    u.ptr = 0
+    u.w = 0
     u
 }
 
 /// The type of a value declared with type argument `t`: its upper bound.
 pub fn Q.java_value(mut q: Q, t: Ty) -> Ty {
-    if t.k == TY_VAR || t.ptr == 0 { return t.clone() }
-    if t.ptr == W_SUPER { q.java_lang("Object") } else { java_plain(t) }
+    if t.w == 0 { return t.clone() }
+    if t.w == W_SUPER { q.java_lang("Object") } else { java_plain(t) }
 }
 
 /// What a lambda's expression or a referenced method yields.
@@ -1047,7 +1109,7 @@ pub fn Q.java_lambda_param(mut q: Q, cx: Cx, l: Local) -> Ty {
 }
 
 /// The type the context of the lambda at token `s` expects.
-priv fn Q.java_target(mut q: Q, cx: Cx, s: u64) -> Ty {
+pub fn Q.java_target(mut q: Q, cx: Cx, s: u64) -> Ty {
     let pr = cx.toks[s - 1]
     if is_punct(pr, RP) {
         // `(Runnable) () -> ...`
@@ -1097,6 +1159,7 @@ priv fn Q.java_target(mut q: Q, cx: Cx, s: u64) -> Ty {
     let p = if y.pmax == 255 && nth + 1 >= ps.len() { ps[ps.len() - 1].arg(0) } else if nth < ps.len() { ps[nth].clone() } else { return Ty {} }
     let t = java_subst(p, Ref { file: hit.r.file, sym: y.parent }, hit.ty.args)
     if !has_var(t, hit.r) { return t }
+    q.loose = true
     java_subst(t, hit.r, q.java_binds(cx, Ty { k: TY_FUNC, r: hit.r, args: hit.ty.args.clone() }, k, false))
 }
 
@@ -1104,9 +1167,30 @@ priv fn Q.java_target(mut q: Q, cx: Cx, s: u64) -> Ty {
 pub fn Q.java_call(mut q: Q, cx: Cx, f: Ty, lp: u64) -> Ty {
     if f.k != TY_FUNC { return q.call(f) }
     if q.burn() { return Ty {} }
-    if q.w.x.sym(f.r).tparams.len == 0 { return q.java_result(f, []) }
-    let b = q.java_binds(cx, f, lp, true)
-    q.java_result(f, b)
+    let y = q.w.x.sym(f.r)
+    let r = if y.tparams.len == 0 { q.java_result(f, []) } else { let b = q.java_binds(cx, f, lp, true); q.java_result(f, b) }
+    if r.args.len() > 0 && !r.is_b("array") {
+        if y.h == JV_GETCLASS && y.pmax == 0 && lp >= 2 {
+            // `x.getClass()` is a `Class<? extends X>`.
+            let t = if is_punct(cx.toks[lp - 2], DOT) { let s = receiver_start(cx.toks, lp - 3, .Java); q.java_range(cx, s, lp - 2) } else { Ty {} }
+            if t.known() { let e = q.java_erased(t); e.w = W_EXTENDS; r.args = [e] }
+        } else if y.pmax > 0 && y.kind == K_METHOD && q.java_unchecked(cx, f, lp) { return q.java_erased(r) }
+    }
+    r
+}
+
+/// Whether a raw type is passed for a parameterized one, which erases the result (JLS 15.12.2.6).
+priv fn Q.java_unchecked(mut q: Q, cx: Cx, f: Ty, lp: u64) -> bool {
+    let e = past_group(cx.toks, lp)
+    let at = java_commas(cx.toks, lp + 1, e - 1)
+    let ps = q.java_params_of(f.r)
+    for k in 0..at.len() - 1 {
+        let (a, b) = (at[k], at[k + 1] - 1)
+        if k >= ps.len() || a >= b || ps[k].k != TY_INST || ps[k].args.len() == 0 || arg_shape(cx.toks, a, b) != ARG_VALUE || cx.toks[a].h == KW_NEW { continue }
+        let t = q.expr(cx, a, b)
+        if t.k == TY_INST && t.args.len() == 0 && q.w.x.sym(t.r).tparams.len > 0 { return true }
+    }
+    false
 }
 
 /// The type of the primary expression `[a, b)`, remembered for the open document.
@@ -1459,21 +1543,29 @@ priv fn Q.java_args(mut q: Q, cx: Cx, i: u64) -> Vec<Ty> {
         }
         j = if is_punct(cx.toks[j], LT) { past_angles(cx.toks, j) } else { j + 1 }
     }
+    // `<>`: some, but which is not said here.
+    if e == i + 2 { args.push(Ty {}) }
     args
 }
 
 /// Gives each `?` among the arguments the bound its parameter declares.
 priv fn Q.java_wild(mut q: Q, mut t: Ty) {
+    // `<>` stands for as many as the class has.
+    if t.args.len() == 1 && !t.args[0].known() { let n = q.java_self(t.r).args.len(); while t.args.len() < n { t.args.push(Ty {}) } }
     let vars: Vec<Ty> = []
     for i in 0..t.args.len() {
         let a = t.args[i]
-        if a.k != TY_INST || a.ptr != W_EXTENDS || q.w.x.sym(a.r).h != JV_OBJECT || a.args.len() > 0 { continue }
+        if a.w == 0 || a.k != TY_INST { continue }
         if vars.len() == 0 { vars = q.java_self(t.r).args.clone() }
         if i >= vars.len() || q.nesting > 12 { return }
         q.nesting += 1
         let b = q.java_bounds(vars[i])
         q.nesting -= 1
-        if b.len() > 0 && b[0].k == TY_INST { t.args[i] = Ty { k: TY_INST, r: b[0].r, ptr: W_EXTENDS } }
+        if b.len() == 0 || b[0].k != TY_INST || q.is_java(b[0], JV_OBJECT) { continue }
+        if a.w == W_EXTENDS && a.args.len() == 0 && q.is_java(a, JV_OBJECT) && b.len() == 1 { t.args[i] = Ty { k: TY_INST, r: b[0].r, w: W_EXTENDS }; continue }
+        // What it stands for is under both bounds.
+        if a.w == W_EXTENDS && b.len() == 1 && (a.r == b[0].r || q.java_is_sub(a.r, b[0].r)) { continue }
+        t.args[i].w = W_MIXED
     }
 }
 
@@ -1489,11 +1581,11 @@ pub fn Q.java_type_at(mut q: Q, cx: Cx, a0: u64, b: u64) -> Ty {
         // A wildcard reads as its bound: enough to find members, and never too few.
         if a + 2 >= b || cx.toks[a + 1].h != JV_EXTENDS && cx.toks[a + 1].h != JV_SUPER {
             let o = q.java_lang("Object")
-            if o.k == TY_INST { o.ptr = W_EXTENDS }
+            if o.k == TY_INST { o.w = W_EXTENDS }
             return o
         }
         let u = q.java_type_at(cx, a + 2, b)
-        if u.k == TY_INST || u.is_b("array") { u.ptr = if cx.toks[a + 1].h == JV_SUPER { W_SUPER } else { W_EXTENDS } }
+        if u.known() { u.w = if cx.toks[a + 1].h == JV_SUPER { W_SUPER } else { W_EXTENDS } }
         return u
     }
     if a >= b || cx.toks[a].kind != T_IDENT || q.burn() { return Ty {} }

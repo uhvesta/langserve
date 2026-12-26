@@ -1,0 +1,1115 @@
+/// Java's static semantics (JLS 5, 14, 15), as `javac`'s Attr sees them: walks the tree and
+/// compares types. A type that is not known fits everything.
+namespace langserve
+
+pub const FN_NONE: u8 = 0
+pub const FN_VALUE: u8 = 1
+pub const FN_VOID: u8 = 2
+pub const FN_ANY: u8 = 3
+
+/// A constant expression's value (JLS 15.29).
+@derive(Copy)
+pub struct JVal { pub k: u8 = V_NOT, pub v: i64 = 0 }
+/// No constant; not known; an int or narrower; a long; a boolean; a string or floating one.
+pub const V_NOT: u8 = 0
+pub const V_WHO: u8 = 1
+pub const V_INT: u8 = 2
+pub const V_LONG: u8 = 3
+pub const V_BOOL: u8 = 4
+pub const V_OTHER: u8 = 5
+
+/// The state of checking one file.
+pub struct JCheck {
+    pub tree: JTree
+    pub out: Vec<Diag> = []
+    /// Declared symbols by the position of their name.
+    pub syms: Map<u32, u32>
+    /// Variables with their declaration: node, and whether they are final.
+    pub vars: Map<u32, (u32, bool)>
+    pub vals: Map<u32, JVal>
+    /// What `return` gives, and the class, method and node around.
+    pub fk: u8 = FN_NONE
+    pub ret: Ty = Ty {}
+    pub class: u32 = NONE
+    pub method: u32 = NONE
+    pub static_: bool = false
+    /// Names in scope since the innermost class body.
+    pub names: Vec<(u32, u32)> = []
+    pub base: u64 = 0
+    /// What `yield` gives, when known.
+    pub yields: Vec<Ty> = []
+    pub deep: u32 = 0
+    /// The arguments at hand are of a call that others might take: a lambda's result says which.
+    pub open: bool = false
+}
+
+pub fn JCheck.new(d: Doc) -> JCheck {
+    let tree = java_tree(d.toks)
+    let syms: Map<u32, u32> = Map.new()
+    for i in 0..d.f.syms.len() { syms.insert(d.f.syms[i].at, i.to_u32()) }
+    let vars: Map<u32, (u32, bool)> = Map.new()
+    for i in 0..tree.nodes.len() {
+        let n = tree.nodes[i]
+        if n.k != J_LOCAL && n.k != J_FIELDS { continue }
+        for k in 1..n.n.to_u64() {
+            let v = tree.kid(n, k)
+            let at = d.toks[tree.node(v).t.to_u64()].at
+            let fin = n.f & JF_FINAL != 0
+            if n.k == J_FIELDS { if syms.lookup(at) is .Some(s) { if d.f.syms[s.to_u64()].flags & S_FINAL != 0 { fin = true }; let p = d.f.syms[s.to_u64()].parent; if p != NONE && d.f.syms[p.to_u64()].kind == K_INTERFACE { fin = true } } }
+            vars.insert(at, (v, fin))
+        }
+    }
+    JCheck { tree, syms, vars, vals: Map.new() }
+}
+
+/// Reports tokens `[a, b)`, on the line of `t` when they start on another.
+fn JCheck.say(mut c: JCheck, q: Q, cx: Cx, a0: u32, b: u32, t: u32, code: str, msg: str) {
+    if q.doubt { return }
+    let a = a0
+    if t != NONE && t != a { for i in a.to_u64()..t.to_u64() { if cx.toks[i + 1].flags & F_BOL != 0 { a = t; break } } }
+    let e = if b > a { b - 1 } else { a }
+    c.out.push(Diag { at: cx.toks[a.to_u64()].at, end: cx.toks[e.to_u64()].end, sev: D_ERROR, code: code.clone(), msg: msg.clone() })
+}
+
+/// Reports expression `id` where the compiler does: at its operator or last name.
+fn JCheck.at(mut c: JCheck, q: Q, cx: Cx, id: u32, code: str, msg: str) {
+    let n = c.tree.node(id)
+    let t = n.t
+    if t != NONE && t > n.a && (n.k == J_FIELD || n.k == J_CALL && n.f & JF_RECV != 0) { t -= 1 }
+    if n.k == J_PAREN { t = n.a }
+    c.say(q, cx, n.a, n.b, t, code, msg)
+}
+
+fn Q.jshow(q: Q, t: Ty) -> str { t.java_show(q.w.x) }
+
+fn Q.jc_ty(mut q: Q, cx: Cx, c: JCheck, id: u32) -> Ty {
+    let n = c.tree.node(id)
+    if n.k == J_TYPE { return q.java_type_at(cx, n.a.to_u64(), n.b.to_u64()) }
+    q.expr(cx, n.a.to_u64(), n.b.to_u64())
+}
+
+/// Before a statement: fuel for it, and no doubts from others.
+fn Q.jc_fresh(mut q: Q) { q.fuel = 6000; q.depth = 0; q.doubt = false; q.nesting = 0 }
+
+// ---- Constants
+
+@overflow(wrap)
+priv fn wrap32(v: i64) -> i64 {
+    let x = v & 0xFFFFFFFF
+    if x >= 0x80000000 { x - 0x100000000 } else { x }
+}
+
+priv fn int_value(s: [u8]) -> JVal {
+    let long = false
+    let radix: i64 = 10
+    let i: u64 = 0
+    let n = s.len
+    if n > 1 && (s[n - 1] == 'L' || s[n - 1] == 'l') { long = true; n -= 1 }
+    if n > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') { radix = 16; i = 2 }
+    else if n > 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B') { radix = 2; i = 2 }
+    else if n > 1 && s[0] == '0' { radix = 8; i = 1 }
+    let v: i64 = 0
+    while i < n {
+        let c = s[i]
+        i += 1
+        if c == '_' { continue }
+        let d: i64 = if c >= '0' && c <= '9' { (c - '0').to_i64() } else if c >= 'a' && c <= 'f' && radix == 16 { (c - 'a').to_i64() + 10 } else if c >= 'A' && c <= 'F' && radix == 16 { (c - 'A').to_i64() + 10 } else { return JVal { k: V_OTHER } }
+        if d >= radix { return JVal { k: V_WHO } }
+        if v > 0x7FFFFFFFFFFFFFF { return JVal { k: V_WHO } }
+        v = v * radix + d
+    }
+    if long { return JVal { k: V_LONG, v } }
+    if radix != 10 { return JVal { k: V_INT, v: wrap32(v) } }
+    JVal { k: V_INT, v }
+}
+
+priv fn char_value(s: [u8]) -> JVal {
+    if s.len < 3 { return JVal { k: V_WHO } }
+    let c = s[1]
+    if c != '\\' { return if c < 128 && s.len == 3 { JVal { k: V_INT, v: c.to_i64() } } else { JVal { k: V_WHO } } }
+    let e = s[2]
+    if s.len == 4 {
+        let v: i64 = if e == 'n' { 10 } else if e == 't' { 9 } else if e == 'r' { 13 } else if e == 'b' { 8 } else if e == 'f' { 12 } else if e == 's' { 32 } else if e >= '0' && e <= '7' { (e - '0').to_i64() } else { e.to_i64() }
+        return JVal { k: V_INT, v }
+    }
+    if e == 'u' && s.len == 8 {
+        let v: i64 = 0
+        for i in 3..7u64 { let h = s[i]; v = v * 16 + (if h <= '9' { (h - '0').to_i64() } else if h >= 'a' { (h - 'a').to_i64() + 10 } else { (h - 'A').to_i64() + 10 }) }
+        return JVal { k: V_INT, v }
+    }
+    JVal { k: V_WHO }
+}
+
+/// The value of expression `id` when it is a constant one.
+pub fn Q.jc_const(mut q: Q, cx: Cx, mut c: JCheck, id: u32) -> JVal {
+    if c.vals.lookup(id) is .Some(v) { return v }
+    if c.deep > 60 { return JVal { k: V_WHO } }
+    // A variable defined by itself meets this.
+    c.vals.insert(id, JVal { k: V_WHO })
+    c.deep += 1
+    let v = q.jc_const_in(cx, mut c, id)
+    c.deep -= 1
+    c.vals.insert(id, v)
+    v
+}
+
+@overflow(wrap)
+priv fn Q.jc_const_in(mut q: Q, cx: Cx, mut c: JCheck, id: u32) -> JVal {
+    let n = c.tree.node(id)
+    let no = JVal {}
+    let who = JVal { k: V_WHO }
+    match n.k {
+        J_LIT => {
+            let t = cx.toks[n.a.to_u64()]
+            let s = cx.src[t.at.to_u64()..t.end.to_u64()]
+            if t.kind == T_NUM { return int_value(s) }
+            if t.kind == T_CHAR { return char_value(s) }
+            if t.kind == T_STR { return JVal { k: V_OTHER } }
+            if t.h == KW_NULL { return no }
+            JVal { k: V_BOOL, v: if t.h == KW_TRUE { 1 } else { 0 } }
+        }
+        J_PAREN => q.jc_const(cx, mut c, c.tree.kid(n, 0))
+        J_NAME | J_FIELD => {
+            if n.k == J_FIELD { let r = c.tree.node(c.tree.kid(n, 0)); if r.k != J_NAME && r.k != J_FIELD { return no } }
+            let h = q.java_ref(cx, n.t.to_u64())
+            let at: u32 = 0
+            if h.def == DEF_LOCAL {
+                at = cx.locals[h.local.to_u64()].at
+                if !c.vars.contains(at) { return no }
+            } else if h.def == DEF_SYM {
+                let y = q.w.x.sym(h.r)
+                if y.kind != K_FIELD && y.kind != K_CONST && y.kind != K_VARIANT { return no }
+                if h.r.file != cx.file { return if y.flags & S_FINAL == 0 && !(y.parent != NONE && q.w.x.sym(Ref { file: h.r.file, sym: y.parent }).kind == K_INTERFACE) { no } else { who } }
+                at = y.at
+            } else { return who }
+            let (v, fin) = c.vars.lookup(at) ?? return who
+            if !fin { return no }
+            let vn = c.tree.node(v)
+            if vn.n == 0 || vn.x > 0 { return no }
+            // Only primitives and strings are constant variables.
+            let ty = if h.def == DEF_LOCAL { q.local_ty(cx, h.local) } else { h.ty.clone() }
+            if !ty.known() { return who }
+            if !q.is_java(ty, JV_STRING) && java_rank_of(ty) == 99 { return no }
+            let x = q.jc_const(cx, mut c, c.tree.kid(vn, 0))
+            jc_as(x, ty)
+        }
+        J_CAST => {
+            if n.x != 1 { return no }
+            let ty = q.jc_ty(cx, c, c.tree.kid(n, 0))
+            if !ty.known() { return who }
+            if !q.is_java(ty, JV_STRING) && java_rank_of(ty) == 99 { return no }
+            let x = q.jc_const(cx, mut c, c.tree.kid(n, 1))
+            jc_as(x, ty)
+        }
+        J_UN => {
+            if n.f & JF_BODY != 0 { return no }
+            let x = q.jc_const(cx, mut c, c.tree.kid(n, 0))
+            if x.k <= V_WHO || x.k == V_OTHER { return x }
+            if n.x == BANG { return JVal { k: x.k, v: 1 - x.v } }
+            let v = if n.x == MINUS { 0 - x.v } else if n.x == TILDE { -1 - x.v } else { x.v }
+            JVal { k: x.k, v: if x.k == V_INT { wrap32(v) } else { v } }
+        }
+        J_COND => {
+            let x = q.jc_const(cx, mut c, c.tree.kid(n, 0))
+            let y = q.jc_const(cx, mut c, c.tree.kid(n, 1))
+            let z = q.jc_const(cx, mut c, c.tree.kid(n, 2))
+            if x.k == V_NOT || y.k == V_NOT || z.k == V_NOT { return no }
+            if x.k != V_BOOL { return who }
+            if x.v == 1 { y } else { z }
+        }
+        J_BIN => {
+            let x = q.jc_const(cx, mut c, c.tree.kid(n, 0))
+            if x.k == V_NOT { return no }
+            let y = q.jc_const(cx, mut c, c.tree.kid(n, 1))
+            if y.k == V_NOT { return no }
+            let o = n.x
+            let compares = o == LT || o == GT || o == pk("<=") || o == pk(">=") || o == pk("==") || o == pk("!=")
+            if x.k == V_WHO || y.k == V_WHO { return who }
+            if x.k == V_OTHER || y.k == V_OTHER { return if compares { who } else { JVal { k: V_OTHER } } }
+            let (a, b) = (x.v, y.v)
+            if compares {
+                let r = if o == LT { a < b } else if o == GT { a > b } else if o == pk("<=") { a <= b } else if o == pk(">=") { a >= b } else if o == pk("==") { a == b } else { a != b }
+                return JVal { k: V_BOOL, v: if r { 1 } else { 0 } }
+            }
+            if o == pk("&&") { return JVal { k: V_BOOL, v: a & b } }
+            if o == pk("||") { return JVal { k: V_BOOL, v: a | b } }
+            let k = if x.k == V_BOOL { V_BOOL } else if o == OP_SHL || o == OP_SHR || o == OP_USHR { x.k } else if x.k == V_LONG || y.k == V_LONG { V_LONG } else { V_INT }
+            if (o == pk("/") || o == pk("%")) && b == 0 { return no }
+            let s = (b & (if k == V_LONG { 63 } else { 31 }))
+            let v = if o == PLUS { a + b } else if o == MINUS { a - b } else if o == STAR { a * b }
+                else if o == pk("/") { if b == -1 { 0 - a } else { a / b } } else if o == pk("%") { if b == -1 { 0 } else { a % b } }
+                else if o == AMP { a & b } else if o == PIPE { a | b } else if o == pk("^") { a ^ b }
+                else if o == OP_SHL { a << s } else if o == OP_SHR { a >> s }
+                else if o == OP_USHR { if k == V_LONG { return who } else { (a & 0xFFFFFFFF) >> s } } else { return who }
+            JVal { k, v: if k == V_INT { wrap32(v) } else { v } }
+        }
+        _ => no
+    }
+}
+
+/// A constant converted to `ty`.
+priv fn jc_as(x: JVal, ty: Ty) -> JVal {
+    if x.k == V_NOT || x.k == V_WHO { return x }
+    let r = java_rank_of(ty)
+    if r == 0 || r == 99 || r > 4 { return if r == 0 { x } else { JVal { k: V_OTHER } } }
+    if x.k == V_OTHER || x.k == V_BOOL { return JVal { k: V_WHO } }
+    if r == 4 { return JVal { k: V_LONG, v: x.v } }
+    let v = wrap32(x.v)
+    if r == 1 { v = v & 255; if v > 127 { v -= 256 } }
+    if r == 2 { v = v & 65535; if v > 32767 && !ty.is_b("char") { v -= 65536 } }
+    JVal { k: V_INT, v }
+}
+
+/// Whether constant `v` is representable in the primitive `to`.
+priv fn jc_holds(to: Ty, v: i64) -> bool {
+    match to.name { "byte" => v >= -128 && v <= 127, "short" => v >= -32768 && v <= 32767, "char" => v >= 0 && v <= 65535, _ => true }
+}
+
+// ---- Fitting
+
+fn JCheck.bare(c: JCheck, id: u32) -> u32 {
+    let k = id
+    while c.tree.node(k).k == J_PAREN { k = c.tree.kid(c.tree.node(k), 0) }
+    k
+}
+
+/// Checks that expression `id` can be assigned to `to` and reports it when not (JLS 5.2).
+fn Q.jc_fit(mut q: Q, cx: Cx, mut c: JCheck, to: Ty, id0: u32) {
+    if !to.known() { return }
+    let id = c.bare(id0)
+    let n = c.tree.node(id)
+    if n.k == J_COND {
+        // Each arm stands where the whole does, unless both are numbers or booleans.
+        let x = q.jc_ty(cx, c, c.tree.kid(n, 1))
+        let y = q.jc_ty(cx, c, c.tree.kid(n, 2))
+        if java_rank_of(q.java_unboxed(x)) == 99 || java_rank_of(q.java_unboxed(y)) == 99 || java_rank_of(to) == 99 && java_rank_of(q.java_unboxed(to)) == 99 {
+            q.jc_fit(cx, mut c, to, c.tree.kid(n, 1))
+            q.jc_fit(cx, mut c, to, c.tree.kid(n, 2))
+            return
+        }
+    }
+    if n.k == J_SWITCH || n.k == J_BAD { return }
+    if n.k == J_LAMBDA || n.k == J_MREF {
+        if java_rank_of(to) < 99 || to.is_b("array") { c.at(q, cx, id, "type-mismatch", "incompatible types: ${q.jshow(to)} is not a functional interface") }
+        else if to.k == TY_INST && to.w == 0 && q.java_sam(to) is .None {
+            let up = q.java_line(to.r)
+            if q.w.x.sym(to.r).kind != K_INTERFACE || q.line(up).sure && !q.line(up).doubt { c.at(q, cx, id, "type-mismatch", "incompatible types: ${q.jshow(to)} is not a functional interface") }
+        }
+        return
+    }
+    if n.k == J_ARRLIT { q.jc_array(cx, mut c, to, id); return }
+    let ty = q.jc_ty(cx, c, id)
+    if ty.is_b("void") {
+        c.at(q, cx, id, "type-mismatch", "incompatible types: void cannot be converted to ${q.jshow(to)}")
+        return
+    }
+    if q.java_goes(to, ty) != MISFIT { return }
+    let from = java_rank_of(ty)
+    if from >= 1 && from <= 3 {
+        let u = q.java_unboxed(to)
+        let r = java_rank_of(u)
+        if r == 1 || r == 2 {
+            let v = q.jc_const(cx, mut c, id)
+            if v.k == V_WHO || v.k == V_INT && jc_holds(u, v.v) { return }
+        }
+    }
+    let lossy = from < 99 && java_rank_of(to) < 99 && from > 0 && java_rank_of(to) > 0
+    let msg = if lossy { "incompatible types: possible lossy conversion from ${q.jshow(ty)} to ${q.jshow(to)}" } else { "incompatible types: ${q.jshow(ty)} cannot be converted to ${q.jshow(to)}" }
+    c.at(q, cx, id, "type-mismatch", msg)
+}
+
+/// An array initialiser against the array type `to`.
+fn Q.jc_array(mut q: Q, cx: Cx, mut c: JCheck, to: Ty, id: u32) {
+    if !to.known() { return }
+    let n = c.tree.node(id)
+    if !to.is_b("array") {
+        if to.k == TY_INST || to.k == TY_BUILTIN { c.at(q, cx, id, "type-mismatch", "illegal initializer for ${q.jshow(to)}") }
+        return
+    }
+    let e = to.arg(0)
+    for i in 0..n.n.to_u64() { q.jc_fit(cx, mut c, e, c.tree.kid(n, i)) }
+}
+
+fn Q.jc_bool(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
+    q.jc_x(cx, mut c, id)
+    q.jc_fit(cx, mut c, Ty.builtin("boolean"), id)
+}
+
+/// 1 when a value of type `t` is a number, 2 when an integral one, 0 when not, 3 when unknown.
+priv fn Q.jc_number(q: Q, t: Ty) -> u8 {
+    if !t.known() || t.k == TY_VAR || t.k == TY_TYPE || t.k == TY_FUNC { return 3 }
+    let u = q.java_unboxed(t)
+    let r = java_rank_of(u)
+    if r == 99 { return if t.k == TY_INST && t.w != 0 { 3 } else { 0 } }
+    if r == 0 { 0 } else if r <= 4 { 2 } else { 1 }
+}
+
+priv fn Q.jc_truth(q: Q, t: Ty) -> u8 {
+    if !t.known() || t.k == TY_VAR || t.k == TY_TYPE || t.k == TY_FUNC { return 3 }
+    if q.java_unboxed(t).is_b("boolean") { return 1 }
+    if t.k == TY_INST && t.w != 0 { 3 } else { 0 }
+}
+
+priv fn op_text(x: u32) -> str {
+    if x == OP_SHL { return "<<" }
+    if x == OP_SHR { return ">>" }
+    if x == OP_USHR { return ">>>" }
+    let s = ""
+    let h = x
+    while h > 0 { s.push(std.text.from_utf8_lossy([(h & 255).to_u8()])); h = h >> 8 }
+    s
+}
+
+/// Whether operator `o` applies to operands of types `x` and `y` (JLS 15.17 to 15.24).
+priv fn Q.jc_applies(mut q: Q, o: u32, x: Ty, y: Ty) -> bool {
+    if x.is_b("void") || y.is_b("void") { return false }
+    let nx = q.jc_number(x)
+    let ny = q.jc_number(y)
+    let bx = q.jc_truth(x)
+    let by = q.jc_truth(y)
+    if o == PLUS {
+        if q.is_java(x, JV_STRING) || q.is_java(y, JV_STRING) { return true }
+        // One side unknown may be a string.
+        if !x.known() || !y.known() { return true }
+        return nx != 0 && ny != 0
+    }
+    if o == MINUS || o == STAR || o == pk("/") || o == pk("%") || o == LT || o == GT || o == pk("<=") || o == pk(">=") { return nx != 0 && ny != 0 }
+    if o == OP_SHL || o == OP_SHR || o == OP_USHR { return nx >= 2 && ny >= 2 }
+    if o == pk("&&") || o == pk("||") { return bx != 0 && by != 0 }
+    if o == AMP || o == PIPE || o == pk("^") { return nx >= 2 && ny >= 2 || bx != 0 && by != 0 }
+    true
+}
+
+fn Q.jc_binary(mut q: Q, cx: Cx, mut c: JCheck, id: u32, o: u32, x: Ty, y: Ty) {
+    if o == pk("==") || o == pk("!=") {
+        if !x.known() || !y.known() || x.k == TY_TYPE || y.k == TY_TYPE { return }
+        let px = java_rank_of(x)
+        let py = java_rank_of(y)
+        let bad = x.is_b("void") || y.is_b("void")
+        if !bad {
+            if px < 99 && py < 99 { bad = (px == 0) != (py == 0) }
+            else if px < 99 || py < 99 {
+                let (p, r) = if px < 99 { (x.clone(), y.clone()) } else { (y.clone(), x.clone()) }
+                if r.is_b("null") || r.is_b("array") { bad = true } else {
+                    let u = java_rank_of(q.java_unboxed(r))
+                    if u < 99 { bad = (u == 0) != (java_rank_of(p) == 0) } else { bad = q.java_casts(p, r) == MISFIT && q.java_goes(r, p) == MISFIT }
+                }
+            } else { bad = q.java_casts(x, y) == MISFIT }
+        }
+        if bad { c.at(q, cx, id, "bad-operands", "incomparable types: ${q.jshow(x)} and ${q.jshow(y)}") }
+        return
+    }
+    if !q.jc_applies(o, x, y) { c.at(q, cx, id, "bad-operands", "bad operand types ${q.jshow(x)} and ${q.jshow(y)} for binary operator '${op_text(o)}'") }
+}
+
+/// Whether `id` names a variable, so that it can be assigned.
+priv fn JCheck.variable(c: JCheck, id0: u32) -> bool {
+    let k = c.tree.node(c.bare(id0)).k
+    k == J_NAME || k == J_FIELD || k == J_INDEX || k == J_BAD
+}
+
+/// Checks what is written to `id`: a final field outside a constructor or initialiser of its
+/// own class cannot be. Local variables are the flow analysis's.
+fn Q.jc_write(mut q: Q, cx: Cx, mut c: JCheck, id0: u32) {
+    let id = c.bare(id0)
+    let n = c.tree.node(id)
+    if !c.variable(id) {
+        c.at(q, cx, id, "not-a-variable", "unexpected type: a variable is required, a value was found")
+        return
+    }
+    if n.k != J_NAME && n.k != J_FIELD { return }
+    let h = q.java_ref(cx, n.t.to_u64())
+    let name = std.text.from_utf8_lossy(cx.src[cx.toks[n.t.to_u64()].at.to_u64()..cx.toks[n.t.to_u64()].end.to_u64()])
+    if h.def == DEF_BUILTIN && name == "length" { c.at(q, cx, id, "final-assignment", "cannot assign a value to final variable length"); return }
+    if h.def != DEF_SYM || h.weak { return }
+    let y = q.w.x.sym(h.r)
+    if y.kind != K_FIELD && y.kind != K_VARIANT { return }
+    let final_ = y.flags & S_FINAL != 0 || y.kind == K_VARIANT || y.parent != NONE && q.w.x.sym(Ref { file: h.r.file, sym: y.parent }).kind == K_INTERFACE
+    if !final_ { return }
+    let own = h.r.file == cx.file && y.parent == c.class
+    let through = n.k == J_NAME || c.tree.node(c.tree.kid(n, 0)).k == J_THIS && c.tree.node(c.tree.kid(n, 0)).n == 0
+    let has_init = false
+    if own { if c.vars.lookup(y.at) is .Some(v) { has_init = c.tree.node(v.0).n > 0 } }
+    if own && through && !has_init && c.method != NONE && c.fk != FN_ANY {
+        // Constructors and initialisers may, once; methods may not.
+        let m = c.tree.node(c.method)
+        if m.k == J_INIT && (m.f & JF_STATIC != 0) == (y.flags & S_STATIC != 0) || m.k == J_METHOD && m.f & JF_CTOR != 0 && y.flags & S_STATIC == 0 { return }
+    }
+    if own && through && c.method == NONE { return }
+    c.at(q, cx, id, "final-assignment", "cannot assign a value to final variable $name")
+}
+
+// ---- Expressions
+
+/// Checks expression `id` and all inside it.
+pub fn Q.jc_x(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
+    let n = c.tree.node(id)
+    if c.deep > 200 { return }
+    c.deep += 1
+    q.jc_x_in(cx, mut c, id, n)
+    c.deep -= 1
+}
+
+priv fn Q.jc_kids(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, from: u64) { for i in from..n.n.to_u64() { q.jc_x(cx, mut c, c.tree.kid(n, i)) } }
+
+priv fn Q.jc_x_in(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode) {
+    match n.k {
+        J_PAREN | J_FIELD => q.jc_kids(cx, mut c, n, 0)
+        J_CALL => q.jc_call(cx, mut c, id, n)
+        J_NEW => q.jc_new(cx, mut c, id, n)
+        J_NEWARR => {
+            let e = q.jc_ty(cx, c, c.tree.kid(n, 0))
+            for i in 1..n.n.to_u64() {
+                let k = c.tree.kid(n, i)
+                q.jc_x(cx, mut c, k)
+                if c.tree.node(k).k == J_ARRLIT {
+                    let t = e.clone()
+                    for _d in 0..n.x { t = if t.known() { Ty.of("array", [t.clone()]) } else { Ty {} } }
+                    q.jc_array(cx, mut c, t, k)
+                } else { q.jc_fit(cx, mut c, Ty.builtin("int"), k) }
+            }
+        }
+        J_INDEX => {
+            q.jc_kids(cx, mut c, n, 0)
+            let a = q.jc_ty(cx, c, c.tree.kid(n, 0))
+            if a.known() && !a.is_b("array") && (a.k == TY_BUILTIN || a.k == TY_INST && a.w == 0) { c.at(q, cx, id, "not-an-array", "array required, but ${q.jshow(a)} found") }
+            else { q.jc_fit(cx, mut c, Ty.builtin("int"), c.tree.kid(n, 1)) }
+        }
+        J_UN | J_POST => {
+            let k = c.tree.kid(n, 0)
+            q.jc_x(cx, mut c, k)
+            let t = q.jc_ty(cx, c, k)
+            if n.f & JF_BODY != 0 {
+                if !c.variable(k) { q.jc_write(cx, mut c, k); return }
+                q.jc_write(cx, mut c, k)
+            }
+            let ok = if n.x == BANG { q.jc_truth(t) != 0 } else if n.x == TILDE { q.jc_number(t) >= 2 } else { q.jc_number(t) != 0 }
+            if !ok { c.at(q, cx, id, "bad-operands", "bad operand type ${q.jshow(t)} for unary operator '${op_text(n.x)}${if n.f & JF_BODY != 0 { op_text(n.x) } else { "" }}'") }
+        }
+        J_BIN => {
+            // A long chain is a tree that leans left.
+            let at = id
+            let chain: Vec<u32> = []
+            loop {
+                let m = c.tree.node(at)
+                chain.push(at)
+                let l = c.tree.kid(m, 0)
+                if c.tree.node(l).k != J_BIN { q.jc_x(cx, mut c, l); break }
+                at = l
+            }
+            let k = chain.len()
+            while k > 0 {
+                k -= 1
+                let m = c.tree.node(chain[k])
+                let r = c.tree.kid(m, 1)
+                q.jc_x(cx, mut c, r)
+                let x = q.jc_ty(cx, c, c.tree.kid(m, 0))
+                let y = q.jc_ty(cx, c, r)
+                q.jc_binary(cx, mut c, chain[k], m.x, x, y)
+            }
+        }
+        J_COND => { q.jc_bool(cx, mut c, c.tree.kid(n, 0)); q.jc_kids(cx, mut c, n, 1) }
+        J_ASSIGN => {
+            let l = c.tree.kid(n, 0)
+            let r = c.tree.kid(n, 1)
+            q.jc_x(cx, mut c, l)
+            q.jc_x(cx, mut c, r)
+            q.jc_write(cx, mut c, l)
+            if !c.variable(l) { return }
+            let to = q.jc_ty(cx, c, l)
+            if n.x == 0 { if to.k != TY_TYPE { q.jc_fit(cx, mut c, to, r) }; return }
+            let from = q.jc_ty(cx, c, r)
+            if !q.jc_applies(n.x, to, from) { c.at(q, cx, id, "bad-operands", "bad operand types ${q.jshow(to)} and ${q.jshow(from)} for binary operator '${op_text(n.x)}'"); return }
+            if n.x == PLUS && q.is_java(from, JV_STRING) && to.known() && !q.is_java(to, JV_STRING) && q.java_goes(to, from) == MISFIT { c.at(q, cx, id, "type-mismatch", "incompatible types: String cannot be converted to ${q.jshow(to)}") }
+        }
+        J_CAST => {
+            let k = c.tree.kid(n, n.n.to_u64() - 1)
+            let to = if n.x == 1 { q.jc_ty(cx, c, c.tree.kid(n, 0)) } else { Ty {} }
+            q.jc_x(cx, mut c, k)
+            let b = c.tree.node(c.bare(k)).k
+            if b == J_LAMBDA || b == J_MREF { q.jc_fit(cx, mut c, to, k); return }
+            let from = q.jc_ty(cx, c, k)
+            if q.java_casts(to, from) == MISFIT {
+                let v = c.tree.node(c.bare(k))
+                let _ = v
+                c.at(q, cx, id, "type-mismatch", "incompatible types: ${q.jshow(from)} cannot be converted to ${q.jshow(to)}")
+            }
+        }
+        J_INSTOF => {
+            let k = c.tree.kid(n, 0)
+            q.jc_x(cx, mut c, k)
+            let from = q.jc_ty(cx, c, k)
+            let p = c.tree.node(c.tree.kid(n, 1))
+            let to = q.jc_ty(cx, c, if p.k == J_TYPE { c.tree.kid(n, 1) } else { c.tree.kid(p, 0) })
+            if !from.known() || !to.known() { return }
+            if java_rank_of(from) < 99 || from.is_b("void") { c.at(q, cx, k, "type-mismatch", "unexpected type: a reference is required, ${q.jshow(from)} was found") }
+            else if java_rank_of(to) < 99 { c.at(q, cx, c.tree.kid(n, 1), "type-mismatch", "unexpected type: a class or array is required, ${q.jshow(to)} was found") }
+            else if q.java_casts(to, from) == MISFIT { c.at(q, cx, id, "type-mismatch", "incompatible types: ${q.jshow(from)} cannot be converted to ${q.jshow(to)}") }
+        }
+        J_LAMBDA => q.jc_lambda(cx, mut c, id, n)
+        J_MREF => if n.n > 0 && c.tree.node(c.tree.kid(n, 0)).k != J_TYPE { q.jc_x(cx, mut c, c.tree.kid(n, 0)) }
+        J_ARRLIT => q.jc_kids(cx, mut c, n, 0)
+        J_SWITCH => q.jc_switch(cx, mut c, id, n, true)
+        J_LIT => {
+            let t = cx.toks[n.a.to_u64()]
+            if t.kind != T_NUM { return }
+            let s = cx.src[t.at.to_u64()..t.end.to_u64()]
+            let v = int_value(s)
+            // `-2147483648` is one literal with its sign.
+            let minus = n.a > 0 && is_punct(cx.toks[n.a.to_u64() - 1], MINUS)
+            if v.k == V_INT && s.len > 0 && (s[0] != '0' || s.len == 1) && v.v > (if minus { 2147483648 } else { 2147483647 }) { c.at(q, cx, id, "number-too-large", "integer number too large") }
+        }
+        _ => {}
+    }
+}
+
+/// The arguments of a call: `from` is the first kid that is one. Lambdas are looked at only when
+/// the call itself is right.
+priv fn Q.jc_args(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, from: u64, to: u64, right: bool) {
+    for i in from..to {
+        let k = c.tree.kid(n, i)
+        let b = c.tree.node(c.bare(k)).k
+        if !right && (b == J_LAMBDA || b == J_MREF) { continue }
+        q.jc_x(cx, mut c, k)
+    }
+}
+
+priv fn Q.jc_shown_args(mut q: Q, cx: Cx, c: JCheck, n: JNode, from: u64, to: u64) -> str {
+    let out: Vec<str> = []
+    for i in from..to { let t = q.jc_ty(cx, c, c.tree.kid(n, i)); out.push(if t.known() { q.jshow(t) } else { "?" }) }
+    std.text.join(out, ", ")
+}
+
+priv fn Q.jc_shown_sig(mut q: Q, r: Ref) -> str {
+    let ps = q.java_params_of(r)
+    let out: Vec<str> = []
+    for p in ps { out.push(q.jshow(p)) }
+    "${q.w.x.name(r)}(${std.text.join(out, ", ")})"
+}
+
+/// Reports a call that none of the candidates takes.
+fn Q.jc_misfit(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, h: Hit, from: u64, to: u64) {
+    let all: Vec<Ref> = [h.r]
+    for m in h.more { if is_callable(q.w.x.sym(m).kind) { all.push(m) } }
+    let open = false
+    for m in all {
+        let y = q.w.x.sym(m)
+        if y.flags & S_PRIVATE == 0 || m.file == cx.file { open = true }
+    }
+    let args = q.jc_shown_args(cx, c, n, from, to)
+    let name = q.w.x.name(h.r)
+    if !open { c.at(q, cx, id, "no-access", "$name(${args}) has private access"); return }
+    let sig = q.jc_shown_sig(all[0])
+    let msg = if all.len() == 1 { "$sig cannot be applied to ($args)" } else { "no suitable overload of $name for ($args)" }
+    c.at(q, cx, id, "wrong-arguments", msg)
+}
+
+priv fn Q.jc_call(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode) {
+    let from: u64 = if n.f & JF_RECV != 0 { 1 } else { 0 }
+    if from == 1 { q.jc_x(cx, mut c, c.tree.kid(n, 0)) }
+    let h = q.java_ref(cx, n.t.to_u64())
+    let e = n.n.to_u64()
+    let bad = h.def == DEF_SYM && h.weak && !h.vague && is_callable(q.w.x.sym(h.r).kind)
+    let open = c.open
+    c.open = h.vague || h.def != DEF_SYM || h.more.len() > 0
+    q.jc_args(cx, mut c, n, from, e, !bad)
+    c.open = open
+    if from == 1 && h.def != DEF_SYM {
+        // A primitive has no members.
+        let r = q.jc_ty(cx, c, c.tree.kid(n, 0))
+        if java_rank_of(r) < 99 && r.known() || r.is_b("void") { c.at(q, cx, id, "no-member", "${q.jshow(r)} cannot be dereferenced"); return }
+    }
+    if bad { q.jc_misfit(cx, mut c, id, n, h, from, e); return }
+    if h.def != DEF_SYM || h.weak { return }
+    let y = q.w.x.sym(h.r)
+    if y.kind == K_METHOD { q.jc_context(cx, mut c, id, n, h, y) }
+}
+
+/// An instance member needs an instance (JLS 15.12.3, 6.5.6.1).
+priv fn Q.jc_context(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, h: Hit, y: Sym) {
+    if y.flags & S_STATIC != 0 || y.parent == NONE { return }
+    let name = q.w.x.name(h.r)
+    let what = if y.kind == K_METHOD { "method $name()" } else { "variable $name" }
+    if n.k == J_FIELD || n.k == J_CALL && n.f & JF_RECV != 0 {
+        let k = c.tree.node(c.tree.kid(n, 0))
+        if k.k != J_NAME && k.k != J_FIELD { return }
+        if q.jc_ty(cx, c, c.tree.kid(n, 0)).k == TY_TYPE { c.at(q, cx, id, "static-context", "non-static $what cannot be referenced from a static context") }
+        return
+    }
+    if !c.static_ || c.class == NONE { return }
+    // Only when the member is of the class the static code is in.
+    let me = Ref { file: cx.file, sym: c.class }
+    let of = Ref { file: h.r.file, sym: y.parent }
+    if q.java_is_sub(me, of) || me == of { c.at(q, cx, id, "static-context", "non-static $what cannot be referenced from a static context") }
+}
+
+/// The token of the class name in a `new`.
+pub fn jt_last_name(toks: [Tok], a: u64, b: u64) -> u64 {
+    let i = a
+    let last = a
+    while i < b {
+        let t = toks[i]
+        if is_punct(t, AT) { i = past_ann(toks, i); continue }
+        if is_punct(t, LT) { i = past_angles(toks, i); continue }
+        if t.kind == T_IDENT { last = i }
+        i += 1
+    }
+    last
+}
+
+priv fn Q.jc_new(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode) {
+    let from: u64 = if n.f & JF_RECV != 0 { 2 } else { 1 }
+    if from == 2 { q.jc_x(cx, mut c, c.tree.kid(n, 1)) }
+    let body = n.f & JF_BODY != 0
+    let e = n.n.to_u64() - (if body { 1 } else { 0 })
+    let tn = c.tree.node(c.tree.kid(n, 0))
+    let h = q.java_ref(cx, jt_last_name(cx.toks, tn.a.to_u64(), tn.b.to_u64()))
+    let bad = h.def == DEF_SYM && h.weak && !h.vague
+    let open = c.open
+    c.open = h.vague || h.def != DEF_SYM || h.more.len() > 1
+    q.jc_args(cx, mut c, n, from, e, !bad)
+    c.open = open
+    if h.def == DEF_SYM {
+        let y = q.w.x.sym(h.r)
+        let k = if y.kind == K_CTOR { Ref { file: h.r.file, sym: y.parent } } else { h.r }
+        let z = q.w.x.sym(k)
+        if is_type_kind(z.kind) {
+            let name = q.w.x.name(k)
+            let implied = if y.kind != K_CTOR && z.kind == K_CLASS && z.flags & S_RECORD == 0 && e > from { q.jc_plain_class(k) } else { false }
+            if z.kind == K_ENUM { c.at(q, cx, id, "abstract-instance", "enum classes must not be instantiated") }
+            else if !body && (z.kind == K_INTERFACE || z.flags & S_ABSTRACT != 0) { c.at(q, cx, id, "abstract-instance", "$name is abstract; cannot be instantiated") }
+            else if bad && y.kind == K_CTOR { q.jc_misfit(cx, mut c, id, n, h, from, e) }
+            else if implied { let args = q.jc_shown_args(cx, c, n, from, e); c.at(q, cx, id, "wrong-arguments", "constructor $name() cannot be applied to ($args)") }
+        }
+    }
+    if body { q.jc_body(cx, mut c, c.tree.kid(n, n.n.to_u64() - 1)) }
+}
+
+/// Whether class `r` certainly has only the constructor the compiler adds.
+priv fn Q.jc_plain_class(q: Q, r: Ref) -> bool {
+    let f = q.w.x.files[r.file.to_u64()].file
+    if f.diags.len() > 0 { return false }
+    for m in f.imports { if f.str_of(m.path).contains("lombok") { return false } }
+    true
+}
+
+// ---- Lambdas
+
+priv fn Q.jc_lambda(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode) {
+    let np = n.n.to_u64() - 1
+    let body = c.tree.kid(n, np)
+    let m = c.names.len()
+    let want = q.argc
+    q.argc = NONE
+    q.loose = false
+    let s = n.a.to_u64()
+    let to = if s > 0 { q.java_target(cx, s) } else { Ty {} }
+    let loose = q.loose
+    q.argc = want
+    let (fk, ret) = (c.fk, c.ret.clone())
+    c.fk = FN_ANY
+    c.ret = Ty {}
+    if q.java_sam(to) is .Some(f) {
+        let y = q.w.x.sym(f.r)
+        let own = Ref { file: f.r.file, sym: y.parent }
+        if np != y.pmin.to_u64() && y.pmax != 255 && !c.open { c.at(q, cx, id, "type-mismatch", "incompatible types: incompatible parameter types in lambda expression") }
+        let r = java_plain(java_subst(q.java_sig(f.r), own, f.args))
+        if c.open {} else if r.is_b("void") { c.fk = FN_VOID } else if r.known() && (!loose || java_rank_of(r) < 99 && java_rank_of(q.java_sig(f.r)) < 99) { c.fk = FN_VALUE; c.ret = r }
+    }
+    for i in 0..np { let p = c.tree.node(c.tree.kid(n, i)); q.jc_declare(cx, mut c, p.t) }
+    let open = c.open
+    c.open = false
+    let yields = std.mem.take(mut c.yields)
+    if c.tree.node(body).k == J_BLOCK { q.jc_s(cx, mut c, body) } else {
+        q.jc_x(cx, mut c, body)
+        if c.fk == FN_VALUE { q.jc_fit(cx, mut c, c.ret.clone(), body) }
+        else if c.fk == FN_VOID && !c.acts(body) && !loose { c.at(q, cx, body, "type-mismatch", "incompatible types: bad return type in lambda expression") }
+    }
+    c.open = open
+    c.yields = yields
+    c.fk = fk
+    c.ret = ret
+    c.names.truncate(m)
+}
+
+/// Whether an expression can be a statement (JLS 14.8).
+priv fn JCheck.acts(c: JCheck, id: u32) -> bool {
+    let n = c.tree.node(id)
+    n.k == J_CALL || n.k == J_NEW || n.k == J_ASSIGN || n.k == J_POST || n.k == J_UN && n.f & JF_BODY != 0 || n.k == J_BAD || n.k == J_SWITCH
+}
+
+/// Brings the variable named at token `t` into scope.
+fn Q.jc_declare(mut q: Q, cx: Cx, mut c: JCheck, t: u32) {
+    let k = cx.toks[t.to_u64()]
+    if k.end == k.at + 1 && cx.src[k.at.to_u64()] == '_' { return }
+    let i = c.names.len()
+    while i > c.base {
+        i -= 1
+        if c.names[i].0 == k.h {
+            let was = q.doubt
+            q.doubt = false
+            c.say(q, cx, t, t + 1, NONE, "already-defined", "variable ${std.text.from_utf8_lossy(cx.src[k.at.to_u64()..k.end.to_u64()])} is already defined")
+            q.doubt = was
+            break
+        }
+    }
+    c.names.push((k.h, t))
+}
+
+// ---- Statements
+
+priv fn Q.jc_opened(mut q: Q, cx: Cx, t: Ty, to: str) -> u8 {
+    let u = q.java_lang(to)
+    let _ = cx
+    if u.k != TY_INST || !t.known() { return UNSURE }
+    q.java_goes(u, t)
+}
+
+/// The type a variable's declaration gives it.
+priv fn Q.jc_declared(mut q: Q, cx: Cx, c: JCheck, ty: u32, dims: u32) -> Ty {
+    let t = q.jc_ty(cx, c, ty)
+    for _d in 0..dims { t = if t.known() { Ty.of("array", [t.clone()]) } else { Ty {} } }
+    t
+}
+
+fn Q.jc_vars(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, local: bool) {
+    let tn = c.tree.node(c.tree.kid(n, 0))
+    let var_ = local && tn.b == tn.a + 1 && cx.toks[tn.a.to_u64()].h == JV_VAR
+    for i in 1..n.n.to_u64() {
+        let v = c.tree.node(c.tree.kid(n, i))
+        q.jc_fresh()
+        // Its own initialiser sees it.
+        if local { q.jc_declare(cx, mut c, v.t) }
+        if v.n == 0 {
+            if var_ { c.say(q, cx, v.t, v.t + 1, NONE, "bad-var", "cannot infer type for local variable: it has no initializer") }
+            continue
+        }
+        let k = c.tree.kid(v, 0)
+        q.jc_x(cx, mut c, k)
+        if var_ {
+            let b = c.tree.node(c.bare(k))
+            let why = if b.k == J_LAMBDA { "a lambda expression needs an explicit target type" } else if b.k == J_MREF { "a method reference needs an explicit target type" } else if b.k == J_ARRLIT { "an array initializer needs an explicit target type" } else if b.k == J_LIT && cx.toks[b.a.to_u64()].h == KW_NULL { "the initializer is null" } else if v.x > 0 { "'var' is not allowed as an element type of an array" } else if n.n > 2 && i > 1 { "'var' is not allowed in a compound declaration" } else { "" }
+            if why.len() > 0 { c.say(q, cx, v.t, v.t + 1, NONE, "bad-var", "cannot infer type for local variable: $why") }
+            else if b.k == J_CALL && q.jc_ty(cx, c, k).is_b("void") { c.say(q, cx, v.t, v.t + 1, NONE, "bad-var", "cannot infer type for local variable: the initializer is void") }
+            continue
+        }
+        let to = q.jc_declared(cx, c, c.tree.kid(n, 0), v.x)
+        if to.is_b("void") { c.say(q, cx, tn.a, tn.b, NONE, "type-mismatch", "a variable cannot be void"); continue }
+        q.jc_fit(cx, mut c, to, k)
+    }
+}
+
+/// Checks statement `id` and all inside it.
+pub fn Q.jc_s(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
+    if c.deep > 200 { return }
+    c.deep += 1
+    q.jc_fresh()
+    let n = c.tree.node(id)
+    let m = c.names.len()
+    match n.k {
+        J_BLOCK => { for i in 0..n.n.to_u64() { q.jc_s(cx, mut c, c.tree.kid(n, i)) }; c.names.truncate(m) }
+        J_LOCAL => q.jc_vars(cx, mut c, n, true)
+        J_EXPR => {
+            let k = c.tree.kid(n, 0)
+            if !c.acts(k) { c.at(q, cx, k, "not-a-statement", "not a statement") }
+            q.jc_x(cx, mut c, k)
+        }
+        J_IF | J_WHILE => {
+            q.jc_bool(cx, mut c, c.tree.kid(n, 0))
+            for i in 1..n.n.to_u64() { q.jc_s(cx, mut c, c.tree.kid(n, i)); c.names.truncate(m) }
+        }
+        J_DO => { q.jc_s(cx, mut c, c.tree.kid(n, 0)); c.names.truncate(m); q.jc_fresh(); q.jc_bool(cx, mut c, c.tree.kid(n, 1)) }
+        J_FOR => {
+            // What comes first is in scope in all of it.
+            let a = c.tree.node(c.tree.kid(n, 0))
+            for i in 0..a.n.to_u64() { q.jc_s(cx, mut c, c.tree.kid(a, i)) }
+            q.jc_fresh()
+            if c.tree.node(c.tree.kid(n, 1)).k != J_EMPTY { q.jc_bool(cx, mut c, c.tree.kid(n, 1)) }
+            let u = c.tree.node(c.tree.kid(n, 2))
+            for i in 0..u.n.to_u64() { q.jc_s(cx, mut c, c.tree.kid(u, i)) }
+            q.jc_s(cx, mut c, c.tree.kid(n, 3))
+            c.names.truncate(m)
+        }
+        J_FOREACH => {
+            let p = c.tree.node(c.tree.kid(n, 0))
+            let k = c.tree.kid(n, 1)
+            q.jc_x(cx, mut c, k)
+            let t = q.jc_ty(cx, c, k)
+            if t.known() && t.k != TY_TYPE {
+                if !t.is_b("array") && (t.k == TY_BUILTIN || q.jc_opened(cx, t, "Iterable") == MISFIT) { c.at(q, cx, k, "type-mismatch", "for-each not applicable to expression type: array or Iterable required, ${q.jshow(t)} found") }
+                else if p.n > 0 {
+                    let e = if t.is_b("array") { t.arg(0) } else if t.args.len() == 0 && t.k == TY_INST && q.java_self(t.r).args.len() > 0 { Ty {} } else { q.element(cx, t) }
+                    let to = q.jc_declared(cx, c, c.tree.kid(p, 0), p.x)
+                    if q.java_goes(to, e) == MISFIT { c.at(q, cx, k, "type-mismatch", "incompatible types: ${q.jshow(e)} cannot be converted to ${q.jshow(to)}") }
+                }
+            }
+            q.jc_declare(cx, mut c, p.t)
+            q.jc_s(cx, mut c, c.tree.kid(n, 2))
+            c.names.truncate(m)
+        }
+        J_RETURN => {
+            if n.n > 0 { q.jc_x(cx, mut c, c.tree.kid(n, 0)) }
+            if c.yields.len() > 0 { c.say(q, cx, n.a, n.b, NONE, "bad-jump", "attempt to return out of a switch expression") }
+            else if c.fk == FN_NONE { c.say(q, cx, n.a, n.b, NONE, "bad-jump", "return outside method") }
+            else if c.fk == FN_VOID { if n.n > 0 { c.at(q, cx, c.tree.kid(n, 0), "type-mismatch", "incompatible types: unexpected return value") } }
+            else if c.fk == FN_VALUE { if n.n == 0 { c.say(q, cx, n.a, n.b, NONE, "type-mismatch", "incompatible types: missing return value") } else { q.jc_fit(cx, mut c, c.ret.clone(), c.tree.kid(n, 0)) } }
+        }
+        J_YIELD => { q.jc_x(cx, mut c, c.tree.kid(n, 0)); if c.yields.len() > 0 { let t = c.yields[c.yields.len() - 1].clone(); q.jc_fit(cx, mut c, t, c.tree.kid(n, 0)) } }
+        J_THROW => {
+            let k = c.tree.kid(n, 0)
+            q.jc_x(cx, mut c, k)
+            let t = q.jc_ty(cx, c, k)
+            if t.known() && q.jc_opened(cx, t, "Throwable") == MISFIT { c.at(q, cx, k, "type-mismatch", "incompatible types: ${q.jshow(t)} cannot be converted to Throwable") }
+        }
+        J_LABEL => q.jc_s(cx, mut c, c.tree.kid(n, 0))
+        J_SWITCH => q.jc_switch(cx, mut c, id, n, false)
+        J_TRY => {
+            let rs = (n.x >> 16).to_u64()
+            let cs = (n.x & 0xFFFF).to_u64()
+            for i in 0..rs {
+                let k = c.tree.kid(n, i)
+                let r = c.tree.node(k)
+                let t = Ty {}
+                let at = k
+                if r.k == J_LOCAL {
+                    q.jc_vars(cx, mut c, r, true)
+                    let v = c.tree.node(c.tree.kid(r, 1))
+                    let w = c.tree.node(c.tree.kid(r, 0))
+                    if cx.toks[w.a.to_u64()].h != JV_VAR { t = q.jc_ty(cx, c, c.tree.kid(r, 0)) } else if v.n > 0 { t = q.jc_ty(cx, c, c.tree.kid(v, 0)) }
+                    at = c.tree.kid(r, 0)
+                } else { q.jc_x(cx, mut c, k); t = q.jc_ty(cx, c, k) }
+                if t.known() && q.jc_opened(cx, t, "AutoCloseable") == MISFIT { c.at(q, cx, at, "type-mismatch", "incompatible types: try-with-resources not applicable to ${q.jshow(t)}: it is not AutoCloseable") }
+            }
+            q.jc_s(cx, mut c, c.tree.kid(n, rs))
+            c.names.truncate(m)
+            for i in rs + 1..rs + 1 + cs {
+                let h = c.tree.node(c.tree.kid(n, i))
+                q.jc_fresh()
+                for j in 0..h.n.to_u64() - 1 {
+                    let t = q.jc_ty(cx, c, c.tree.kid(h, j))
+                    if t.known() && q.jc_opened(cx, t, "Throwable") == MISFIT { c.at(q, cx, c.tree.kid(h, j), "type-mismatch", "incompatible types: ${q.jshow(t)} cannot be converted to Throwable") }
+                    for l in 0..j {
+                        let u = q.jc_ty(cx, c, c.tree.kid(h, l))
+                        if u.k == TY_INST && t.k == TY_INST && (q.java_is_sub(t.r, u.r) || q.java_is_sub(u.r, t.r) || t.r == u.r) { c.at(q, cx, c.tree.kid(h, j), "bad-catch", "alternatives in a multi-catch statement cannot be related by subclassing") }
+                    }
+                }
+                q.jc_declare(cx, mut c, h.t)
+                q.jc_s(cx, mut c, c.tree.kid(h, h.n.to_u64() - 1))
+                c.names.truncate(m)
+            }
+            if n.f & JF_BODY != 0 { q.jc_s(cx, mut c, c.tree.kid(n, n.n.to_u64() - 1)) }
+        }
+        J_SYNC => {
+            let k = c.tree.kid(n, 0)
+            q.jc_x(cx, mut c, k)
+            let t = q.jc_ty(cx, c, k)
+            if t.known() && (java_rank_of(t) < 99 || t.is_b("null")) { c.at(q, cx, k, "type-mismatch", "unexpected type: a reference is required, ${q.jshow(t)} was found") }
+            q.jc_s(cx, mut c, c.tree.kid(n, 1))
+        }
+        J_ASSERT => {
+            q.jc_bool(cx, mut c, c.tree.kid(n, 0))
+            if n.n > 1 {
+                let k = c.tree.kid(n, 1)
+                q.jc_x(cx, mut c, k)
+                if q.jc_ty(cx, c, k).is_b("void") { c.at(q, cx, k, "type-mismatch", "'void' type not allowed here") }
+            }
+        }
+        J_CLASS => q.jc_class(cx, mut c, id)
+        _ => {}
+    }
+    c.deep -= 1
+}
+
+/// A switch, whose value goes to `yield` when it is an expression.
+priv fn Q.jc_switch(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, value: bool) {
+    let m = c.names.len()
+    let s = c.tree.kid(n, 0)
+    q.jc_x(cx, mut c, s)
+    let on = q.jc_ty(cx, c, s)
+    let u = q.java_unboxed(on)
+    let r = java_rank_of(u)
+    if on.known() && (r == 0 || r > 3 && r < 99) { c.at(q, cx, s, "bad-switch", "a switch on ${q.jshow(on)} is not supported") }
+    if value { c.yields.push(Ty {}) }
+    let seen: Set<i64> = Set.new()
+    let words: Set<u32> = Set.new()
+    let defaults: u32 = 0
+    let old: u8 = 0
+    for i in 1..n.n.to_u64() {
+        let ck = c.tree.kid(n, i)
+        let k = c.tree.node(ck)
+        q.jc_fresh()
+        let kind: u8 = if k.f & JF_ARROW != 0 { 1 } else { 2 }
+        if old != 0 && old != kind { c.say(q, cx, k.a, k.a + 1, NONE, "bad-switch", "different case kinds used in the switch") }
+        old = kind
+        if k.f & JF_DEFAULT != 0 {
+            defaults += 1
+            if defaults == 2 { c.say(q, cx, k.a, k.a + 1, NONE, "duplicate-label", "duplicate default label") }
+        }
+        let labels = k.x.to_u64()
+        for l in 0..labels {
+            let e = c.tree.kid(k, l)
+            let en = c.tree.node(e)
+            if en.k == J_PAT || en.k == J_RECPAT {
+                if on.known() {
+                    let t = q.jc_ty(cx, c, c.tree.kid(en, 0))
+                    if r < 99 && java_rank_of(on) < 99 { continue }
+                    if q.java_casts(t, on) == MISFIT { c.at(q, cx, e, "type-mismatch", "incompatible types: ${q.jshow(on)} cannot be converted to ${q.jshow(t)}") }
+                }
+                continue
+            }
+            let enum_ = on.k == TY_INST && q.w.x.sym(on.r).kind == K_ENUM
+            if enum_ || en.k == J_NAME && r == 99 {
+                if en.k == J_NAME && enum_ {
+                    let h = cx.toks[en.t.to_u64()].h
+                    if words.contains(h) { c.at(q, cx, e, "duplicate-label", "duplicate case label") }
+                    words.insert(h)
+                }
+                continue
+            }
+            q.jc_x(cx, mut c, e)
+            if en.k == J_LIT && cx.toks[en.a.to_u64()].h == KW_NULL { continue }
+            let v = q.jc_const(cx, mut c, e)
+            if v.k == V_NOT && on.known() { c.at(q, cx, e, "bad-switch", "constant expression required") }
+            else {
+                if on.known() { q.jc_fit(cx, mut c, if r < 99 { u.clone() } else { on.clone() }, e) }
+                if v.k == V_INT {
+                    if seen.contains(v.v) { c.at(q, cx, e, "duplicate-label", "duplicate case label") }
+                    seen.insert(v.v)
+                } else if en.k == J_LIT && cx.toks[en.a.to_u64()].kind == T_STR {
+                    let t = cx.toks[en.a.to_u64()]
+                    let h = hash(cx.src[t.at.to_u64()..t.end.to_u64()])
+                    if words.contains(h) { c.at(q, cx, e, "duplicate-label", "duplicate case label") }
+                    words.insert(h)
+                }
+            }
+        }
+        let z = labels
+        if k.f & JF_GUARD != 0 { q.jc_bool(cx, mut c, c.tree.kid(k, z)); z += 1 }
+        for j in z..k.n.to_u64() {
+            let st = c.tree.kid(k, j)
+            // `x -> value;` gives the value.
+            if value && kind == 1 && c.tree.node(st).k == J_SWITCH { q.jc_fresh(); q.jc_switch(cx, mut c, st, c.tree.node(st), true) }
+            else if value && kind == 1 && c.tree.node(st).k == J_EXPR { q.jc_x(cx, mut c, c.tree.kid(c.tree.node(st), 0)) } else { q.jc_s(cx, mut c, st) }
+        }
+        if kind == 1 { c.names.truncate(m) }
+    }
+    if value { { let _ = try c.yields.pop() } }
+    c.names.truncate(m)
+    let _ = id
+}
+
+// ---- Declarations
+
+/// The members of an anonymous class.
+fn Q.jc_body(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
+    // The class is the innermost one that covers the first token inside.
+    let n = c.tree.node(id)
+    let me = q.enclosing(cx.file, cx.toks[n.a.to_u64()].end)
+    q.jc_members(cx, mut c, n, me)
+}
+
+fn Q.jc_class(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
+    let n = c.tree.node(id)
+    let me = c.syms.lookup(cx.toks[n.t.to_u64()].at) ?? return
+    q.jc_members(cx, mut c, n, me)
+}
+
+/// Checks the members of the class `me` that node `n` holds.
+priv fn Q.jc_members(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, me: u32) {
+    let (fk, ret, class, method, static_, base) = (c.fk, c.ret.clone(), c.class, c.method, c.static_, c.base)
+    let yields = std.mem.take(mut c.yields)
+    let m = c.names.len()
+    c.class = me
+    c.base = m
+    for i in 0..n.n.to_u64() { let k = c.tree.kid(n, i); if c.tree.node(k).k == J_CLASS { q.jc_class(cx, mut c, k) } else { q.jc_member(cx, mut c, k) } }
+    c.names.truncate(m)
+    c.fk = fk
+    c.ret = ret
+    c.class = class
+    c.method = method
+    c.static_ = static_
+    c.base = base
+    c.yields = yields
+}
+
+/// Checks one member of the class `c.class`.
+pub fn Q.jc_member(mut q: Q, cx: Cx, mut c: JCheck, id: u32) {
+    let n = c.tree.node(id)
+    q.jc_fresh()
+    c.fk = FN_NONE
+    c.ret = Ty {}
+    c.method = NONE
+    c.static_ = n.f & JF_STATIC != 0
+    let m = c.names.len()
+    match n.k {
+        J_FIELDS => {
+            if c.class != NONE && q.w.x.sym(Ref { file: cx.file, sym: c.class }).kind == K_INTERFACE { c.static_ = true }
+            q.jc_vars(cx, mut c, n, false)
+        }
+        J_INIT => { c.method = id; c.fk = FN_NONE; q.jc_s(cx, mut c, c.tree.kid(n, 0)) }
+        J_ECONST => {
+            c.static_ = true
+            let body = n.f & JF_BODY != 0
+            let e = n.n.to_u64() - (if body { 1 } else { 0 })
+            q.jc_args(cx, mut c, n, 0, e, true)
+            if body { q.jc_body(cx, mut c, c.tree.kid(n, e)) }
+        }
+        J_METHOD => {
+            c.method = id
+            let body = n.f & JF_BODY != 0
+            let e = n.n.to_u64() - (if body { 1 } else { 0 })
+            for i in 0..e { let p = c.tree.node(c.tree.kid(n, i)); if cx.toks[p.t.to_u64()].h != KW_THIS { q.jc_declare(cx, mut c, p.t) } }
+            if n.f & JF_COMPACT != 0 {}
+            if n.f & JF_CTOR != 0 { c.fk = FN_VOID } else {
+                c.fk = FN_ANY
+                if c.syms.lookup(cx.toks[n.t.to_u64()].at) is .Some(s) {
+                    let t = q.java_sig(Ref { file: cx.file, sym: s })
+                    if t.is_b("void") { c.fk = FN_VOID } else if t.known() { c.fk = FN_VALUE; c.ret = t }
+                }
+            }
+            if body { q.jc_s(cx, mut c, c.tree.kid(n, e)) }
+        }
+        _ => {}
+    }
+    c.names.truncate(m)
+}
+
+/// Members that can be checked apart from each other: `(member, class symbol)`.
+pub fn JCheck.units(c: JCheck, cx: Cx) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    c.units_in(cx, c.tree.root, NONE, mut out, 0)
+    out
+}
+fn JCheck.units_in(c: JCheck, cx: Cx, id: u32, class: u32, mut out: Vec<(u32, u32)>, depth: u32) {
+    let n = c.tree.node(id)
+    if depth > 100 { return }
+    for i in 0..n.n.to_u64() {
+        let k = c.tree.kid(n, i)
+        let m = c.tree.node(k)
+        if m.k == J_CLASS { if c.syms.lookup(cx.toks[m.t.to_u64()].at) is .Some(s) { c.units_in(cx, k, s, mut out, depth + 1) } }
+        else if class != NONE { out.push((k, class)) }
+    }
+}
+
+/// Checks the members of `d` that `units` lists by number, all when it is empty, and returns
+/// what was found with the numbers of those that wait for something not loaded.
+pub fn Q.java_deep(mut q: Q, d: Doc, units: Vec<u32>) -> (Vec<Diag>, Vec<u32>) {
+    let out: Vec<Diag> = []
+    let again: Vec<u32> = []
+    let c = JCheck.new(d)
+    if c.tree.bad.len() > 0 { return (out, again) }
+    let cx = d.cx()
+    let all = c.units(cx)
+    for i in 0..all.len() {
+        if units.len() > 0 && !units.contains(i.to_u32()) { continue }
+        let missed = q.missed
+        c.class = all[i].1
+        c.base = 0
+        c.names.clear()
+        c.deep = 0
+        q.jc_member(cx, mut c, all[i].0)
+        if q.missed != missed { again.push(i.to_u32()); c.vals.clear(); c.out.clear() } else { out.append_move(std.mem.take(mut c.out)) }
+    }
+    q.jc_fresh()
+    (out, again)
+}
