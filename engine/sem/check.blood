@@ -1,0 +1,227 @@
+/// Source-only diagnostics. Each one is reported only when every place the name could have come
+/// from was looked at; doubt means silence.
+namespace langserve
+
+priv fn at_tok(t: Tok, sev: u8, code: str, msg: str) -> Diag { Diag { at: t.at, end: t.end, sev, code: code.clone(), msg: msg.clone() } }
+
+pub fn Q.check(mut q: Q, d: Doc) -> Vec<Diag> {
+    let out: Vec<Diag> = []
+    for x in d.f.diags { out.push(Diag { at: x.at, end: x.end, sev: x.sev, code: x.code.clone(), msg: x.msg.clone() }) }
+    // A broken file yields nonsense names; the syntax error is the message that matters.
+    let broken = out.len() > 0
+    q.check_imports(d, mut out)
+    if broken || d.lang is .Rust { return out }
+    let decl: Set<u32> = Set.new()
+    for y in d.f.syms { decl.insert(y.at) }
+    for l in d.f.locals { decl.insert(l.at) }
+    let i: u64 = 0
+    let im: u64 = 0
+    while i + 1 < d.toks.len() {
+        let t = d.toks[i]
+        // Import statements were checked above.
+        while im < d.f.imports.len() && d.f.imports[im].end <= t.at { im += 1 }
+        if im < d.f.imports.len() && d.f.imports[im].at <= t.at { i += 1; continue }
+        if t.kind == T_IDENT && !is_keyword(d.lang, t.h) && !decl.contains(t.at) { q.check_name(d, i, mut out) }
+        i += 1
+    }
+    out
+}
+
+priv fn Q.check_name(mut q: Q, d: Doc, i: u64, mut out: Vec<Diag>) {
+    let t = d.toks[i]
+    let n = d.toks[i + 1]
+    q.fuel = 4000
+    let member = i > 0 && (is_punct(d.toks[i - 1], DOT) || is_punct(d.toks[i - 1], PATHSEP))
+    if member {
+        if d.lang is .Java && !(is_punct(d.toks[i - 1], DOT)) { return }
+        if d.lang is .Starlark { return }
+        let h = q.at(d, i)
+        let text = d.tok_text(i)
+        if h.def == DEF_ABSENT && !text.starts_with("__") && !py_guarded(d, i) { out.push(at_tok(t, D_ERROR, "unknown-member", "'$text' is not declared here")) }
+        else { q.check_args(d, i, h, mut out) }
+        return
+    }
+    // Keys, labels and keyword arguments.
+    if is_punct(n, COLON) && !(d.lang is .Python || d.lang is .Starlark) { return }
+    if is_punct(n, EQ) && (d.lang is .Python || d.lang is .Starlark) && i > 0 && (is_punct(d.toks[i - 1], LP) || is_punct(d.toks[i - 1], COMMA)) { return }
+    if d.lang is .Java {
+        // Package-qualified names, annotation arguments and `case CONSTANT`.
+        if is_punct(n, DOT) || is_punct(n, EQ) || i > 0 && d.toks[i - 1].h == hash(b"case") { return }
+    }
+    if d.lang is .Go && i > 0 && d.toks[i - 1].kind == T_IDENT && has(GO_JUMPS, d.toks[i - 1].h) { return }
+    if d.lang is .Python {
+        let f = q.w.x.files[d.file.to_u64()].file
+        let o = enclosing(f, t.at)
+        if o != NONE && f.syms[o.to_u64()].kind == K_CLASS { return }
+        if py_guarded(d, i) || d.f.mentions(hash(b"exec")) || d.f.mentions(hash(b"globals")) { return }
+        // Soft keywords, and annotations that never run.
+        if t.h == hash(b"match") || t.h == hash(b"case") || t.h == hash(b"type") || t.h == hash(b"_") { return }
+    }
+    let h = q.at(d, i)
+    let text = d.tok_text(i)
+    if h.def == DEF_ABSENT {
+        if d.lang is .Starlark && q.star_builtin(text) { return }
+        out.push(at_tok(t, D_ERROR, "undefined", "'$text' is not defined"))
+        return
+    }
+    q.check_args(d, i, h, mut out)
+}
+
+const GO_JUMPS: [u32; 3] = [hash(b"goto"), hash(b"break"), hash(b"continue")]
+
+/// Inside an `except NameError`/`hasattr` guarded region the author expects a miss.
+priv fn py_guarded(d: Doc, _i: u64) -> bool {
+    if !(d.lang is .Python) { return false }
+    d.f.mentions(hash(b"NameError"))
+}
+
+priv fn Q.check_args(mut q: Q, d: Doc, i: u64, h: Hit, mut out: Vec<Diag>) {
+    if h.def != DEF_SYM || h.more.len() > 0 || !is_punct(d.toks[i + 1], LP) || d.lang is .Java || d.lang is .Rust { return }
+    let y = q.w.x.sym(h.r)
+    if !is_callable(y.kind) || y.flags & S_OPAQUE != 0 { return }
+    // `Type.method(self, ...)` and Python class access count the receiver.
+    if y.kind == K_METHOD && !(d.lang is .Go) {
+        if i < 2 || d.toks[i - 2].h != KW_SELF { return }
+    }
+    if y.kind == K_METHOD && d.lang is .Go {
+        let s = receiver_start(d.toks, i - 2, .Go)
+        let r = q.unary(d.cx(), s, i - 1)
+        if r.0.k != TY_INST { return }
+    }
+    let e = past_group(d.toks, i + 1)
+    if e > d.toks.len() - 1 { return }
+    for k in i + 1..e { if is_punct(d.toks[k], STAR) || is_punct(d.toks[k], pk("**")) || is_punct(d.toks[k], ELLIPSIS) || d.toks[k].h == PY_FOR { return } }
+    let n = argc(d.toks, i + 1)
+    // One argument may be a call that yields several.
+    if d.lang is .Go && n == 1 { return }
+    let text = d.tok_text(i)
+    if n < y.pmin.to_u32() || (y.pmax != 255 && n > y.pmax.to_u32()) {
+        let want = if y.pmax == 255 { "at least ${y.pmin}" } else if y.pmin == y.pmax { "${y.pmin}" } else { "${y.pmin} to ${y.pmax}" }
+        out.push(Diag { at: d.toks[i + 1].at, end: d.toks[e - 1].end, sev: D_ERROR, code: "arity", msg: "'$text' takes $want argument(s), got $n" })
+    }
+}
+
+/// Imports that resolve nowhere, and those nothing uses.
+priv fn Q.check_imports(mut q: Q, d: Doc, mut out: Vec<Diag>) {
+    let sure = (q.w.proj.sure >> d.lang.id()) & 1 == 1
+    let base = base_of(q.w.x.path(d.file))
+    for m in d.f.imports {
+        q.fuel = 4000
+        let path = d.f.str_of(m.path)
+        let span = Tok { at: m.at, end: m.end, h: 0, kind: T_IDENT, flags: 0 }
+        if d.lang is .Go {
+            if path == "C" || path == "" { continue }
+            if q.go_dir(d.file, path) is .None {
+                // A miss is certain in the standard library, this module, or with all modules known.
+                let known = q.go_owned(path) || sure
+                let waiting = false
+                for x in q.go_import_dir(q.w.x.path(d.file), path) { if !q.tried(.Dir(x.clone())) { waiting = true } }
+                if known && !waiting { out.push(at_tok(span, D_ERROR, "unresolved-import", "cannot find package \"$path\"")) }
+                continue
+            }
+            if m.flags & I_STAR != 0 || (m.alias.len > 0 && d.f.str_of(m.alias) == "_") { continue }
+            let h = m.alias_h
+            if m.alias.len == 0 && q.go_dir(d.file, path) is .Some(dir) { h = hash(std.bytes.of_str(q.go_pkg_name(dir))) }
+            if !used_outside_imports(d, h) { out.push(at_tok(span, D_ERROR, "unused-import", "\"$path\" imported and not used")) }
+        } else if d.lang is .Python {
+            if path == "__future__" { continue }
+            let r = q.py_import(d.file, m)
+            if r.def == DEF_ABSENT && m.flags & I_SOFT == 0 {
+                let name = d.f.str_of(m.name)
+                // Whose module is it? Ours, or a relative one: certain. Others need the environment.
+                let e: u64 = 0
+                while e < path.len() && path.byte(e) != '.' { e += 1 }
+                let top = q.py_module(d.file, path[0..e], 0)
+                let whole = q.py_module(d.file, path, m.level)
+                let own = m.level > 0 || top.0.len() > 0
+                if whole.0.len() == 0 && whole.1 && (own || sure) { out.push(at_tok(span, D_ERROR, "unresolved-import", "no module named '$path'")) }
+                else if whole.0.ends_with(".py") && m.name.len > 0 { out.push(at_tok(span, D_ERROR, "unresolved-import", "'$name' is not defined in '$path'")) }
+            }
+            if base == "__init__.py" || m.flags & (I_STAR | I_SOFT) != 0 || m.alias_h == 0 { continue }
+            if !used_outside_imports(d, m.alias_h) && !in_strings(d, m) { out.push(at_tok(span, D_HINT, "unused-import", "import is not used")) }
+        } else if d.lang is .Java {
+            let text = std.text.from_utf8_lossy(d.src[m.at.to_u64()..m.end.to_u64()])
+            if m.flags & I_STAR == 0 && !used_outside_imports(d, m.alias_h) {
+                if !in_strings(d, m) { out.push(at_tok(span, D_HINT, "unused-import", "import is not used")) }
+                continue
+            }
+            if m.flags & (I_STAR | I_STATIC) != 0 { continue }
+            let r = q.java_class(text)
+            if r.file == NONE && (sure || q.w.proj.java_home.len() > 0 && (text.starts_with("java.") && !text.starts_with("java.awt"))) && q.tried(.Class(text.clone())) {
+                out.push(at_tok(span, D_ERROR, "unresolved-import", "cannot find class '$text'"))
+            }
+        } else if d.lang is .Starlark {
+            if m.name.len == 0 {
+                let l = q.label(d.file, path)
+                if l.path.len() == 0 {
+                    if sure { out.push(at_tok(span, D_ERROR, "unresolved-load", "unknown repository in '$path'")) }
+                } else if q.w.x.find(l.path) is .None {
+                    q.need(.File(l.path.clone()))
+                    if q.tried(.File(l.path.clone())) { out.push(at_tok(span, D_ERROR, "unresolved-load", "cannot load '$path': no such file")) }
+                }
+                continue
+            }
+            let l = q.label(d.file, path)
+            if q.w.x.find(l.path) is .Some(f) {
+                let name = d.f.str_of(m.name)
+                let r = q.star_name(f, hash(std.bytes.of_str(name)))
+                if r.def == DEF_ABSENT { out.push(at_tok(span, D_ERROR, "unresolved-load", "'$path' does not define '$name'")) }
+            }
+            if !used_outside_imports(d, m.alias_h) && !base.ends_with(".bzl") { out.push(at_tok(span, D_HINT, "unused-load", "loaded symbol is not used")) }
+        } else if d.lang is .Rust {
+            // Only paths rooted in this crate can be judged without the dependencies.
+            if !path.starts_with("crate::") && path != "crate" { continue }
+        }
+    }
+}
+
+/// Whether an import path lies in the standard library or a module of this workspace.
+priv fn Q.go_owned(q: Q, path: str) -> bool {
+    let e: u64 = 0
+    while e < path.len() && path.byte(e) != '/' { e += 1 }
+    if q.w.proj.goroot.len() > 0 && !path[0..e].contains(".") {
+        // An undotted path is the standard library's unless a module claims it.
+        for m in q.w.proj.mods { if m.lang is .Go && m.name.len() > 0 && !m.external && !m.name.contains(".") { return false } }
+        return true
+    }
+    for m in q.w.proj.mods { if m.lang is .Go && !m.external && m.name.len() > 0 && path.starts_with("${m.name}/") { return true } }
+    false
+}
+
+priv fn used_outside_imports(d: Doc, h: u32) -> bool {
+    let im: u64 = 0
+    for t in d.toks {
+        while im < d.f.imports.len() && d.f.imports[im].end <= t.at { im += 1 }
+        if t.kind != T_IDENT || t.h != h { continue }
+        if im < d.f.imports.len() && d.f.imports[im].at <= t.at { continue }
+        // The alias itself: `alias "path"` or `name as alias`.
+        if im < d.f.imports.len() && d.f.imports[im].alias_h == h && t.end + 2 >= d.f.imports[im].at { continue }
+        if im > 0 && d.f.imports[im - 1].alias_h == h && t.at < d.f.imports[im - 1].end + 5 { continue }
+        return true
+    }
+    false
+}
+
+/// Whether the imported name appears in a comment or string, as in `__all__`, a doctest or
+/// Javadoc.
+priv fn in_strings(d: Doc, m: Imp) -> bool {
+    let n = if m.alias.len > 0 { m.alias } else if m.name.len > 0 { m.name } else { m.path }
+    let name = d.f.bytes(n)
+    if name.len == 0 { return true }
+    let i = m.end.to_u64()
+    let from: u64 = 0
+    while from + name.len <= d.src.len() {
+        if d.src[from] == name[0] && !(from >= m.at.to_u64() && from < i) && std.bytes.eq(d.src[from..from + name.len], name) {
+            let a = from == 0 || !ident_byte(d.src[from - 1])
+            let b = from + name.len == d.src.len() || !ident_byte(d.src[from + name.len])
+            if a && b { return true }
+        }
+        from += 1
+    }
+    // `# noqa` keeps a line on purpose.
+    while i < d.src.len() && d.src[i] != '\n' {
+        if d.src[i] == '#' { return true }
+        i += 1
+    }
+    false
+}

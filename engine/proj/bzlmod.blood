@@ -1,0 +1,496 @@
+/// Bazel module resolution without Bazel: evaluates `MODULE.bazel` files, applies overrides, runs
+/// minimal version selection over registries, and derives every module's repository mapping. It is
+/// a pure step function over the files read so far; what it lacks comes back in `want`, and a
+/// file that cannot be had costs only the part of the graph behind it.
+namespace langserve
+
+pub enum Val { Str(str), Int(i64), Bool(bool), Nothing, List(Vec<Val>), Dict(Vec<(Val, Val)>), Other }
+
+pub struct Arg { pub name: str, pub v: Val, pub at: u32, pub end: u32 }
+
+pub struct BDep { pub name: str, pub version: str, pub repo: str, pub dev: bool, pub nodep: bool, pub max_compat: i64, pub at: u32, pub end: u32 }
+
+pub struct Tag { pub class: str, pub args: Vec<Arg>, pub dev: bool, pub at: u32 }
+
+/// One `use_extension`, with the tags and repositories taken from it.
+pub struct ExtUse { pub bzl: str, pub name: str, pub dev: bool, pub isolate: bool, pub tags: Vec<Tag>, pub repos: Vec<Alias>, pub at: u32, pub end: u32 }
+
+pub struct Override { pub kind: str, pub name: str, pub version: str, pub versions: Vec<str>, pub path: str, pub registry: str, pub at: u32, pub end: u32 }
+
+/// A `MODULE.bazel` as written.
+pub struct BMod {
+    pub name: str
+    pub version: str
+    pub compat: i64
+    pub repo: str
+    pub deps: Vec<BDep>
+    pub exts: Vec<ExtUse>
+    pub overrides: Vec<Override>
+    pub includes: Vec<(str, u32, u32)>
+    /// Repositories made by `use_repo_rule` proxies.
+    pub local_repos: Vec<Alias>
+    pub problems: Vec<Diag>
+}
+
+struct Ev { toks: Vec<Tok>, src: Vec<u8>, vars: Vec<(u32, Val)>, exts: Vec<(u32, u64)>, rules: Vec<(u32, str)> }
+
+fn unquote(s: str) -> str {
+    let a: u64 = 0
+    while a < s.len() && s.byte(a) != '"' && s.byte(a) != '\'' { a += 1 }
+    let raw = a > 0
+    let q: u64 = if s.len() >= a + 6 && s.byte(a + 1) == s.byte(a) && s.byte(a + 2) == s.byte(a) { 3 } else { 1 }
+    if s.len() < a + 2 * q { return "" }
+    let b = s[a + q..s.len() - q].clone()
+    if raw || !b.contains("\\") { return b }
+    b.replace("\\\"", "\"").replace("\\n", "\n").replace("\\\\", "\\")
+}
+
+fn Ev.val(e: Ev, a: u64, b: u64) -> Val {
+    if a >= b { return .Nothing }
+    let t = e.toks[a]
+    let text = std.text.from_utf8_lossy(e.src[t.at.to_u64()..t.end.to_u64()])
+    if t.kind == T_STR {
+        let o = unquote(text)
+        let i = a + 1
+        // Implicit and explicit concatenation; `%` and `.format` are beyond us.
+        while i < b {
+            if is_punct(e.toks[i], PLUS) { i += 1; continue }
+            if e.toks[i].kind != T_STR && e.toks[i].kind != T_IDENT { return .Other }
+            if e.val(i, i + 1) is .Str(s) { o.push(s) } else { return .Other }
+            i += 1
+        }
+        return .Str(o)
+    }
+    if t.kind == T_NUM { return .Int(std.text.parse_i64(text) ?? 0) }
+    if is_punct(t, MINUS) { if e.val(a + 1, b) is .Int(n) { return .Int(0 - n) } }
+    if is_punct(t, LB) || is_punct(t, LP) {
+        let z = past_group(e.toks, a)
+        let out: Vec<Val> = []
+        let ps = split_commas(e.toks, a + 1, z - 1)
+        for k in 0..ps.len() - 1 { if ps[k] < ps[k + 1] - 1 { out.push(e.val(ps[k], ps[k + 1] - 1)) } }
+        if z < b && is_punct(e.toks[z], PLUS) && e.val(z + 1, b) is .List(more) { for m in more { out.push(m.clone()) } }
+        return .List(out)
+    }
+    if is_punct(t, LC) {
+        let z = past_group(e.toks, a)
+        let out: Vec<(Val, Val)> = []
+        let ps = split_commas(e.toks, a + 1, z - 1)
+        for k in 0..ps.len() - 1 {
+            let c = ps[k]
+            while c < ps[k + 1] - 1 && !is_punct(e.toks[c], COLON) { c = if is_open(e.toks[c]) { past_group(e.toks, c) } else { c + 1 } }
+            if c < ps[k + 1] - 1 { out.push((e.val(ps[k], c), e.val(c + 1, ps[k + 1] - 1))) }
+        }
+        return .Dict(out)
+    }
+    if t.kind == T_IDENT && b == a + 1 {
+        if text == "True" { return .Bool(true) }
+        if text == "False" { return .Bool(false) }
+        if text == "None" { return .Nothing }
+        for v in e.vars { if v.0 == t.h { return v.1.clone() } }
+    }
+    .Other
+}
+
+fn Ev.args(e: Ev, open: u64) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    let z = past_group(e.toks, open)
+    let ps = split_commas(e.toks, open + 1, z - 1)
+    for k in 0..ps.len() - 1 {
+        let a = ps[k]
+        let b = ps[k + 1] - 1
+        if a >= b { continue }
+        let at = e.toks[a].at
+        let end = e.toks[b - 1].end
+        if a + 1 < b && e.toks[a].kind == T_IDENT && is_punct(e.toks[a + 1], EQ) {
+            out.push(Arg { name: std.text.from_utf8_lossy(e.src[at.to_u64()..e.toks[a].end.to_u64()]), v: e.val(a + 2, b), at: e.toks[if a + 2 < b { a + 2 } else { a }].at, end })
+        } else { out.push(Arg { name: "", v: e.val(a, b), at, end }) }
+    }
+    out
+}
+
+fn arg_str(args: Vec<Arg>, name: str, pos: u64) -> str {
+    for a in args { if a.name == name && a.v is .Str(s) { return s.clone() } }
+    if pos < args.len() && args[pos].name == "" && args[pos].v is .Str(s) { return s.clone() }
+    ""
+}
+fn arg_bool(args: Vec<Arg>, name: str) -> bool { for a in args { if a.name == name && a.v is .Bool(b) { return b } }
+    false
+}
+fn arg_int(args: Vec<Arg>, name: str) -> i64 { for a in args { if a.name == name && a.v is .Int(n) { return n } }
+    0
+}
+
+/// Evaluates one module file. Statements it does not understand are reported and skipped.
+pub fn read_module(src: [u8]) -> BMod {
+    let m = BMod { name: "", version: "", compat: 0, repo: "", deps: [], exts: [], overrides: [], includes: [], local_repos: [], problems: [] }
+    let toks: Vec<Tok> = []
+    lex(.Starlark, src, mut toks)
+    let e = Ev { toks, src: src.to_vec(), vars: [], exts: [], rules: [] }
+    let i: u64 = 0
+    while i + 1 < e.toks.len() {
+        let t = e.toks[i]
+        let end = i + 1
+        while e.toks[end].flags & F_BOL == 0 { end += 1 }
+        if t.kind != T_IDENT { i = end; continue }
+        let word = std.text.from_utf8_lossy(src[t.at.to_u64()..t.end.to_u64()])
+        let start = i
+        let bind: u32 = 0
+        if is_punct(e.toks[i + 1], EQ) {
+            bind = t.h
+            i += 2
+            word = std.text.from_utf8_lossy(src[e.toks[i].at.to_u64()..e.toks[i].end.to_u64()])
+        }
+        let open = i + 1
+        // `proxy.tag(...)`
+        if bind == 0 && is_punct(e.toks[open], DOT) && is_punct(e.toks[open + 2], LP) {
+            let class = std.text.from_utf8_lossy(src[e.toks[open + 1].at.to_u64()..e.toks[open + 1].end.to_u64()])
+            let args = e.args(open + 2)
+            for x in e.exts { if x.0 == t.h { let dev = arg_bool(args, "dev_dependency"); m.exts[x.1].tags.push(Tag { class: class.clone(), args, dev, at: t.at }); break } }
+            i = end
+            continue
+        }
+        if !is_punct(e.toks[open], LP) {
+            if bind != 0 { let v = e.val(i, end); e.vars.push((bind, v)) }
+            i = end
+            continue
+        }
+        let args = e.args(open)
+        let at = e.toks[start].at
+        let stop = e.toks[past_group(e.toks, open) - 1].end
+        if word == "module" {
+            m.name = arg_str(args, "name", 0)
+            m.version = arg_str(args, "version", 1)
+            m.compat = arg_int(args, "compatibility_level")
+            m.repo = arg_str(args, "repo_name", 9)
+        } else if word == "bazel_dep" {
+            let nodep = false
+            for a in args { if a.name == "repo_name" && a.v is .Nothing { nodep = true } }
+            let name = arg_str(args, "name", 0)
+            let repo = arg_str(args, "repo_name", 9)
+            if repo == "" && !nodep { repo = name.clone() }
+            for d in m.deps { if d.repo == repo && !nodep { m.problems.push(Diag { at, end: stop, sev: D_ERROR, code: "bzlmod", msg: "repository name '$repo' is already used by another bazel_dep" }) } }
+            m.deps.push(BDep { name, version: arg_str(args, "version", 1), repo, dev: arg_bool(args, "dev_dependency"), nodep, max_compat: arg_int(args, "max_compatibility_level"), at, end: stop })
+        } else if word == "include" { m.includes.push((arg_str(args, "label", 0), at, stop)) }
+        else if word == "use_extension" {
+            m.exts.push(ExtUse { bzl: arg_str(args, "extension_bzl_file", 0), name: arg_str(args, "extension_name", 1), dev: arg_bool(args, "dev_dependency"), isolate: arg_bool(args, "isolate"), tags: [], repos: [], at, end: stop })
+            if bind != 0 { e.exts.push((bind, m.exts.len() - 1)) }
+        } else if word == "use_repo" || word == "inject_repo" || word == "override_repo" {
+            if word == "use_repo" && args.len() > 0 {
+                let first = e.toks[open + 1].h
+                for x in e.exts { if x.0 == first {
+                    for a in args[1..] {
+                        if a.v is .Str(s) { m.exts[x.1].repos.push(Alias { name: if a.name == "" { s.clone() } else { a.name.clone() }, to: s.clone() }) }
+                        else if a.v is .Dict(kv) { for p in kv { if p.0 is .Str(k) && p.1 is .Str(v) { m.exts[x.1].repos.push(Alias { name: k.clone(), to: v.clone() }) } } }
+                    }
+                    break
+                } }
+            }
+        } else if word == "use_repo_rule" { if bind != 0 { e.rules.push((bind, arg_str(args, "repo_rule_name", 1))) } }
+        else if word.ends_with("_override") {
+            let versions: Vec<str> = []
+            for a in args { if a.name == "versions" && a.v is .List(vs) { for v in vs { if v is .Str(s) { versions.push(s.clone()) } } } }
+            m.overrides.push(Override { kind: word.clone(), name: arg_str(args, "module_name", 0), version: arg_str(args, "version", 9), versions, path: arg_str(args, "path", 9), registry: arg_str(args, "registry", 9), at, end: stop })
+        } else if word == "register_toolchains" || word == "register_execution_platforms" || word == "flag_alias" || word == "print" || word == "fail" { }
+        else {
+            let known = false
+            for r in e.rules { if r.0 == t.h {
+                known = true
+                let n = arg_str(args, "name", 0)
+                if n != "" { m.local_repos.push(Alias { name: n.clone(), to: n }) }
+            } }
+            if !known && bind == 0 { m.problems.push(Diag { at, end: e.toks[start].end, sev: D_ERROR, code: "bzlmod", msg: "'$word' is not a MODULE.bazel directive" }) }
+        }
+        i = end
+    }
+    m
+}
+
+/// Bazel's version order. The empty version, an override's, is newer than any other.
+pub fn cmp_version(a: str, b: str) -> Ordering {
+    if a == b { return .Equal }
+    if a == "" { return .Greater }
+    if b == "" { return .Less }
+    let ca = a[0..cut(a, '+')].clone()
+    let cb = b[0..cut(b, '+')].clone()
+    let ra = ca[0..cut(ca, '-')].clone()
+    let rb = cb[0..cut(cb, '-')].clone()
+    let r = cmp_idents(ra, rb)
+    if !(r is .Equal) { return r }
+    let pa = ca[ra.len()..].clone()
+    let pb = cb[rb.len()..].clone()
+    if pa == pb { return .Equal }
+    // A pre-release comes before its release.
+    if pa == "" { return .Greater }
+    if pb == "" { return .Less }
+    cmp_idents(pa[1..], pb[1..])
+}
+
+fn cut(s: str, c: u8) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) != c { i += 1 }
+    i
+}
+
+fn cmp_idents(a: str, b: str) -> Ordering {
+    let xs = std.text.split(a, ".")
+    let ys = std.text.split(b, ".")
+    let i: u64 = 0
+    while i < xs.len() && i < ys.len() {
+
+        let nx = (try std.text.parse_u64(xs[i])).ok()
+        let ny = (try std.text.parse_u64(ys[i])).ok()
+        let o: Ordering = .Equal
+        if nx is .Some(m) {
+            if ny is .Some(n) { o = m.cmp(n) } else { o = .Less }
+        } else if ny is .Some(_) { o = .Greater } else { o = xs[i].cmp(ys[i]) }
+        if !(o is .Equal) { return o }
+        i += 1
+    }
+    xs.len().cmp(ys.len())
+}
+
+/// Where resolution stands: every module file asked for, and what came back.
+pub struct Bzl {
+    pub root: str
+    pub registries: Vec<str>
+    /// Path or URL to the parsed file; `None` when it does not exist or cannot be fetched.
+    pub files: Map<str, Option<BMod>>
+    pub want: Vec<str>
+    /// Whether a missing registry file means "no such module" rather than "no network".
+    pub online: bool
+}
+
+pub struct BNode { pub name: str, pub version: str, pub path: str, pub file: str, pub canonical: str, pub deps: Vec<(str, str, str)>, pub known: bool }
+
+pub struct BGraph { pub nodes: Vec<BNode>, pub problems: Vec<Problem>, pub complete: bool }
+
+pub fn Bzl.new(root: str, registries: Vec<str>) -> Bzl { Bzl { root: root.clone(), registries: registries.clone(), files: Map.new(), want: [], online: false } }
+
+/// Records the contents of a wanted file.
+pub fn Bzl.give(mut z: Bzl, name: str, src: Option<[u8]>) { z.files.insert(name.clone(), if src is .Some(b) { .Some(read_module(b)) } else { .None }) }
+
+fn Bzl.ask(mut z: Bzl, name: str) -> Option<u64> {
+    if z.files.index_of_str_opt(name) is .Some(i) { return .Some(i) }
+    if !z.want.contains(name) { z.want.push(name.clone()) }
+    .None
+}
+
+/// Joins `include`d files into the root module.
+fn Bzl.root_mod(mut z: Bzl) -> Option<BMod> {
+    let main = "${z.root}/MODULE.bazel"
+    let i = z.ask(main) ?? return .None
+    let m = z.files.values_view()[i] ?? return .None
+    let out = m.clone()
+    let todo = m.includes.clone()
+    let k: u64 = 0
+    while k < todo.len() && k < 200 {
+        let l = todo[k].0.clone()
+        k += 1
+        let tail = if l.starts_with("//") { l[2..].clone() } else { "" }
+        let rel = if l.starts_with("//:") { l[3..].clone() } else if l.starts_with("//") { tail.replace(":", "/") } else if l.starts_with(":") { l[1..].clone() } else { l }
+        if z.ask("${z.root}/$rel") is .Some(j) {
+            if z.files.values_view()[j] is .Some(n) {
+                let c = n.clone()
+                let BMod { deps, exts, overrides, includes, local_repos, .. } = move c
+                out.deps.append_move(move deps)
+                out.exts.append_move(move exts)
+                out.overrides.append_move(move overrides)
+                out.local_repos.append_move(move local_repos)
+                for x in includes { todo.push(x.clone()) }
+            } else { out.problems.push(Diag { at: todo[k - 1].1, end: todo[k - 1].2, sev: D_ERROR, code: "bzlmod", msg: "cannot include '$rel': no such file" }) }
+        }
+    }
+    .Some(out)
+}
+
+/// Runs selection over what is known. Call again after answering `want` until it stays empty.
+pub fn Bzl.solve(mut z: Bzl) -> BGraph {
+    z.want.clear()
+    let g = BGraph { nodes: [], problems: [], complete: true }
+    let main = "${z.root}/MODULE.bazel"
+    let root = z.root_mod() ?? return g
+    for d in root.problems { g.problems.push(Problem { path: main.clone(), at: d.at, end: d.end, sev: d.sev, msg: d.msg.clone() }) }
+    // Discovery: every (module, version) reachable, by breadth.
+    let seen: Vec<BNode> = []
+    let index: Map<str, u64> = Map.new()
+    seen.push(BNode { name: root.name.clone(), version: "", path: z.root.clone(), file: main.clone(), canonical: "", deps: [], known: true })
+    index.insert("${root.name}@", 0)
+    let compat: Vec<i64> = [root.compat]
+    let defs: Vec<Option<BMod>> = [.Some(root.clone())]
+    // `nodep` edges count only once something else brings the module in.
+    let present: Set<str> = Set.new()
+    present.insert(root.name.clone())
+    for _pass in 0..8 {
+        let before = seen.len()
+        let i: u64 = 0
+        while i < seen.len() && seen.len() < 20000 {
+            let deps: Vec<BDep> = []
+            if defs[i] is .Some(m) { for d in m.deps { if !(d.dev && i > 0) { deps.push(d.clone()) } } }
+            for d in deps {
+                if d.nodep && !present.contains(d.name) { continue }
+                let v = d.version.clone()
+                let o = find_override(root, d.name)
+                let path = ""
+                let file = ""
+                let reg = ""
+                if o is .Some(k) {
+                    let ov = root.overrides[k]
+                    if ov.kind == "single_version_override" { if ov.version != "" { v = ov.version.clone() }; reg = ov.registry.clone() }
+                    else if ov.kind == "multiple_version_override" { reg = ov.registry.clone() }
+                    else {
+                        v = ""
+                        if ov.kind == "local_path_override" {
+                            path = if ov.path.starts_with("/") { ov.path.clone() } else { "${z.root}/${ov.path}" }
+                            file = "$path/MODULE.bazel"
+                        }
+                    }
+                }
+                let key = "${d.name}@$v"
+                if index.contains_str(key) { continue }
+                let known = false
+                let def: Option<BMod> = .None
+                if file != "" {
+                    if z.ask(file) is .Some(j) {
+                        known = true
+                        def = z.files.values_view()[j].clone()
+                        if def is .None { problem_at(mut g, main, root, d.name, D_ERROR, "local_path_override: no MODULE.bazel in '$path'") }
+                    }
+                } else if v != "" {
+                    let regs: Vec<str> = if reg != "" { [reg.clone()] } else { z.registries.clone() }
+                    let waiting = false
+                    for r in regs {
+                        let f = "$r/modules/${d.name}/$v/MODULE.bazel"
+                        if z.ask(f) is .Some(j) {
+                            if z.files.values_view()[j] is .Some(m) { def = .Some(m.clone()); known = true; file = f; break }
+                        } else { waiting = true; break }
+                    }
+                    if def is .None && !waiting {
+                        g.complete = false
+                        let from = if i == 0 { "" } else { " (needed by ${seen[i].name}@${seen[i].version})" }
+                        let msg = if z.online { "module '${d.name}@$v' is not in any registry$from" } else { "module '${d.name}@$v' could not be fetched$from; its own dependencies are unknown" }
+                        problem_at(mut g, main, root, if i == 0 { d.name } else { "" }, if z.online { D_ERROR } else { D_INFO }, msg)
+                    }
+                } else { g.complete = false }
+                present.insert(d.name.clone())
+                index.insert(key, seen.len())
+                compat.push(if def is .Some(m) { m.compat } else { 0 })
+                seen.push(BNode { name: d.name.clone(), version: v, path, file, canonical: "", deps: [], known })
+                defs.push(def)
+            }
+            i += 1
+        }
+        if seen.len() == before { break }
+    }
+    // Selection: the highest version per module and compatibility level; pinned sets round up.
+    let chosen: Vec<u64> = []
+    for i in 0..seen.len() {
+        let best = i
+        if find_override(root, seen[i].name) is .Some(k) && root.overrides[k].kind == "multiple_version_override" {
+            let at = ""
+            for v in root.overrides[k].versions { if cmp_version(v, seen[i].version) != .Less && (at == "" || cmp_version(v, at) is .Less) { at = v.clone() } }
+            if index.lookup_str("${seen[i].name}@$at") is .Some(j) { best = j }
+        } else {
+            for j in 0..seen.len() { if seen[j].name == seen[i].name && compat[j] == compat[i] && cmp_version(seen[j].version, seen[best].version) is .Greater { best = j } }
+        }
+        chosen.push(best)
+    }
+    // Walk again over the chosen nodes only.
+    let slot: Map<u64, u64> = Map.new()
+    let order: Vec<u64> = [0]
+    slot.insert(0, 0)
+    let i: u64 = 0
+    while i < order.len() {
+        let n = order[i]
+        let deps: Vec<(str, str, str)> = []
+        if defs[n] is .Some(m) {
+            for d in m.deps {
+                if d.nodep || (d.dev && n != 0) { continue }
+                let v = d.version.clone()
+                if find_override(root, d.name) is .Some(k) {
+                    let ov = root.overrides[k]
+                    if ov.kind == "single_version_override" { if ov.version != "" { v = ov.version.clone() } }
+                    else if ov.kind != "multiple_version_override" { v = "" }
+                }
+                let at = index.lookup_str("${d.name}@$v") ?? continue
+                let to = chosen[at]
+                deps.push((d.repo.clone(), d.name.clone(), seen[to].version.clone()))
+                if n == 0 && v != "" && find_override(root, d.name) is .None && cmp_version(v, seen[to].version) is .Less && seen[to].version != "" {
+                    g.problems.push(Problem { path: main.clone(), at: d.at, end: d.end, sev: D_HINT, msg: "${d.name}: resolved to ${seen[to].version}, which another module requires" })
+                }
+                if !slot.contains(to) { slot.insert(to, order.len()); order.push(to) }
+            }
+        }
+        seen[n].deps = deps
+        i += 1
+    }
+    for n in order {
+        let twins: u64 = 0
+        let level: Option<u64> = .None
+        for o in order { if seen[o].name == seen[n].name { twins += 1; if compat[o] != compat[n] { level = .Some(o) } } }
+        if n != 0 {
+            let multi = find_override(root, seen[n].name) is .Some(k) && root.overrides[k].kind == "multiple_version_override"
+            if twins > 1 && !multi && level is .Some(o) && o < n {
+                problem_at(mut g, main, root, seen[n].name, D_ERROR, "${seen[n].name}: versions ${seen[o].version} and ${seen[n].version} have different compatibility levels (${compat[o]} and ${compat[n]})")
+            }
+            seen[n].canonical = if twins > 1 { "${seen[n].name}+${seen[n].version}" } else { "${seen[n].name}+" }
+        }
+        g.nodes.push(BNode { name: seen[n].name.clone(), version: seen[n].version.clone(), path: seen[n].path.clone(), file: seen[n].file.clone(), canonical: seen[n].canonical.clone(), deps: seen[n].deps.clone(), known: seen[n].known })
+    }
+    for o in root.overrides {
+        if !present.contains(o.name) { g.problems.push(Problem { path: main.clone(), at: o.at, end: o.end, sev: D_WARN, msg: "override for '${o.name}', which is not in the dependency graph" }) }
+    }
+    if z.want.len() > 0 { g.complete = false }
+    g
+}
+
+fn find_override(root: BMod, name: str) -> Option<u64> {
+    for i in 0..root.overrides.len() { if root.overrides[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Reports against the root's `bazel_dep(name)`, or the top of the file for a transitive one.
+fn problem_at(mut g: BGraph, path: str, root: BMod, name: str, sev: u8, msg: str) {
+    let at: u32 = 0
+    let end: u32 = 0
+    for d in root.deps { if d.name == name { at = d.at; end = d.end } }
+    if g.problems.len() < 500 { g.problems.push(Problem { path: path.clone(), at, end, sev, msg: msg.clone() }) }
+}
+
+/// The canonical name of repository `repo` made by an extension defined in `owner`.
+pub fn ext_repo(owner: str, ext: str, repo: str) -> str { "$owner+$ext+$repo" }
+
+/// Turns a graph into modules with repository mappings. `locate` paths are filled by the caller.
+pub fn Bzl.modules(z: Bzl, g: BGraph) -> Vec<Module> {
+    let out: Vec<Module> = []
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        let deps: Vec<Alias> = []
+        // Each module sees itself under its own name, and `bazel_tools` everywhere.
+        let me = n.canonical.clone()
+        let def: Option<BMod> = if i == 0 { z.files.lookup_str(n.file) ?? .None } else { z.files.lookup_str(n.file) ?? .None }
+        if def is .Some(m) {
+            if m.repo != "" || m.name != "" { deps.push(Alias { name: if m.repo != "" { m.repo.clone() } else { m.name.clone() }, to: me.clone() }) }
+            for r in m.local_repos { deps.push(Alias { name: r.name.clone(), to: ext_repo(me, "_repo_rules", r.to) }) }
+            for x in m.exts {
+                if x.dev && i > 0 { continue }
+                // The extension's repositories belong to the module that defines it.
+                let host = me.clone()
+                if x.bzl.starts_with("@") {
+                    let e: u64 = 1
+                    while e < x.bzl.len() && x.bzl.byte(e) != '/' { e += 1 }
+                    let rn = x.bzl[1..e].clone()
+                    for d in n.deps { if d.0 == rn { host = canonical_of(g, d.1, d.2) } }
+                }
+                for r in x.repos { deps.push(Alias { name: r.name.clone(), to: ext_repo(host, x.name, r.to) }) }
+            }
+        }
+        for d in n.deps { deps.push(Alias { name: d.0.clone(), to: canonical_of(g, d.1, d.2) }) }
+        out.push(Module { lang: .Starlark, name: n.canonical.clone(), dir: n.path.clone(), version: n.version.clone(), external: i > 0 && !under(n.path, z.root), deps })
+    }
+    out
+}
+
+fn canonical_of(g: BGraph, name: str, version: str) -> str {
+    for n in g.nodes { if n.name == name && n.version == version { return n.canonical.clone() } }
+    "$name+"
+}

@@ -1,0 +1,305 @@
+/// Go name, member and type resolution.
+namespace langserve
+
+priv fn go_universe() -> [u32; 22] {
+    [hash(b"bool"), hash(b"string"), hash(b"int"), hash(b"int8"), hash(b"int16"), hash(b"int32"), hash(b"int64"),
+     hash(b"uint"), hash(b"uint8"), hash(b"uint16"), hash(b"uint32"), hash(b"uint64"), hash(b"uintptr"),
+     hash(b"byte"), hash(b"rune"), hash(b"float32"), hash(b"float64"), hash(b"complex64"), hash(b"complex128"),
+     hash(b"error"), hash(b"any"), hash(b"comparable")]
+}
+const GO_TYPES: [u32; 22] = go_universe()
+const GO_TYPE_NAMES: [str; 22] = ["bool", "string", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32",
+    "uint64", "uintptr", "byte", "rune", "float32", "float64", "complex64", "complex128", "error", "any", "comparable"]
+
+priv fn go_funcs() -> [u32; 22] {
+    [hash(b"append"), hash(b"cap"), hash(b"clear"), hash(b"close"), hash(b"complex"), hash(b"copy"), hash(b"delete"), hash(b"imag"),
+     hash(b"len"), hash(b"make"), hash(b"max"), hash(b"min"), hash(b"new"), hash(b"panic"), hash(b"print"), hash(b"println"),
+     hash(b"real"), hash(b"recover"), hash(b"true"), hash(b"false"), hash(b"nil"), hash(b"iota")]
+}
+const GO_FUNCS: [u32; 22] = go_funcs()
+
+/// Whether a file name's suffix ties it to another platform than Linux on amd64.
+pub fn go_other_os(path: str) -> bool {
+    let b = base_of(path)
+    for s in ["_windows", "_darwin", "_freebsd", "_openbsd", "_netbsd", "_plan9", "_js", "_wasm", "_solaris", "_aix", "_arm64", "_arm", "_386", "_dragonfly", "_android", "_ios", "_wasip1", "_illumos", "_s390x", "_ppc64le", "_ppc64", "_riscv64", "_mips", "_loong64", "_zos", "_others", "_other", "_unsupported", "_stub", "_notlinux"] {
+        if b.contains(s) && (b.ends_with("$s.go") || b.contains("${s}_")) { return true }
+    }
+    false
+}
+
+/// The directory a Go import path names, or `None` with a want or a certain miss.
+pub fn Q.go_import_dir(q: Q, from: str, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let p = q.w.proj
+    if p.owner(.Go, from) is .Some(o) {
+        if !p.mods[o].external { out.push("${p.mods[o].dir}/vendor/$path") }
+    }
+    let best: Option<u64> = .None
+    for i in 0..p.mods.len() {
+        if !(p.mods[i].lang is .Go) || p.mods[i].name.len() == 0 { continue }
+        let n = p.mods[i].name
+        if path.starts_with(n) && (path.len() == n.len() || path.byte(n.len()) == '/') {
+            if best is .Some(j) && p.mods[j].name.len() >= n.len() { continue }
+            best = .Some(i)
+        }
+    }
+    if best is .Some(i) { out.push(if path.len() == p.mods[i].name.len() { p.mods[i].dir.clone() } else { "${p.mods[i].dir}/${path[p.mods[i].name.len() + 1..]}" }) }
+    let slash: u64 = 0
+    while slash < path.len() && path.byte(slash) != '/' { slash += 1 }
+    if !path[0..slash].contains(".") && p.goroot.len() > 0 { out.push("${p.goroot}/src/$path") }
+    if under(from, p.goroot) && p.goroot.len() > 0 { out.push("${p.goroot}/src/vendor/$path") }
+    out
+}
+
+/// The loaded directory for an import, asking for it when it is not there yet.
+pub fn Q.go_dir(mut q: Q, file: u32, path: str) -> Option<str> {
+    let from = q.w.x.path(file)
+    let dirs = q.go_import_dir(from, path)
+    for d in dirs { if q.w.x.dir_id(d) is .Some(_) && q.go_pkg_name(d).len() > 0 { return .Some(d.clone()) } }
+    for d in dirs { q.need(.Dir(d.clone())) }
+    .None
+}
+
+/// The package name in a directory, ignoring test files.
+pub fn Q.go_pkg_name(q: Q, dir: str) -> str {
+    for f in q.w.x.dir_files(dir) {
+        let e = q.w.x.files[f.to_u64()].file
+        if e.lang is .Go && e.pkg.len > 0 && !q.w.x.files[f.to_u64()].path.ends_with("_test.go") { return e.str_of(e.pkg) }
+    }
+    ""
+}
+
+/// A package-level declaration of `h` in directory number `dir`, preferring this platform.
+priv fn Q.go_in_dir(q: Q, dir: u32, h: u32, pkg: [u8], tests: bool) -> (Ref, Vec<Ref>) {
+    let best = Ref { file: NONE, sym: NONE }
+    let more: Vec<Ref> = []
+    for r in q.w.x.named(h) {
+        let e = q.w.x.files[r.file.to_u64()]
+        if e.dir != dir || !(e.file.lang is .Go) { continue }
+        let y = e.file.syms[r.sym.to_u64()]
+        if y.parent != NONE || y.kind == K_METHOD { continue }
+        if !tests && e.path.ends_with("_test.go") { continue }
+        if pkg.len > 0 && !std.bytes.eq(e.file.bytes(e.file.pkg), pkg) { continue }
+        if best.file == NONE { best = r }
+        else if go_other_os(q.w.x.files[best.file.to_u64()].path) && !go_other_os(e.path) {
+            more.push(best)
+            best = r
+        } else { more.push(r) }
+    }
+    (best, more)
+}
+
+/// A type named `h` in the same package as `file`.
+pub fn Q.go_type_in_dir(q: Q, file: u32, h: u32) -> Ref {
+    let e = q.w.x.files[file.to_u64()]
+    let r = q.go_in_dir(e.dir, h, e.file.bytes(e.file.pkg), true)
+    if r.0.file != NONE && is_type_kind(q.w.x.sym(r.0).kind) { r.0 } else { Ref { file: NONE, sym: NONE } }
+}
+
+pub fn Q.go_name(mut q: Q, file: u32, h: u32) -> Hit {
+    let imports = q.w.x.files[file.to_u64()].file.imports.clone()
+    let dir = q.w.x.files[file.to_u64()].dir
+    let pkg: Vec<u8> = q.w.x.files[file.to_u64()].file.bytes(q.w.x.files[file.to_u64()].file.pkg).to_vec()
+    let missing = false
+    // Imports first: by explicit or guessed name, then by the real package clause.
+    for m in imports {
+        if m.alias_h == h && m.flags & I_STAR == 0 {
+            let path = q.w.x.str_of(file, m.path)
+            if path == "C" { return Hit.builtin("C", Ty {}) }
+            if q.go_dir(file, path) is .Some(d) {
+                if m.alias.len == 0 && hash(q.go_pkg_name(d)) != h { continue }
+                return Hit { def: DEF_FILE, path: d.clone(), ty: Ty { k: TY_PKG, name: "go:$d" } }
+            }
+            return Hit { def: DEF_FILE, path: "", ty: Ty {} }
+        }
+    }
+    let r = q.go_in_dir(dir, h, pkg, true)
+    if r.0.file != NONE {
+        let hit = q.sym_hit(r.0, [])
+        hit.more = r.1
+        return hit
+    }
+    for i in 0..22u64 { if GO_TYPES[i] == h { return Hit.builtin(GO_TYPE_NAMES[i], Ty { k: TY_BUILTIN_TYPE, name: GO_TYPE_NAMES[i].clone() }) } }
+    if has(GO_FUNCS, h) { return Hit.builtin("builtin", Ty {}) }
+    for m in imports {
+        if m.alias.len > 0 && m.flags & I_STAR == 0 { continue }
+        let path = q.w.x.str_of(file, m.path)
+        if path == "C" { continue }
+        if q.go_dir(file, path) is .Some(d) {
+            if m.flags & I_STAR != 0 {
+                if q.w.x.dir_id(d) is .Some(di) {
+                    let s = q.go_in_dir(di, h, b"", false)
+                    if s.0.file != NONE { return q.sym_hit(s.0, []) }
+                }
+            } else if hash(q.go_pkg_name(d)) == h { return Hit { def: DEF_FILE, path: d.clone(), ty: Ty { k: TY_PKG, name: "go:$d" } } }
+        } else { missing = true }
+    }
+    if missing { Hit.none() } else { Hit.absent() }
+}
+
+pub fn Q.go_pkg_member(mut q: Q, dir: str, h: u32) -> Hit {
+    q.go_pkg_member2(dir, h)
+}
+
+priv fn Q.go_pkg_member2(mut q: Q, dir: str, h: u32) -> Hit {
+    if q.w.x.dir_id(dir) is .Some(d) {
+        let r = q.go_in_dir(d, h, b"", false)
+        if r.0.file != NONE {
+            let hit = q.sym_hit(r.0, [])
+            hit.more = r.1
+            return hit
+        }
+        return Hit.absent()
+    }
+    Hit.none()
+}
+
+/// The structure behind a named type: `type A []B` is a slice.
+pub fn Q.go_underlying(mut q: Q, t: Ty) -> Ty {
+    let c = t.clone()
+    for _i in 0..8 {
+        if c.k != TY_INST { return c }
+        let y = q.w.x.sym(c.r)
+        if y.kind != K_ALIAS || y.ty.len == 0 { return c }
+        let env = q.env_for(c.r, c.args)
+        env = q.type_env(c)
+        c = q.eval_text(c.r.file, c.r.sym, move env, y.ty)
+    }
+    c
+}
+
+/// Binds a generic type's own parameters to its arguments.
+pub fn Q.type_env(q: Q, t: Ty) -> Env {
+    let e = Env {}
+    let names = tparam_names(q.w.x.files[t.r.file.to_u64()].file, q.w.x.sym(t.r).tparams)
+    for i in 0..names.len() {
+        e.hs.push(names[i])
+        e.ts.push(t.arg(i))
+    }
+    e
+}
+
+pub fn Q.go_member(mut q: Q, t: Ty, h: u32, depth: u64) -> Hit {
+    if depth > 6 { return Hit.none() }
+    let y = q.w.x.sym(t.r)
+    let e = q.w.x.files[t.r.file.to_u64()]
+    // Direct fields, methods and interface methods.
+    let embeds: Vec<Ref> = []
+    for r in q.w.x.named(h) {
+        let z = q.w.x.sym(r)
+        if z.own != y.h || q.w.x.files[r.file.to_u64()].dir != e.dir { continue }
+        if z.parent != NONE && !(z.parent == t.r.sym && r.file == t.r.file) { continue }
+        if z.parent == NONE && z.kind != K_METHOD { continue }
+        let args = t.args.clone()
+        let hit = Hit { def: DEF_SYM, r }
+        hit.ty = q.go_member_ty(r, t, args)
+        return hit
+    }
+    for i in t.r.sym.to_u64() + 1..e.file.syms.len() {
+        let z = e.file.syms[i]
+        if z.parent == t.r.sym && z.flags & S_EMBED != 0 { embeds.push(Ref { file: t.r.file, sym: i.to_u32() }) }
+        else if z.parent == NONE { break }
+    }
+    let sure = true
+    if y.kind == K_ALIAS {
+        let env = q.type_env(t)
+        let u = q.eval_text(t.r.file, t.r.sym, move env, y.ty)
+        if u.k == TY_INST {
+            let m = q.go_member(u, h, depth + 1)
+            if m.def != DEF_ABSENT { return m }
+        } else if u.k == TY_UNKNOWN { sure = false }
+    }
+    for r in embeds {
+        let env = q.type_env(t)
+        let z = q.w.x.sym(r)
+        let u = q.eval_text(r.file, t.r.sym, move env, z.ty)
+        if u.k == TY_INST {
+            let m = q.go_member(u, h, depth + 1)
+            if m.found() { return m }
+            if m.def == DEF_NONE { sure = false }
+        } else if u.is_b("error") && h == hash(b"Error") { return Hit.builtin("Error", Ty.of("func", [Ty.builtin("string")])) }
+        else if u.k == TY_UNKNOWN { sure = false }
+    }
+    if sure { Hit.absent() } else { Hit.none() }
+}
+
+priv fn Q.go_member_ty(mut q: Q, r: Ref, t: Ty, args: Vec<Ty>) -> Ty {
+    let z = q.w.x.sym(r)
+    if z.kind == K_FIELD {
+        let env = q.type_env(t)
+        return q.eval_text(r.file, t.r.sym, move env, z.ty)
+    }
+    Ty { k: TY_FUNC, r, args: args.clone() }
+}
+
+pub fn Q.go_type(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
+    if a >= b || q.burn() { return Ty {} }
+    let t = cx.toks[a]
+    if t.kind == T_PUNCT {
+        if t.h == STAR {
+            let r = q.go_type(cx, a + 1, b)
+            r.ptr += 1
+            return r
+        }
+        if t.h == ELLIPSIS { return Ty.of("slice", [q.go_type(cx, a + 1, b)]) }
+        if t.h == CHANOP { return q.go_type(cx, a + 1, b) }
+        if t.h == LB {
+            let e = past_group(cx.toks, a)
+            return Ty.of(if e == a + 2 { "slice" } else { "array" }, [q.go_type(cx, e, b)])
+        }
+        if t.h == LP {
+            let e = past_group(cx.toks, a)
+            let parts = split_commas(cx.toks, a + 1, e - 1)
+            let args: Vec<Ty> = []
+            let named = false
+            for k in 0..parts.len() - 1 {
+                let s = parts[k]
+                let z = parts[k + 1] - 1
+                if s + 1 < z && cx.toks[s].kind == T_IDENT && !go_type_start(cx.toks[s]) && !is_punct(cx.toks[s + 1], DOT) && !(is_punct(cx.toks[s + 1], LB) && past_group(cx.toks, s + 1) >= z) { named = true }
+            }
+            let k = parts.len() - 1
+            let last = Ty {}
+            while k > 0 {
+                k -= 1
+                let s = parts[k]
+                let z = parts[k + 1] - 1
+                if named {
+                    if s + 1 < z { last = q.go_type(cx, s + 1, z) }
+                    args.push(last.clone())
+                } else if s < z { args.push(q.go_type(cx, s, z)) }
+            }
+            args.reverse()
+            if args.len() == 1 { return args[0].clone() }
+            return Ty.of("tuple", move args)
+        }
+        return Ty {}
+    }
+    if t.kind != T_IDENT { return Ty {} }
+    if t.h == GO_MAP && a + 1 < b {
+        let e = past_group(cx.toks, a + 1)
+        return Ty.of("map", [q.go_type(cx, a + 2, e - 1), q.go_type(cx, e, b)])
+    }
+    if t.h == GO_CHAN { return Ty.of("chan", [q.go_type(cx, if a + 1 < b && is_punct(cx.toks[a + 1], CHANOP) { a + 2 } else { a + 1 }, b)]) }
+    if t.h == GO_FUNC {
+        let e = if a + 1 < b { past_group(cx.toks, a + 1) } else { b }
+        return Ty.of("func", [if e < b { q.go_type(cx, e, go_type_end(cx.toks, e, b)) } else { Ty.of("tuple", []) }])
+    }
+    if t.h == GO_STRUCT { return Ty.builtin("struct") }
+    if t.h == GO_INTERFACE { return Ty.builtin("interface") }
+    let hit = q.name(cx, t.h, t.at)
+    let i = a + 1
+    let ty = hit.ty
+    if i + 1 < b && is_punct(cx.toks[i], DOT) {
+        ty = q.member(ty, cx.toks[i + 1].h, cx.file).ty
+        i += 2
+    }
+    ty = ty.instance()
+    if i < b && is_punct(cx.toks[i], LB) && ty.k == TY_INST {
+        let e = past_group(cx.toks, i)
+        let parts = split_commas(cx.toks, i + 1, e - 1)
+        let args: Vec<Ty> = []
+        for k in 0..parts.len() - 1 { args.push(q.go_type(cx, parts[k], parts[k + 1] - 1)) }
+        ty.args = args
+    }
+    ty
+}

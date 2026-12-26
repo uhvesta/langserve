@@ -1,0 +1,304 @@
+/// Questions about a position in a document.
+namespace langserve
+
+/// A deep parse with its tokens: what position queries work on.
+pub struct Doc {
+    pub file: u32
+    pub lang: Lang
+    pub src: Vec<u8>
+    pub toks: Vec<Tok>
+    pub f: File
+    pub order: Vec<u32>
+}
+
+pub fn Doc.open(file: u32, lang: Lang, move src: Vec<u8>) -> Doc {
+    let sc = Scratch.new()
+    let f = parse(lang, src, true, mut sc)
+    let order = local_order(f.locals)
+    let Scratch { toks, .. } = move sc
+    Doc { file, lang, src, toks, f, order }
+}
+
+pub fn Doc.cx(d: Doc) -> Cx from { d } {
+    Cx { src: d.src.view_of(), toks: d.toks.view_of(), locals: d.f.locals.view_of(), order: d.order.view_of(), file: d.file, lang: d.lang, owner: NONE, env: Env {}, doc: true }
+}
+
+pub fn Doc.tok_text(d: Doc, i: u64) -> str { std.text.from_utf8_lossy(d.src[d.toks[i].at.to_u64()..d.toks[i].end.to_u64()]) }
+
+/// The token at byte `pos`, preferring an identifier that ends there.
+pub fn Doc.tok_at(d: Doc, pos: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = d.toks.len() - 1
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if d.toks[m].end <= pos { lo = m + 1 } else { hi = m }
+    }
+    if lo > 0 && d.toks[lo - 1].end == pos && d.toks[lo - 1].kind == T_IDENT && !(d.toks[lo].kind == T_IDENT && d.toks[lo].at <= pos) { return lo - 1 }
+    lo
+}
+
+/// The opener matching the closer at `i`, scanning back.
+priv fn back_group(toks: [Tok], i: u64) -> u64 {
+    let d: u64 = 0
+    let k = i
+    loop {
+        if is_close(toks[k]) { d += 1 } else if is_open(toks[k]) {
+            d -= 1
+            if d == 0 { return k }
+        }
+        if k == 0 || i - k > 20000 { return k }
+        k -= 1
+    }
+}
+
+/// Where the receiver expression that ends at token `e` begins.
+pub fn receiver_start(toks: [Tok], e: u64, lang: Lang) -> u64 {
+    let i = e
+    loop {
+        let t = toks[i]
+        if is_close(t) {
+            i = back_group(toks, i)
+            if i == 0 { return 0 }
+            let b = toks[i - 1]
+            // What a group can follow: a callee, an index base, a composite literal's type.
+            if b.kind == T_IDENT && !is_keyword(lang, b.h) || is_close(b) && !is_punct(b, RC) {
+                i -= 1
+                continue
+            }
+            if is_punct(b, BANG) && lang is .Rust && i > 1 {
+                i -= 2
+                continue
+            }
+        } else if is_punct(t, QUES) && i > 0 {
+            i -= 1
+            continue
+        } else if t.kind != T_IDENT && t.kind != T_STR && t.kind != T_NUM && t.kind != T_CHAR { return i }
+        if i >= 2 && (is_punct(toks[i - 1], DOT) || is_punct(toks[i - 1], PATHSEP)) {
+            i -= 2
+            continue
+        }
+        if i >= 1 && lang is .Java && toks[i - 1].kind == T_IDENT && toks[i - 1].h == KW_NEW { return i - 1 }
+        return i
+    }
+}
+
+/// What the identifier (or path string) at token `i` refers to.
+pub fn Q.at(mut q: Q, d: Doc, i: u64) -> Hit {
+    let t = d.toks[i]
+    let cx = d.cx()
+    // Import statements resolve through the import they belong to.
+    for m in d.f.imports {
+        if m.at <= t.at && t.end <= m.end && !(d.lang is .Python && t.kind != T_IDENT) { return q.import_at(d, m, t) }
+        if m.alias.len > 0 && t.h == m.alias_h && t.at > m.end && t.at < m.end + 8 { return q.import_at(d, m, t) }
+        if d.lang is .Go && m.alias.len > 0 && t.h == m.alias_h && t.end + 1 >= m.at && t.end <= m.at { return q.import_at(d, m, t) }
+    }
+    if d.lang is .Starlark && t.kind == T_STR { return q.label_hit(d, t) }
+    if t.kind != T_IDENT { return Hit.none() }
+    // A declaration names itself.
+    for k in 0..d.f.syms.len() { if d.f.syms[k].at == t.at && d.f.syms[k].h == t.h && d.f.syms[k].kind != K_IMPL { return q.sym_hit(Ref { file: d.file, sym: k.to_u32() }, []) } }
+    if is_keyword(d.lang, t.h) && t.h != KW_THIS && t.h != KW_SUPER && t.h != KW_BIGSELF && t.h != KW_SELF && t.h != RS_CRATE { return Hit.none() }
+    let n = d.toks[if i + 1 < d.toks.len() { i + 1 } else { i }]
+    let args = argc(d.toks, i + 1)
+    if d.lang is .Java {
+        if is_punct(n, LT) && i > 0 && d.toks[i - 1].kind == T_IDENT && d.toks[i - 1].h == KW_NEW { args = NONE }
+        if i > 0 && is_punct(d.toks[i - 1], AT) { args = NONE }
+    }
+    if i >= 2 && (is_punct(d.toks[i - 1], DOT) || is_punct(d.toks[i - 1], PATHSEP)) {
+        let prev = d.toks[i - 2]
+        if d.lang is .Java && is_punct(d.toks[i - 1], PATHSEP) { args = ANY_ARGC }
+        let s = receiver_start(d.toks, i - 2, d.lang)
+        if d.lang is .Java && s > 0 && d.toks[s].kind == T_IDENT && d.toks[s].h == KW_NEW && is_ident_run(d.toks, s + 1, i) { args = NONE }
+        if prev.kind == T_IDENT || is_close(prev) || prev.kind == T_STR || is_punct(prev, QUES) {
+            let ty = Ty {}
+            if d.lang is .Rust && is_punct(d.toks[i - 1], PATHSEP) && prev.kind == T_IDENT { ty = q.expr(cx, s, i - 1) }
+            else {
+                let r = q.unary(cx, s, i - 1)
+                if r.1 >= i - 1 { ty = r.0 }
+            }
+            q.argc = args
+            let h = q.member(ty, t.h, d.file)
+            q.argc = NONE
+            if h.found() || !(d.lang is .Java) || ty.known() { return h }
+            // Perhaps a qualified type name: `java.util.List`.
+            let dotted = std.text.from_utf8_lossy(d.src[d.toks[s].at.to_u64()..t.end.to_u64()])
+            if t.end - d.toks[s].at < 200 && is_ident_run(d.toks, s, i) && dotted.byte(0) >= 'a' {
+                let c = q.java_class(dotted)
+                if c.file != NONE { return q.sym_hit(c, []) }
+            }
+            return Hit.none()
+        }
+        return Hit.none()
+    }
+    // Labels and keys that name a member of something else.
+    if (d.lang is .Go || d.lang is .Rust) && is_punct(n, COLON) {
+        let b = i
+        while b > 0 && !is_open(d.toks[b]) { b = if is_close(d.toks[b]) { back_group(d.toks, b) } else { b }; if b > 0 { b -= 1 } }
+        if is_punct(d.toks[b], LC) && b > 0 {
+            let e = b - 1
+            if d.toks[e].kind == T_IDENT && !is_keyword(d.lang, d.toks[e].h) || is_punct(d.toks[e], RB) {
+                let s = receiver_start(d.toks, e, d.lang)
+                let ty = q.expr(cx, s, b).instance()
+                if ty.k == TY_INST {
+                    let u = q.member(ty, t.h, d.file)
+                    if u.found() { return u }
+                }
+            }
+        }
+    }
+    if d.lang is .Python || d.lang is .Starlark {
+        if is_punct(n, EQ) && i > 0 && (is_punct(d.toks[i - 1], LP) || is_punct(d.toks[i - 1], COMMA)) {
+            let b = i
+            while b > 0 && !is_open(d.toks[b]) { b = if is_close(d.toks[b]) { back_group(d.toks, b) } else { b }; if b > 0 { b -= 1 } }
+            if is_punct(d.toks[b], LP) && b > 0 { return Hit.none() }
+        }
+    }
+    q.argc = args
+    let h = q.name(cx, t.h, t.at)
+    q.argc = NONE
+    if d.lang is .Java && !h.found() && args != NONE {
+        // A constructor call names the class.
+        let c = q.name(cx, t.h, t.at)
+        if c.def == DEF_SYM {
+            q.pick_ctor(mut c, args)
+            return c
+        }
+    }
+    h
+}
+
+/// The constructor a `new` expression runs, when the class declares one that fits.
+priv fn Q.pick_ctor(q: Q, mut c: Hit, args: u32) {
+    let f = q.w.x.files[c.r.file.to_u64()].file
+    for i in c.r.sym.to_u64()..f.syms.len() {
+        let y = f.syms[i]
+        if y.start > f.syms[c.r.sym.to_u64()].end { return }
+        if y.kind == K_CTOR && y.parent == c.r.sym && args >= y.pmin.to_u32() && (y.pmax == 255 || args <= y.pmax.to_u32()) {
+            c.more.push(c.r)
+            c.r = Ref { file: c.r.file, sym: i.to_u32() }
+            return
+        }
+    }
+}
+
+priv fn is_ident_run(toks: [Tok], a: u64, b: u64) -> bool {
+    for i in a..b { if toks[i].kind != T_IDENT && !is_punct(toks[i], DOT) { return false } }
+    true
+}
+
+priv fn Q.import_at(mut q: Q, d: Doc, m: Imp, t: Tok) -> Hit {
+    let path = d.f.str_of(m.path)
+    match d.lang {
+        .Go => {
+            if q.go_dir(d.file, path) is .Some(dir) { return Hit { def: DEF_FILE, path: dir.clone(), ty: Ty { k: TY_PKG, name: "go:$dir" } } }
+            Hit.none()
+        }
+        .Java => {
+            // Up to and including the segment under the cursor.
+            let text = std.text.from_utf8_lossy(d.src[m.at.to_u64()..t.end.to_u64()])
+            let r = q.java_class(text)
+            if r.file != NONE { return q.sym_hit(r, []) }
+            if m.flags & I_STATIC != 0 && m.name.len > 0 {
+                let c = q.java_class(path)
+                if c.file != NONE {
+                    q.argc = ANY_ARGC
+                    let h = q.java_member_of(Ty { k: TY_TYPE, r: c }, t.h, 0)
+                    q.argc = NONE
+                    return h
+                }
+            }
+            Hit.none()
+        }
+        .Python => {
+            let whole = m
+            if m.name.len > 0 {
+                // Is the cursor on the module part?
+                if t.at < m.at || (m.path.len > 0 && false) { whole.name = Txt {} }
+            } else {
+                // `import a.b.c`: the prefix that ends at the cursor.
+                let upto = std.text.from_utf8_lossy(d.src[m.at.to_u64()..t.end.to_u64()])
+                let r = q.py_module(d.file, upto, 0)
+                return if r.0.len() > 0 { Hit { def: DEF_FILE, path: r.0, ty: Ty { k: TY_PKG, name: "py:${r.0}" } } } else { Hit.none() }
+            }
+            q.py_import(d.file, whole)
+        }
+        .Rust => {
+            let name = d.f.str_of(m.name)
+            let full = if name.len() == 0 { path.clone() } else if path.len() == 0 { name.clone() } else { "$path::$name" }
+            let scope = q.rust_scope(d.file, enclosing(q.w.x.files[d.file.to_u64()].file, t.at))
+            // The segment under the cursor may sit in the middle of the path.
+            let segs = std.text.split(full, "::")
+            let want = std.text.from_utf8_lossy(d.src[t.at.to_u64()..t.end.to_u64()])
+            let upto = ""
+            for s in segs {
+                if upto.len() > 0 { upto.push("::") }
+                upto.push(s)
+                if s == want { break }
+            }
+            q.rust_path(d.file, scope, upto, 0)
+        }
+        .Starlark => {
+            if m.name.len == 0 { return q.label_file(d.file, path) }
+            let s = q.star_name(d.file, m.alias_h)
+            if s.def == DEF_FILE && s.path.len() == 0 { q.label_file(d.file, path) } else { s }
+        }
+    }
+}
+
+priv fn Q.label_file(mut q: Q, file: u32, label: str) -> Hit {
+    let l = q.label(file, label)
+    if l.path.len() == 0 { return Hit.none() }
+    if q.w.x.find(l.path) is .Some(_) { return Hit { def: DEF_FILE, path: l.path } }
+    if q.tried(.File(l.path.clone())) { return Hit.absent() }
+    q.need(.File(l.path.clone()))
+    Hit.none()
+}
+
+/// A string in a BUILD or bzl file: a target, a file, or nothing.
+priv fn Q.label_hit(mut q: Q, d: Doc, t: Tok) -> Hit {
+    if t.end - t.at < 3 { return Hit.none() }
+    let s = std.text.from_utf8_lossy(d.src[t.at.to_u64() + 1..t.end.to_u64() - 1])
+    if s.contains(" ") || s.contains("\"") || s.contains("*") { return Hit.none() }
+    let explicit = s.starts_with(":") || s.starts_with("//") || s.starts_with("@")
+    let l = q.label(d.file, s)
+    if l.path.len() == 0 { return Hit.none() }
+    let sure = false
+    if q.build_file(l) is .Some(f) {
+        let h = hash(std.bytes.of_str(l.name))
+        for r in q.w.x.named(h) { if r.file == f && q.w.x.sym(r).kind == K_TARGET { return q.sym_hit(r, []) } }
+        // Macros declare targets we cannot see, so a miss proves nothing.
+        sure = false
+    } else {
+        let dir = if l.pkg == "" { l.root.clone() } else { "${l.root}/${l.pkg}" }
+        for n in ["BUILD.bazel", "BUILD"] { q.need(.File("$dir/$n")) }
+    }
+    if q.w.x.find(l.path) is .Some(_) { return Hit { def: DEF_FILE, path: l.path } }
+    if explicit && sure { Hit.absent() } else if explicit { Hit { def: DEF_FILE, path: "" } } else { Hit.none() }
+}
+
+
+const GO_KW: [u32; 25] = [hash(b"break"), hash(b"case"), hash(b"chan"), hash(b"const"), hash(b"continue"), hash(b"default"), hash(b"defer"), hash(b"else"),
+    hash(b"fallthrough"), hash(b"for"), hash(b"func"), hash(b"go"), hash(b"goto"), hash(b"if"), hash(b"import"), hash(b"interface"), hash(b"map"),
+    hash(b"package"), hash(b"range"), hash(b"return"), hash(b"select"), hash(b"struct"), hash(b"switch"), hash(b"type"), hash(b"var")]
+const PY_KW: [u32; 35] = [hash(b"False"), hash(b"None"), hash(b"True"), hash(b"and"), hash(b"as"), hash(b"assert"), hash(b"async"), hash(b"await"),
+    hash(b"break"), hash(b"class"), hash(b"continue"), hash(b"def"), hash(b"del"), hash(b"elif"), hash(b"else"), hash(b"except"), hash(b"finally"),
+    hash(b"for"), hash(b"from"), hash(b"global"), hash(b"if"), hash(b"import"), hash(b"in"), hash(b"is"), hash(b"lambda"), hash(b"nonlocal"), hash(b"not"),
+    hash(b"or"), hash(b"pass"), hash(b"raise"), hash(b"return"), hash(b"try"), hash(b"while"), hash(b"with"), hash(b"yield")]
+const RS_KW: [u32; 38] = [hash(b"as"), hash(b"async"), hash(b"await"), hash(b"break"), hash(b"const"), hash(b"continue"), hash(b"crate"), hash(b"dyn"),
+    hash(b"else"), hash(b"enum"), hash(b"extern"), hash(b"false"), hash(b"fn"), hash(b"for"), hash(b"if"), hash(b"impl"), hash(b"in"), hash(b"let"),
+    hash(b"loop"), hash(b"match"), hash(b"mod"), hash(b"move"), hash(b"mut"), hash(b"pub"), hash(b"ref"), hash(b"return"), hash(b"self"), hash(b"Self"),
+    hash(b"static"), hash(b"struct"), hash(b"super"), hash(b"trait"), hash(b"true"), hash(b"type"), hash(b"unsafe"), hash(b"use"), hash(b"where"), hash(b"while")]
+const JV_KW: [u32; 53] = [hash(b"abstract"), hash(b"assert"), hash(b"boolean"), hash(b"break"), hash(b"byte"), hash(b"case"), hash(b"catch"), hash(b"char"),
+    hash(b"class"), hash(b"const"), hash(b"continue"), hash(b"default"), hash(b"do"), hash(b"double"), hash(b"else"), hash(b"enum"), hash(b"extends"),
+    hash(b"false"), hash(b"final"), hash(b"finally"), hash(b"float"), hash(b"for"), hash(b"goto"), hash(b"if"), hash(b"implements"), hash(b"import"),
+    hash(b"instanceof"), hash(b"int"), hash(b"interface"), hash(b"long"), hash(b"native"), hash(b"new"), hash(b"null"), hash(b"package"), hash(b"private"),
+    hash(b"protected"), hash(b"public"), hash(b"return"), hash(b"short"), hash(b"static"), hash(b"strictfp"), hash(b"super"), hash(b"switch"),
+    hash(b"synchronized"), hash(b"this"), hash(b"throw"), hash(b"throws"), hash(b"transient"), hash(b"true"), hash(b"try"), hash(b"void"), hash(b"volatile"), hash(b"while")]
+
+pub fn is_keyword(lang: Lang, h: u32) -> bool {
+    match lang {
+        .Go => has(GO_KW, h)
+        .Java => has(JV_KW, h)
+        .Python | .Starlark => has(PY_KW, h)
+        .Rust => has(RS_KW, h)
+    }
+}

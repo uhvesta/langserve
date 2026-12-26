@@ -1,0 +1,452 @@
+/// Editor features as questions over a `Q`: definition, hover, references, completion, signature
+/// help and symbol search.
+namespace langserve
+
+/// Opens an indexed file for position queries.
+pub fn Q.doc(mut q: Q, file: u32) -> Option<Doc> {
+    let lang = q.w.x.files[file.to_u64()].file.lang
+    if q.text(file) is .Some(t) { .Some(Doc.open(file, lang, move t)) } else { .None }
+}
+
+pub fn Index.loc(x: Index, r: Ref) -> Loc {
+    let y = x.sym(r)
+    Loc { path: x.path(r.file), at: y.at, end: y.at + y.name.len }
+}
+
+/// Every place a hit points to, best first.
+pub fn Q.locs(mut q: Q, d: Doc, h: Hit) -> Vec<Loc> {
+    let out: Vec<Loc> = []
+    if h.def == DEF_SYM {
+        // A `mod x;` leads to the file it loads.
+        if q.w.x.sym(h.r).kind == K_MODULE && h.ty.k == TY_PKG && h.ty.r.file != h.r.file && h.ty.r.file != NONE { out.push(Loc { path: q.w.x.path(h.ty.r.file), at: 0, end: 0 }) }
+        else { out.push(q.w.x.loc(h.r)) }
+        for r in h.more { if out.len() < 50 { out.push(q.w.x.loc(r)) } }
+    } else if h.def == DEF_LOCAL {
+        let l = d.f.locals[h.local.to_u64()]
+        out.push(Loc { path: q.w.x.path(d.file), at: l.at, end: l.nend })
+    } else if h.def == DEF_FILE && h.path.len() > 0 {
+        if q.w.x.find(h.path) is .Some(_) { out.push(Loc { path: h.path.clone(), at: 0, end: 0 }) }
+        else {
+            // A directory: the package's namesake or `doc.go`, else its first source.
+            let best = ""
+            for f in q.w.x.dir_files(h.path) {
+                let p = q.w.x.path(f)
+                if p.ends_with("_test.go") { continue }
+                let b = base_of(p)
+                if best == "" || b == "doc.go" || b == "${base_of(h.path)}.go" { best = p }
+            }
+            if best != "" { out.push(Loc { path: best, at: 0, end: 0 }) }
+        }
+    } else if h.def == DEF_BUILTIN && h.r.file != NONE { out.push(q.w.x.loc(h.r)) }
+    out
+}
+
+pub fn Q.definition(mut q: Q, file: u32, pos: u32) -> Vec<Loc> {
+    let d = q.doc(file) ?? return []
+    let i = d.tok_at(pos)
+    let h = q.at(d, i)
+    q.locs(d, h)
+}
+
+/// Where the type of the expression under the cursor is declared.
+pub fn Q.type_definition(mut q: Q, file: u32, pos: u32) -> Vec<Loc> {
+    let d = q.doc(file) ?? return []
+    let h = q.at(d, d.tok_at(pos))
+    let t = if h.ty.k == TY_FUNC { q.call(h.ty) } else { h.ty }
+    if t.k == TY_INST || t.k == TY_TYPE { [q.w.x.loc(t.r)] } else { [] }
+}
+
+/// The declaration's header as written, without its body.
+pub fn header(f: File, src: [u8], sym: u32) -> str {
+    let y = f.syms[sym.to_u64()]
+    let a = y.start.to_u64()
+    let b = y.head.to_u64()
+    if y.kind == K_FIELD || y.kind == K_VAR || y.kind == K_CONST || y.kind == K_VARIANT || y.kind == K_ALIAS || y.kind == K_TARGET {
+        b = y.end.to_u64()
+        // Only the first line of a long initialiser.
+        let n = a
+        while n < b && n < src.len && src[n] != '\n' { n += 1 }
+        b = n
+    }
+    if b > src.len { b = src.len }
+    if a >= b { return f.sym_name(sym) }
+    let s = std.text.from_utf8_lossy(src[a..b]).trim()
+    // Attributes and annotations on their own lines say nothing about the signature.
+    let out = ""
+    for l in std.text.split(s, "\n") {
+        let t = l.trim()
+        if out == "" && (t.starts_with("#[") || (t.starts_with("@") && !t.starts_with("@interface") && !t.contains("("))) { continue }
+        if out != "" { out.push("\n") }
+        out.push(l.trim_end())
+    }
+    if out.ends_with("{") { out = out[0..out.len() - 1].trim_end() }
+    if out.len() > 1500 { out = "${std.text.from_utf8_lossy(std.bytes.of_str(out)[0..1500])}..." }
+    out
+}
+
+/// The documentation attached to a declaration, without comment markers.
+pub fn doc_comment(f: File, src: [u8], sym: u32) -> str {
+    let y = f.syms[sym.to_u64()]
+    if f.lang is .Python || f.lang is .Starlark {
+        if !is_callable(y.kind) && !is_type_kind(y.kind) { return "" }
+        let i = y.head.to_u64()
+        while i < src.len && (src[i] == ' ' || src[i] == '\n' || src[i] == '\t' || src[i] == '\r' || src[i] == ':') { i += 1 }
+        while i < src.len && (src[i] == 'r' || src[i] == 'R') && i + 1 < src.len && src[i + 1] == '"' { i += 1 }
+        if i + 6 > src.len || !(src[i] == '"' || src[i] == '\'') || src[i + 1] != src[i] || src[i + 2] != src[i] { return "" }
+        let c = src[i]
+        let a = i + 3
+        let b = a
+        while b + 2 < src.len && !(src[b] == c && src[b + 1] == c && src[b + 2] == c) { b += 1 }
+        let o = ""
+        for l in std.text.split(std.text.from_utf8_lossy(src[a..b]), "\n") { o.push(l.trim()); o.push("\n") }
+        return o.trim()
+    }
+    // Lines directly above, bottom up.
+    let lines: Vec<str> = []
+    let e = y.start.to_u64()
+    if e > src.len { return "" }
+    while e > 0 && src[e - 1] != '\n' { e -= 1 }
+    let block = false
+    while e > 0 && lines.len() < 400 {
+        let b = e - 1
+        let a = b
+        while a > 0 && src[a - 1] != '\n' { a -= 1 }
+        let l = std.text.from_utf8_lossy(src[a..b]).trim()
+        if block {
+            let done = l.starts_with("/*")
+            let t = if done { strip(l, "/*") } else { l }
+            lines.push(strip(t, "*").trim())
+            if done { break }
+        } else if l.ends_with("*/") && !(f.lang is .Python) {
+            let t = l[0..l.len() - 2].trim()
+            if l.starts_with("/*") { lines.push(strip(strip(t, "/*"), "*").trim()); break }
+            lines.push(strip(t, "*").trim())
+            block = true
+        } else if l.starts_with("//") { lines.push(strip(strip(l, "//"), "/").trim()) }
+        else if l.starts_with("#[") || l.starts_with("@") { }
+        else { break }
+        e = a
+    }
+    lines.reverse()
+    std.text.join(lines, "\n").trim()
+}
+
+fn strip(s: str, p: str) -> str {
+    let i: u64 = 0
+    while p.len() > 0 && s[i..].starts_with(p) { i += p.len() }
+    s[i..].clone()
+}
+
+/// How deep failure analysis follows calls from a hover.
+pub const FX_DEPTH: u32 = 3
+
+pub fn Q.hover(mut q: Q, file: u32, pos: u32) -> Option<Hover> {
+    let d = q.doc(file) ?? return .None
+    let i = d.tok_at(pos)
+    let t = d.toks[i]
+    let h = q.at(d, i)
+    if !h.found() { return .None }
+    let o = Hover { at: t.at, end: t.end, lang: d.lang, code: "", doc: "", fails: "", ty: "" }
+    if h.def == DEF_LOCAL {
+        let l = d.f.locals[h.local.to_u64()]
+        let ty = h.ty.show(q.w.x)
+        if l.ty_b > l.ty_a { ty = std.text.from_utf8_lossy(d.src[d.toks[l.ty_a.to_u64()].at.to_u64()..d.toks[l.ty_b.to_u64() - 1].end.to_u64()]) }
+        o.code = "${if l.param { "parameter" } else { "variable" }} ${d.tok_text(i)}: $ty"
+        o.ty = ty
+        return .Some(o)
+    }
+    if h.r.file == NONE {
+        o.code = if h.def == DEF_FILE { "module ${h.path}" } else { h.path.clone() }
+        if h.def == DEF_FILE && h.path == "" { return .None }
+        return .Some(o)
+    }
+    let u = q.describe(h.r) ?? return .None
+    o.code = u.code
+    o.doc = u.doc
+    o.fails = u.fails
+    o.ty = u.ty
+    o.lang = u.lang
+    .Some(o)
+}
+
+/// Everything worth saying about a declaration: header, documentation, inferred result type and
+/// how it can fail.
+pub fn Q.describe(mut q: Q, r: Ref) -> Option<Hover> {
+    let y = q.w.x.sym(r)
+    let src = q.text(r.file) ?? return .None
+    let lang = q.w.x.files[r.file.to_u64()].file.lang
+    let o = Hover { at: y.at, end: y.at + y.name.len, lang, code: "", doc: "", fails: "", ty: "" }
+    o.code = header(q.w.x.files[r.file.to_u64()].file, src, r.sym)
+    o.doc = doc_comment(q.w.x.files[r.file.to_u64()].file, src, r.sym)
+    q.fuel = 4000
+    let t = q.sym_ty(r, [])
+    if t.k == TY_FUNC { t = q.call(t) }
+    if t.known() && !is_type_kind(y.kind) { o.ty = t.show(q.w.x) }
+    if is_callable(y.kind) { o.fails = q.effects(r, FX_DEPTH).show(lang) }
+    .Some(o)
+}
+
+/// One use of a name. `sure` is false when it could not be resolved either way.
+pub struct Use { pub loc: Loc, pub sure: bool }
+
+/// Uses of `target` (named `h`) in one file.
+pub fn Q.uses_in(mut q: Q, d: Doc, target: Ref, h: u32, mut out: Vec<Use>) {
+    let path = q.w.x.path(d.file)
+    for i in 0..d.toks.len() {
+        let t = d.toks[i]
+        let quoted = t.kind == T_STR && d.lang is .Starlark && q.w.x.sym(target).kind == K_TARGET
+        if !(t.kind == T_IDENT && t.h == h) && !quoted { continue }
+        q.fuel = 4000
+        let u = q.at(d, i)
+        if quoted {
+            if u.r == target { out.push(Use { loc: Loc { path: path.clone(), at: t.at + 1, end: t.end - 1 }, sure: true }) }
+            continue
+        }
+        let same = u.r == target || u.more.contains(target) || (u.def == DEF_SYM && q.kin(u.r, target))
+        // Unresolved member access could be this one; resolved elsewhere is not.
+        if same || (u.def == DEF_NONE && q.plausible(d, i, target)) { out.push(Use { loc: Loc { path: path.clone(), at: t.at, end: t.end }, sure: same }) }
+    }
+}
+
+/// An unresolved use can only be of a member when it is spelled as one, and the reverse.
+priv fn Q.plausible(q: Q, d: Doc, i: u64, target: Ref) -> bool {
+    let y = q.w.x.sym(target)
+    let dot = i > 0 && (is_punct(d.toks[i - 1], DOT) || is_punct(d.toks[i - 1], PATHSEP))
+    let member = y.own != 0 || y.kind == K_METHOD || y.kind == K_FIELD
+    if q.w.x.files[target.file.to_u64()].file.lang != d.lang { return false }
+    dot == member || (dot && y.parent == NONE && d.lang is .Rust)
+}
+
+/// Whether two declarations are the same method seen through an override.
+priv fn Q.kin(mut q: Q, a: Ref, b: Ref) -> bool {
+    let x = q.w.x.sym(a)
+    let y = q.w.x.sym(b)
+    if x.h != y.h || x.kind != K_METHOD || y.kind != K_METHOD || x.pmin != y.pmin || x.parent == NONE || y.parent == NONE { return false }
+    let ta = Ty { k: TY_INST, r: Ref { file: a.file, sym: x.parent } }
+    let tb = Ty { k: TY_INST, r: Ref { file: b.file, sym: y.parent } }
+    if q.w.x.files[a.file.to_u64()].file.lang is .Rust { return false }
+    q.is_sub(ta, tb, 0) || q.is_sub(tb, ta, 0)
+}
+
+pub struct Item { pub name: str, pub kind: u8, pub detail: str }
+
+/// What can follow the cursor: members after a dot, else everything in scope.
+pub fn Q.complete(mut q: Q, file: u32, pos: u32) -> Vec<Item> {
+    let d = q.doc(file) ?? return []
+    let i = d.tok_at(pos)
+    let prefix = ""
+    if d.toks[i].at >= pos && i > 0 { i -= 1 }
+    if d.toks[i].kind == T_IDENT && d.toks[i].at < pos && pos <= d.toks[i].end {
+        prefix = std.text.from_utf8_lossy(d.src[d.toks[i].at.to_u64()..pos.to_u64()])
+        if i > 0 { i -= 1 }
+    }
+    let out: Vec<Item> = []
+    let seen: Set<str> = Set.new()
+    let dot = d.toks[i]
+    if i > 0 && dot.end <= pos && (is_punct(dot, DOT) || is_punct(dot, PATHSEP)) {
+        let s = receiver_start(d.toks, i - 1, d.lang)
+        let r = q.unary(d.cx(), s, i)
+        q.members_into(r.0, prefix, 0, mut out, mut seen)
+        return out
+    }
+    for k in 0..d.f.locals.len() {
+        let l = d.f.locals[k]
+        if l.from > pos || pos >= l.to { continue }
+        let n = std.text.from_utf8_lossy(d.src[l.at.to_u64()..l.nend.to_u64()])
+        if n.starts_with(prefix) && !seen.contains(n) {
+            seen.insert(n.clone())
+            out.push(Item { name: n, kind: K_VAR, detail: if out.len() < 60 { q.local_ty(d.cx(), k.to_u32()).show(q.w.x) } else { "" } })
+        }
+    }
+    // This file, its package, its imports.
+    let peers: Vec<u32> = [file]
+    if d.lang is .Go || d.lang is .Java { for f in q.w.x.dir_files(dir_of(q.w.x.path(file))) { if f != file { peers.push(f) } } }
+    for p in peers {
+        let f = q.w.x.files[p.to_u64()].file
+        if f.lang != d.lang { continue }
+        for k in 0..f.syms.len() {
+            let y = f.syms[k]
+            if y.parent != NONE || y.kind == K_METHOD || y.kind == K_IMPL || y.kind == K_TARGET { continue }
+            push_item(f, k.to_u32(), prefix, mut out, mut seen)
+        }
+    }
+    let o = enclosing(q.w.x.files[file.to_u64()].file, pos)
+    let t = enclosing_type(q.w.x.files[file.to_u64()].file, o)
+    if t != NONE && d.lang is .Java { q.members_into(Ty { k: TY_INST, r: Ref { file, sym: t } }, prefix, 0, mut out, mut seen) }
+    for m in d.f.imports {
+        let n = if m.alias.len > 0 { d.f.str_of(m.alias) } else if m.name.len > 0 { d.f.str_of(m.name) } else { last_seg(d.f.str_of(m.path)) }
+        if m.flags & I_STAR == 0 && n.starts_with(prefix) && !seen.contains(n) {
+            seen.insert(n.clone())
+            out.push(Item { name: n, kind: K_MODULE, detail: d.f.str_of(m.path) })
+        }
+    }
+    out
+}
+
+fn last_seg(p: str) -> str {
+    let i = p.len()
+    while i > 0 && p.byte(i - 1) != '/' && p.byte(i - 1) != '.' && p.byte(i - 1) != ':' { i -= 1 }
+    p[i..].clone()
+}
+
+priv fn push_item(f: File, i: u32, prefix: str, mut out: Vec<Item>, mut seen: Set<str>) {
+    let n = f.sym_name(i)
+    if !n.starts_with(prefix) || seen.contains(n) || out.len() >= 2000 { return }
+    seen.insert(n.clone())
+    let y = f.syms[i.to_u64()]
+    let ty = f.str_of(y.ty)
+    out.push(Item { name: n, kind: y.kind, detail: if ty.starts_with("=") { "" } else { ty } })
+}
+
+priv fn Q.members_into(mut q: Q, t: Ty, prefix: str, depth: u64, mut out: Vec<Item>, mut seen: Set<str>) {
+    if depth > 8 || q.burn() { return }
+    if t.k == TY_PKG {
+        let files: Vec<u32> = []
+        let scope = NONE
+        if t.r.file != NONE { files.push(t.r.file); scope = t.r.sym }
+        else if t.name.starts_with("go:") { files = q.w.x.dir_files(t.name[3..]) }
+        else if t.name.starts_with("py:") { if q.w.x.find(t.name[3..]) is .Some(f) { files.push(f) } }
+        for p in files {
+            let f = q.w.x.files[p.to_u64()].file
+            for k in 0..f.syms.len() {
+                let y = f.syms[k]
+                if y.parent != scope || y.kind == K_IMPL || y.kind == K_METHOD { continue }
+                // Go exports by capital letter.
+                if f.lang is .Go && (f.bytes(y.name).len == 0 || f.bytes(y.name)[0] < 'A' || f.bytes(y.name)[0] > 'Z') { continue }
+                push_item(f, k.to_u32(), prefix, mut out, mut seen)
+            }
+        }
+        return
+    }
+    if t.k == TY_BUILTIN || t.k == TY_BUILTIN_TYPE {
+        let n = match t.name { "map" => "dict", _ => t.name.clone() }
+        for path in [PY_STUB, RS_STUB] { if q.w.x.find(path) is .Some(f) {
+            for r in q.w.x.members_of(hash(std.bytes.of_str(if path == RS_STUB { t.name } else { n }))) { if r.file == f { push_item(q.w.x.files[f.to_u64()].file, r.sym, prefix, mut out, mut seen) } }
+        } }
+        return
+    }
+    if t.k != TY_INST && t.k != TY_TYPE { return }
+    let y = q.w.x.sym(t.r)
+    let dir = q.w.x.files[t.r.file.to_u64()].dir
+    let lang = q.w.x.files[t.r.file.to_u64()].file.lang
+    for r in q.w.x.members_of(y.h) {
+        let z = q.w.x.sym(r)
+        let near = r.file == t.r.file && z.parent == t.r.sym
+        let far = lang is .Go && z.parent == NONE && q.w.x.files[r.file.to_u64()].dir == dir || lang is .Rust && z.parent != NONE && z.parent != t.r.sym
+        if near || far { push_item(q.w.x.files[r.file.to_u64()].file, r.sym, prefix, mut out, mut seen) }
+    }
+    if lang is .Java { let b = q.java_bases(t); for u in b.0 { q.members_into(u, prefix, depth + 1, mut out, mut seen) } }
+    else if lang is .Python { let b = q.py_bases(t); for u in b.0 { q.members_into(u, prefix, depth + 1, mut out, mut seen) } }
+    else if lang is .Go {
+        let f = q.w.x.files[t.r.file.to_u64()].file
+        let emb: Vec<Txt> = []
+        for z in f.syms { if z.parent == t.r.sym && z.flags & S_EMBED != 0 { emb.push(z.ty) } }
+        for e in emb { let u = q.eval_text(t.r.file, t.r.sym, Env {}, e); q.members_into(u, prefix, depth + 1, mut out, mut seen) }
+        if y.kind == K_ALIAS { let u = q.go_underlying(t); if u.k == TY_INST && u.r != t.r { q.members_into(u, prefix, depth + 1, mut out, mut seen) } }
+    }
+}
+
+pub struct Signature { pub label: str, pub doc: str, pub fails: str, pub active: u32 }
+
+/// The call the cursor is inside.
+pub fn Q.signature(mut q: Q, file: u32, pos: u32) -> Option<Signature> {
+    let d = q.doc(file) ?? return .None
+    let i = d.tok_at(pos)
+    while i > 0 && d.toks[i].at >= pos { i -= 1 }
+    let commas: u32 = 0
+    loop {
+        let t = d.toks[i]
+        if is_close(t) && t.end <= pos { i = back_group(d.toks, i) }
+        else if is_punct(t, LP) {
+            if i == 0 || d.toks[i - 1].kind != T_IDENT { return .None }
+            let h = q.at(d, i - 1)
+            if h.def != DEF_SYM { return .None }
+            let u = q.describe(h.r) ?? return .None
+            return .Some(Signature { label: u.code, doc: u.doc, fails: u.fails, active: commas })
+        } else if is_open(t) { return .None }
+        else if is_punct(t, COMMA) { commas += 1 }
+        if i == 0 { return .None }
+        i -= 1
+    }
+}
+
+pub struct Found2 { pub r: Ref, pub score: i64 }
+
+/// Declarations whose name matches `query`: exact, then prefix, then word starts, then substring,
+/// then scattered letters. Case matters only as a tie-break. Workspace files rank first.
+pub fn Index.search(x: Index, query: str, limit: u64) -> Vec<Ref> {
+    let needle: Vec<u8> = std.bytes.of_str(query)
+    // `Type.member` narrows by owner.
+    let cut = needle.len()
+    while cut > 0 && needle[cut - 1] != '.' && needle[cut - 1] != ':' { cut -= 1 }
+    let own: u32 = if cut > 1 { hash(needle[last_start(needle, cut)..trim_sep(needle, cut)]) } else { 0 }
+    let n = needle[cut..]
+    let hits: Vec<Found2> = []
+    for f in 0..x.files.len() {
+        let e = x.files[f]
+        if e.path.starts_with("langserve:") { continue }
+        for i in 0..e.file.syms.len() {
+            let y = e.file.syms[i]
+            if y.kind == K_IMPL || (own != 0 && y.own != own) { continue }
+            let s = score(e.file.bytes(y.name), n)
+            if s <= 0 { continue }
+            if e.external { s -= 500 }
+            if y.parent == NONE { s += 5 }
+            if is_type_kind(y.kind) { s += 4 }
+            if y.flags & (S_TEST | S_LOCAL) != 0 { s -= 20 }
+            hits.push(Found2 { r: Ref { file: f.to_u32(), sym: i.to_u32() }, score: s })
+        }
+    }
+    hits.sort_by { a, b => b.score.cmp(a.score) }
+    let out: Vec<Ref> = []
+    for h in hits { if out.len() < limit { out.push(h.r) } }
+    out
+}
+
+fn trim_sep(b: [u8], cut: u64) -> u64 {
+    let i = cut
+    while i > 0 && (b[i - 1] == '.' || b[i - 1] == ':') { i -= 1 }
+    i
+}
+fn last_start(b: [u8], cut: u64) -> u64 {
+    let i = trim_sep(b, cut)
+    while i > 0 && b[i - 1] != '.' && b[i - 1] != ':' { i -= 1 }
+    i
+}
+
+@inline fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+fn score(name: [u8], q: [u8]) -> i64 {
+    if q.len == 0 { return 1 }
+    if q.len > name.len { return 0 }
+    let gap = (name.len - q.len).to_i64()
+    if gap > 100 { gap = 100 }
+    let i: u64 = 0
+    // Contiguous, case-insensitive.
+    while i + q.len <= name.len {
+        let k: u64 = 0
+        let cased = true
+        while k < q.len && low(name[i + k]) == low(q[k]) {
+            if name[i + k] != q[k] { cased = false }
+            k += 1
+        }
+        if k == q.len {
+            let base: i64 = if i == 0 { if gap == 0 { 1000 } else { 700 } } else if word_start(name, i) { 500 } else { 300 }
+            return base - gap + (if cased { 40 } else { 0 })
+        }
+        i += 1
+    }
+    if q.len < 2 { return 0 }
+    // Scattered, each letter starting a word or following the last match.
+    let k: u64 = 0
+    let last = NONE.to_u64()
+    for j in 0..name.len {
+        if k < q.len && low(name[j]) == low(q[k]) && (word_start(name, j) || last + 1 == j) {
+            k += 1
+            last = j
+        }
+    }
+    if k == q.len { 150 - gap } else { 0 }
+}
+
+fn word_start(n: [u8], i: u64) -> bool { i == 0 || n[i - 1] == '_' || (n[i] >= 'A' && n[i] <= 'Z' && !(n[i - 1] >= 'A' && n[i - 1] <= 'Z')) }

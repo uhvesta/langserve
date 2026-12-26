@@ -1,0 +1,610 @@
+/// How a function can fail: the exceptions, error values and panics that leave it. Bodies are
+/// read only when asked, and callees are followed as far as they resolve.
+namespace langserve
+
+pub struct Thrown {
+    /// The exception class, error type, or sentinel value.
+    pub name: str
+    /// The message, or the call it comes through.
+    pub note: str = ""
+    pub file: u32
+    pub at: u32
+    /// Part of the signature rather than inferred.
+    pub declared: bool = false
+    pub ty: Ty = Ty {}
+}
+
+pub struct Effects {
+    pub throws: Vec<Thrown>
+    /// Panics (Go, Rust): possible, but not part of the signature.
+    pub panics: Vec<Thrown>
+    /// Calls that could not be followed. When positive, `throws` may be incomplete.
+    pub unknown: u32
+}
+
+pub fn Effects.none() -> Effects { Effects { throws: [], panics: [], unknown: 0 } }
+
+const FX_THROW: u32 = hash(b"throw")
+const FX_THROWS: u32 = hash(b"throws")
+const FX_TRY: u32 = hash(b"try")
+const FX_CATCH: u32 = hash(b"catch")
+const FX_FINALLY: u32 = hash(b"finally")
+const FX_RAISE: u32 = hash(b"raise")
+const FX_EXCEPT: u32 = hash(b"except")
+const FX_FROM: u32 = hash(b"from")
+const FX_RETURN: u32 = hash(b"return")
+const FX_ERR: u32 = hash(b"Err")
+const FX_ERRORS: u32 = hash(b"errors")
+const FX_ERRORF: u32 = hash(b"Errorf")
+const FX_PANIC: u32 = hash(b"panic")
+const FX_FAIL: u32 = hash(b"fail")
+const FX_UNWRAP: u32 = hash(b"unwrap")
+const FX_EXPECT: u32 = hash(b"expect")
+const FX_PANICS: [u32; 7] = [hash(b"panic"), hash(b"todo"), hash(b"unimplemented"), hash(b"unreachable"), hash(b"assert"), hash(b"assert_eq"), hash(b"assert_ne")]
+const FX_BAILS: [u32; 3] = [hash(b"bail"), hash(b"ensure"), hash(b"anyhow")]
+
+/// Adds `t` unless the same failure is already listed.
+priv fn add(mut v: Vec<Thrown>, move t: Thrown) {
+    for o in v { if o.name == t.name && (o.note == t.note || t.note == "" || o.declared) { return } }
+    if v.len() < 40 { v.push(t) }
+}
+
+/// The failures of function `r`, following calls `depth` levels.
+pub fn Q.effects(mut q: Q, r: Ref, depth: u32) -> Effects {
+    if q.fx.lookup(r) is .Some(e) { return e }
+    // Recursion sees an empty answer, which adds nothing.
+    q.fx.insert(r, Effects.none())
+    if q.budget == 0 { return Effects { throws: [], panics: [], unknown: 1 } }
+    q.budget -= 1
+    let open = q.docs.remove(r.file)
+    if open is .None {
+        let lang = q.w.x.files[r.file.to_u64()].file.lang
+        if q.text(r.file) is .Some(t) { open = .Some(Doc.open(r.file, lang, move t)) }
+        else {
+            let _ = q.fx.remove(r)
+            return Effects { throws: [], panics: [], unknown: 1 }
+        }
+    }
+    if move open is .Some(d) {
+        let e = q.scan_body(d, r.sym, depth)
+        q.docs.insert(r.file, move d)
+        q.fx.insert(r, e.clone())
+        return e
+    }
+    Effects.none()
+}
+
+priv fn Q.scan_body(mut q: Q, d: Doc, sym: u32, depth: u32) -> Effects {
+    let e = Effects.none()
+    if sym.to_u64() >= d.f.syms.len() { return e }
+    let y = d.f.syms[sym.to_u64()]
+    let a = d.tok_at(y.at)
+    let b = d.tok_at(y.end)
+    while b > a && d.toks[b].at >= y.end { b -= 1 }
+    b += 1
+    let h = a
+    while h < b && d.toks[h].at < y.head { h += 1 }
+    match d.lang {
+        .Java => q.java_fx(d, y, a, h, b, depth, mut e)
+        .Python | .Starlark => q.py_fx(d, sym, h, b, depth, mut e)
+        .Go => q.go_fx(d, y, a, h, b, depth, mut e)
+        .Rust => q.rust_fx(d, sym, h, b, depth, mut e)
+    }
+    e
+}
+
+/// A `try` block's extent in bytes and the classes its handlers take. `all` catches everything.
+priv struct Guard { from: u32, to: u32, tys: Vec<Ty>, names: Vec<str>, all: bool }
+
+pub fn Q.is_sub(mut q: Q, t: Ty, u: Ty, depth: u64) -> bool {
+    if t.k != TY_INST || u.k != TY_INST { return false }
+    if t.r == u.r { return true }
+    if depth > 16 || q.burn() { return false }
+    let b = if q.w.x.files[t.r.file.to_u64()].file.lang is .Java { q.java_bases(t) } else { q.py_bases(t) }
+    for x in b.0 { if q.is_sub(x, u, depth + 1) { return true } }
+    false
+}
+
+priv fn Q.caught(mut q: Q, gs: Vec<Guard>, t: Thrown, at: u32) -> bool {
+    for g in gs {
+        if at < g.from || at >= g.to { continue }
+        if g.all { return true }
+        for n in g.names { if n == t.name { return true } }
+        for u in g.tys { if q.is_sub(t.ty, u, 0) { return true } }
+    }
+    false
+}
+
+/// Whether token `i` is a call of something, and not a declaration or a keyword.
+priv fn is_call(d: Doc, i: u64) -> bool {
+    d.toks[i].kind == T_IDENT && is_punct(d.toks[i + 1], LP) && !is_keyword(d.lang, d.toks[i].h)
+}
+
+/// Adds what the call at `i` can throw, minus what is caught there.
+priv fn Q.through(mut q: Q, d: Doc, i: u64, gs: Vec<Guard>, depth: u32, mut e: Effects) {
+    q.fuel = 4000
+    let hit = q.at(d, i)
+    if hit.def != DEF_SYM {
+        if hit.def != DEF_BUILTIN { e.unknown += 1 }
+        return
+    }
+    let y = q.w.x.sym(hit.r)
+    let to = hit.r
+    if is_type_kind(y.kind) {
+        // Construction runs `__init__`; Java's constructor was already picked when declared.
+        if !(d.lang is .Python) { return }
+        let m = q.py_member(Ty { k: TY_INST, r: hit.r }, hash(b"__init__"), 0)
+        if m.def != DEF_SYM { return }
+        to = m.r
+    } else if !is_callable(y.kind) { return }
+    if q.w.x.files[to.file.to_u64()].path == PY_STUB || depth == 0 && !(d.lang is .Java) { return }
+    let inner = q.effects(to, if depth == 0 { 0 } else { depth - 1 })
+    e.unknown += inner.unknown
+    let callee = d.tok_text(i)
+    for t in inner.throws {
+        if depth == 0 && !t.declared { continue }
+        if q.caught(gs, t, d.toks[i].at) { continue }
+        add(mut e.throws, Thrown { name: t.name.clone(), note: "via $callee()", file: d.file, at: d.toks[i].at, ty: t.ty.clone() })
+    }
+}
+
+priv fn Q.java_fx(mut q: Q, d: Doc, y: Sym, a: u64, h: u64, b: u64, depth: u32, mut e: Effects) {
+    // The declared clause.
+    let i = a
+    while i < h && d.toks[i].h != FX_THROWS { i = if is_open(d.toks[i]) { past_group(d.toks, i) } else { i + 1 } }
+    i += 1
+    while i < h {
+        let s = i
+        while i < h && !is_punct(d.toks[i], COMMA) { i += 1 }
+        let ty = q.type_at(d.cx(), s, i)
+        if i > s { e.throws.push(Thrown { name: d.tok_text(i - 1), file: d.file, at: d.toks[s].at, declared: true, ty }) }
+        i += 1
+    }
+    let _ = y
+    if h >= b || !is_punct(d.toks[h], LC) { return }
+    let gs: Vec<Guard> = []
+    for k in h..b {
+        if d.toks[k].kind != T_IDENT || d.toks[k].h != FX_TRY { continue }
+        let j = k + 1
+        if is_punct(d.toks[j], LP) { j = past_group(d.toks, j) }
+        if !is_punct(d.toks[j], LC) { continue }
+        let end = past_group(d.toks, j)
+        let g = Guard { from: d.toks[k].at, to: d.toks[end - 1].end, tys: [], names: [], all: false }
+        while end + 1 < b && d.toks[end].h == FX_CATCH && is_punct(d.toks[end + 1], LP) {
+            let c = past_group(d.toks, end + 1)
+            let s = end + 2
+            for z in s..c - 1 {
+                if is_punct(d.toks[z], PIPE) || z == c - 2 {
+                    g.tys.push(q.type_at(d.cx(), s, z))
+                    if z > s { g.names.push(d.tok_text(z - 1)) }
+                    s = z + 1
+                }
+            }
+            end = if is_punct(d.toks[c], LC) { past_group(d.toks, c) } else { c }
+        }
+        gs.push(g)
+    }
+    i = h
+    while i + 1 < b {
+        let t = d.toks[i]
+        // Lambdas and class bodies run elsewhere.
+        if is_punct(t, ARROW) && is_punct(d.toks[i + 1], LC) && !in_switch(d, h, i) { i = past_group(d.toks, i + 1); continue }
+        if t.kind == T_IDENT && t.h == JV_CLASS && i > 0 && !is_punct(d.toks[i - 1], DOT) {
+            while i < b && !is_punct(d.toks[i], LC) { i += 1 }
+            i = past_group(d.toks, i)
+            continue
+        }
+        if is_punct(t, LC) && is_punct(d.toks[i - 1], RP) {
+            let o = back_group(d.toks, i - 1)
+            if o > 0 && d.toks[o - 1].kind == T_IDENT {
+                let s = receiver_start(d.toks, o - 1, .Java)
+                if d.toks[s].h == KW_NEW { i = past_group(d.toks, i); continue }
+            }
+        }
+        if t.kind == T_IDENT && t.h == FX_THROW {
+            let z = i + 1
+            while z < b && !is_punct(d.toks[z], SEMI) { z = if is_open(d.toks[z]) { past_group(d.toks, z) } else { z + 1 } }
+            q.fuel = 4000
+            let ty = q.expr(d.cx(), i + 1, z)
+            let name = if ty.k == TY_INST { q.w.x.name(ty.r) } else { "" }
+            let note = ""
+            if d.toks[i + 1].h == KW_NEW {
+                let o = i + 2
+                while o < z && !is_punct(d.toks[o], LP) && !is_punct(d.toks[o], LT) { o += 1 }
+                if name == "" && o > i + 2 { name = d.tok_text(o - 1) }
+                if o + 1 < z && d.toks[o + 1].kind == T_STR { note = d.tok_text(o + 1) }
+            }
+            if name == "" { e.unknown += 1 } else {
+                let th = Thrown { name, note, file: d.file, at: t.at, ty }
+                if !q.caught(gs, th, t.at) { add(mut e.throws, th) }
+            }
+        } else if is_call(d, i) { q.through(d, i, gs, depth, mut e) }
+        i += 1
+    }
+}
+
+/// Whether the arrow at `i` belongs to a `case`.
+priv fn in_switch(d: Doc, from: u64, i: u64) -> bool {
+    let k = i
+    while k > from {
+        k -= 1
+        let t = d.toks[k]
+        if is_close(t) { k = back_group(d.toks, k); continue }
+        if t.kind == T_IDENT && (t.h == hash(b"case") || t.h == hash(b"default")) { return true }
+        if is_open(t) || is_punct(t, SEMI) { return false }
+    }
+    false
+}
+
+/// The token after the block of the compound statement at token `i`.
+priv fn py_block_end(d: Doc, i: u64, b: u64) -> u64 {
+    let c = col_of(d.src, d.toks[i].at)
+    let k = i + 1
+    while k < b && !(d.toks[k].flags & F_BOL != 0 && col_of(d.src, d.toks[k].at) <= c) { k += 1 }
+    k
+}
+
+pub fn col_of(src: [u8], at: u32) -> u32 {
+    let i = at.to_u64()
+    while i > 0 && src[i - 1] != '\n' { i -= 1 }
+    at - i.to_u32()
+}
+
+priv fn py_line_end(d: Doc, i: u64, b: u64) -> u64 {
+    let k = i + 1
+    while k < b && d.toks[k].flags & F_BOL == 0 && !is_punct(d.toks[k], SEMI) { k += 1 }
+    k
+}
+
+priv fn Q.py_fx(mut q: Q, d: Doc, sym: u32, h: u64, b: u64, depth: u32, mut e: Effects) {
+    let gs: Vec<Guard> = []
+    for k in h..b {
+        let t = d.toks[k]
+        if t.kind != T_IDENT || t.h != FX_TRY || !is_punct(d.toks[k + 1], COLON) { continue }
+        let end = py_block_end(d, k, b)
+        let g = Guard { from: t.at, to: d.toks[end - 1].end, tys: [], names: [], all: false }
+        while end < b && d.toks[end].kind == T_IDENT && d.toks[end].h == FX_EXCEPT && col_of(d.src, d.toks[end].at) == col_of(d.src, t.at) {
+            let x = py_except(d, end, b)
+            if x.1 <= x.0 { g.all = true }
+            for r in py_classes(d, x.0, x.1) {
+                q.fuel = 4000
+                g.tys.push(q.expr(d.cx(), r.0, r.1).instance())
+                let n = d.tok_text(r.1 - 1)
+                if n == "BaseException" || n == "Exception" { g.all = true }
+                g.names.push(n)
+            }
+            end = py_block_end(d, end, b)
+        }
+        gs.push(g)
+    }
+    let i = h
+    while i + 1 < b {
+        let t = d.toks[i]
+        if t.kind != T_IDENT { i += 1; continue }
+        // Nested functions run when called, not here.
+        if t.h == PY_DEF && t.at > d.f.syms[sym.to_u64()].at { i = py_block_end(d, i, b); continue }
+        if t.h == PY_LAMBDA {
+            while i < b && !is_punct(d.toks[i], COLON) { i += 1 }
+            continue
+        }
+        if d.lang is .Starlark {
+            if t.h == FX_FAIL && is_punct(d.toks[i + 1], LP) { add(mut e.throws, Thrown { name: "fail", note: first_str(d, i + 1), file: d.file, at: t.at }) }
+            else if is_call(d, i) { q.through(d, i, gs, depth, mut e) }
+            i += 1
+            continue
+        }
+        if t.h == FX_RAISE {
+            let z = py_line_end(d, i, b)
+            if z == i + 1 {
+                // A bare `raise` lets the handler's own classes through.
+                let k = i
+                let c = col_of(d.src, t.at)
+                while k > h {
+                    k -= 1
+                    if d.toks[k].h == FX_EXCEPT && d.toks[k].flags & F_BOL != 0 && col_of(d.src, d.toks[k].at) < c {
+                        let x = py_except(d, k, b)
+                        for r in py_classes(d, x.0, x.1) {
+                            let th = Thrown { name: d.tok_text(r.1 - 1), note: "re-raised", file: d.file, at: t.at, ty: q.expr(d.cx(), r.0, r.1).instance() }
+                            if !q.caught(gs, th, t.at) { add(mut e.throws, th) }
+                        }
+                        break
+                    }
+                }
+            } else {
+                let s = i + 1
+                let f = s
+                while f < z && d.toks[f].h != FX_FROM { f = if is_open(d.toks[f]) { past_group(d.toks, f) } else { f + 1 } }
+                q.fuel = 4000
+                let ty = q.expr(d.cx(), s, f).instance()
+                let name = if ty.k == TY_INST { q.w.x.name(ty.r) } else { "" }
+                let o = s
+                while o < f && !is_punct(d.toks[o], LP) { o += 1 }
+                if name == "" && o > s && (o < f || (d.src[d.toks[o - 1].at.to_u64()] >= 'A' && d.src[d.toks[o - 1].at.to_u64()] <= 'Z')) { name = d.tok_text(o - 1) }
+                if name == "" { e.unknown += 1 } else {
+                    let th = Thrown { name, note: if o < f { first_str(d, o) } else { "" }, file: d.file, at: t.at, ty }
+                    if !q.caught(gs, th, t.at) { add(mut e.throws, th) }
+                }
+            }
+            i += 1
+            continue
+        }
+        if is_call(d, i) { q.through(d, i, gs, depth, mut e) }
+        i += 1
+    }
+}
+
+/// The class expression of the `except` at `i`: empty when it has none.
+priv fn py_except(d: Doc, i: u64, b: u64) -> (u64, u64) {
+    let s = i + 1
+    if is_punct(d.toks[s], STAR) { s += 1 }
+    let z = s
+    while z < b && !is_punct(d.toks[z], COLON) && d.toks[z].h != PY_AS { z = if is_open(d.toks[z]) { past_group(d.toks, z) } else { z + 1 } }
+    (s, z)
+}
+
+priv fn py_classes(d: Doc, a: u64, b: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if a >= b { return out }
+    let s = a
+    let z = b
+    if is_punct(d.toks[a], LP) && past_group(d.toks, a) == b { s += 1; z -= 1 }
+    let parts = split_commas(d.toks, s, z)
+    for k in 0..parts.len() - 1 { if parts[k] < parts[k + 1] - 1 { out.push((parts[k], parts[k + 1] - 1)) } }
+    out
+}
+
+/// The string literal that opens the argument list at `i`.
+priv fn first_str(d: Doc, i: u64) -> str { if i + 1 < d.toks.len() && d.toks[i + 1].kind == T_STR { d.tok_text(i + 1) } else { "" } }
+
+priv fn Q.go_fx(mut q: Q, d: Doc, y: Sym, a: u64, h: u64, b: u64, depth: u32, mut e: Effects) {
+    let ty = d.f.str_of(y.ty)
+    // The last result is what carries the error.
+    let last = ty.trim()
+    if last.ends_with(")") { last = last[0..last.len() - 1].trim() }
+    let k = last.len()
+    while k > 0 && (ident_byte(last.byte(k - 1)) || last.byte(k - 1) == '.' || last.byte(k - 1) == '*') { k -= 1 }
+    let tail = last[k..].clone()
+    let fails = tail == "error" || tail.ends_with("Error") || tail.ends_with("Err")
+    let named: u32 = 0
+    if fails && ty.starts_with("(") {
+        // `(n int, err error)`: a bare `return` returns `err`.
+        let c = k
+        while c > 0 && last.byte(c - 1) == ' ' { c -= 1 }
+        let z = c
+        while c > 0 && ident_byte(last.byte(c - 1)) { c -= 1 }
+        if z > c { named = hash(std.bytes.of_str(last[c..z])) }
+    }
+    if h >= b || !is_punct(d.toks[h], LC) {
+        if fails { e.throws.push(Thrown { name: tail, file: d.file, at: y.at, declared: true }) }
+        return
+    }
+    let _ = a
+    let i = h
+    while i + 1 < b {
+        let t = d.toks[i]
+        if t.kind == T_IDENT && t.h == GO_FUNC && is_punct(d.toks[i + 1], LP) {
+            let z = go_type_end(d.toks, i, b)
+            if is_punct(d.toks[z], LC) { i = past_group(d.toks, z); continue }
+        }
+        if t.kind == T_IDENT && t.h == FX_PANIC && is_punct(d.toks[i + 1], LP) { add(mut e.panics, Thrown { name: "panic", note: first_str(d, i + 1), file: d.file, at: t.at }) }
+        if fails && t.kind == T_IDENT && t.h == FX_RETURN {
+            let z = i + 1
+            while z < b && (d.toks[z].flags & F_BOL == 0 || z > i + 1 && go_binary_tail(d.toks[z - 1])) && !is_punct(d.toks[z], RC) && !is_punct(d.toks[z], SEMI) { z = if is_open(d.toks[z]) { past_group(d.toks, z) } else { z + 1 } }
+            if z > i + 1 {
+                let parts = split_commas(d.toks, i + 1, z)
+                let s = parts[parts.len() - 2]
+                q.go_err(d, h, b, s, z, depth, 0, mut e)
+            } else if named != 0 { q.go_err_var(d, h, b, named, t.at, depth, 0, mut e) }
+            i = z
+            continue
+        }
+        i += 1
+    }
+    if fails && e.throws.len() == 0 && e.unknown == 0 { return }
+    if fails && tail != "error" && e.throws.len() == 0 { e.throws.push(Thrown { name: tail, file: d.file, at: y.at, declared: true }) }
+}
+
+fn go_binary_tail(t: Tok) -> bool { is_punct(t, COMMA) || is_punct(t, DOT) || is_punct(t, PLUS) || is_punct(t, pk("&&")) || is_punct(t, pk("||")) }
+
+/// The errors the expression `[a, z)` can be.
+priv fn Q.go_err(mut q: Q, d: Doc, h: u64, b: u64, a: u64, z: u64, depth: u32, hops: u32, mut e: Effects) {
+    if a >= z || hops > 6 { return }
+    let t = d.toks[a]
+    q.fuel = 4000
+    if z == a + 1 && t.kind == T_IDENT {
+        if t.h == KW_NIL { return }
+        if find_local(d.cx(), t.h, t.at) != NONE {
+            q.go_err_var(d, h, b, t.h, t.at, depth, hops, mut e)
+            return
+        }
+    }
+    if is_punct(t, AMP) || (is_punct(d.toks[z - 1], RC) && !is_punct(d.toks[a], LP)) {
+        let s = if is_punct(t, AMP) { a + 1 } else { a }
+        let k = s
+        while k < z && !is_open(d.toks[k]) { k += 1 }
+        if k > s { add(mut e.throws, Thrown { name: d.tok_text(k - 1), file: d.file, at: t.at, ty: q.expr(d.cx(), s, z) }) }
+        return
+    }
+    if is_punct(d.toks[z - 1], RP) {
+        let o = back_group(d.toks, z - 1)
+        if o > a && d.toks[o - 1].kind == T_IDENT {
+            let c = d.toks[o - 1]
+            let base = if o >= a + 3 { d.toks[o - 3].h } else { 0 }
+            if (base == FX_ERRORS && c.h == hash(b"New")) || c.h == FX_ERRORF {
+                let msg = first_str(d, o)
+                add(mut e.throws, Thrown { name: "error", note: msg.clone(), file: d.file, at: t.at })
+                if msg.contains("%w") {
+                    let parts = split_commas(d.toks, o + 1, z - 1)
+                    // Every wrapped argument, in order of the verbs.
+                    for k in 1..parts.len() - 1 { if parts[k + 1] - 1 == parts[k] + 1 { q.go_err(d, h, b, parts[k], parts[k + 1] - 1, depth, hops + 1, mut e) } }
+                }
+                return
+            }
+            let hit = q.at(d, o - 1)
+            if hit.def == DEF_SYM && is_callable(q.w.x.sym(hit.r).kind) {
+                q.go_through(d, o - 1, hit.r, depth, mut e)
+                return
+            }
+            if hit.def == DEF_SYM { add(mut e.throws, Thrown { name: d.tok_text(o - 1), file: d.file, at: t.at }); return }
+        }
+        e.unknown += 1
+        return
+    }
+    // A sentinel: `ErrClosed`, `io.EOF`.
+    if d.toks[z - 1].kind == T_IDENT {
+        let hit = q.at(d, z - 1)
+        if hit.def == DEF_SYM && (q.w.x.sym(hit.r).kind == K_VAR || q.w.x.sym(hit.r).kind == K_CONST) {
+            let init = q.w.x.str_of(hit.r.file, q.w.x.sym(hit.r).ty)
+            let note = ""
+            let s = std.text.find_from(init, "\"", 0) ?? init.len()
+            let n = std.text.find_from(init, "\"", s + 1) ?? init.len()
+            if n < init.len() { note = init[s..n + 1].clone() }
+            let nm = std.text.from_utf8_lossy(d.src[t.at.to_u64()..d.toks[z - 1].end.to_u64()])
+            add(mut e.throws, Thrown { name: nm, note, file: hit.r.file, at: q.w.x.sym(hit.r).at })
+            return
+        }
+    }
+    e.unknown += 1
+}
+
+/// Every value variable `v` is given before `pos`.
+priv fn Q.go_err_var(mut q: Q, d: Doc, h: u64, b: u64, v: u32, pos: u32, depth: u32, hops: u32, mut e: Effects) {
+    // The nearest assignment before a use on the same path is what usually reaches it.
+    let i = h
+    let last: Option<(u64, u64)> = .None
+    while i + 1 < b && d.toks[i].at < pos {
+        let t = d.toks[i]
+        if t.kind == T_IDENT && t.h == v {
+            // `..., v :=|= rhs`
+            let n = d.toks[i + 1]
+            if is_punct(n, EQ) || is_punct(n, WALRUS) {
+                let z = i + 2
+                while z < b && (d.toks[z].flags & F_BOL == 0 || go_binary_tail(d.toks[z - 1])) && !is_punct(d.toks[z], SEMI) && !is_punct(d.toks[z], LC) {
+                    z = if is_open(d.toks[z]) { past_group(d.toks, z) } else { z + 1 }
+                }
+                last = .Some((i + 2, z))
+            }
+        }
+        i += 1
+    }
+    if last is .Some(r) { q.go_err(d, h, b, r.0, r.1, depth, hops + 1, mut e) } else { e.unknown += 1 }
+}
+
+priv fn Q.go_through(mut q: Q, d: Doc, i: u64, to: Ref, depth: u32, mut e: Effects) {
+    if depth == 0 {
+        e.unknown += 1
+        return
+    }
+    let inner = q.effects(to, depth - 1)
+    let callee = d.tok_text(i)
+    e.unknown += inner.unknown
+    for t in inner.throws {
+        let note = if t.note == "" || t.note.starts_with("via ") { "via $callee()" } else { "${t.note} via $callee()" }
+        if t.note.contains(" via ") { note = t.note.clone() }
+        add(mut e.throws, Thrown { name: t.name.clone(), note, file: d.file, at: d.toks[i].at, ty: t.ty.clone() })
+    }
+}
+
+/// The error type written in a Rust return type.
+pub fn Q.rust_error(mut q: Q, r: Ref) -> (str, Ty) {
+    let y = q.w.x.sym(r)
+    let s = q.w.x.str_of(r.file, y.ty)
+    let at = std.text.find_from(s, "Result", 0) ?? return ("", Ty {})
+    let b = at
+    while b > 0 && (ident_byte(s.byte(b - 1)) || s.byte(b - 1) == ':') { b -= 1 }
+    let qual = s[b..at].clone()
+    let i = at + 6
+    let ty = q.eval_text(r.file, if y.parent == NONE { r.sym } else { y.parent }, Env {}, y.ty)
+    // The second argument, as written.
+    if i < s.len() && s.byte(i) == '<' {
+        let depth: u64 = 0
+        let cut: u64 = 0
+        for k in i..s.len() {
+            let c = s.byte(k)
+            if c == '<' || c == '(' || c == '[' { depth += 1 }
+            if (c == '>' && s.byte(k - 1) != '-') || c == ')' || c == ']' {
+                depth -= 1
+                if depth == 0 { return if cut > 0 { (s[cut..k].trim(), ty.arg(1)) } else { (alias_error(qual, ty, q.w.x), ty.arg(1)) } }
+            }
+            if c == ',' && depth == 1 && cut == 0 { cut = k + 1 }
+        }
+    }
+    (alias_error(qual, ty, q.w.x), ty.arg(1))
+}
+
+/// `io::Result<T>` hides its error: the alias's own when it resolved, else by convention.
+priv fn alias_error(qual: str, ty: Ty, x: Index) -> str {
+    let e = ty.arg(1)
+    if ty.is_b("Result") && e.known() { return e.show(x) }
+    "${qual}Error"
+}
+
+priv fn Q.rust_fx(mut q: Q, d: Doc, sym: u32, h: u64, b: u64, depth: u32, mut e: Effects) {
+    let me = q.rust_error(Ref { file: d.file, sym })
+    if me.0 != "" { e.throws.push(Thrown { name: me.0.clone(), file: d.file, at: d.f.syms[sym.to_u64()].at, declared: true, ty: me.1 }) }
+    let i = h
+    while i + 1 < b {
+        let t = d.toks[i]
+        let n = d.toks[i + 1]
+        if t.kind == T_IDENT {
+            if is_punct(n, BANG) && i + 2 < b && is_open(d.toks[i + 2]) {
+                if has(FX_PANICS, t.h) { add(mut e.panics, Thrown { name: "${d.tok_text(i)}!", note: first_str(d, i + 2), file: d.file, at: t.at }) }
+                if has(FX_BAILS, t.h) && me.0 != "" { add(mut e.throws, Thrown { name: me.0.clone(), note: first_str(d, i + 2), file: d.file, at: t.at }) }
+            } else if is_punct(n, LP) && i > 0 && is_punct(d.toks[i - 1], DOT) && (t.h == FX_UNWRAP || t.h == FX_EXPECT) {
+                add(mut e.panics, Thrown { name: "${d.tok_text(i)}()", note: first_str(d, i + 1), file: d.file, at: t.at })
+            } else if t.h == FX_ERR && is_punct(n, LP) && me.0 != "" {
+                // `Err(Kind::Variant ...)`, but not the pattern `Err(e) =>`.
+                let z = past_group(d.toks, i + 1)
+                let s = i + 2
+                let k = s
+                while k < z - 1 && (d.toks[k].kind == T_IDENT || is_punct(d.toks[k], PATHSEP)) { k += 1 }
+                if k > s + 1 && !is_punct(d.toks[z], FATARROW) && !is_punct(d.toks[z], PIPE) && !is_punct(d.toks[z], EQ) {
+                    let nm = std.text.from_utf8_lossy(d.src[d.toks[s].at.to_u64()..d.toks[k - 1].end.to_u64()])
+                    if nm.ends_with("::new") { nm = nm[0..nm.len() - 5].clone() }
+                    add(mut e.throws, Thrown { name: nm, note: if is_punct(d.toks[k], LP) { first_str(d, k) } else { "" }, file: d.file, at: t.at })
+                }
+            }
+        }
+        // `callee(...)?` converts the callee's error.
+        if is_punct(t, QUES) && i > h && is_punct(d.toks[i - 1], RP) && me.0 != "" && depth > 0 {
+            let o = back_group(d.toks, i - 1)
+            if o > h && d.toks[o - 1].kind == T_IDENT {
+                q.fuel = 4000
+                let hit = q.at(d, o - 1)
+                if hit.def == DEF_SYM && is_callable(q.w.x.sym(hit.r).kind) {
+                    let c = q.rust_error(hit.r)
+                    if c.0 != "" && c.0 != me.0 { add(mut e.throws, Thrown { name: c.0, note: "via ${d.tok_text(o - 1)}()?", file: d.file, at: d.toks[o - 1].at, ty: c.1 }) }
+                } else { e.unknown += 1 }
+            }
+        }
+        i += 1
+    }
+}
+
+/// One line per kind of failure, for hovers and signatures. Empty when the function cannot fail
+/// as far as anyone can tell.
+pub fn Effects.show(e: Effects, lang: Lang) -> str {
+    let o = ""
+    let word = match lang { .Java => "throws", .Python => "raises", .Starlark => "fails", _ => "errors" }
+    if e.throws.len() > 0 {
+        o.push("$word:")
+        for t in e.throws {
+            o.push("\n  ${t.name}")
+            if t.declared { o.push(" (declared)") }
+            if t.note != "" { o.push(if t.note.starts_with("via") || t.note == "re-raised" { " ${t.note}" } else { ": ${t.note}" }) }
+        }
+    }
+    if e.unknown > 0 {
+        if o.len() > 0 { o.push("\n") }
+        o.push(if e.throws.len() > 0 { "  ... and whatever ${e.unknown} unresolved call(s) raise" } else { "$word: unknown (${e.unknown} unresolved call(s))" })
+    }
+    if e.panics.len() > 0 {
+        if o.len() > 0 { o.push("\n") }
+        o.push("may panic:")
+        for t in e.panics {
+            o.push("\n  ${t.name}")
+            if t.note != "" { o.push(": ${t.note}") }
+        }
+    }
+    o
+}

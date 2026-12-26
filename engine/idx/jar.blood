@@ -1,0 +1,361 @@
+/// Jars and JDK modules as a source of class declarations: a small ZIP directory reader, and a
+/// class-file reader that prints what a class declares as Java source, `throws` clauses included.
+namespace langserve
+
+pub struct Jar {
+    pub path: str
+    /// Class path without `.class`, `/`-separated, to its directory record.
+    dir: Map<str, JarEntry>
+    /// Package (dotted) to its top-level classes.
+    pkgs: Map<str, Vec<str>>
+    base: u64
+}
+
+@derive(Copy)
+struct JarEntry { off: u64, csize: u32, size: u32, method: u16 }
+
+fn le16(b: [u8], i: u64) -> u64 { b[i].to_u64() | (b[i + 1].to_u64() << 8) }
+fn le32(b: [u8], i: u64) -> u64 { le16(b, i) | (le16(b, i + 2) << 16) }
+
+/// Reads the directory of a jar, or of a `.jmod` (a zip behind a 4-byte header, classes under
+/// `classes/`).
+pub fn Jar.open(path: str) -> Option<Jar> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? return .None
+    let st = std.sys.Fs.stat(real) ?? return .None
+    let size = st.len
+    let jmod = path.ends_with(".jmod")
+    let base: u64 = if jmod { 4 } else { 0 }
+    if size < 22 { return .None }
+    let tail_len: u64 = if size < 65557 { size } else { 65557 }
+    let tail = read_at(path, size - tail_len, tail_len)
+    if tail.len() < 22 { return .None }
+    let i = tail.len() - 22
+    while le32(tail, i) != 0x06054b50 {
+        if i == 0 { return .None }
+        i -= 1
+    }
+    let len = le32(tail, i + 12)
+    let off = le32(tail, i + 16) + base
+    if off + len > size { return .None }
+    let cd = read_at(path, off, len)
+    let j = Jar { path: path.clone(), dir: Map.new(), pkgs: Map.new(), base }
+    let p: u64 = 0
+    while p + 46 <= cd.len() && le32(cd, p) == 0x02014b50 {
+        let n = le16(cd, p + 28)
+        let next = p + 46 + n + le16(cd, p + 30) + le16(cd, p + 32)
+        if next > cd.len() { break }
+        let name = cd[p + 46..p + 46 + n]
+        let skip: u64 = if jmod { 8 } else { 0 }
+        if n > skip + 6 && std.bytes.eq(name[n - 6..], b".class") {
+            let nm = std.text.from_utf8_lossy(name[skip..n - 6])
+            let e = JarEntry { off: le32(cd, p + 42) + base, csize: le32(cd, p + 20).to_u32(), size: le32(cd, p + 24).to_u32(), method: le16(cd, p + 10).to_u16() }
+            if !nm.contains("$") && !nm.ends_with("-info") {
+                let c = nm.len()
+                while c > 0 && nm.byte(c - 1) != '/' { c -= 1 }
+                let pk = if c == 0 { "" } else { nm[0..c - 1].clone() }
+                j.pkgs.push_entry(pk.replace("/", "."), nm[c..].clone())
+            }
+            j.dir.insert(nm, e)
+        }
+        p = next
+    }
+    .Some(j)
+}
+
+fn read_at(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return []
+    let v = std.sys.Fs.read_exact_at(fd, at, len) ?? []
+    std.sys.Fs.close_quiet(move fd)
+    v
+}
+
+fn Jar.bytes(j: Jar, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let e = j.dir.lookup_str(name) ?? return []
+    if e.csize > 16000000 || e.size > 64000000 { return [] }
+    // The local header repeats the name with its own extra length.
+    let raw = read_at(j.path, e.off, 30)
+    if raw.len() < 30 { return [] }
+    let data = read_at(j.path, e.off + 30 + le16(raw, 26) + le16(raw, 28), e.csize.to_u64())
+    if e.method == 0 { return data }
+    let r = try std.compress.deflate.inflate_consumed(data, std.compress.deflate.Options { max_out: e.size.to_u64(), size_hint: e.size.to_u64() }, std.compress.deflate.WINDOW)
+    if move r is .Ok(x) { x.bytes } else { [] }
+}
+
+/// The declaration of a top-level class and everything nested in it, as source.
+pub fn Jar.source(j: Jar, dotted: str) -> Option<str> needs { std.sys.Fs } {
+    let name = dotted.replace(".", "/")
+    if !j.dir.contains_str(name) { return .None }
+    let o = ""
+    let c = name.len()
+    while c > 0 && name.byte(c - 1) != '/' { c -= 1 }
+    if c > 0 {
+        let pk = name[0..c - 1].clone()
+        o.push("package ${dots(pk)};\n\n")
+    }
+    j.print_class(name, 0, mut o)
+    .Some(o)
+}
+
+fn Jar.print_class(j: Jar, name: str, depth: u64, mut o: str) needs { std.sys.Fs } {
+    if depth > 6 { return }
+    let b = j.bytes(name)
+    if move ClassFile.read(b) is .Some(c) {
+        c.print(name, depth, mut o)
+        let prefix = "$name$$"
+        for k in c.inner {
+            if k.starts_with(prefix) && !k[prefix.len()..].contains("$$") && k.byte(prefix.len()) > '9' { j.print_class(k, depth + 1, mut o) }
+        }
+        for _i in 0..depth { o.push("    ") }
+        o.push("}\n")
+    }
+}
+
+struct Mem { flags: u64, name: str, desc: str, sig: str, throws: Vec<str>, value: bool }
+
+struct ClassFile { flags: u64, sup: str, ifs: Vec<str>, sig: str, fields: Vec<Mem>, methods: Vec<Mem>, inner: Vec<str> }
+
+struct Rd { b: [u8], i: u64, bad: bool }
+fn Rd.u1(mut r: Rd) -> u64 {
+    if r.i >= r.b.len { r.bad = true; return 0 }
+    r.i += 1
+    r.b[r.i - 1].to_u64()
+}
+fn Rd.u2(mut r: Rd) -> u64 { let a = r.u1(); (a << 8) | r.u1() }
+fn Rd.u4(mut r: Rd) -> u64 { let a = r.u2(); (a << 16) | r.u2() }
+
+fn ClassFile.read(b: [u8]) -> Option<ClassFile> {
+    let r = Rd { b, i: 0, bad: false }
+    if r.u4() != 0xCAFEBABE { return .None }
+    let _ = r.u4()
+    let n = r.u2()
+    // Constant pool: UTF-8 entries by offset, class entries by name index.
+    let at: Vec<u64> = Vec.filled<u64>(n + 1, 0)
+    let k: u64 = 1
+    while k < n && !r.bad {
+        let t = r.u1()
+        at[k] = r.i
+        let len: u64 = match t { 1 => r.u2(), 3 => 4, 4 => 4, 5 => 8, 6 => 8, 7 => 2, 8 => 2, 9 => 4, 10 => 4, 11 => 4, 12 => 4, 15 => 3, 16 => 2, 17 => 4, 18 => 4, 19 => 2, 20 => 2, _ => return .None }
+        r.i += len
+        k += if t == 5 || t == 6 { 2 } else { 1 }
+    }
+    if r.bad { return .None }
+    let c = ClassFile { flags: r.u2(), sup: "", ifs: [], sig: "", fields: [], methods: [], inner: [] }
+    let _ = r.u2()
+    let s = r.u2()
+    c.sup = cls(b, at, s)
+    let ni = r.u2()
+    for _i in 0..ni { let x = r.u2(); c.ifs.push(cls(b, at, x)) }
+    c.fields = members(mut r, at)
+    c.methods = members(mut r, at)
+    let na = r.u2()
+    for _i in 0..na {
+        if r.bad { return .None }
+        let nm = utf(b, at, r.u2())
+        let len = r.u4()
+        let end = r.i + len
+        if nm == "Signature" { c.sig = utf(b, at, r.u2()) }
+        if nm == "InnerClasses" {
+            let m = r.u2()
+            for _j in 0..m {
+                let ic = r.u2()
+                let _ = r.u2()
+                let _ = r.u2()
+                let fl = r.u2()
+                if fl & 0x1002 == 0 { c.inner.push(cls(b, at, ic)) }
+                if r.bad { return .None }
+            }
+        }
+        r.i = end
+    }
+    .Some(c)
+}
+
+fn utf(b: [u8], at: Vec<u64>, i: u64) -> str {
+    if i >= at.len() || at[i] == 0 || at[i] + 2 > b.len { return "" }
+    let n = (b[at[i]].to_u64() << 8) | b[at[i] + 1].to_u64()
+    if at[i] + 2 + n > b.len { return "" }
+    std.text.from_utf8_lossy(b[at[i] + 2..at[i] + 2 + n])
+}
+fn cls(b: [u8], at: Vec<u64>, i: u64) -> str {
+    if i == 0 || i >= at.len() || at[i] == 0 || at[i] + 2 > b.len { return "" }
+    utf(b, at, (b[at[i]].to_u64() << 8) | b[at[i] + 1].to_u64())
+}
+
+fn members(mut r: Rd, at: Vec<u64>) -> Vec<Mem> {
+    let out: Vec<Mem> = []
+    let n = r.u2()
+    for _i in 0..n {
+        if r.bad { return out }
+        let fl = r.u2()
+        let nm = r.u2()
+        let ds = r.u2()
+        let m = Mem { flags: fl, name: utf(r.b, at, nm), desc: utf(r.b, at, ds), sig: "", throws: [], value: false }
+        let na = r.u2()
+        for _j in 0..na {
+            let an = utf(r.b, at, r.u2())
+            let len = r.u4()
+            let end = r.i + len
+            if an == "Signature" { m.sig = utf(r.b, at, r.u2()) }
+            if an == "Exceptions" { let k = r.u2(); for _q in 0..k { let x = r.u2(); m.throws.push(cls(r.b, at, x)); if r.bad { break } } }
+            r.i = end
+        }
+        out.push(m)
+    }
+    out
+}
+
+fn dots(s: str) -> str { s.replace("/", ".").replace("$$", ".") }
+
+/// Prints the type at `i` of a descriptor or signature and moves past it.
+fn sig_type(s: str, mut i: u64) -> str {
+    if i >= s.len() { return "" }
+    let c = s.byte(i)
+    i += 1
+    if c == '[' { let t = sig_type(s, mut i); return "$t[]" }
+    if c == 'T' {
+        let a = i
+        while i < s.len() && s.byte(i) != ';' { i += 1 }
+        i += 1
+        return s[a..if i <= s.len() { i - 1 } else { s.len() }].clone()
+    }
+    if c == 'L' {
+        let o = ""
+        let a = i
+        while i < s.len() {
+            let x = s.byte(i)
+            if x == ';' || x == '<' || x == '.' {
+                let seg = s[a..i].clone()
+                o.push(dots(seg))
+                i += 1
+                if x == ';' { return o }
+                if x == '.' { o.push("."); a = i; continue }
+                o.push("<")
+                let first = true
+                while i < s.len() && s.byte(i) != '>' {
+                    if !first { o.push(", ") }
+                    first = false
+                    let w = s.byte(i)
+                    if w == '*' { o.push("?"); i += 1; continue }
+                    if w == '+' { o.push("? extends "); i += 1 } else if w == '-' { o.push("? super "); i += 1 }
+                    o.push(sig_type(s, mut i))
+                }
+                o.push(">")
+                i += 1
+                a = i
+                continue
+            }
+            i += 1
+        }
+        return o
+    }
+    match c { 'B' => "byte", 'C' => "char", 'D' => "double", 'F' => "float", 'I' => "int", 'J' => "long", 'S' => "short", 'Z' => "boolean", 'V' => "void", _ => "" }
+}
+
+/// `<T:Ljava/lang/Object;U::LFoo;>` as `<T, U extends Foo>`.
+fn sig_params(s: str, mut i: u64) -> str {
+    if i >= s.len() || s.byte(i) != '<' { return "" }
+    i += 1
+    let o = "<"
+    while i < s.len() && s.byte(i) != '>' {
+        if o.len() > 1 { o.push(", ") }
+        let a = i
+        while i < s.len() && s.byte(i) != ':' { i += 1 }
+        o.push(s[a..i])
+        let first = true
+        while i < s.len() && s.byte(i) == ':' {
+            i += 1
+            if i < s.len() && s.byte(i) == ':' { continue }
+            let t = sig_type(s, mut i)
+            if t == "java.lang.Object" || t == "" { continue }
+            o.push(if first { " extends " } else { " & " })
+            o.push(t)
+            first = false
+        }
+    }
+    i += 1
+    o.push(">")
+    o
+}
+
+fn pad(mut o: str, n: u64) { for _i in 0..n { o.push("    ") } }
+
+fn ClassFile.print(c: ClassFile, name: str, depth: u64, mut o: str) {
+    let k = name.len()
+    while k > 0 && name.byte(k - 1) != '/' && name.byte(k - 1) != '$' { k -= 1 }
+    let simple = name[k..].clone()
+    pad(mut o, depth)
+    let ann = c.flags & 0x2000 != 0
+    let iface = c.flags & 0x200 != 0
+    let en = c.flags & 0x4000 != 0
+    o.push("public ")
+    if depth > 0 { o.push("static ") }
+    if c.flags & 0x400 != 0 && !iface { o.push("abstract ") }
+    o.push(if ann { "@interface " } else if iface { "interface " } else if en { "enum " } else { "class " })
+    o.push(simple)
+    let sup = dots(c.sup)
+    let ifs: Vec<str> = []
+    for i in c.ifs { ifs.push(dots(i)) }
+    if c.sig.len() > 0 {
+        let i: u64 = 0
+        o.push(sig_params(c.sig, mut i))
+        sup = sig_type(c.sig, mut i)
+        ifs = []
+        while i < c.sig.len() { ifs.push(sig_type(c.sig, mut i)) }
+    }
+    if !iface && !en && sup != "" && sup != "java.lang.Object" { o.push(" extends $sup") }
+    if ifs.len() > 0 && !ann { o.push(if iface { " extends " } else { " implements " }); o.push(std.text.join(ifs, ", ")) }
+    o.push(" {\n")
+    if en {
+        let any = false
+        for f in c.fields { if f.flags & 0x4000 != 0 {
+            pad(mut o, depth + 1)
+            o.push("${f.name},\n")
+            any = true
+        } }
+        if any { pad(mut o, depth + 1); o.push(";\n") } else { o.push(";\n") }
+    }
+    for f in c.fields {
+        // Private and synthetic members are not part of what a caller can see.
+        if f.flags & 0x5002 != 0 { continue }
+        pad(mut o, depth + 1)
+        mods(f.flags, iface, mut o)
+        let i: u64 = 0
+        o.push("${sig_type(if f.sig.len() > 0 { f.sig } else { f.desc }, mut i)} ${f.name};\n")
+    }
+    for m in c.methods {
+        if m.flags & 0x1002 != 0 || m.name == "<clinit>" { continue }
+        pad(mut o, depth + 1)
+        mods(m.flags, iface, mut o)
+        // Inner-class and enum constructors drop synthetic parameters from the signature.
+        let s = if m.sig.len() > 0 { m.sig.clone() } else { m.desc.clone() }
+        let i: u64 = 0
+        let tp = sig_params(s, mut i)
+        if tp != "" { o.push("$tp ") }
+        i += 1
+        let ps: Vec<str> = []
+        while i < s.len() && s.byte(i) != ')' { ps.push(sig_type(s, mut i)) }
+        i += 1
+        let ret = sig_type(s, mut i)
+        if m.name == "<init>" { o.push("$simple(") } else { o.push("$ret ${m.name}(") }
+        for x in 0..ps.len() {
+            if x > 0 { o.push(", ") }
+            let t = ps[x].clone()
+            if m.flags & 0x80 != 0 && x + 1 == ps.len() && t.ends_with("[]") { t = "${t[0..t.len() - 2]}..." }
+            o.push("$t arg$x")
+        }
+        o.push(")")
+        if m.throws.len() > 0 {
+            let ts: Vec<str> = []
+            for t in m.throws { ts.push(dots(t)) }
+            o.push(" throws ${std.text.join(ts, ", ")}")
+        }
+        o.push(";\n")
+    }
+}
+
+fn mods(f: u64, iface: bool, mut o: str) {
+    if f & 1 != 0 && !iface { o.push("public ") } else if f & 4 != 0 { o.push("protected ") }
+    if f & 8 != 0 { o.push("static ") }
+    if f & 0x10 != 0 { o.push("final ") }
+    if f & 0x400 != 0 && !iface { o.push("abstract ") }
+}

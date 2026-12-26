@@ -1,0 +1,333 @@
+/// Python and Starlark name, member and type resolution.
+namespace langserve
+
+const PY_CONTAINERS: [u32; 14] = [hash(b"List"), hash(b"list"), hash(b"Sequence"), hash(b"Iterable"), hash(b"Iterator"), hash(b"Collection"),
+    hash(b"MutableSequence"), hash(b"AsyncIterator"), hash(b"AsyncIterable"), hash(b"Generator"), hash(b"AsyncGenerator"), hash(b"Set"), hash(b"set"), hash(b"frozenset")]
+const PY_MAPS: [u32; 6] = [hash(b"Dict"), hash(b"dict"), hash(b"Mapping"), hash(b"MutableMapping"), hash(b"defaultdict"), hash(b"OrderedDict")]
+
+/// Search roots for absolute imports from `from`, nearest first.
+pub fn Q.py_roots(q: Q, from: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // The directory above the outermost package that holds the file.
+    let d = dir_of(from)
+    while d.len() > 1 && (q.w.x.find("$d/__init__.py") is .Some(_)) { d = dir_of(d) }
+    out.push(d)
+    for m in q.w.proj.mods { if m.lang is .Python && !out.contains(m.dir) { out.push(m.dir.clone()) } }
+    out
+}
+
+/// The module file for dotted `path`, or a directory for a namespace package. The flag is false
+/// when something is still to be loaded.
+pub fn Q.py_module(mut q: Q, file: u32, path: str, level: u8) -> (str, bool) {
+    let from = q.w.x.path(file)
+    let rel = path.replace(".", "/")
+    let bases: Vec<str> = []
+    if level > 0 {
+        let d = dir_of(from)
+        for _i in 1..level { d = dir_of(d) }
+        bases.push(d)
+    } else { bases = q.py_roots(from) }
+    let pending = false
+    for b in bases {
+        let stem = if rel.len() == 0 { b.clone() } else { "$b/$rel" }
+        let cands = ["$stem.pyi", "$stem/__init__.pyi", "$stem.py", "$stem/__init__.py"]
+        for c in cands { if q.w.x.find(c) is .Some(_) { return (c.clone(), true) } }
+        let missing = false
+        for c in cands {
+            if !q.tried(.File(c.clone())) { missing = true }
+            q.need(.File(c.clone()))
+        }
+        if missing { pending = true; break }
+        if q.w.x.has_dir(stem) { return (stem, true) }
+    }
+    ("", !pending)
+}
+
+priv fn py_pkg(path: str) -> Ty { Ty { k: TY_PKG, name: "py:$path" } }
+
+pub fn Q.py_import(mut q: Q, file: u32, m: Imp) -> Hit {
+    let path = q.w.x.str_of(file, m.path)
+    if m.name.len == 0 && m.alias.len == 0 {
+        // `import a.b.c` binds `a`; load the whole chain so members resolve.
+        let _ = q.py_module(file, path, 0)
+        let e: u64 = 0
+        while e < path.len() && path.byte(e) != '.' { e += 1 }
+        path = path[0..e].clone()
+    }
+    let r = q.py_module(file, path, m.level)
+    if r.0.len() == 0 { return if r.1 { Hit.absent() } else { Hit.none() } }
+    if m.name.len == 0 { return Hit { def: DEF_FILE, path: r.0.clone(), ty: py_pkg(r.0) } }
+    let name = q.w.x.str_of(file, m.name)
+    let hit = q.py_mod_member(py_pkg(r.0), hash(std.bytes.of_str(name)))
+    if hit.found() { return hit }
+    // A submodule taken as a name.
+    let sub = q.py_module(file, if path.len() == 0 { name.clone() } else { "$path.$name" }, m.level)
+    if sub.0.len() > 0 { return Hit { def: DEF_FILE, path: sub.0.clone(), ty: py_pkg(sub.0) } }
+    if !sub.1 { Hit.none() } else { hit }
+}
+
+/// A name at module level: declarations, then imports, then star imports.
+priv fn Q.py_module_name(mut q: Q, file: u32, h: u32) -> Hit {
+    if q.burn() { return Hit.none() }
+    let hits: Vec<Ref> = []
+    for r in q.w.x.named(h) { if r.file == file && q.w.x.sym(r).parent == NONE { hits.push(r) } }
+    let imports = q.w.x.files[file.to_u64()].file.imports.clone()
+    // `try: import json except: json = None` and the like: the import is the better answer.
+    for m in imports { if m.alias_h == h && m.flags & I_STAR == 0 {
+        let hit = q.py_import(file, m)
+        if hit.found() || hits.len() == 0 { return if hit.def == DEF_ABSENT { Hit.none() } else { hit } }
+    } }
+    if hits.len() > 0 {
+        let hit = q.sym_hit(hits[0], [])
+        hit.more = hits[1..].to_vec()
+        return hit
+    }
+    let sure = true
+    for m in imports {
+        if m.flags & I_STAR == 0 { continue }
+        let r = q.py_module(file, q.w.x.str_of(file, m.path), m.level)
+        if r.0.len() > 0 && q.w.x.find(r.0) is .Some(f) && f != file {
+            let hit = q.py_module_name(f, h)
+            if hit.found() { return hit }
+            if hit.def == DEF_NONE { sure = false }
+        } else { sure = false }
+    }
+    if sure { Hit.absent() } else { Hit.none() }
+}
+
+pub fn Q.py_name(mut q: Q, file: u32, h: u32) -> Hit {
+    let hit = q.py_module_name(file, h)
+    if hit.found() { return hit }
+    if q.w.x.find(PY_STUB) is .Some(f) {
+        for r in q.w.x.named(h) { if r.file == f && q.w.x.sym(r).parent == NONE {
+            let b = q.sym_hit(r, [])
+            // Containers are structural so their element types flow.
+            for n in ["str", "int", "float", "bool", "bytes", "list", "dict", "set", "tuple"] {
+                if hash(std.bytes.of_str(n)) == h { b.ty = Ty { k: TY_BUILTIN_TYPE, name: if n == "dict" { "map" } else { n.clone() } } }
+            }
+            return b
+        } }
+    }
+    for n in PY_OTHER { if hash(std.bytes.of_str(n)) == h { return Hit.builtin(n, Ty {}) } }
+    hit
+}
+
+pub fn Q.py_mod_member(mut q: Q, t: Ty, h: u32) -> Hit {
+    let path = t.name[3..].clone()
+    if q.w.x.find(path) is .Some(f) {
+        let hit = q.py_module_name(f, h)
+        if hit.found() { return hit }
+        if q.w.x.path(f).ends_with("/__init__.py") {
+            let s = q.py_child(dir_of(path), h)
+            if s.found() { return s }
+        }
+        // `__getattr__` and `globals()` tricks make any name possible.
+        let e = q.w.x.files[f.to_u64()].file
+        if e.mentions(hash(b"__getattr__")) || e.mentions(hash(b"globals")) || e.mentions(hash(b"setattr")) { return Hit.none() }
+        return hit
+    }
+    q.py_child(path, h)
+}
+
+priv fn Q.py_child(q: Q, dir: str, h: u32) -> Hit {
+    for f in q.w.x.dir_files(dir) {
+        let p = q.w.x.path(f)
+        let b = base_of(p)
+        if b.ends_with(".py") && hash(std.bytes.of_str(b[0..b.len() - 3])) == h { return Hit { def: DEF_FILE, path: p.clone(), ty: py_pkg(p) } }
+    }
+    if q.w.x.subdir(dir, h) is .Some(d) {
+        let i = "$d/__init__.py"
+        let p = if q.w.x.find(i) is .Some(_) { i } else { d }
+        return Hit { def: DEF_FILE, path: p.clone(), ty: py_pkg(p) }
+    }
+    Hit.none()
+}
+
+pub fn Q.py_bases(mut q: Q, t: Ty) -> (Vec<Ty>, bool) {
+    let out: Vec<Ty> = []
+    let sure = true
+    let y = q.w.x.sym(t.r)
+    if y.flags & S_OPAQUE != 0 { sure = false }
+    if y.ty.len == 0 { return (out, sure) }
+    let src: Vec<u8> = q.w.x.files[t.r.file.to_u64()].file.bytes(y.ty).to_vec()
+    let toks: Vec<Tok> = []
+    lex(.Python, src, mut toks)
+    let none: Vec<Local> = []
+    let ord: Vec<u32> = []
+    let cx = Cx { src, toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file: t.r.file, lang: .Python, owner: y.parent, env: Env {} }
+    let parts = split_commas(toks, 0, toks.len() - 1)
+    for k in 0..parts.len() - 1 {
+        if parts[k] + 1 > parts[k + 1] - 1 { continue }
+        let b = q.expr(cx, parts[k], parts[k + 1] - 1)
+        if (b.k == TY_TYPE && b.r != t.r) || b.k == TY_BUILTIN_TYPE { out.push(b.instance()) } else { sure = false }
+    }
+    (out, sure)
+}
+
+pub fn Q.py_super(mut q: Q, t: Ty) -> Ty {
+    if t.k != TY_INST { return Ty {} }
+    let b = q.py_bases(t)
+    if b.0.len() > 0 { b.0[0].clone() } else { Ty {} }
+}
+
+pub fn Q.py_member(mut q: Q, t: Ty, h: u32, depth: u64) -> Hit {
+    if depth > 12 || q.burn() { return Hit.none() }
+    for r in q.w.x.named(h) {
+        if r.file != t.r.file || q.w.x.sym(r).parent != t.r.sym { continue }
+        return q.sym_hit(r, t.args)
+    }
+    if h == hash(b"__class__") { return Hit.none() }
+    let b = q.py_bases(t)
+    let sure = b.1
+    for u in b.0 {
+        let m = if u.k == TY_INST { q.py_member(u, h, depth + 1) } else { q.member(u, h, 0) }
+        if m.found() { return m }
+        if m.def == DEF_NONE { sure = false }
+    }
+    if depth == 0 && sure {
+        // `object` and `type` contribute only dunders and a few names; never call those missing.
+        if q.w.x.files[t.r.file.to_u64()].file.mentions(hash(b"__getattr__")) || q.w.x.files[t.r.file.to_u64()].file.mentions(hash(b"setattr")) || q.w.x.files[t.r.file.to_u64()].external { return Hit.none() }
+    }
+    if sure { Hit.absent() } else { Hit.none() }
+}
+
+pub fn Q.py_type(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
+    if a >= b || q.burn() { return Ty {} }
+    let t = cx.toks[a]
+    if t.kind == T_STR && b == a + 1 && t.end - t.at > 2 {
+        // A forward reference.
+        let src: Vec<u8> = cx.src[t.at.to_u64() + 1..t.end.to_u64() - 1].to_vec()
+        let toks: Vec<Tok> = []
+        lex(.Python, src, mut toks)
+        let none: Vec<Local> = []
+        let ord: Vec<u32> = []
+        let c2 = Cx { src, toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file: cx.file, lang: .Python, owner: cx.owner, env: cx.env.clone() }
+        return q.py_type(c2, 0, toks.len() - 1)
+    }
+    if t.kind != T_IDENT { return Ty {} }
+    // `X | None`, and unions of one real member.
+    let i = a
+    let real = Ty {}
+    let n: u64 = 0
+    let s = a
+    while i <= b {
+        if i == b || is_punct(cx.toks[i], PIPE) {
+            if s == a && i == b { break }
+            if !(i == s + 1 && cx.toks[s].h == KW_PNONE) {
+                n += 1
+                real = q.py_type(cx, s, i)
+            }
+            s = i + 1
+            if i == b { return if n == 1 { real } else { Ty {} } }
+        }
+        i = if i < b && is_open(cx.toks[i]) { past_group(cx.toks, i) } else { i + 1 }
+    }
+    if t.h == KW_PNONE { return Ty.builtin("None") }
+    let last = t
+    let j = a + 1
+    while j + 1 < b && is_punct(cx.toks[j], DOT) {
+        last = cx.toks[j + 1]
+        j += 2
+    }
+    if j < b && is_punct(cx.toks[j], LB) {
+        let e = past_group(cx.toks, j)
+        let parts = split_commas(cx.toks, j + 1, e - 1)
+        if last.h == hash(b"Optional") || last.h == hash(b"Annotated") || last.h == hash(b"ClassVar") || last.h == hash(b"Final") || last.h == hash(b"Awaitable") || last.h == hash(b"Type") || last.h == hash(b"type") || last.h == hash(b"ContextManager") {
+            let r = q.py_type(cx, parts[0], parts[1] - 1)
+            return if last.h == hash(b"Type") || last.h == hash(b"type") { r.as_type() } else { r }
+        }
+        if has(PY_CONTAINERS, last.h) { return Ty.of("list", [q.py_type(cx, parts[0], parts[1] - 1)]) }
+        if has(PY_MAPS, last.h) && parts.len() > 2 { return Ty.of("map", [q.py_type(cx, parts[0], parts[1] - 1), q.py_type(cx, parts[1], parts[2] - 1)]) }
+        if last.h == hash(b"tuple") || last.h == hash(b"Tuple") {
+            let args: Vec<Ty> = []
+            for k in 0..parts.len() - 1 { args.push(q.py_type(cx, parts[k], parts[k + 1] - 1)) }
+            return Ty.of("tuple", move args)
+        }
+        if last.h == hash(b"Union") || last.h == hash(b"Literal") || last.h == hash(b"Callable") { return Ty {} }
+    }
+    if last.h == hash(b"Self") { return q.self_ty(cx.file, cx.owner) }
+    let hit = q.name(cx, t.h, t.at)
+    let ty = hit.ty
+    let k = a + 1
+    while k + 1 < b && is_punct(cx.toks[k], DOT) {
+        ty = q.member(ty, cx.toks[k + 1].h, cx.file).ty
+        k += 2
+    }
+    if ty.k == TY_TYPE || ty.k == TY_BUILTIN_TYPE { ty.instance() } else { Ty {} }
+}
+
+/// Names of Starlark's own functions and rule-definition globals.
+priv const STAR_NAMES: str = " True False None abs all any bool bytes dict dir enumerate fail float getattr hasattr hash int len list max min print range repr reversed set sorted str tuple type zip depset select provider rule aspect attr native struct Label repository_rule module_extension tag_class configuration_field transition config analysis_test_transition cc_common config_common coverage_common platform_common testing json proto toolchain macro subrule exec_group exec_transition materializer_rule java_common apple_common CcInfo DefaultInfo OutputGroupInfo RunEnvironmentInfo InstrumentedFilesInfo CcToolchainConfigInfo DebugPackageInfo ProtoInfo PyInfo JavaInfo visibility package package_name repository_name package_group exports_files glob licenses workspace register_toolchains register_execution_platforms bind module bazel_dep use_extension use_repo use_repo_rule archive_override git_override local_path_override single_version_override multiple_version_override include inject_repo override_repo existing_rule existing_rules module_name module_version package_relative_label subpackages package_default_visibility ignore_directories repo repo_name "
+
+pub fn Q.star_builtin(_q: Q, name: str) -> bool { STAR_NAMES.contains(" $name ") }
+
+pub fn Q.star_name(mut q: Q, file: u32, h: u32) -> Hit {
+    for r in q.w.x.named(h) { if r.file == file && q.w.x.sym(r).parent == NONE && q.w.x.sym(r).kind != K_TARGET { return q.sym_hit(r, []) } }
+    let imports = q.w.x.files[file.to_u64()].file.imports.clone()
+    for m in imports {
+        if m.alias_h != h || m.name.len == 0 { continue }
+        let label = q.w.x.str_of(file, m.path)
+        let l = q.label(file, label)
+        if l.path.len() == 0 { return Hit { def: DEF_FILE } }
+        if q.w.x.find(l.path) is .Some(f) {
+            let n = q.w.x.str_of(file, m.name)
+            let nh = hash(std.bytes.of_str(n))
+            if f == file || q.burn() { return Hit { def: DEF_FILE, path: l.path } }
+            let s = q.star_name(f, nh)
+            return if s.def == DEF_ABSENT { Hit { def: DEF_FILE, path: l.path } } else { s }
+        }
+        q.need(.File(l.path.clone()))
+        return Hit { def: DEF_FILE, path: l.path }
+    }
+    Hit.absent()
+}
+
+/// Where a Bazel label points. `path` is empty when the repository is not known.
+pub struct Label { pub repo: str, pub root: str, pub pkg: str, pub name: str, pub path: str }
+
+/// Resolves `label` as written in `file`, through the repository mapping of the module that owns it.
+pub fn Q.label(q: Q, file: u32, label: str) -> Label {
+    let from = q.w.x.path(file)
+    let p = q.w.proj
+    let own = p.owner(.Starlark, from)
+    let root = if own is .Some(i) { p.mods[i].dir.clone() } else { dir_of(from) }
+    let l = label.clone()
+    let out = Label { repo: "", root, pkg: "", name: "", path: "" }
+    if l.starts_with("@") {
+        let canon = l.starts_with("@@")
+        let skip: u64 = if canon { 2 } else { 1 }
+        l = l[skip..].clone()
+        let e: u64 = 0
+        while e < l.len() && l.byte(e) != '/' && l.byte(e) != ':' { e += 1 }
+        let name = l[0..e].clone()
+        l = l[e..].clone()
+        out.repo = name.clone()
+        let to = name.clone()
+        if !canon && own is .Some(i) { for d in p.mods[i].deps { if d.name == name { to = d.to.clone() } } }
+        let hit: Option<u64> = if name == "" { own } else { p.module(.Starlark, to) }
+        if hit is .Some(m) { out.root = p.mods[m].dir.clone() } else { return out }
+        if l == "" { l = "//:$name" }
+    }
+    if l.starts_with("//") {
+        l = l[2..].clone()
+        let c: u64 = 0
+        while c < l.len() && l.byte(c) != ':' { c += 1 }
+        out.pkg = l[0..c].clone()
+        out.name = if c < l.len() { l[c + 1..].clone() } else { base_of(l) }
+    } else {
+        // Relative to the package: the nearest directory with a BUILD file.
+        let d = dir_of(from)
+        while d.len() > out.root.len() && q.w.x.find("$d/BUILD") is .None && q.w.x.find("$d/BUILD.bazel") is .None { d = dir_of(d) }
+        out.pkg = if d.len() > out.root.len() { d[out.root.len() + 1..].clone() } else { "" }
+        out.name = if l.starts_with(":") { l[1..].clone() } else { l }
+    }
+    out.path = if out.pkg == "" { "${out.root}/${out.name}" } else { "${out.root}/${out.pkg}/${out.name}" }
+    out
+}
+
+/// The BUILD file of a label's package, when it is indexed.
+pub fn Q.build_file(q: Q, l: Label) -> Option<u32> {
+    let d = if l.pkg == "" { l.root.clone() } else { "${l.root}/${l.pkg}" }
+    for n in ["BUILD.bazel", "BUILD"] { if q.w.x.find("$d/$n") is .Some(f) { return .Some(f) } }
+    .None
+}
