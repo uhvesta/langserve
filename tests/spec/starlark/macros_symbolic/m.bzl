@@ -6,7 +6,7 @@ def _impl(name, visibility, srcs, mode, extra, level):
     v = visibility
 #   ^ type: list
     s = srcs
-#   ^ type: list
+#   ^ type: select
     m = mode
 #   ^ type: select
     e = extra

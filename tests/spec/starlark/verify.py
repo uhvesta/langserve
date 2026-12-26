@@ -25,7 +25,7 @@ CERTS = '/etc/ssl/certs/java/cacerts'
 
 BOILERPLATE = re.compile(
     r'^ERROR: (Build did NOT complete|command succeeded, but (not all targets|there were (errors|loading phase errors))|'
-    r'Errors encountered while applying Starlark transition|Analysis of target .* failed|Analysis of aspect .* failed|Build failed|'
+    r'.*target depends on an already-reported cycle|Errors encountered while applying Starlark transition|Analysis of target .* failed|Analysis of aspect .* failed|Build failed|'
     r'Couldn\'t complete|Evaluation of query|Analysis failed|cycles detected during target parsing)')
 
 # summaries Bazel prints next to an error it has already located
@@ -183,7 +183,11 @@ class Runner:
         return ['\n'.join(b) for b in out]
 
     def where(self, block):
-        frames = [self.locate(f, n) for f, n in re.findall(r'File "([^"]+)", line (\d+)', block)]
+        found = re.findall(r'File "([^"]+)", line (\d+).*(?:\n\t\t(.*))?', block)
+        # a symbolic macro adds a frame at its own definition: the mistake is the call of the macro
+        if len(found) > 1 and re.search(r'= macro\($', found[-1][2].rstrip()):
+            found.pop()
+        frames = [self.locate(f, n) for f, n, _ in found]
         frames = [f for i, f in enumerate(frames) if f and f not in frames[:i]]
         # for a call that does not fit, Bazel adds a frame for the callee: the mistake is the call
         if len(frames) > 1 and re.search(r'^Error: (\w+\(\) (missing|accepts|got|does not)|function \S+ called recursively|got unexpected field .* in call to instantiate provider|\w+: unexpected positional arguments)', block, re.M):
