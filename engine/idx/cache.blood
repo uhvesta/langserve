@@ -8,7 +8,7 @@ namespace langserve
 
 const SNAP_MAGIC: u64 = 0x3130494c53474e4c
 /// Bump when a parser or this layout changes.
-pub const SNAP_VERSION: u64 = 33
+pub const SNAP_VERSION: u64 = 34
 const SNAP_KEEP: u64 = 8
 
 struct SnapRow { rel: str, stamp: i64, key: u64, at: u64, len: u64, sum: u64 }
@@ -203,10 +203,11 @@ pub fn read_snapshot(path: str, own: bool, mtime: i64) -> Option<Snapshot> needs
 priv fn read_toc(b: [u8]) -> Option<Vec<SnapRow>> {
     let rows: Vec<SnapRow> = []
     let r = SnapRd { b, i: 0, bad: false }
-    if r.u64() != SNAP_MAGIC || r.u64() != SNAP_VERSION { return .None }
+    if r.u64() != SNAP_MAGIC || r.u64() != SNAP_VERSION || b.len < 32 { return .None }
+    r.i = b.len - 16
     let toc = r.u64()
     let sum = r.u64()
-    if r.bad || toc < 32 || toc > b.len || std.hash.wyhash(b[toc..], 1) != sum { return .None }
+    if r.bad || toc < 16 || toc > b.len - 16 || std.hash.wyhash(b[toc..b.len - 16], 1) != sum { return .None }
     r.i = toc
     let n = r.count(44)
     for _i in 0..n {
@@ -268,38 +269,55 @@ pub fn load_all(root: str, paths: [str], s: Snapshot) -> Vec<Parsed> needs { std
     all
 }
 
+/// A part of the files at a time, since all of them together are as large as the index.
+priv fn write_snapshot(path: str, root: str, ids: Vec<u32>, x: Index) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420u32)?
+    let r = try {
+        let out: Vec<u8> = []
+        w64(mut out, SNAP_MAGIC); w64(mut out, SNAP_VERSION)
+        let toc: Vec<u8> = []
+        w32(mut toc, ids.len().to_u32())
+        let done: u64 = 0
+        let from: u64 = 0
+        while from < ids.len() {
+            let to = if from + 1024 < ids.len() { from + 1024 } else { ids.len() }
+            let parts = std.tasks.par_map_dynamic(ids[from..to], 64, { i =>
+                let b: Vec<u8> = []
+                encode_file(x.files[i.to_u64()].file, mut b)
+                let sum = std.hash.wyhash(b, 2)
+                (b, sum)
+            })
+            for k in 0..parts.len() {
+                let e = x.files[ids[from + k].to_u64()]
+                wstr(mut toc, e.path[root.len() + 1..])
+                w64(mut toc, pos(e.version)); w64(mut toc, e.key); w64(mut toc, done + out.len()); w64(mut toc, parts[k].0.len()); w64(mut toc, parts[k].1)
+                out.push_bytes(parts[k].0)
+            }
+            std.sys.AtomicFile.write_all(file, out)?
+            done += out.len()
+            out.clear()
+            from = to
+        }
+        let at = done + out.len()
+        let sum = std.hash.wyhash(toc, 1)
+        out.push_bytes(toc)
+        w64(mut out, at); w64(mut out, sum)
+        std.sys.AtomicFile.write_all(file, out)?
+        std.Option<std.sys.IoError>.None
+    } catch { e => .Some(e) }
+    if move r is .Some(e) { std.sys.AtomicFile.abort(move file); fail e }
+    std.sys.AtomicFile.commit_with(move file, .None)?
+}
+
 /// Writes the index's own files as this checkout's snapshot, and drops the oldest snapshots of
 /// the repository beyond a few. Answers whether it was written.
 pub fn save_snapshot(root: str, langs: u16, x: Index) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let ids: Vec<u32> = []
     for i in 0..x.files.len() { if !x.files[i].external && x.files[i].text is .None && x.files[i].version != 0 && under(x.files[i].path, root) { ids.push(i.to_u32()) } }
-    let parts = std.tasks.par_map_dynamic(ids.view_of(), 64, { i =>
-        let b: Vec<u8> = []
-        encode_file(x.files[i.to_u64()].file, mut b)
-        let sum = std.hash.wyhash(b, 2)
-        (b, sum)
-    })
-    let out: Vec<u8> = []
-    w64(mut out, SNAP_MAGIC); w64(mut out, SNAP_VERSION); w64(mut out, 0); w64(mut out, 0)
-    let toc: Vec<u8> = []
-    w32(mut toc, ids.len().to_u32())
-    for k in 0..ids.len() {
-        let e = x.files[ids[k].to_u64()]
-        wstr(mut toc, e.path[root.len() + 1..])
-        w64(mut toc, pos(e.version)); w64(mut toc, e.key); w64(mut toc, out.len()); w64(mut toc, parts[k].0.len()); w64(mut toc, parts[k].1)
-        out.push_bytes(parts[k].0)
-    }
-    let at = out.len()
-    let sum = std.hash.wyhash(toc, 1)
-    out.push_bytes(toc)
-    for i in 0..8u64 {
-        out[16 + i] = ((at >> (8 * i)) & 255).to_u8()
-        out[24 + i] = ((sum >> (8 * i)) & 255).to_u8()
-    }
     let dir = snap_dir(root)
     if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
     let name = snap_name(root, langs)
-    if (try std.sys.Fs.write_atomic("$dir/$name", out)).is_err() { return false }
+    if (try write_snapshot("$dir/$name", root, ids, x)).is_err() { return false }
     let old: Vec<(i64, str)> = []
     for e in std.sys.Fs.list(dir) ?? [] { if e.name.ends_with(".snap") && e.name != name { let st = std.sys.Fs.stat("$dir/${e.name}") ?? continue; old.push((st.modified.ns, e.name.clone())) } }
     old.sort_by { a, b => b.0.cmp(a.0) }
