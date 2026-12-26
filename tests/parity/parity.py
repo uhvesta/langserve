@@ -571,7 +571,9 @@ def plain_python(t):
     t = re.sub(r"Literal\[((?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^\]\[])*)\]", literal, t.strip())
     t = re.sub(r" = (?:\"[^\"]*\"|'[^']*'|[^,()]|\([^)]*\))+", "", t)
     for a, b in ((r"\bLiteralString\b", "str"), (r"\bAny\b", "Unknown"), (r"@[\w.]+", ""), (r"\*(?=\w)", ""), (r"\bCoroutineType\b", "Coroutine"), (r"\bNoReturn\b", "Never")): t = re.sub(a, b, t)
-    return re.sub(r"\s+", "", ordered(t))
+    # A parameter without a type is told as `a` here and as `a: Unknown` there.
+    t = re.sub(r"(\w): Unknown\b", r"\1", re.sub(r"\bSelf\[[^\]]*\]", "Self", t))
+    return re.sub(r"\btype\[Unknown\]", "type", re.sub(r"\s+", "", ordered(t)))
 
 
 def heads(t):
@@ -618,7 +620,7 @@ def compare_names(tool, name, snap, oss, loud, everything):
     for l in stdout.splitlines():
         c = l.split("\t")
         if len(c) == 6: ours[place(c[0] if c[0][0] == "/" else repo + "/" + c[0], repo), int(c[1])] = c
-    defs, tys, show = collections.Counter(), collections.Counter(), collections.defaultdict(list)
+    defs, tys, show, left = collections.Counter(), collections.Counter(), collections.defaultdict(list), 0
     for f, rows in snap["names"].items():
         for at, word, d, n, t, *of in rows:
             want, c = snap["types"][t], ours.get((f, at))
@@ -646,10 +648,12 @@ def compare_names(tool, name, snap, oss, loud, everything):
             if want in ("", "invalid type"): continue
             have = c[5] if c else ""
             k = "unknown" if have in ("", "?", "_") else "same" if snap["lang"] == "starlark" and set(want.split("|")) <= set(heads(have)) or plain(snap["lang"], have) == plain(snap["lang"], want) else "different"
+            # Where pyright itself does not know a part, a difference tells nothing.
+            if k != "same" and snap["lang"] == "python" and "Unknown" in plain("python", want): left += 1; continue
             tys[k] += 1
             if k != "same": show["type " + k].append("%s  want %s  got %s" % (at_, want[:110], have[:110]))
     share = lambda c: "same %6.2f%%  unknown %6.2f%%  different %6.2f%%" % tuple(100 * c[k] / max(1, sum(c.values())) for k in ("same", "unknown", "different"))
-    print("%s: %d names  (%.2fs, %.1f MB RSS)\n    definitions  %s\n    types        %s" % (name.replace(".json.gz", ""), sum(defs.values()), elapsed, rss_mb, share(defs), share(tys)))
+    print("%s: %d names  (%.2fs, %.1f MB RSS)\n    definitions  %s\n    types        %s" % (name.replace(".json.gz", ""), sum(defs.values()), elapsed, rss_mb, share(defs), share(tys)) + ("  (%d left out: partly unknown to pyright)" % left if left else ""))
     rnd = random.Random(1)
     if loud:
         for k, v in sorted(show.items()):
