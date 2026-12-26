@@ -58,3 +58,9 @@ When parser output or the snapshot layout changes, raise `SNAP_VERSION` in `engi
 
 ## Who works on what
 Java: branch `java`. Everything else: the main line. Each side merges the other often.
+
+## Before a push
+
+`python3 tests/oss/sweep.py build/langserve DIR` (with `--clone` the first time) checks real repositories that build. A
+report that is not in `tests/oss/known.json` is a mistake of ours until the language's compiler says otherwise; the
+script then exits 1. The cases under `tests/spec` do not show these mistakes.
