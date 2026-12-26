@@ -30,7 +30,7 @@ BOILERPLATE = re.compile(
 
 # summaries Bazel prints next to an error it has already located
 SUMMARY = re.compile(r'^ERROR: (package contains errors|error loading package \'[^\']*\': malformed load statements|'
-                     r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping |Error computing the main repository mapping: error executing MODULE|error evaluating module extension |'
+                     r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping |Error computing the main repository mapping: error executing MODULE|Error computing the main repository mapping: syntax error in MODULE|error evaluating module extension |'
                      r'error loading package \'[^\']*\': file \S+ contains \.bzl load visibility violations|/\S+/BUILD(\.bazel)?: no such target |no such package )')
 
 
@@ -98,6 +98,8 @@ class Files(http.server.SimpleHTTPRequestHandler):
 
     def translate_path(self, path):
         parts = [p for p in path.split('?')[0].split('/') if p not in ('', '.', '..')]
+        if parts and parts[0].startswith('case-'):
+            parts[0] = 'case'
         if not parts or parts[0] not in self.roots:
             return '/nonexistent'
         return os.path.join(self.roots[parts[0]], *parts[1:])
@@ -130,7 +132,8 @@ class Runner:
             cmd.append('--lockfile_mode=off')
             if self.url:
                 if os.path.isdir(os.path.join(self.ws, 'registry')):
-                    cmd.append('--registry=' + self.url + '/case')
+                    # a URL of its own per run: the server remembers registry files by URL
+                    cmd.append('--registry=%s/case-%s' % (self.url, self.case_id))
                 cmd.append('--registry=' + self.url + '/bcr')
             if REPO_CACHE:
                 cmd.append('--repository_cache=' + REPO_CACHE)
@@ -149,6 +152,7 @@ class Runner:
             else:
                 os.remove(entry.path)
         shutil.copytree(case, self.ws, symlinks=True, dirs_exist_ok=True)
+        self.case_id = '%s-%s' % (nonce, self.run_id)
         # the flags of this script name the registries instead; local_path sources need an
         # absolute base path when the registry is not a file:// one
         conf = os.path.join(self.ws, 'registry', 'bazel_registry.json')
@@ -242,7 +246,7 @@ class Runner:
             explained = any(text in b for _, _, text in unlocated)
             if not explained and not ((got or unlocated) and SUMMARY.match(b)):
                 problems.append('unexplained error: ' + b[:600])
-        if r.returncode in (33, 36, 37) or r.returncode < 0:
+        if 'bazel crashed due to' in r.stderr or r.returncode < 0:
             problems.append('bazel stopped with status %d: %s' % (r.returncode, r.stderr[:2000]))
         elif r.returncode != 0 and not (errors or unlocated):
             problems.append('bazel failed (%d): %s' % (r.returncode, r.stderr[-900:]))

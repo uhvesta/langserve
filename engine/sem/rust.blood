@@ -32,11 +32,17 @@ pub struct RsMemo {
     /// The module that declares a file's module, and whether by `#[path]`.
     pub parents: Map<u32, Ref> = Map.new()
     pub by_path: Set<u32> = Set.new()
+    /// The crate a file is in, by index, and what a crate's name for another leads to.
+    pub homes: Map<u32, Option<u64>> = Map.new()
+    pub crates: Map<(u64, u32), Hit> = Map.new()
+    pub std_at: Option<u64> = .None
     /// The inline module around each import of a file.
     pub scopes: Map<u32, Vec<u32>> = Map.new()
     pub names: Map<RsKey, Hit> = Map.new()
     /// Lookups in progress; one that meets itself through globs adds nothing.
     pub busy: Vec<RsKey> = []
+    /// The outermost lookup in progress that an answer since took for granted.
+    pub low: u64 = 4294967296
     /// What each impl block is for, and the trait it implements.
     pub impls: Map<Ref, Ref> = Map.new()
     pub traits: Map<Ref, Ref> = Map.new()
@@ -299,14 +305,17 @@ priv fn Q.rust_mod_hit(q: Q, r: Ref) -> Hit { Hit { def: DEF_FILE, path: q.w.x.p
 pub fn Q.rust_in(mut q: Q, m: Ref, h: u32, ns: u8, depth: u32) -> Hit {
     let key = RsKey { file: m.file, sym: m.sym, h, ns }
     if q.rs.names.lookup(key) is .Some(hit) { return hit }
-    if depth > 24 || q.rs.busy.len() > 60 || q.burn() { return Hit.none() }
-    if q.rs.busy.contains(key) { return Hit.absent() }
+    if depth > 24 || q.rs.busy.len() > 60 || q.burn() { q.rs.low = 0; return Hit.none() }
+    let n = q.rs.busy.len()
+    for i in 0..n { if q.rs.busy[i] == key { if i < q.rs.low { q.rs.low = i }; return Hit.absent() } }
+    let before = q.rs.low
+    q.rs.low = 4294967296
     q.rs.busy.push(key)
     let hit = q.rust_in_now(m, h, ns, depth)
-    let n = q.rs.busy.len() - 1
     q.rs.busy.truncate(n)
-    // Only a lookup no other was waiting on saw everything.
-    if (n == 0 || hit.def == DEF_SYM) && q.fuel > 0 { q.rs.names.insert(key, hit.clone()) }
+    // An answer holds for later unless it was cut short, or met a lookup that waits for this one.
+    if (n == 0 || q.rs.low >= n || hit.def == DEF_SYM) && q.fuel > 0 { q.rs.names.insert(key, hit.clone()) }
+    if q.rs.low >= n || before < q.rs.low { q.rs.low = before }
     hit
 }
 
@@ -373,8 +382,8 @@ priv fn Q.rust_in_now(mut q: Q, m: Ref, h: u32, ns: u8, depth: u32) -> Hit {
     }
     if ns == NS_MAC && m.sym == NONE {
         // `#[macro_export]` puts a macro at the crate's root from wherever it is.
-        let home = q.w.proj.owner(.Rust, q.w.x.path(m.file))
-        for r in q.w.x.named(h) { if q.w.x.sym(r).kind == K_MACRO && r.file != q.rust_std() && q.w.proj.owner(.Rust, q.w.x.path(r.file)) == home { return q.sym_hit(r, []) } }
+        let home = q.rust_home(m.file)
+        for r in q.w.x.named(h) { if q.w.x.sym(r).kind == K_MACRO && r.file != q.rust_std() && q.rust_home(r.file) == home { return q.sym_hit(r, []) } }
         return Hit.none()
     }
     if sure { for i in globs {
@@ -555,8 +564,16 @@ pub fn Q.rust_first(mut q: Q, file: u32, scope: u32, h: u32, ns: u8, depth: u32)
         } }
     }
     // `use foo::x` where nothing names `foo`: a crate we were not told about.
-    if q.w.proj.owner(.Rust, q.w.x.path(file)) is .None && ns != NS_VAL { return Hit.none() }
+    if q.rust_home(file) is .None && ns != NS_VAL { return Hit.none() }
     hit
+}
+
+/// The crate that holds `file`, by its index in the project.
+pub fn Q.rust_home(mut q: Q, file: u32) -> Option<u64> {
+    if q.rs.homes.lookup(file) is .Some(r) { return r }
+    let r = q.w.proj.owner(.Rust, q.w.x.path(file))
+    q.rs.homes.insert(file, r)
+    r
 }
 
 /// A crate visible by name in `file`: a dependency, the standard library, or for tests and
@@ -565,7 +582,16 @@ pub fn Q.rust_extern(mut q: Q, file: u32, h: u32) -> Hit {
     let s = q.rust_std()
     if s != NONE { for m in ["std", "core", "alloc"] { if hash(std.bytes.of_str(m)) == h { return Hit { def: DEF_FILE, path: RS_STUB, ty: Ty { k: TY_PKG, r: Ref { file: s, sym: NONE } } } } } }
     if h == hash(b"proc_macro") || h == hash(b"test") { return Hit { def: DEF_FILE } }
-    let i = q.w.proj.owner(.Rust, q.w.x.path(file)) ?? return Hit.none()
+    let i = q.rust_home(file) ?? return Hit.none()
+    if q.rs.crates.lookup((i, h)) is .Some(r) { return r }
+    let r = q.rust_dep(i, h)
+    q.rs.crates.insert((i, h), r.clone())
+    r
+}
+
+/// The crate that is `h` to crate `i`.
+priv fn Q.rust_dep(mut q: Q, i: u64, h: u32) -> Hit {
+    let s = q.rust_std()
     let to = ""
     for d in q.w.proj.mods[i].deps { if hash(std.bytes.of_str(d.name)) == h { to = d.to.clone() } }
     if to.len() > 0 {
@@ -595,12 +621,12 @@ pub fn Q.rust_macro(mut q: Q, file: u32, scope: u32, h: u32) -> Hit {
     for i in 0..q.w.x.files[file.to_u64()].file.syms.len() { let y = q.w.x.files[file.to_u64()].file.syms[i]; if y.h == h && y.kind == K_MACRO { return q.sym_hit(Ref { file, sym: i.to_u32() }, []) } }
     let hit = q.rust_in(Ref { file, sym: scope }, h, NS_MAC, 0)
     if hit.found() { return hit }
-    let home = q.w.proj.owner(.Rust, q.w.x.path(file))
+    let home = q.rust_home(file)
     let far = Ref { file: NONE, sym: NONE }
     for r in all {
         if q.w.x.sym(r).kind != K_MACRO { continue }
         if r.file == std_ { if far.file == NONE { far = r } }
-        else if q.w.proj.owner(.Rust, q.w.x.path(r.file)) == home { return q.sym_hit(r, []) }
+        else if q.rust_home(r.file) == home { return q.sym_hit(r, []) }
     }
     if far.file != NONE { return q.sym_hit(far, []) }
     Hit.none()
@@ -611,7 +637,8 @@ pub fn Q.rust_macro(mut q: Q, file: u32, scope: u32, h: u32) -> Hit {
 /// The installed source of a module of the embedded library.
 priv fn Q.rust_real_mod(mut q: Q, m: Ref) -> Ref {
     let none = Ref { file: NONE, sym: NONE }
-    let i = q.w.proj.module(.Rust, "std") ?? return none
+    if q.rs.std_at is .None { q.rs.std_at = q.w.proj.module(.Rust, "std") }
+    let i = q.rs.std_at ?? return none
     let lib = dir_of(q.w.proj.mods[i].dir)
     let p = "std/src/lib.rs"
     if m.sym != NONE {
@@ -654,7 +681,7 @@ priv fn rs_api_mark(s: [u8], at: u64) -> (u64, u64) {
 
 /// Where a declaration of the embedded interface is in the installed sources: each line says it at
 /// its end, `//@file:line`.
-pub fn Q.rust_home(mut q: Q, r: Ref) -> Hit {
+pub fn Q.rs_home(mut q: Q, r: Ref) -> Hit {
     let api = q.w.x.find(RS_API) ?? NONE
     if r.file == NONE || r.sym == NONE || r.file != api { let x = q.rust_real(r); return Hit { def: DEF_SYM, r: x } }
     let same = Hit { def: DEF_SYM, r }
@@ -797,8 +824,8 @@ pub fn Q.rust_use_hit(mut q: Q, file: u32, owner: u32, path: str, ns: u8) -> Hit
 }
 
 /// Whether `file` belongs to a package of the first edition.
-fn Q.rust_2015(q: Q, file: u32) -> bool {
-    let i = q.w.proj.owner(.Rust, q.w.x.path(file)) ?? return false
+fn Q.rust_2015(mut q: Q, file: u32) -> bool {
+    let i = q.rust_home(file) ?? return false
     q.w.proj.mods[i].edition == 2015
 }
 
