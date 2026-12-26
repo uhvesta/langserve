@@ -137,6 +137,11 @@ checks = "certain"
 [hints]
 errors = "calls"
 
+# "certain" (default) reports what the Rust type checker finds; "off" leaves that out, for a check
+# that costs less. Hover and definitions are the same. Also the LSP option `rust.checks`.
+[rust]
+checks = "certain"
+
 # What `langserve dead` must take for used, besides what it knows itself.
 [dead_code]
 library = false                 # public names are nobody else's business; default: seen from the build files
@@ -185,4 +190,4 @@ per checkout. Files are matched by content, so a second checkout of the same rep
 the first one's snapshot. `LANGSERVE_NO_CACHE=1` turns it off. It is always safe to delete.
 
 `LANGSERVE_RUST_TYPES=0` turns the Rust type checker off, for its reports and for hover and
-definitions; a check then costs less.
+definitions, and the cache with it.
