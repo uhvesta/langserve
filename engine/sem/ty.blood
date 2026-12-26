@@ -106,6 +106,8 @@ pub enum Want {
     List(str)
     /// What the Python checker finds out about the names of a file.
     Types(u32)
+    /// The same for the one name at a byte of a file.
+    Type(u32, u32)
 }
 
 /// The workspace as resolution reads it.
@@ -143,9 +145,14 @@ pub struct World {
     pub py_all: bool = false
     /// By Python file; emptied when a source changes.
     pub facts: Map<u32, PyFacts>
+    /// By file and byte, for single questions; emptied at the same times.
+    pub spots: Map<(u32, u32), Option<PySpot>>
 }
 
-pub fn World.new() -> World { World { x: Index.new(), proj: Project.new(), closed: false, tried: Set.new(), texts: Map.new(), lines: [], line_of: Map.new(), jar_classes: Map.new(), jars_known: false, lists: Map.new(), here: Set.new(), facts: Map.new() } }
+/// A Python source changed.
+pub fn World.py_stale(mut w: World) { w.facts.clear(); w.spots.clear() }
+
+pub fn World.new() -> World { World { x: Index.new(), proj: Project.new(), closed: false, tried: Set.new(), texts: Map.new(), lines: [], line_of: Map.new(), jar_classes: Map.new(), jars_known: false, lists: Map.new(), here: Set.new(), facts: Map.new(), spots: Map.new() } }
 
 /// What to spend on checks.
 @derive(Copy, Eq, Show)
@@ -165,6 +172,9 @@ pub fn Perf.parse(s: str) -> Option<Perf> {
 /// How many Go types one worker keeps before it starts anew.
 fn Perf.go_types(p: Perf) -> u64 { match p { .Efficient => 60000, .Balanced => 400000, .Instant => 1600000 } }
 
+/// About how many bytes of Python work are kept for the next question.
+fn Perf.py_bytes(p: Perf) -> u64 { match p { .Efficient => 40000000, .Balanced => 120000000, .Instant => 500000000 } }
+
 /// How many Rust names, and how many Java signatures, are kept from file to file.
 fn Perf.rust_names(p: Perf) -> u64 { match p { .Efficient => 8000, .Balanced => 30000, .Instant => 120000 } }
 fn Perf.java_sigs(p: Perf) -> u64 { match p { .Efficient => 2000, .Balanced => 20000, .Instant => 100000 } }
@@ -173,11 +183,39 @@ fn Perf.java_sigs(p: Perf) -> u64 { match p { .Efficient => 2000, .Balanced => 2
 fn Perf.batch_bytes(p: Perf) -> u64 { match p { .Efficient => 150000, .Balanced => 300000, .Instant => 600000 } }
 
 /// Rung by a server's reader when a message comes in, so that checks in the background give way.
-pub struct Bell { waiting: std.sync.Atomic<u32> }
-pub fn Bell.new() -> Bell { Bell { waiting: std.sync.Atomic.new<u32>(0) } }
+/// A file that takes little time is finished all the same, so that what it was the first to work out
+/// is there for the next one.
+pub struct Bell {
+    waiting: std.sync.Atomic<u32>
+    /// When the file being checked has had its time.
+    until: std.sync.Atomic<u64>
+    /// Someone was told to stop, so everyone is until the message is taken.
+    told: std.sync.Atomic<u32>
+}
+pub fn Bell.new() -> Bell { Bell { waiting: std.sync.Atomic.new<u32>(0), until: std.sync.Atomic.new<u64>(0), told: std.sync.Atomic.new<u32>(0) } }
 pub fn Bell.ring(b: Bell) { let _ = std.sync.Atomic.fetch_add<u32>(b.waiting, 1, std.sync.Ordering.Relaxed) }
-pub fn Bell.heard(b: Bell) { let _ = std.sync.Atomic.fetch_sub<u32>(b.waiting, 1, std.sync.Ordering.Relaxed) }
-pub fn Bell.rung(b: Bell) -> bool { std.sync.Atomic.load<u32>(b.waiting, std.sync.Ordering.Relaxed) != 0 }
+/// A file is begun: false when it had better not be.
+pub fn Bell.begin(b: Bell) -> bool {
+    if b.waits() { return false }
+    std.sync.Atomic.store<u64>(b.until, std.perf.now_ns() + FILE_TIME, std.sync.Ordering.Relaxed)
+    true
+}
+/// Whether a message waits, whatever is being done.
+pub fn Bell.waits(b: Bell) -> bool { std.sync.Atomic.load<u32>(b.waiting, std.sync.Ordering.Relaxed) != 0 }
+pub fn Bell.heard(b: Bell) {
+    std.sync.Atomic.store<u32>(b.told, 0, std.sync.Ordering.Relaxed)
+    std.sync.Atomic.store<u64>(b.until, 0, std.sync.Ordering.Relaxed)
+    let _ = std.sync.Atomic.fetch_sub<u32>(b.waiting, 1, std.sync.Ordering.Relaxed) }
+/// Whether to stop, in the middle of a file too.
+pub fn Bell.rung(b: Bell) -> bool {
+    if !b.waits() { return false }
+    if std.sync.Atomic.load<u32>(b.told, std.sync.Ordering.Relaxed) != 0 { return true }
+    if std.perf.now_ns() < std.sync.Atomic.load<u64>(b.until, std.sync.Ordering.Relaxed) { return false }
+    std.sync.Atomic.store<u32>(b.told, 1, std.sync.Ordering.Relaxed)
+    true
+}
+/// How long a file is checked before a message may cut it short.
+const FILE_TIME: u64 = 30000000
 
 /// One resolution. `want` collects what was missing; the caller loads it and asks again.
 pub struct Q {
@@ -279,6 +317,42 @@ pub fn Q.inherit(mut q: Q, mut old: Q) {
     q.rs.next_file(q.w.perf.rust_names())
     // Starlark files that were read, and packages that were run, are of use to the next file.
     if old.star.steps > 0 && old.star.live.objs.len() < 3000000 && !old.star.keep { q.star = std.mem.replace<StarMemo>(mut old.star, StarMemo {}) }
+}
+
+/// What checks worked out about declarations, for the files of the next step.
+pub struct StepKept {
+    decls: u64 = 0
+    edits: u64 = 0
+    rs: RsMemo = RsMemo {}
+    body: RsMemo = RsMemo {}
+    sigs: Map<Ref, Ty> = Map.new()
+    psigs: Map<Ref, Vec<Ty>> = Map.new()
+    lines: Vec<Line> = []
+    line_of: Map<Ref, u32> = Map.new()
+    pub go: GoKept = GoKept {}
+}
+
+/// A `Q` to `inherit` from, which has what `k` holds if no declaration changed since.
+pub fn StepKept.resume(mut k: StepKept, w: World) -> Q {
+    let q = Q.new(w)
+    if k.decls == w.x.decls && k.edits == w.x.edits && k.rs.std == q.rs.std { k.trade(mut q) }
+    q
+}
+
+fn StepKept.trade(mut k: StepKept, mut q: Q) {
+    std.mem.swap(mut q.rs, mut k.rs)
+    std.mem.swap(mut q.rs_body, mut k.body)
+    std.mem.swap(mut q.sigs, mut k.sigs)
+    std.mem.swap(mut q.psigs, mut k.psigs)
+    std.mem.swap(mut q.lines, mut k.lines)
+    std.mem.swap(mut q.line_of, mut k.line_of)
+}
+
+/// Keeps what `q`, the last of a run, holds.
+pub fn StepKept.keep(mut k: StepKept, mut q: Q) {
+    let go = std.mem.replace<GoKept>(mut k.go, GoKept {})
+    k = StepKept { decls: q.w.x.decls, edits: q.w.x.edits, go }
+    if q.want.is_empty() && !q.tired { k.trade(mut q) }
 }
 
 /// The text of an indexed file, asking for it when it is not at hand.
