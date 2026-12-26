@@ -1,0 +1,290 @@
+/// A child process and the byte stream to it: its own stdin and stdout, or a TCP connection.
+/// Every wait is bounded, and closing a link kills and reaps what it started.
+namespace debugger
+
+pub enum Fill { Data, Idle, Closed }
+
+/// Text the child wrote outside the protocol, by stream.
+pub struct Side { pub stream: str, pub text: str }
+
+pub struct Link {
+    /// The child, at most one.
+    child: Vec<std.sys.IoChild>
+    /// See `GUARD`; at most one.
+    guard: Vec<std.sys.IoChild>
+    /// The program goes on without the debugger, so the guard must not kill it.
+    pub spare: bool = false
+    sock: Vec<std.os.Fd>
+    poll: Vec<std.sys.Poller>
+    /// Bytes received and not yet taken.
+    pub buf: std.bytes.Bytes
+    /// What the child printed that is not protocol, not yet taken.
+    pub side: Vec<Side> = []
+    /// The end of the child's stderr, for messages about crashes.
+    pub err: str = ""
+    pub program: str = ""
+    /// The child speaks the protocol on its own stdin and stdout.
+    piped: bool = true
+    pub exit: Option<std.sys.Exit> = .None
+    out_eof: bool = false
+    err_eof: bool = false
+}
+
+/// Reads `pid start-time` lines and, when its input closes, kills those processes with their groups.
+/// Its input closes when the session ends, and also when this process dies in whatever way, so no
+/// debugger and no debugged program is ever left behind. The start time tells a reused pid apart.
+const GUARD: str = r#"trap '' INT TERM HUP
+while read -r p t; do L="$L $p:$t"; done
+for x in $L; do
+  p=${x%%:*}; t=${x#*:}
+  if [ -r /proc/$p/stat ]; then read -r s < /proc/$p/stat; case " $s " in *" $t "*) ;; *) continue ;; esac; fi
+  kill -9 -$p; kill -9 $p
+done 2>/dev/null"#
+
+/// When a process started, as the kernel counts it; "" where that is not known.
+fn start_time(pid: u32) -> str needs { std.sys.Host } {
+    let b: Vec<u8> = std.sys.Fs.read("/proc/$pid/stat") ?? []
+    let t = std.text.from_utf8_lossy(b)
+    // The name in parentheses may hold spaces.
+    let at: u64 = 0
+    for i in 0..t.len() { if t.byte(i) == ')' { at = i } }
+    let rest = t[at..].clone()
+    let f = rest.split(" ")
+    if f.len() > 20 { f[20].clone() } else { "" }
+}
+
+/// Has process `pid` killed when this link closes or this process dies.
+pub fn Link.watch(mut l: Link, pid: u32) needs { std.sys.Host } {
+    if pid == 0 { return }
+    if l.guard.len() == 0 {
+        let c = std.sys.command("/bin/sh")
+        c.args.push("-c")
+        c.args.push(GUARD.clone())
+        try { l.guard.push_linear(std.sys.spawn_io(c, std.sys.SpawnOptions.piped())?) } catch { _ => return }
+    }
+    l.guard[0].write_all(std.bytes.of_str("$pid ${start_time(pid)}\n")) ?? ()
+}
+
+pub fn Link.empty() -> Link {
+    Link { child: Vec.new_linear(), guard: Vec.new_linear(), sock: Vec.new_linear(), poll: [], buf: std.bytes.Bytes.new() }
+}
+
+/// Starts `argv` in `cwd`, with `env` (`K=V`) added to this process's environment.
+pub fn Link.start(mut l: Link, argv: Vec<str>, cwd: str, env: Vec<str>, piped: bool) needs { std.sys.Host } fails { Fault } {
+    let c = std.sys.command(argv[0])
+    for i in 1..argv.len() { c.args.push(argv[i].clone()) }
+    c.cwd = cwd.clone()
+    if env.len() > 0 {
+        let all: Vec<str> = []
+        for e in std.sys.Env.vars_bytes() {
+            let k = std.text.from_utf8_lossy(e.key)
+            if !env.any({ x => x.starts_with("$k=") }) && !k.starts_with("BLOOD_PROF") { all.push("$k=${std.text.from_utf8_lossy(e.value)}") }
+        }
+        for e in env { if e.contains("=") { all.push(e.clone()) } }
+        c.env = .Some(all)
+    }
+    l.program = argv[0].clone()
+    l.piped = piped
+    try { l.child.push_linear(std.sys.spawn_io(c, std.sys.SpawnOptions.piped())?) } catch {
+        e => fail Fault { msg: "${argv[0]}: could not be started: ${e.kind.message()}" },
+    }
+    if !piped { l.child[0].close_stdin() }
+    let pid = l.child[0].pid()
+    l.watch(pid)
+}
+
+pub fn Link.pid(l: Link) -> u32 { if l.child.len() > 0 { l.child[0].pid() } else { 0 } }
+
+fn poller(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Host } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    p
+}
+
+fn Link.adopt(mut l: Link, move fd: std.os.Fd) needs { std.sys.Host } fails { Fault } {
+    let p: Option<std.sys.Poller> = try poller(fd)
+    if move p is .Some(q) { l.poll.push(q); l.sock.push_linear(fd) }
+    else { std.sys.Net.close_quiet(move fd); fail Fault { msg: "cannot watch a socket" } }
+}
+
+/// Connects to `host:port`, trying again until `deadline` while the child is still coming up.
+pub fn Link.dial(mut l: Link, host: str, port: u16, deadline: u64) needs { std.sys.Host } fails { Fault } {
+    let ip = if host == "" || host == "localhost" { "127.0.0.1" } else { host.clone() }
+    let addr = std.sys.SocketAddr.parse_ip(ip, port) catch { std.Malformed { .. } => fail Fault { msg: "'$host' is not an IP address (write 127.0.0.1 for this machine)" } }
+    loop {
+        let r: Option<std.os.Fd> = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))
+        match move r {
+            .Some(fd) => { l.adopt(move fd)?; return },
+            .None => {},
+        }
+        l.drain(20_000_000)
+        if l.gone() { fail Fault { msg: "${l.program} ended before accepting a connection (${l.exit_text()})${l.err_text()}" } }
+        if std.sys.Clock.now() >= deadline || l.child.len() == 0 { fail Fault { msg: "nothing accepts connections on $ip:$port${l.err_text()}" } }
+    }
+}
+
+/// A listening socket on a free port of this machine, for a child that connects back.
+pub fn listen_local() -> std.os.Fd needs { std.sys.Host } fails { Fault } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => fail Fault { msg: "cannot listen on 127.0.0.1: ${e.kind.message()}" } }
+}
+
+/// A port that is free now.
+pub fn free_port() -> u16 needs { std.sys.Host } fails { Fault } {
+    let fd = listen_local()?
+    let p = std.sys.Net.local_port(fd) ?? 0
+    std.sys.Net.close_quiet(move fd)
+    if p == 0 { fail Fault { msg: "no free TCP port" } }
+    p
+}
+
+/// Waits for the child to connect to `door`.
+pub fn Link.accept(mut l: Link, door: std.os.Fd, deadline: u64) needs { std.sys.Host } fails { Fault } {
+    let p: std.sys.Poller = poller(door) catch { e => fail Fault { msg: "cannot watch a socket: ${e.kind.message()}" } }
+    defer std.sys.Poll.close(mut p) ?? ()
+    let ev: Vec<std.sys.PollEvent> = []
+    loop {
+        let n = std.sys.Poll.wait(mut p, mut ev, .Some(20_000_000)) ?? 0
+        if n > 0 {
+            let r: Option<std.os.Fd> = try std.sys.Net.accept(door)
+            match move r { .Some(fd) => { l.adopt(move fd)?; return }, .None => {} }
+        }
+        l.drain(0)
+        if l.gone() { fail Fault { msg: "${l.program} ended before the debugger could connect (${l.exit_text()})${l.err_text()}" } }
+        if std.sys.Clock.now() >= deadline { fail Fault { msg: "${l.program} did not connect in time${l.err_text()}" } }
+    }
+}
+
+pub fn Link.send(mut l: Link, bytes: [u8]) needs { std.sys.Host } fails { Fault } {
+    if l.sock.len() > 0 {
+        std.sys.Net.send(l.sock[0], bytes) catch { e => fail Fault { msg: "${l.program}: the connection is closed (${e.kind.message()})${l.err_text()}" } }
+        return
+    }
+    if l.child.len() == 0 { fail Fault { msg: "the debugger is not running" } }
+    l.child[0].write_all(bytes) catch {
+        e => { l.drain(50_000_000); fail Fault { msg: "${l.program}: ${e.kind.message()} (${l.exit_text()})${l.err_text()}" } },
+    }
+}
+
+fn Link.receive(mut l: Link) -> u64 needs { std.sys.Host } {
+    let b = std.mem.replace(mut l.buf, std.bytes.Bytes.new())
+    let n = recv_on(l.sock[0], mut b)
+    l.buf = b
+    n
+}
+fn recv_on(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Host } {
+    let n: Option<u64> = try std.sys.Net.recv(fd, mut into)
+    n ?? 0
+}
+
+/// Reads whatever arrives within `wait` nanoseconds.
+pub fn Link.fill(mut l: Link, wait: u64) -> Fill needs { std.sys.Host } {
+    if l.sock.len() > 0 {
+        let until = std.sys.Clock.now() + wait
+        let ev: Vec<std.sys.PollEvent> = []
+        while true {
+            let now = std.sys.Clock.now()
+            let left = if until > now { until - now } else { 0 }
+            let n = std.sys.Poll.wait(mut l.poll[0], mut ev, .Some(if left > 50_000_000 { 50_000_000 } else { left })) ?? 0
+            l.drain(0)
+            if n > 0 { break }
+            if left == 0 { return .Idle }
+        }
+        let got = l.receive()
+        return if got == 0 { .Closed } else { .Data }
+    }
+    if l.child.len() == 0 { return .Closed }
+    let r = try l.child[0].read_stdout_within(mut l.buf, wait)
+    l.drain(0)
+    match r {
+        .Ok(n) => if n == 0 { .Closed } else { .Data },
+        .Err(e) => if e.kind is .TimedOut || e.is_interrupted() { .Idle } else { .Closed },
+    }
+}
+
+fn Link.note(mut l: Link, stream: str, b: std.bytes.Bytes) {
+    let t = std.text.from_utf8_lossy(b.view_of())
+    if stream == "stderr" { l.err.push(t); if l.err.len() > 16384 { l.err = tail(l.err, 8192) } }
+    if !l.piped {
+        let n = l.side.len()
+        if n > 0 && l.side[n - 1].stream == stream { l.side[n - 1].text.push(t) } else { l.side.push(Side { stream: stream.clone(), text: t }) }
+    }
+}
+
+/// Collects what the child printed outside the protocol, waiting at most `wait` for some.
+pub fn Link.drain(mut l: Link, wait: u64) needs { std.sys.Host } {
+    if l.child.len() == 0 { return }
+    let left = wait
+    for _ in 0..64 {
+        let quiet = true
+        if !l.piped && !l.out_eof {
+            let b = std.bytes.Bytes.new()
+            match try l.child[0].read_stdout_within(mut b, left) {
+                .Ok(n) => if n == 0 { l.out_eof = true } else { quiet = false; l.note("stdout", b) },
+                .Err(_) => {},
+            }
+            left = 0
+        }
+        if !l.err_eof {
+            let b = std.bytes.Bytes.new()
+            match try l.child[0].read_stderr_within(mut b, left) {
+                .Ok(n) => if n == 0 { l.err_eof = true } else { quiet = false; l.note("stderr", b) },
+                .Err(_) => {},
+            }
+            left = 0
+        }
+        if quiet { return }
+    }
+}
+
+/// Whether the child has ended.
+pub fn Link.gone(mut l: Link) -> bool {
+    if l.exit is .Some(_) { return true }
+    if l.child.len() == 0 { return false }
+    l.exit = l.child[0].try_wait() ?? .None
+    l.exit is .Some(_)
+}
+/// Waits up to `wait` for the child to end.
+pub fn Link.wait_exit(mut l: Link, wait: u64) -> Option<std.sys.Exit> {
+    if l.gone() || l.child.len() == 0 { return l.exit }
+    l.exit = l.child[0].wait_within(wait) ?? .None
+    l.exit
+}
+fn Link.exit_text(mut l: Link) -> str {
+    let _ = l.wait_exit(300_000_000)
+    match l.exit {
+        .Some(e) => match e {
+            .Code(n) => "exit code $n",
+            .Signal(n) => "killed by signal $n",
+            .Unknown => "ended",
+        },
+        .None => "still running",
+    }
+}
+/// The end of the child's stderr, ready to follow a message.
+pub fn Link.err_text(l: Link) -> str {
+    let t = tail(l.err.trim(), 1500)
+    if t == "" { "" } else { "\n--- ${l.program} stderr ---\n$t" }
+}
+
+/// Closes the streams, kills the child and what it started, and reaps it.
+pub fn Link.close(mut l: Link) needs { std.sys.Host } {
+    while l.poll.len() > 0 { std.sys.Poll.close(mut l.poll[0]) ?? (); l.poll.clear() }
+    let s: Vec<std.os.Fd> = std.mem.replace(mut l.sock, Vec.new_linear())
+    for fd in move s { std.sys.Net.close_quiet(move fd) }
+    let c: Vec<std.sys.IoChild> = std.mem.replace(mut l.child, Vec.new_linear())
+    for k in move c { k.abort() }
+    let g: Vec<std.sys.IoChild> = std.mem.replace(mut l.guard, Vec.new_linear())
+    for k in move g {
+        // Closing its input is what makes the guard kill.
+        if !l.spare { k.close_stdin(); let _ = k.wait_within(2_000_000_000) ?? .None }
+        k.abort()
+    }
+}
+/// Gives up an empty link after `close`.
+pub fn Link.drop(move l: Link) needs { std.sys.Host } {
+    l.close()
+    let Link { child, guard, sock, .. } = move l
+    for k in move child { k.abort() }
+    for k in move guard { k.abort() }
+    for fd in move sock { std.sys.Net.close_quiet(move fd) }
+}

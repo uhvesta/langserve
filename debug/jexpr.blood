@@ -1,0 +1,608 @@
+/// Java expressions, evaluated in a stopped JVM: enough of the language for breakpoint conditions
+/// and for looking around. Strings compare by content with `==`, unlike in Java itself.
+namespace debugger
+
+struct JExpr {
+    src: str
+    at: u64 = 0
+    thread: u64
+    depth: u64
+    /// Parse only, for the side of `&&`, `||` and `?:` that is not taken.
+    dry: bool = false
+    level: u64 = 0
+}
+
+const J_NULL: JVal = JVal { tag: 'L', bits: 0 }
+fn jint(n: i64) -> JVal { JVal { tag: 'I', bits: n.to_i32().to_i64().to_u64() } }
+fn jbool(b: bool) -> JVal { JVal { tag: 'Z', bits: if b { 1 } else { 0 } } }
+
+fn JExpr.skip(mut x: JExpr) { while x.at < x.src.len() && x.src.byte(x.at) <= ' ' { x.at += 1 } }
+fn JExpr.peek(mut x: JExpr) -> u8 { x.skip(); if x.at < x.src.len() { x.src.byte(x.at) } else { 0 } }
+/// Takes operator `op` if it is next and not the start of a longer one.
+fn JExpr.op(mut x: JExpr, op: str) -> bool {
+    x.skip()
+    let e = x.at + op.len()
+    if e > x.src.len() { return false }
+    for i in 0..op.len() { if x.src.byte(x.at + i) != op.byte(i) { return false } }
+    if e < x.src.len() {
+        let n = x.src.byte(e)
+        let c = op.byte(op.len() - 1)
+        if op.len() == 1 && ((n == c && (c == '&' || c == '|' || c == '<' || c == '>')) || (n == '=' && (c == '<' || c == '>' || c == '!' || c == '='))) { return false }
+        if op == ">>" && n == '>' { return false }
+    }
+    x.at = e
+    true
+}
+fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 128 }
+fn JExpr.word(mut x: JExpr) -> str {
+    x.skip()
+    let a = x.at
+    while x.at < x.src.len() && is_word(x.src.byte(x.at)) { x.at += 1 }
+    x.src[a..x.at].clone()
+}
+fn JExpr.want(mut x: JExpr, c: u8, what: str) fails { Fault } {
+    if x.peek() != c { fail Fault { msg: "expected '$what' ${x.here()}" } }
+    x.at += 1
+}
+fn JExpr.here(x: JExpr) -> str { if x.at >= x.src.len() { "at the end of '${x.src}'" } else { "at '${x.src[x.src.floor_char_boundary(x.at)..]}'" } }
+
+pub fn Session.jeval(mut s: Session, src: str, thread: u64, depth: u64) -> JVal needs { std.sys.Host } fails { Fault } {
+    let x = JExpr { src: src.trim().clone(), thread, depth }
+    let v = s.jx_choice(mut x)?
+    x.skip()
+    if x.at < x.src.len() { fail Fault { msg: "cannot read the expression ${x.here()}" } }
+    if v.tag == J_CLASS { let c = s.jclass(v.bits)?; fail Fault { msg: "'$src' is the class ${type_text(s.jvm.classes[c].sig, false)}, not a value" } }
+    v
+}
+
+fn Session.jx_choice(mut s: Session, mut x: JExpr) -> JVal needs { std.sys.Host } fails { Fault } {
+    x.level += 1
+    if x.level > 60 { fail Fault { msg: "the expression is nested too deeply" } }
+    let c = s.jx_binary(mut x, 0)?
+    let out = c
+    if x.op("?") {
+        let was = x.dry
+        x.dry = was || c.bits == 0
+        let a = s.jx_choice(mut x)?
+        x.want(':', ":")?
+        x.dry = was || c.bits != 0
+        let b = s.jx_choice(mut x)?
+        x.dry = was
+        out = if c.bits != 0 { a } else { b }
+    }
+    x.level -= 1
+    out
+}
+
+const J_OPS: [str; 18] = ["||", "&&", "|", "^", "&", "==", "!=", "<=", ">=", "<", ">", "<<", ">>", "+", "-", "*", "/", "%"]
+const J_PREC: [u8; 18] = [1, 2, 3, 4, 5, 6, 6, 7, 7, 7, 7, 8, 8, 9, 9, 10, 10, 10]
+
+fn Session.jx_binary(mut s: Session, mut x: JExpr, min: u8) -> JVal needs { std.sys.Host } fails { Fault } {
+    let a = s.jx_unary(mut x)?
+    while true {
+        let k: u64 = 99
+        let back = x.at
+        for i in 0..18 { if J_PREC[i] > min && x.op(J_OPS[i]) { k = i; break } }
+        if k == 99 {
+            if min < 7 && x.peek() == 'i' {
+                if x.word() == "instanceof" {
+                    let t = s.jx_type(mut x)?
+                    if !x.dry { a = jbool(a.bits != 0 && s.jis_a(a, t)?) } else { a = jbool(false) }
+                    continue
+                }
+                x.at = back
+            }
+            return a
+        }
+        let op = J_OPS[k].clone()
+        let was = x.dry
+        if (op == "&&" && a.bits == 0) || (op == "||" && a.bits != 0) { x.dry = true }
+        let b = s.jx_binary(mut x, J_PREC[k])?
+        let taken = !x.dry
+        x.dry = was
+        if was { a = jbool(false); continue }
+        if op == "&&" || op == "||" {
+            a = s.junbox(a)?
+            if a.tag != 'Z' { fail Fault { msg: "'$op' needs booleans" } }
+            if taken { a = s.junbox(b)? }
+            continue
+        }
+        a = s.jarith(op, a, b)?
+    }
+    a
+}
+
+/// A type name after `instanceof`, or in a cast.
+fn Session.jx_type(mut s: Session, mut x: JExpr) -> str needs { std.sys.Host } fails { Fault } {
+    let n = x.word()
+    if n == "" { fail Fault { msg: "expected a type ${x.here()}" } }
+    while x.peek() == '.' { x.at += 1; n.push("."); n.push(x.word()) }
+    n
+}
+
+fn Session.jis_a(mut s: Session, v: JVal, name: str) -> bool needs { std.sys.Host } fails { Fault } {
+    let c = s.jclass_of(v)?
+    let todo: Vec<u64> = [s.jvm.classes[c].id]
+    let k: u64 = 0
+    while k < todo.len() && k < 200 {
+        let i = s.jclass(todo[k])?
+        k += 1
+        let have = type_text(s.jvm.classes[i].sig, false)
+        if have == name || have.ends_with(".$name") { return true }
+        s.jmembers(i)?
+        if s.jvm.classes[i].parent != 0 { todo.push(s.jvm.classes[i].parent) }
+        let faces: Option<Rd> = try s.jcall(2, 10, ids([s.jvm.classes[i].id]))
+        if move faces is .Some(r) { for _ in 0..r.u32() { todo.push(r.id()) } }
+    }
+    false
+}
+
+fn Session.junbox(mut s: Session, v: JVal) -> JVal needs { std.sys.Host } fails { Fault } {
+    if !v.is_ref() || v.bits == 0 || v.tag == 's' { return v }
+    let c = s.jclass_of(v)?
+    let sig = s.jvm.classes[c].sig.clone()
+    let boxed = false
+    for t in ["Integer", "Long", "Double", "Float", "Boolean", "Character", "Byte", "Short"] { if sig == "Ljava/lang/$t;" { boxed = true } }
+    if !boxed { return v }
+    s.jmembers(c)?
+    for f in s.jvm.classes[c].fields.clone() { if f.name == "value" && f.mods & 8 == 0 { return s.jfield(v.bits, f.id)? } }
+    v
+}
+
+fn jnumber(v: JVal) -> bool { match v.tag { 'I' | 'J' | 'S' | 'B' | 'C' | 'D' | 'F' => true, _ => false } }
+fn jfloat(v: JVal) -> f64 { match v.tag { 'D' => std.f64.from_bits(v.bits), 'F' => std.f32.from_bits(v.bits.to_u32()).to_f64(), _ => v.bits.to_i64().to_f64() } }
+fn jnarrow(tag: u8, n: i64) -> JVal {
+    JVal { tag, bits: match tag { 'I' => n.to_i32().to_i64().to_u64(), 'S' => n.to_i16().to_i64().to_u64(), 'B' => n.to_i8().to_i64().to_u64(), 'C' => n.to_u16().to_u64(), _ => n.to_u64() } }
+}
+/// Converts between number types, as a cast does.
+fn jconvert(v: JVal, tag: u8) -> JVal {
+    if v.tag == tag { return v }
+    match tag {
+        'D' => JVal { tag, bits: jfloat(v).to_bits() },
+        'F' => JVal { tag, bits: jfloat(v).to_f32().to_bits().to_u64() },
+        _ => jnarrow(tag, if v.tag == 'D' || v.tag == 'F' { jfloat(v).to_i64() } else { v.bits.to_i64() }),
+    }
+}
+
+@overflow(wrap)
+fn wrap_math(op: str, a: i64, b: i64) -> i64 {
+    match op { "+" => a + b, "-" => a - b, "*" => a * b, "&" => a & b, "|" => a | b, "^" => a ^ b, "/" => if b == -1 { 0 - a } else { a / b }, _ => if b == -1 { 0 } else { a % b } }
+}
+
+fn Session.jarith(mut s: Session, op: str, a0: JVal, b0: JVal) -> JVal needs { std.sys.Host } fails { Fault } {
+    if op == "+" && (a0.tag == 's' || b0.tag == 's') {
+        let l = s.jplain_text(a0)?
+        let r = s.jplain_text(b0)?
+        return s.jnew_text("$l$r")?
+    }
+    if (op == "==" || op == "!=") && a0.is_ref() && b0.is_ref() {
+        let same = a0.bits == b0.bits
+        if !same && a0.tag == 's' && b0.tag == 's' { same = s.jtext(a0.bits)? == s.jtext(b0.bits)? }
+        return jbool(same == (op == "=="))
+    }
+    let a = s.junbox(a0)?
+    let b = s.junbox(b0)?
+    if a.tag == 'Z' && b.tag == 'Z' {
+        return match op { "==" => jbool(a.bits == b.bits), "!=" | "^" => jbool(a.bits != b.bits), "&" => jbool(a.bits & b.bits != 0), "|" => jbool(a.bits | b.bits != 0), _ => fail Fault { msg: "'$op' does not work on booleans" } }
+    }
+    if !jnumber(a) || !jnumber(b) { fail Fault { msg: "'$op' does not work on ${if a.is_ref() || b.is_ref() { "objects" } else { "these values" }}" } }
+    if a.tag == 'D' || a.tag == 'F' || b.tag == 'D' || b.tag == 'F' {
+        let p = jfloat(a)
+        let q = jfloat(b)
+        let r = match op {
+            "==" => return jbool(p == q), "!=" => return jbool(p != q), "<" => return jbool(p < q), ">" => return jbool(p > q), "<=" => return jbool(p <= q), ">=" => return jbool(p >= q),
+            "+" => p + q, "-" => p - q, "*" => p * q, "/" => p / q, "%" => p % q, _ => fail Fault { msg: "'$op' does not work on fractions" },
+        }
+        let d = JVal { tag: 'D', bits: r.to_bits() }
+        return if a.tag == 'D' || b.tag == 'D' { d } else { jconvert(d, 'F') }
+    }
+    let p = a.bits.to_i64()
+    let q = b.bits.to_i64()
+    match op { "==" => return jbool(p == q), "!=" => return jbool(p != q), "<" => return jbool(p < q), ">" => return jbool(p > q), "<=" => return jbool(p <= q), ">=" => return jbool(p >= q), _ => {} }
+    if op == "<<" || op == ">>" {
+        let wide = a.tag == 'J'
+        let n = (b.bits & (if wide { 63 } else { 31 }))
+        let v = if op == "<<" { (a.bits << n).to_i64() } else { p >> n.to_i64() }
+        return jnarrow(if wide { 'J' } else { 'I' }, v)
+    }
+    if (op == "/" || op == "%") && q == 0 { fail Fault { msg: "division by zero" } }
+    jnarrow(if a.tag == 'J' || b.tag == 'J' { 'J' } else { 'I' }, wrap_math(op, p, q))
+}
+
+/// A value as string concatenation writes it.
+fn Session.jplain_text(mut s: Session, v: JVal) -> str needs { std.sys.Host } fails { Fault } {
+    if v.tag == 's' { return s.jtext(v.bits)? }
+    if v.tag == 'C' { let t = ""; std.text.push_char(mut t, std.text.Char.check(v.bits.to_u32()) ?? std.text.Char(63)); return t }
+    s.jobject_text(v, true)?
+}
+
+fn Session.jx_unary(mut s: Session, mut x: JExpr) -> JVal needs { std.sys.Host } fails { Fault } {
+    x.level += 1
+    if x.level > 60 { fail Fault { msg: "the expression is nested too deeply" } }
+    let v = if x.op("!") {
+        let a = s.jx_unary(mut x)?
+        let b = if x.dry { jbool(false) } else { s.junbox(a)? }
+        if b.tag != 'Z' { fail Fault { msg: "'!' needs a boolean" } }
+        jbool(b.bits == 0)
+    } else if x.op("-") {
+        let a = s.jx_unary(mut x)?
+        if x.dry { a } else { let b = s.junbox(a)?; if b.tag == 'D' || b.tag == 'F' { jconvert(JVal { tag: 'D', bits: (0.0 - jfloat(b)).to_bits() }, b.tag) } else { s.jarith("-", jint(0), b)? } }
+    } else if x.op("~") {
+        let a = s.jx_unary(mut x)?
+        if x.dry { a } else { s.jarith("^", a, jint(-1))? }
+    } else if x.op("+") { s.jx_unary(mut x)? }
+    else { s.jx_postfix(mut x)? }
+    x.level -= 1
+    v
+}
+
+fn Session.jx_postfix(mut s: Session, mut x: JExpr) -> JVal needs { std.sys.Host } fails { Fault } {
+    let v = s.jx_primary(mut x)?
+    while true {
+        let c = x.peek()
+        if c == '.' {
+            x.at += 1
+            let name = x.word()
+            if name == "" { fail Fault { msg: "expected a name ${x.here()}" } }
+            if x.peek() == '(' { let args = s.jx_args(mut x)?; if !x.dry { v = s.jmessage(v, name, args)? } }
+            else if !x.dry { v = s.jmember(v, name)? }
+        } else if c == '[' {
+            x.at += 1
+            let i = s.jx_choice(mut x)?
+            x.want(']', "]")?
+            if !x.dry { v = s.jelement(v, i)? }
+        } else { return v }
+    }
+    v
+}
+
+fn Session.jx_args(mut s: Session, mut x: JExpr) -> Vec<JVal> needs { std.sys.Host } fails { Fault } {
+    let out: Vec<JVal> = []
+    x.want('(', "(")?
+    if x.peek() == ')' { x.at += 1; return out }
+    while true {
+        out.push(s.jx_choice(mut x)?)
+        if x.op(",") { continue }
+        x.want(')', ")")?
+        return out
+    }
+    out
+}
+
+fn Session.jx_primary(mut s: Session, mut x: JExpr) -> JVal needs { std.sys.Host } fails { Fault } {
+    let c = x.peek()
+    if c == '(' {
+        let back = x.at
+        x.at += 1
+        // `(int) x` and `(Type) x`; anything else in parentheses is an expression.
+        let t = x.word()
+        if x.peek() == ')' {
+            let tag: u8 = match t { "int" => 'I', "long" => 'J', "double" => 'D', "float" => 'F', "short" => 'S', "byte" => 'B', "char" => 'C', _ => 0 }
+            if tag != 0 { x.at += 1; let v = s.jx_unary(mut x)?; if x.dry { return v }; let u = s.junbox(v)?; if !jnumber(u) { fail Fault { msg: "cannot cast this to $t" } }; return jconvert(u, tag) }
+            if t.len() > 0 && t.byte(0) >= 'A' && t.byte(0) <= 'Z' {
+                let mark = x.at
+                x.at += 1
+                let n = x.peek()
+                if is_word(n) || n == '(' || n == '"' { return s.jx_unary(mut x)? }
+                x.at = mark
+            }
+        }
+        x.at = back + 1
+        let v = s.jx_choice(mut x)?
+        x.want(')', ")")?
+        return v
+    }
+    if c == '"' || c == '\'' {
+        let a = x.at
+        x.at += 1
+        while x.at < x.src.len() && x.src.byte(x.at) != c { x.at += if x.src.byte(x.at) == '\\' { 2 } else { 1 } }
+        if x.at >= x.src.len() { fail Fault { msg: "a quote is not closed" } }
+        let body = x.src[a + 1..x.at].clone()
+        x.at += 1
+        if c == '\'' { body = body.replace("\\'", "'") }
+        let quoted_body = if c == '\'' { body.replace("\"", "\\\"") } else { body }
+        let t = (std.json.Value.parse("\"$quoted_body\"") ?? .Null).as_str() ?? body
+        if c == '\'' { for ch in t.chars() { return JVal { tag: 'C', bits: ch.to_u64() } }; fail Fault { msg: "an empty character" } }
+        return if x.dry { J_NULL } else { s.jnew_text(t)? }
+    }
+    if c >= '0' && c <= '9' { return x.number()? }
+    let name = x.word()
+    if name == "" { fail Fault { msg: if x.src == "" { "the expression is empty" } else { "expected a value ${x.here()}" } } }
+    match name {
+        "true" => return jbool(true), "false" => return jbool(false), "null" => return J_NULL,
+        "new" => fail Fault { msg: "'new' is not supported in debug expressions" },
+        _ => {},
+    }
+    if x.peek() == '(' {
+        let args = s.jx_args(mut x)?
+        if x.dry { return J_NULL }
+        return s.jown_call(x.thread, x.depth, name, args)?
+    }
+    if x.dry { return J_NULL }
+    if s.jname(x.thread, x.depth, name)? is .Some(v) { return v }
+    // A class, perhaps after its package.
+    let full = name.clone()
+    while true {
+        if s.jclass_named(x.thread, x.depth, full)? is .Some(id) { return JVal { tag: J_CLASS, bits: id } }
+        let back = x.at
+        if x.peek() != '.' { break }
+        x.at += 1
+        let n = x.word()
+        if n == "" || x.peek() == '(' { x.at = back; break }
+        full.push("."); full.push(n)
+    }
+    let bare = s.jframe_bare(x.thread, x.depth)
+    fail Fault { msg: "there is no variable, field or loaded class '$name' here${if bare { " (this class was compiled without -g, so its local variables have no names)" } else { "" }}" }
+}
+
+fn Session.jframe_bare(mut s: Session, thread: u64, depth: u64) -> bool needs { std.sys.Host } {
+    let f = s.jframe(thread, depth) ?? return false
+    let c = s.jclass(f.class) ?? return false
+    let m = s.jmethod(c, f.method) ?? return false
+    s.jvm.classes[c].methods[m].no_vars
+}
+
+fn JExpr.number(mut x: JExpr) -> JVal fails { Fault } {
+    let a = x.at
+    let hex = x.at + 1 < x.src.len() && x.src.byte(x.at) == '0' && (x.src.byte(x.at + 1) == 'x' || x.src.byte(x.at + 1) == 'X')
+    let real = false
+    while x.at < x.src.len() {
+        let c = x.src.byte(x.at)
+        if !hex && c == '.' && x.at + 1 < x.src.len() && x.src.byte(x.at + 1) >= '0' && x.src.byte(x.at + 1) <= '9' { real = true }
+        else if !hex && (c == '-' || c == '+') && (x.src.byte(x.at - 1) == 'e' || x.src.byte(x.at - 1) == 'E') {}
+        else if !is_word(c) { break }
+        x.at += 1
+    }
+    let digit_text = x.src[a..x.at].clone()
+    let t = digit_text.replace("_", "")
+    let end = t.byte(t.len() - 1)
+    let long = end == 'L' || end == 'l'
+    let single = !hex && (end == 'f' || end == 'F')
+    let double = !hex && (end == 'd' || end == 'D')
+    let body = if long || single || double { t[..t.len() - 1].clone() } else { t.clone() }
+    if !hex && (real || single || double || body.contains("e") || body.contains("E")) {
+        let f = std.num.parse_f64(body) catch { _ => fail Fault { msg: "'$t' is not a number" } }
+        let d = JVal { tag: 'D', bits: f.to_bits() }
+        return if single { jconvert(d, 'F') } else { d }
+    }
+    let n: u64 = 0
+    let digits = if hex { body[2..].clone() } else { body.clone() }
+    for i in 0..digits.len() {
+        let c = std.text.ascii_lower(digits.byte(i))
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { fail Fault { msg: "'$t' is not a number" } }
+        if n > 0x0fffffffffffffff / 2 { fail Fault { msg: "'$t' is too large" } }
+        n = n * (if hex { 16 } else { 10 }) + d
+    }
+    if !long && !hex && n > 2147483648 { fail Fault { msg: "'$t' is too large for an int; write ${t}L" } }
+    jnarrow(if long { 'J' } else { 'I' }, n.to_i64())
+}
+
+/// A bare name: a local, a field of `this` or of what encloses it, or a static field.
+fn Session.jname(mut s: Session, thread: u64, depth: u64, name: str) -> Option<JVal> needs { std.sys.Host } fails { Fault } {
+    let vars = s.jframe_vars(thread, depth)?
+    let me = J_NULL
+    for (n, _, v) in vars { if n == name { return .Some(v) }; if n == "this" { me = v } }
+    // Out through lambdas' captured values and the instances around inner classes.
+    for _ in 0..5 {
+        if me.bits == 0 { break }
+        let c = s.jclass_of(me)?
+        let next = J_NULL
+        for (n, v) in s.jfields(me, c)? {
+            if n == name || n == "val$$$name" { return .Some(v) }
+            if n.starts_with("this$$") { next = v }
+        }
+        me = next
+    }
+    let f = s.jframe(thread, depth)?
+    let c = s.jclass(f.class)?
+    let sig = s.jvm.classes[c].sig.clone()
+    while true {
+        if s.jby_sig(sig)? is .Some(id) { if s.jstatic_named(id, name)? is .Some(v) { return .Some(v) } }
+        let cut: u64 = 0
+        for i in 0..sig.len() { if sig.byte(i) == '$' { cut = i } }
+        if cut == 0 { return .None }
+        sig = "${sig[..cut]};"
+    }
+    .None
+}
+
+fn Session.jstatic_named(mut s: Session, class: u64, name: str) -> Option<JVal> needs { std.sys.Host } fails { Fault } {
+    let id = class
+    for _ in 0..30 {
+        let c = s.jclass(id)?
+        s.jmembers(c)?
+        for f in s.jvm.classes[c].fields.clone() { if f.name == name && f.mods & 8 != 0 { return .Some(s.jstatic(id, f.id)?) } }
+        id = s.jvm.classes[c].parent
+        if id == 0 { return .None }
+    }
+    .None
+}
+
+fn Session.jby_sig(mut s: Session, sig: str) -> Option<u64> needs { std.sys.Host } fails { Fault } {
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, sig)
+    let r = s.jcall(1, 2, b)?
+    if r.u32() == 0 { return .None }
+    let _ = r.u8()
+    let id = r.id()
+    let _ = s.jclass_add(id, sig)
+    .Some(id)
+}
+
+/// A loaded class by simple, nested or full name, as seen from a frame.
+fn Session.jclass_named(mut s: Session, thread: u64, depth: u64, name: str) -> Option<u64> needs { std.sys.Host } fails { Fault } {
+    let path = name.replace(".", "/")
+    let f = s.jframe(thread, depth)?
+    let c = s.jclass(f.class)?
+    let own = s.jvm.classes[c].sig.clone()
+    let slash: u64 = 0
+    for i in 0..own.len() { if own.byte(i) == '/' { slash = i } }
+    let tries: Vec<str> = ["${own[..own.len() - 1]}$$$name;", "${own[..slash + 1]}$path;", "L$path;", "Ljava/lang/$path;", "Ljava/util/$path;"]
+    if slash == 0 { tries[1] = "L$path;" }
+    if own.contains("$$") { let d = own.find("$$") ?? 0; tries.push("${own[..d]}$$$name;") }
+    if name.contains(".") { tries.push("${own[..if slash == 0 { 1 } else { slash + 1 }]}${name.replace(".", "$$")};") }
+    for t in tries { if s.jby_sig(t)? is .Some(id) { return .Some(id) } }
+    .None
+}
+
+/// `v.name`.
+fn Session.jmember(mut s: Session, v: JVal, name: str) -> JVal needs { std.sys.Host } fails { Fault } {
+    if v.tag == J_CLASS {
+        if s.jstatic_named(v.bits, name)? is .Some(x) { return x }
+        let c = s.jclass(v.bits)?
+        let sig = s.jvm.classes[c].sig.clone()
+        if s.jby_sig("${sig[..sig.len() - 1]}$$$name;")? is .Some(id) { return JVal { tag: J_CLASS, bits: id } }
+        fail Fault { msg: "${type_text(sig, true)} has no static field '$name'" }
+    }
+    if !v.is_ref() { fail Fault { msg: "a ${text_of(s.jshow("", v), "type")} has no field '$name'" } }
+    if v.bits == 0 { fail Fault { msg: "'.$name' on null" } }
+    let c = s.jclass_of(v)?
+    if name == "length" && s.jvm.classes[c].sig.starts_with("[") { return jint(s.jlength(v.bits)?.to_i64()) }
+    let k = c
+    for _ in 0..30 {
+        s.jmembers(k)?
+        for f in s.jvm.classes[k].fields.clone() { if f.name == name { return if f.mods & 8 != 0 { s.jstatic(s.jvm.classes[k].id, f.id)? } else { s.jfield(v.bits, f.id)? } } }
+        let up = s.jvm.classes[k].parent
+        if up == 0 { break }
+        k = s.jclass(up)?
+    }
+    fail Fault { msg: "${type_text(s.jvm.classes[c].sig, true)} has no field '$name'" }
+}
+
+fn Session.jelement(mut s: Session, v: JVal, i0: JVal) -> JVal needs { std.sys.Host } fails { Fault } {
+    let i = s.junbox(i0)?.bits.to_i64()
+    if v.bits == 0 || !v.is_ref() { fail Fault { msg: "indexing something that is not an array" } }
+    let c = s.jclass_of(v)?
+    if !s.jvm.classes[c].sig.starts_with("[") {
+        // Lists are indexed by reflex.
+        let args: Vec<JVal> = [jint(i)]
+        if s.jvm.classes[c].sig.starts_with("Ljava/util/") { return s.jmessage(v, "get", args)? }
+        fail Fault { msg: "a ${type_text(s.jvm.classes[c].sig, true)} cannot be indexed" }
+    }
+    let n = s.jlength(v.bits)?
+    if i < 0 || i.to_u64() >= n { fail Fault { msg: "index $i is out of bounds for length $n" } }
+    s.jslice(v.bits, i.to_u64(), 1)?[0]
+}
+
+/// `v.name(args)`.
+fn Session.jmessage(mut s: Session, v: JVal, name: str, args: Vec<JVal>) -> JVal needs { std.sys.Host } fails { Fault } {
+    if v.is_ref() && v.bits == 0 { fail Fault { msg: "'.$name()' on null" } }
+    if !v.is_ref() && v.tag != J_CLASS { fail Fault { msg: "a primitive has no method '$name'" } }
+    let c = s.jclass_of(v)?
+    let id = s.jvm.classes[c].id
+    let m = s.jfind(id, name, args, v.tag == J_CLASS)?
+    let .Some(x) = m else { fail Fault { msg: "${type_text(s.jvm.classes[c].sig, true)} has no ${if v.tag == J_CLASS { "static " } else { "" }}method '$name' that takes ${args.len()} such arguments" } }
+    let given: Vec<JVal> = []
+    let ps = param_sigs(x.2)
+    for i in 0..args.len() {
+        let p = ps[i].byte(0)
+        if p == 'L' && !args[i].is_ref() { given.push(s.jbox(args[i])?) }
+        else if p != 'L' && p != '[' && !args[i].is_ref() { given.push(jconvert(args[i], p)) }
+        else { given.push(args[i]) }
+    }
+    if x.3 & 8 != 0 { return s.jinvoke(JVal { tag: J_CLASS, bits: x.0 }, x.0, x.1, given)? }
+    s.jinvoke(v, x.0, x.1, given)?
+}
+
+fn Session.jbox(mut s: Session, v: JVal) -> JVal needs { std.sys.Host } fails { Fault } {
+    let id = s.jby_sig(box_of(v.tag))? ?? fail Fault { msg: "cannot box this value" }
+    let c = s.jclass(id)?
+    s.jmembers(c)?
+    for m in s.jvm.classes[c].methods.clone() {
+        if m.name == "valueOf" && param_sigs(m.sig).len() == 1 && param_sigs(m.sig)[0].byte(0) == v.tag { let args: Vec<JVal> = [v]; return s.jinvoke(JVal { tag: J_CLASS, bits: id }, id, m.id, args)? }
+    }
+    fail Fault { msg: "cannot box this value" }
+}
+
+/// `name(args)`: a method of `this`, or a static one of the current class and those around it.
+fn Session.jown_call(mut s: Session, thread: u64, depth: u64, name: str, args: Vec<JVal>) -> JVal needs { std.sys.Host } fails { Fault } {
+    for (n, _, v) in s.jframe_vars(thread, depth)? {
+        if n != "this" { continue }
+        let c = s.jclass_of(v)?
+        let id = s.jvm.classes[c].id
+        if s.jfind(id, name, args, false)? is .Some(_) { return s.jmessage(v, name, args)? }
+    }
+    let f = s.jframe(thread, depth)?
+    let c = s.jclass(f.class)?
+    let sig = s.jvm.classes[c].sig.clone()
+    while true {
+        if s.jby_sig(sig)? is .Some(id) { if s.jfind(id, name, args, true)? is .Some(_) { return s.jmessage(JVal { tag: J_CLASS, bits: id }, name, args)? } }
+        let cut: u64 = 0
+        for i in 0..sig.len() { if sig.byte(i) == '$' { cut = i } }
+        if cut == 0 { break }
+        sig = "${sig[..cut]};"
+    }
+    fail Fault { msg: "there is no method '$name' here that takes ${args.len()} such arguments" }
+}
+
+/// Assigns the value of expression `value` to `target` and answers the new value.
+fn Session.jassign(mut s: Session, target0: str, value: str, thread: u64, depth: u64) -> JVal needs { std.sys.Host } fails { Fault } {
+    let target = target0.trim().clone()
+    let raw = s.jeval(value, thread, depth)?
+    let old = s.jeval(target, thread, depth)?
+    let v = raw
+    if !old.is_ref() { v = s.junbox(raw)?; if old.tag != v.tag { if !jnumber(old) || !jnumber(v) { fail Fault { msg: "$value does not fit the type of $target" } }; v = jconvert(v, old.tag) } }
+    else if !v.is_ref() { v = s.jbox(v)? }
+    if target.ends_with("]") {
+        let k = target.len() - 1
+        let open: u64 = 0
+        while k > 0 { let c = target.byte(k); if c == ']' { open += 1 }; if c == '[' { open -= 1; if open == 0 { break } }; k -= 1 }
+        let head = target[..k].clone()
+        let idx = target[k + 1..target.len() - 1].clone()
+        let a = s.jeval(head, thread, depth)?
+        let i = s.junbox(s.jeval(idx, thread, depth)?)?
+        let b = ids([a.bits])
+        b.push_u32_be(i.bits.to_u32())
+        b.push_u32_be(1)
+        put_bare(mut b, v)
+        let _ = s.jcall(13, 3, b)?
+        return s.jeval(target, thread, depth)?
+    }
+    let dot = target.len()
+    for i in 0..target.len() { if target.byte(i) == '.' { dot = i } }
+    let name = if dot < target.len() { target[dot + 1..].clone() } else { target.clone() }
+    if dot == target.len() {
+        let f = s.jframe(thread, depth)?
+        let c = s.jclass(f.class)?
+        let m = s.jmethod(c, f.method)?
+        s.jlocals(c, m)
+        for x in s.jvm.classes[c].methods[m].vars.clone() {
+            if x.name == name && x.from <= f.pc && f.pc < x.from + x.len {
+                let b = ids([thread, f.id])
+                b.push_u32_be(1)
+                b.push_u32_be(x.slot.to_u32())
+                put_value(mut b, v)
+                let _ = s.jcall(16, 2, b)?
+                return s.jeval(target, thread, depth)?
+            }
+        }
+    }
+    let holder = J_NULL
+    if dot < target.len() {
+        let head = target[..dot].clone()
+        // A class name is no value, so it is looked up as one.
+        let x = JExpr { src: head, thread, depth }
+        holder = s.jx_postfix(mut x)?
+    } else {
+        for (n, _, y) in s.jframe_vars(thread, depth)? { if n == "this" { holder = y } }
+        if holder.bits == 0 { let f = s.jframe(thread, depth)?; holder = JVal { tag: J_CLASS, bits: f.class } }
+    }
+    let k = s.jclass_of(holder)?
+    for _ in 0..30 {
+        s.jmembers(k)?
+        for f in s.jvm.classes[k].fields.clone() {
+            if f.name != name { continue }
+            let id = s.jvm.classes[k].id
+            let b = ids([if f.mods & 8 != 0 { id } else { holder.bits }])
+            b.push_u32_be(1)
+            b.push_u64_be(f.id)
+            put_bare(mut b, v)
+            let _ = if f.mods & 8 != 0 { s.jcall(3, 2, b)? } else { s.jcall(9, 3, b)? }
+            return s.jeval(target, thread, depth)?
+        }
+        let up = s.jvm.classes[k].parent
+        if up == 0 { break }
+        k = s.jclass(up)?
+    }
+    fail Fault { msg: "cannot assign to '$target'" }
+}
