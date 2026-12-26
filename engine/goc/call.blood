@@ -1,0 +1,772 @@
+/// Calls, conversions, built-in functions and the inference of type arguments.
+namespace langserve
+
+/// What the arguments of a call are; a single call that yields several counts as that many.
+priv fn Gc.args(mut c: Gc, ks: [u32]) -> Vec<Op> {
+    let out: Vec<Op> = []
+    if ks.len() == 1 {
+        let x = c.raw(ks[0], 0)
+        if c.t.k(x.ty) == G_TUPLE && x.m == M_VALUE {
+            for t in c.t.ws(x.ty) { out.push(Op { m: if t == 0 { M_NONE } else { M_VALUE }, ty: t, n: ks[0] }) }
+            return out
+        }
+        c.single(mut x)
+        out.push(x)
+        return out
+    }
+    for k in ks { let x = c.raw(k, 0); c.single(mut x); out.push(x) }
+    out
+}
+
+fn Gc.call(mut c: Gc, n: u32, x: Nd) -> Op {
+    let ks = c.kids(n)
+    let f = c.raw(x.a, 0)
+    if f.m == M_TYPE { return c.conversion(n, x, ks, f.ty) }
+    if f.m == M_BUILTIN { let r = c.builtin(n, x, ks, f.x); if c.note && c.quiet == 0 { c.builtin_sig(x, ks, f.x, r) }; return r }
+    if f.m != M_NONE { c.single(mut f) }
+    if f.m == M_NONE || f.ty == 0 { let _ = c.args(ks); return Op {} }
+    let u = if f.m == M_NIL { U_NIL } else { c.core(f.ty) }
+    if u == 0 { let _ = c.args(ks); return Op {} }
+    if u == NONE || c.t.k(u) != G_FUNC {
+        let _ = c.args(ks)
+        c.err(n, "not-callable", "invalid operation: cannot call non-function ${c.show_op(f)}")
+        return Op {}
+    }
+    let args = c.args(ks)
+    let sig = c.apply(n, x, ks, u, args, f.x)
+    if sig == 0 { return Op {} }
+    let r = c.t.result(sig)
+    if r == T_VOID { return Op { m: M_NOVAL } }
+    Op { m: if r == 0 { M_NONE } else { M_VALUE }, ty: r }
+}
+
+/// Matches `args` with the parameters of `f`; the signature called, or 0.
+priv fn Gc.apply(mut c: Gc, n: u32, x: Nd, ks: [u32], f: u32, args0: Vec<Op>, _x: u32) -> u32 {
+    let args = args0.clone()
+    let np = c.t.nparams(f).to_u64()
+    let var = c.t.variadic(f)
+    let dots = x.op == 1
+    let ps: Vec<u32> = []
+    let bad = false
+    if var && !dots {
+        for i in 0..args.len() { ps.push(if i + 1 < np { c.t.w(f, i.to_u32()) } else { c.t.elem(c.t.w(f, (np - 1).to_u32())) }) }
+        // Without extra arguments the last parameter still counts for inference.
+        if args.len() + 1 < np { bad = true }
+    } else {
+        for i in 0..np { ps.push(c.t.w(f, i.to_u32())) }
+        if dots && !var { c.err_tok(x.b, "arguments", "have (...) but function is not variadic: ${c.src(x.a)}"); return 0 }
+        if dots && ks.len() == 1 && args.len() > 1 { c.err(ks[0], "arguments", "cannot use ... with multi-valued ${c.src(ks[0])}"); return 0 }
+        if args.len() != np { bad = true }
+    }
+    if bad {
+        let want = if var { np - 1 } else { np }
+        if args.len() > np || args.len() > want && !var {
+            c.err(if ks.len() == args.len() { ks[np] } else { ks[0] }, "arity", "too many arguments in call to ${c.src(x.a)}: have ${args.len()}, want ${if var { "at least " } else { "" }}$want")
+        } else { c.err_tok(if ks.len() == 1 && args.len() > 1 { x.c } else { x.c }, "arity", "not enough arguments in call to ${c.src(x.a)}: have ${args.len()}, want ${if var { "at least " } else { "" }}$want") }
+        // The results do not depend on the arguments.
+        return if c.t.at(f).b == 0 { f } else { 0 }
+    }
+    let sig = f
+    if c.t.at(f).b != 0 {
+        sig = c.infer(n, x, f, ps, args)
+        if sig == NONE || sig == 0 { return 0 }
+        if c.note && c.quiet == 0 { let k = c.unparen(x.a).to_u64(); if k < c.facts.len() { c.facts[k] = sig; c.facts[x.a.to_u64()] = sig } }
+        for i in 0..ps.len() { ps[i] = if var && !dots && i + 1 >= np { c.t.elem(c.t.w(sig, (np - 1).to_u32())) } else { c.t.w(sig, i.to_u32()) } }
+    }
+    for i in 0..args.len() {
+        let a = args[i]
+        if a.m == M_NONE { continue }
+        if ps[i] == 0 { continue }
+        let _ = c.assign(mut a, ps[i], "argument")
+    }
+    sig
+}
+
+/// The signature a built-in function has in one call.
+priv fn Gc.builtin_sig(mut c: Gc, x: Nd, ks: [u32], h: u32, r: Op) {
+    if r.m == M_CONST || r.m == M_NONE { return }
+    let ws: Vec<u32> = []
+    for k in ks { ws.push(if k.to_u64() < c.facts.len() { c.facts[c.unparen(k).to_u64()] } else { 0 }) }
+    let count = ws.len().to_u32()
+    if h == B_APPEND && ws.len() > 0 {
+        let u = c.core(ws[0])
+        let e = if u != NONE && c.t.k(u) == G_SLICE { c.t.elem(u) } else { 0 }
+        ws = [ws[0], c.t.slice(e)]
+        count = 2 | VARIADIC
+    }
+    if h == B_PANIC { ws = [T_ANY] }
+    if h == B_DELETE && ws.len() == 2 { let u = c.core(ws[0]); if u != NONE && c.t.k(u) == G_MAP { ws[1] = c.t.elem(u) } }
+    if h == B_MAKE { for i in 1..ws.len() { if is_untyped(ws[i]) { ws[i] = T_INT } } }
+    if h == B_MIN || h == B_MAX { for i in 0..ws.len() { ws[i] = r.ty } }
+    if r.m != M_NOVAL { ws.push(r.ty) }
+    let t = c.t.make(G_FUNC, count, 0, ws)
+    let f = c.nd(c.unparen(x.a))
+    c.mark(f.t, t)
+}
+
+priv fn Gc.conversion(mut c: Gc, n: u32, x: Nd, ks: [u32], t: u32) -> Op {
+    if ks.len() != 1 {
+        for k in ks { let _ = c.raw(k, 0) }
+        if ks.len() == 0 { c.err_tok(x.c, "arity", "missing argument in conversion to ${c.show(t)}") } else { c.err(ks[1], "arity", "too many arguments in conversion to ${c.show(t)}") }
+        return Op { m: if t == 0 { M_NONE } else { M_VALUE }, ty: t }
+    }
+    let a = c.raw(ks[0], 0)
+    c.single(mut a)
+    if x.op == 1 { c.err_tok(x.b, "arguments", "invalid use of ... in conversion to ${c.show(t)}") }
+    if t == 0 { return Op {} }
+    let done = Op { m: M_VALUE, ty: t }
+    if a.m == M_NONE || a.ty == 0 { return done }
+    let u = c.under(t)
+    if u == 0 { return done }
+    if c.t.k(u) == G_IFACE && c.t.k(t) != G_TPARAM && (c.t.at(u).a != 0 || c.t.at(u).b & 1 != 0) { c.err(n, "constraint", "cannot use interface ${c.show(t)} in conversion (contains specific type constraints or is comparable)"); return Op {} }
+    if c.t.k(a.ty) == G_FUNC && c.t.at(a.ty).b != 0 { let _ = c.assign(mut a, t, "conversion"); return done }
+    if a.m == M_CONST {
+        if c.t.k(u) == G_BASIC && u != T_UPTR {
+            // A constant stays one.
+            if a.v == 0 { return Op { m: M_CONST, ty: t } }
+            let v = a.v
+            let why = c.represent(mut v, u)
+            if why == R_OK { return Op { m: M_CONST, ty: t, v } }
+            if b_string(u) && c.is(a.ty, P_INT) { return Op { m: M_CONST, ty: t, v: c.val(kv_rune_text(c.vals[a.v.to_u64()])) } }
+            let au = c.under(a.ty)
+            // Numbers between integer and float types keep the rules of constants.
+            if why == R_TRUNCATED { c.err(ks[0], "conversion", "cannot convert ${c.show_op(a)} to type ${c.show(t)} (truncated)"); return Op {} }
+            if why == R_OVERFLOW { c.err(ks[0], "conversion", "cannot convert ${c.show_op(a)} to type ${c.show(t)} (overflows)"); return Op {} }
+            let _ = au
+            c.err(ks[0], "conversion", "cannot convert ${c.show_op(a)} to type ${c.show(t)}")
+            return Op {}
+        }
+        if c.t.k(u) == G_TPARAM {
+            for e in c.terms(u) {
+                if e == 0 || c.t.k(e) != G_BASIC { continue }
+                let v = a.v
+                let why = c.represent(mut v, e)
+                if why == R_OK || b_string(e) && c.is(a.ty, P_INT) { continue }
+                c.err(ks[0], "conversion", "cannot convert ${c.show_op(a)} to type ${c.show(t)}: cannot convert to ${c.show(e)} (in ${c.show(t)})")
+                return Op {}
+            }
+            if is_untyped(a.ty) { return done }
+        }
+    }
+    let y = a
+    if is_untyped(a.ty) {
+        if a.m == M_NIL { if !c.has_nil(t) { c.err(ks[0], "conversion", "cannot convert nil to type ${c.show(t)}"); return Op {} }; return done }
+        // A shift whose operand waits for its type takes the target's.
+        if a.m == M_VALUE && a.ty != U_BOOL && c.is(t, P_NUM) { c.settle(a.n, t); return done }
+        y.ty = c.default_type(a.ty)
+        if a.m == M_VALUE { c.settle(a.n, y.ty) }
+    }
+    if c.convertible(y, t) == DIFFER {
+        c.err(ks[0], "conversion", "cannot convert ${c.show_op(a)} to type ${c.show(t)}")
+        return Op {}
+    }
+    done
+}
+
+// ---- Built-in functions
+
+const B_APPEND: u32 = hash(b"append")
+const B_CAP: u32 = hash(b"cap")
+const B_CLEAR: u32 = hash(b"clear")
+const B_CLOSE: u32 = hash(b"close")
+const B_COMPLEX: u32 = hash(b"complex")
+const B_COPY: u32 = hash(b"copy")
+const B_DELETE: u32 = hash(b"delete")
+const B_IMAG: u32 = hash(b"imag")
+const B_LEN: u32 = hash(b"len")
+const B_MAKE: u32 = hash(b"make")
+const B_MAX: u32 = hash(b"max")
+const B_MIN: u32 = hash(b"min")
+const B_NEW: u32 = hash(b"new")
+const B_PANIC: u32 = hash(b"panic")
+const B_PRINT: u32 = hash(b"print")
+const B_PRINTLN: u32 = hash(b"println")
+const B_REAL: u32 = hash(b"real")
+const B_RECOVER: u32 = hash(b"recover")
+const B_ADD: u32 = hash(b"Add")
+const B_SLICE: u32 = hash(b"Slice")
+const B_STRING: u32 = hash(b"String")
+const B_SLICEDATA: u32 = hash(b"SliceData")
+const B_STRINGDATA: u32 = hash(b"StringData")
+const B_OFFSETOF: u32 = hash(b"Offsetof")
+const B_SIZEOF: u32 = hash(b"Sizeof")
+const B_ALIGNOF: u32 = hash(b"Alignof")
+
+priv fn least_args(h: u32) -> (u64, bool) {
+    if h == B_APPEND || h == B_MAKE || h == B_MAX || h == B_MIN { return (1, true) }
+    if h == B_PRINT || h == B_PRINTLN { return (0, true) }
+    if h == B_RECOVER { return (0, false) }
+    if h == B_COMPLEX || h == B_COPY || h == B_DELETE || h == B_ADD || h == B_SLICE || h == B_STRING { return (2, false) }
+    (1, false)
+}
+fn just(t: u32) -> Vec<u32> { [t] }
+/// Built-ins that make a statement on their own.
+pub fn stands_alone(h: u32) -> bool { h == B_CLEAR || h == B_CLOSE || h == B_COPY || h == B_DELETE || h == B_PANIC || h == B_PRINT || h == B_PRINTLN || h == B_RECOVER }
+
+/// Whether evaluating `n` calls or receives, so that `len` of it is not constant.
+priv fn Gc.acts(mut c: Gc, n: u32) -> bool {
+    let x = c.nd(n)
+    if x.k == N_CALL { let f = c.builtin_of(x.a); let y = c.nd(c.unparen(x.a)); return !(c.type_name(if y.k == N_STAR { y.a } else { x.a }) || f == B_LEN || f == B_CAP || f == B_REAL || f == B_IMAG || f == B_COMPLEX || f == B_MIN || f == B_MAX || f == B_SIZEOF || f == B_ALIGNOF || f == B_OFFSETOF) && c.nd(c.unparen(x.a)).k != N_ARRAY || { let r = false; for k in c.kids(n) { if c.acts(k) { r = true } }; r } }
+    if x.k == N_UNARY { return x.op == O_RECV || c.acts(x.a) }
+    if x.k == N_FUNCLIT || x.k == N_IDENT || x.k == N_LIT { return false }
+    if x.a != 0 && x.k != N_COMPOSITE && c.acts(x.a) { return true }
+    if (x.k == N_BINARY || x.k == N_KV) && c.acts(x.b) { return true }
+    if x.k == N_INDEX || x.k == N_COMPOSITE || x.k == N_SLICE { for k in c.kids(n) { if k != 0 && c.acts(k) { return true } } }
+    false
+}
+
+priv fn Gc.builtin(mut c: Gc, n: u32, x: Nd, ks: [u32], h: u32) -> Op {
+    let name = c.src(x.a)
+    let none = Op {}
+    if x.op == 1 && h != B_APPEND { c.err_tok(x.b, "arguments", "invalid operation: invalid use of ... with built-in $name"); for k in ks { let _ = c.raw(k, 0) }; return none }
+    let args: Vec<Op> = []
+    if h == B_MAKE || h == B_NEW { for k in ks { args.push(Op { n: k }) } }
+    else if h == B_OFFSETOF && ks.len() == 1 {
+        let s = c.nd(c.unparen(ks[0]))
+        if s.k != N_SEL { let _ = c.expr(ks[0]); c.err(ks[0], "arguments", "invalid argument: ${c.src(ks[0])} is not a selector expression"); return none }
+        let v = c.expr(s.a)
+        if v.m == M_NONE || v.ty == 0 { return none }
+        let m = c.mem(v.ty, c.tok(s.t).h)
+        if m.k == ME_METHOD { c.err(ks[0], "arguments", "invalid argument: ${c.src(ks[0])} is a method value"); return none }
+        if m.k == ME_ABSENT { c.err_tok(s.t, "unknown-member", "invalid argument: ${c.show(v.ty)} has no single field ${c.text(s.t)}"); return none }
+        return Op { m: M_CONST, ty: T_UINTPTR }
+    }
+    else { args = c.args(ks) }
+    let least = least_args(h)
+    if args.len() < least.0 { c.err_tok(x.c, "arity", "not enough arguments for $name() (expected ${least.0}, found ${args.len()})"); return none }
+    if args.len() > least.0 && !least.1 { c.err(if ks.len() > least.0 { ks[least.0] } else { ks[0] }, "arity", "too many arguments for $name() (expected ${least.0}, found ${args.len()})"); return none }
+    for a in args { if h != B_MAKE && h != B_NEW && (a.m == M_NONE || a.ty == 0) {
+        // The result may be known all the same.
+        if h == B_LEN || h == B_CAP || h == B_COPY { return Op { m: M_VALUE, ty: T_INT } }
+        if h == B_APPEND && args[0].m != M_NONE { return Op { m: M_VALUE, ty: args[0].ty } }
+        if h == B_PANIC || h == B_PRINT || h == B_PRINTLN || h == B_CLOSE || h == B_CLEAR || h == B_DELETE { return Op { m: M_NOVAL } }
+        return none
+    } }
+    let int = Op { m: M_VALUE, ty: T_INT }
+    let void = Op { m: M_NOVAL }
+    if h == B_APPEND {
+        let s = args[0]
+        if s.m == M_NIL { c.err(s.n, "arguments", "first argument to append must be a typed slice; have untyped nil"); return none }
+        let u = c.core_bytes(s.ty)
+        if u == 0 { return none }
+        if u != NONE && b_string(u) {
+            // Slices of bytes and strings share this shape; only the slice can grow.
+            for e in c.each(s.ty) { if b_string(e) { u = NONE } else { u = e } }
+        }
+        if u == NONE || c.t.k(u) != G_SLICE { c.err(s.n, "arguments", "invalid argument: ${c.show_op(s)} is not a slice"); return none }
+        let e = c.t.elem(u)
+        if x.op == 1 && args.len() == 2 {
+            let a = args[1]
+            let v = if a.m == M_NIL { U_NIL } else { c.core_bytes(a.ty) }
+            if v == 0 { return Op { m: M_VALUE, ty: s.ty } }
+            if v != NONE && b_string(v) { let eu = c.under(e); if eu == 0 || eu == T_UINT8 { return Op { m: M_VALUE, ty: s.ty } } }
+            let st = c.t.slice(e)
+            let _ = c.assign(mut a, st, "argument")
+            return Op { m: M_VALUE, ty: s.ty }
+        }
+        if x.op == 1 && args.len() != 2 { c.err(n, "arguments", "can only use ... with one trailing argument in call to append"); return none }
+        for i in 1..args.len() { let a = args[i]; let _ = c.assign(mut a, e, "argument") }
+        return Op { m: M_VALUE, ty: s.ty }
+    }
+    if h == B_LEN || h == B_CAP {
+        let a = args[0]
+        if a.m == M_CONST && b_string(c.under(a.ty)) && h == B_LEN {
+            if a.v == 0 { return Op { m: M_CONST, ty: T_INT } }
+            let k: i64 = if c.vals[a.v.to_u64()] is .Text(s) { s.len().to_i64() } else { 0 }
+            return Op { m: M_CONST, ty: T_INT, v: c.val(.Int(k)) }
+        }
+        let l = if a.m == M_NIL { just(U_NIL) } else { c.each(a.ty) }
+        let ok = l.len() > 0
+        for u in l {
+            let r = c.t.at(u)
+            let v = if r.k == G_PTR { c.under(r.a) } else { u }
+            if u == 0 || v == 0 { return int }
+            if !(r.k == G_SLICE || r.k == G_CHAN || c.t.k(v) == G_ARRAY || h == B_LEN && (r.k == G_MAP || b_string(u))) { ok = false }
+            else if c.t.k(v) == G_ARRAY && !c.is_tp(a.ty) && !c.acts(a.n) {
+                let m = c.t.length(v)
+                return Op { m: M_CONST, ty: T_INT, v: if m == NO_LEN { 0 } else { c.val(.Int(m.to_i64())) } }
+            }
+        }
+        if !ok { c.err(a.n, "arguments", "invalid argument: ${c.show_op(a)} for built-in $name"); return none }
+        return int
+    }
+    if h == B_CLEAR {
+        let l = if args[0].m == M_NIL { just(U_NIL) } else { c.each(args[0].ty) }
+        let ok = l.len() > 0
+        for u in l { if u != 0 && c.t.k(u) != G_MAP && c.t.k(u) != G_SLICE { ok = false } }
+        if !ok { c.err(args[0].n, "arguments", "invalid argument: clear ${c.show_op(args[0])} must be a map or slice"); return none }
+        return void
+    }
+    if h == B_CLOSE {
+        let l = if args[0].m == M_NIL { just(U_NIL) } else { c.each(args[0].ty) }
+        if l.len() == 0 { l = [U_NIL] }
+        for u in l {
+            if u == 0 { continue }
+            if c.t.k(u) != G_CHAN { c.err(args[0].n, "arguments", "invalid operation: cannot close non-channel ${c.show_op(args[0])}"); return none }
+            if c.t.at(u).b == 2 { c.err(args[0].n, "arguments", "invalid operation: cannot close receive-only channel ${c.show_op(args[0])}"); return none }
+        }
+        return void
+    }
+    if h == B_COMPLEX {
+        let a = args[0]
+        let b = args[1]
+        if is_untyped(a.ty) && !is_untyped(b.ty) { c.convert(mut a, b.ty) } else if is_untyped(b.ty) && !is_untyped(a.ty) { c.convert(mut b, a.ty) }
+        else if is_untyped(a.ty) && (a.m != M_CONST || b.m != M_CONST) { c.convert(mut a, T_F64); c.convert(mut b, T_F64) }
+        else if is_untyped(a.ty) && b_numeric(a.ty) && b_numeric(b.ty) { a.ty = U_FLOAT; b.ty = U_FLOAT }
+        if a.m == M_NONE || b.m == M_NONE { return none }
+        if c.t.same(a.ty, b.ty) == DIFFER { c.err(n, "mismatched-types", "invalid operation: ${c.src(n)} (mismatched types ${c.show(a.ty)} and ${c.show(b.ty)})"); return none }
+        let u = c.under(a.ty)
+        if u == 0 || c.is_tp(u) { return none }
+        if !b_float(u) { c.err(a.n, "arguments", "invalid argument: arguments have type ${c.show(a.ty)}, expected floating-point"); return none }
+        let t = if u == T_F32 { T_C64 } else if u == T_F64 { T_C128 } else { U_COMPLEX }
+        if a.m == M_CONST && b.m == M_CONST { return Op { m: M_CONST, ty: t, v: if a.v == 0 || b.v == 0 { 0 } else { c.val(kv_complex(c.vals[a.v.to_u64()], c.vals[b.v.to_u64()])) } } }
+        return Op { m: M_VALUE, ty: t }
+    }
+    if h == B_REAL || h == B_IMAG {
+        let a = args[0]
+        if is_untyped(a.ty) { if a.m == M_CONST { if b_numeric(a.ty) { a.ty = U_COMPLEX } } else { c.convert(mut a, T_C128) }; if a.m == M_NONE { return none } }
+        let u = c.under(a.ty)
+        if u == 0 || c.is_tp(u) && c.is(u, P_COMPLEX) { return none }
+        if !b_complex(u) { c.err(a.n, "arguments", "invalid argument: argument has type ${c.show(a.ty)}, expected complex type"); return none }
+        let t = if u == T_C64 { T_F32 } else if u == T_C128 { T_F64 } else { U_FLOAT }
+        if a.m == M_CONST { return Op { m: M_CONST, ty: t, v: if a.v == 0 { 0 } else { let v = if h == B_REAL { c.vals[a.v.to_u64()].re() } else { c.vals[a.v.to_u64()].im() }; c.val(v) } } }
+        return Op { m: M_VALUE, ty: t }
+    }
+    if h == B_COPY {
+        let d = if args[0].m == M_NIL { NONE } else { c.core(args[0].ty) }
+        let s = if args[1].m == M_NIL { NONE } else { c.core_bytes(args[1].ty) }
+        if d == 0 || s == 0 { return int }
+        if d == NONE || c.t.k(d) != G_SLICE { c.err(args[0].n, "arguments", "invalid argument: copy expects slice arguments; found ${c.show_op(args[0])} and ${c.show_op(args[1])}"); return none }
+        let de = c.t.elem(d)
+        if s != NONE && b_string(s) { let eu = c.under(de); if eu == 0 || eu == T_UINT8 { return int } }
+        if s == NONE || c.t.k(s) != G_SLICE { c.err(args[0].n, "arguments", "invalid argument: copy expects slice arguments; found ${c.show_op(args[0])} and ${c.show_op(args[1])}"); return none }
+        if c.t.same(de, c.t.elem(s)) == DIFFER { c.err(args[0].n, "arguments", "invalid argument: arguments to copy ${c.show_op(args[0])} and ${c.show_op(args[1])} have different element types ${c.show(de)} and ${c.show(c.t.elem(s))}"); return none }
+        return int
+    }
+    if h == B_DELETE {
+        let key = NONE
+        let l = if args[0].m == M_NIL { just(U_NIL) } else { c.each(args[0].ty) }
+        if l.len() == 0 { l = [U_NIL] }
+        for u in l {
+            if u == 0 { return void }
+            if c.t.k(u) != G_MAP { c.err(args[0].n, "arguments", "invalid argument: ${c.show_op(args[0])} is not a map"); return none }
+            if key != NONE && c.t.same(key, c.t.elem(u)) == DIFFER { c.err(args[0].n, "arguments", "invalid argument: maps of ${c.show_op(args[0])} must have identical key types"); return none }
+            key = c.t.elem(u)
+        }
+        let k = args[1]
+        if key != 0 { let _ = c.assign(mut k, key, "argument to delete") }
+        return void
+    }
+    if h == B_MAKE {
+        let t = c.typ(ks[0])
+        if t == 0 { for i in 1..ks.len() { let _ = c.expr(ks[i]) }; return none }
+        let u = c.core(t)
+        if u == 0 { for i in 1..ks.len() { let _ = c.expr(ks[i]) }; return Op { m: M_VALUE, ty: t } }
+        let k = if u == NONE { 0 } else { c.t.k(u) }
+        if k != G_SLICE && k != G_MAP && k != G_CHAN {
+            for i in 1..ks.len() { let _ = c.expr(ks[i]) }
+            c.err(ks[0], "arguments", "invalid argument: cannot make ${c.src(ks[0])}; type must be slice, map, or channel")
+            return none
+        }
+        let min: u64 = if k == G_SLICE { 2 } else { 1 }
+        if ks.len() < min || ks.len() > min + 1 {
+            for i in 1..ks.len() { let _ = c.expr(ks[i]) }
+            c.err(n, "arity", "invalid operation: ${c.src(n)} expects $min or ${min + 1} arguments; found ${ks.len()}")
+            return none
+        }
+        let sizes: Vec<i64> = []
+        for i in 1..ks.len() { sizes.push(c.index_at(ks[i], NO_LEN, false)) }
+        if sizes.len() == 2 && sizes[0] >= 0 && sizes[1] >= 0 && sizes[0] > sizes[1] { c.err(ks[1], "arguments", "invalid argument: length and capacity swapped") }
+        return Op { m: M_VALUE, ty: t }
+    }
+    if h == B_NEW {
+        let a = c.raw(ks[0], 0)
+        if a.m == M_TYPE { let t = c.typ(ks[0]); return if t == 0 { none } else { Op { m: M_VALUE, ty: c.t.ptr(t) } } }
+        // Since Go 1.26 it also takes a value.
+        if a.m == M_NONE { return none }
+        if c.minor > 0 && c.minor < 26 { c.err(ks[0], "not-a-type", "${c.src(ks[0])} is not a type"); return none }
+        if !c.assign(mut a, 0, "argument to new") { return none }
+        return Op { m: M_VALUE, ty: c.t.ptr(a.ty) }
+    }
+    if h == B_MAX || h == B_MIN {
+        let r = args[0]
+        for i in 0..args.len() {
+            let a = args[i]
+            if a.m == M_NIL || !c.is(a.ty, P_ORDERED) { c.err(a.n, "arguments", "invalid argument: ${c.show_op(a)} cannot be ordered"); return none }
+            if i == 0 { continue }
+            let y = a
+            let quiet = c.diags.len()
+            if c.is(r.ty, P_STR) != c.is(y.ty, P_STR) { c.err(y.n, "mismatched-types", "invalid argument: mismatched types ${c.show(r.ty)} (previous argument) and ${c.show(y.ty)} (type of ${c.src(y.n)})"); return none }
+            if is_untyped(r.ty) && is_untyped(y.ty) { if y.ty > r.ty { r.ty = y.ty } else { y.ty = r.ty } }
+            else if is_untyped(r.ty) { c.convert(mut r, y.ty) } else if is_untyped(y.ty) { c.convert(mut y, r.ty) }
+            if c.diags.len() > quiet || r.m == M_NONE || y.m == M_NONE { return none }
+            if c.t.same(r.ty, y.ty) == DIFFER { c.err(y.n, "mismatched-types", "invalid argument: mismatched types ${c.show(r.ty)} (previous argument) and ${c.show(y.ty)} (type of ${c.src(y.n)})"); return none }
+            if r.m == M_CONST && y.m == M_CONST {
+                if r.v != 0 && y.v != 0 { if kv_compare(if h == B_MAX { O_GT } else { O_LT }, c.vals[y.v.to_u64()], c.vals[r.v.to_u64()]) is .Truth(b) { if b { r.v = y.v } } } else { r.v = 0 }
+            } else { r.m = M_VALUE }
+        }
+        if r.m != M_CONST { c.defaulted(mut r); r.m = M_VALUE }
+        return r
+    }
+    if h == B_PANIC { c.panics.insert(c.nd(c.unparen(x.a)).t); let a = args[0]; let _ = c.assign(mut a, T_ANY, "argument to panic"); return void }
+    if h == B_PRINT || h == B_PRINTLN { for a0 in args { let a = a0; let _ = c.assign(mut a, 0, "argument to built-in $name") }; return void }
+    if h == B_RECOVER { return Op { m: M_VALUE, ty: T_ANY } }
+    // Package unsafe.
+    if h == B_ADD { let a = args[0]; let _ = c.assign(mut a, T_UPTR, "argument to unsafe.Add"); if ks.len() > 1 { let _ = c.index_at(ks[1], NO_LEN, false) }; return Op { m: M_VALUE, ty: T_UPTR } }
+    if h == B_SIZEOF || h == B_ALIGNOF {
+        let a = args[0]
+        if !c.assign(mut a, 0, "argument to $name") { return none }
+        return Op { m: if c.sized(a.ty, 0) { M_VALUE } else { M_CONST }, ty: T_UINTPTR }
+    }
+    if h == B_SLICE || h == B_SLICEDATA {
+        let u = c.core(args[0].ty)
+        let want = if h == B_SLICE { G_PTR } else { G_SLICE }
+        if args[0].m == M_NIL || u == NONE || u != 0 && c.t.k(u) != want { c.err(args[0].n, "arguments", "invalid argument: ${c.show_op(args[0])} is not a ${if h == B_SLICE { "pointer" } else { "slice" }}"); return none }
+        if h == B_SLICE && ks.len() > 1 { let _ = c.index_at(ks[1], NO_LEN, false) }
+        if u == 0 { return none }
+        let e = c.t.elem(u)
+        return Op { m: M_VALUE, ty: if h == B_SLICE { c.t.slice(e) } else { c.t.ptr(e) } }
+    }
+    if h == B_STRING { let a = args[0]; let p = c.t.ptr(T_UINT8); let _ = c.assign(mut a, p, "argument to unsafe.String"); if ks.len() > 1 { let _ = c.index_at(ks[1], NO_LEN, false) }; return Op { m: M_VALUE, ty: T_STRING } }
+    if h == B_STRINGDATA { let a = args[0]; let _ = c.assign(mut a, T_STRING, "argument to unsafe.StringData"); return Op { m: M_VALUE, ty: c.t.ptr(c.t.byte_ty) } }
+    none
+}
+
+// ---- Inference
+
+/// Type parameters being solved for, what was found for each (0 nothing yet), and whether an
+/// unknown type took part.
+pub struct Un { pub tps: Vec<u32>, pub at: Vec<u32>, pub fog: bool, pub depth: u32 }
+
+priv fn Un.index(s: Un, c: Gc, x: u32) -> u64 {
+    if c.t.k(x) != G_TPARAM { return NO_LEN }
+    for i in 0..s.tps.len() { if s.tps[i] == x { return i } }
+    NO_LEN
+}
+
+/// The signature `f` with new type parameters, those with a type in `given` replaced by it.
+priv fn Gc.renamed(mut c: Gc, f: u32, given: [u32]) -> u32 {
+    let l = c.t.at(f).b
+    let from = c.t.ws(l)
+    let to: Vec<u32> = []
+    let rest: Vec<u32> = []
+    for i in 0..from.len() {
+        if i < given.len() && given[i] != 0 { to.push(given[i]); continue }
+        let p = c.t.at(from[i]).a.to_u64()
+        c.t.tps.push(Tp { name: c.t.tps[p].name.clone(), bound: c.t.tps[p].bound, at: c.t.tps[p].at, field: c.t.tps[p].field })
+        let t = c.t.make(G_TPARAM, (c.t.tps.len() - 1).to_u32(), 0, [])
+        to.push(t)
+        rest.push(t)
+    }
+    for t in rest {
+        let p = c.t.at(t).a.to_u64()
+        let b = c.t.tps[p].bound
+        if b != NONE { let s = c.t.subst(b, from, to); c.t.tps[p].bound = s }
+    }
+    let g = c.t.generic(f, 0)
+    g = c.t.subst(g, from, to)
+    let nl = c.t.list(rest)
+    c.t.generic(g, nl)
+}
+
+/// Whether the size of `t` depends on a type parameter.
+priv fn Gc.sized(mut c: Gc, t: u32, d: u32) -> bool {
+    if !c.t.has_tp(t) || d > 20 { return false }
+    let u = c.under(t)
+    let r = c.t.at(u)
+    if r.k == G_TPARAM { return true }
+    if r.k == G_ARRAY { return c.sized(r.a, d + 1) }
+    if r.k == G_STRUCT { let i: u32 = 1; while i < r.n { if c.sized(c.t.w(u, i), d + 1) { return true }; i += 4 } }
+    false
+}
+
+/// `f[int]` where `f` takes more type arguments: a function of the remaining ones.
+fn Gc.partial(mut c: Gc, n: u32, f: u32, given: [u32]) -> Op {
+    for g in given { if g == 0 { return Op {} } }
+    // Constraints may settle the others.
+    let r = c.renamed(f, [])
+    let tps = c.t.ws(c.t.at(r).b)
+    let s = Un { tps: tps.clone(), at: Vec.filled(tps.len(), 0), fog: false, depth: 0 }
+    for i in 0..given.len() { s.at[i] = given[i] }
+    if c.solve(mut s) {
+        let got = c.solution(mut s)
+        for i in 0..given.len() { got[i] = given[i] }
+        if !got.contains(0) { let g = c.instantiate(n, f, got); return Op { m: if g == 0 { M_NONE } else { M_VALUE }, ty: g } }
+        if s.fog { return Op {} }
+        return Op { m: M_VALUE, ty: c.renamed(f, got) }
+    }
+    Op { m: M_VALUE, ty: c.renamed(f, given) }
+}
+
+/// Infers the type arguments of a call to `f0` whose arguments go to parameters of types `ps0`.
+priv fn Gc.infer(mut c: Gc, n: u32, x: Nd, f0: u32, ps0: [u32], args: [Op]) -> u32 {
+    let f = c.renamed(f0, [])
+    let from = c.t.ws(c.t.at(f0).b)
+    let tps = c.t.ws(c.t.at(f).b)
+    let ps: Vec<u32> = []
+    for p in ps0 { ps.push(c.t.subst(p, from, tps)) }
+    let s = Un { tps: tps.clone(), at: Vec.filled(tps.len(), 0), fog: false, depth: 0 }
+    let bare: Vec<(u64, u64)> = []
+    for i in 0..args.len() {
+        let a = args[i]
+        if i >= ps.len() || !c.t.has_tp(ps[i]) { continue }
+        if a.m == M_NONE || a.ty == 0 { s.fog = true; continue }
+        if is_untyped(a.ty) {
+            let k = s.index(c, ps[i])
+            if k != NO_LEN && a.m != M_NIL { bare.push((i, k)) }
+            continue
+        }
+        // A generic function as argument is settled after the others.
+        if c.t.k(a.ty) == G_FUNC && c.t.at(a.ty).b != 0 { s.fog = true; continue }
+        if !c.unify(mut s, ps[i], a.ty, true, false) {
+            if s.fog { return 0 }
+            let done = c.t.subst(ps[i], s.tps, s.known())
+            c.err(a.n, "infer", "type ${c.show(a.ty)} of ${c.src(a.n)} does not match ${c.show(done)} (cannot infer ${c.tp_names(tps)})")
+            return NONE
+        }
+    }
+    if !c.solve(mut s) {
+        if s.fog { return 0 }
+        c.err(x.a, "infer", "in call to ${c.src(x.a)}, type arguments do not match the constraints of ${c.tp_names(tps)}")
+        return NONE
+    }
+    // Untyped constants decide what nothing else did.
+    let most: Vec<u32> = Vec.filled(tps.len(), 0)
+    for b in bare {
+        if s.value(c, b.1) != 0 { continue }
+        let t = args[b.0].ty
+        let m = most[b.1]
+        if m == 0 { most[b.1] = t; continue }
+        if b_numeric(m) && b_numeric(t) { if t > m { most[b.1] = t } }
+        else if m != t { c.err(args[b.0].n, "infer", "mismatched types ${c.show(m)} and ${c.show(t)} (cannot infer ${c.tp_names(tps)})"); return NONE }
+    }
+    for i in 0..most.len() { let k = s.root(c, i); if most[i] != 0 && s.at[k] == 0 { s.at[k] = c.default_type(most[i]) } }
+    if !c.solve(mut s) && !s.fog { c.err(x.a, "infer", "in call to ${c.src(x.a)}, type arguments do not match the constraints of ${c.tp_names(tps)}"); return NONE }
+    let got = c.solution(mut s)
+    for i in 0..got.len() {
+        if got[i] != 0 { continue }
+        if s.fog { return 0 }
+        c.err_tok(x.c, "infer", "in call to ${c.src(x.a)}, cannot infer ${c.show(tps[i])}")
+        return NONE
+    }
+    let inst = c.t.list(got)
+    if !c.verify(n, c.t.at(f).b, inst, 0) { return NONE }
+    let g = c.t.generic(f, 0)
+    c.t.subst(g, tps, got)
+}
+priv fn Un.known(s: Un) -> Vec<u32> { let v: Vec<u32> = []; for i in 0..s.at.len() { v.push(if s.at[i] == 0 { s.tps[i] } else { s.at[i] }) }; v }
+priv fn Gc.tp_names(c: Gc, tps: [u32]) -> str { let v: Vec<str> = []; for t in tps { v.push(c.show(t)) }; std.text.join(v, ", ") }
+
+/// The function type generic `x` becomes where a `want` is expected; `NONE` when none fits.
+fn Gc.infer_from(mut c: Gc, x: Op, want: u32) -> u32 {
+    let f = c.renamed(x.ty, [])
+    let l = c.t.at(f).b
+    let tps = c.t.ws(l)
+    let s = Un { tps: tps.clone(), at: Vec.filled(tps.len(), 0), fog: false, depth: 0 }
+    let g = c.t.generic(f, 0)
+    if !c.unify(mut s, g, want, true, false) || !c.solve(mut s) { return if s.fog { 0 } else { NONE } }
+    let got = c.solution(mut s)
+    for t in got { if t == 0 { return if s.fog { 0 } else { NONE } } }
+    let inst = c.t.list(got)
+    if !c.verify(x.n, l, inst, 0) { return 0 }
+    c.t.subst(g, tps, got)
+}
+
+/// Uses the constraints: a type parameter whose types share one shape has that shape, and methods
+/// a constraint asks for are those of the argument.
+priv fn Gc.solve(mut c: Gc, mut s: Un) -> bool {
+    for _round in 0..12 {
+        let before = s.missing()
+        for i in 0..s.tps.len() {
+            let b = c.bound_of(s.tps[i])
+            if b == 0 { s.fog = true; continue }
+            let r = c.t.at(b)
+            if r.b & 2 != 0 { s.fog = true }
+            let tx = s.value(c, i)
+            if r.a != 0 {
+                let ws = c.t.ws(r.a)
+                let single = ws.len() == 2
+                let tilde = false
+                let j: u64 = 0
+                while j < ws.len() { if ws[j] == 1 { tilde = true }; j += 2 }
+                let core = if single { ws[1] } else if ws.len() == 0 { NONE } else { c.core(s.tps[i]) }
+                if core == 0 { s.fog = true } else if core != NONE {
+                    if tx != 0 { if !c.unify(mut s, tx, core, false, false) { return false } }
+                    else if single && !tilde { let k = s.root(c, i); s.at[k] = core }
+                }
+            }
+            if r.n > 0 && tx != 0 && !c.mentions(tx, s.tps, 0) {
+                let ms = c.t.ws(b)
+                let j: u64 = 0
+                while j < ms.len() {
+                    if c.t.has_tp(ms[j + 2]) {
+                        let m = c.mem_in(tx, ms[j], if ms[j + 1] == 0 { c.pkg } else { ms[j + 1] })
+                        if m.k == ME_UNKNOWN { s.fog = true }
+                        if m.k == ME_METHOD && !c.unify(mut s, m.ty, ms[j + 2], false, true) { return false }
+                    }
+                    j += 3
+                }
+            }
+        }
+        if s.missing() == before { return true }
+    }
+    true
+}
+priv fn Un.missing(s: Un) -> u64 { let n: u64 = 0; for a in s.at { if a == 0 { n += 1 } }; n }
+/// The parameter that stands for `i`: joined ones point at each other.
+priv fn Un.root(s: Un, c: Gc, i: u64) -> u64 {
+    let k = i
+    for _n in 0..s.at.len() { let j = if s.at[k] == 0 { NO_LEN } else { s.index(c, s.at[k]) }; if j == NO_LEN { break }; k = j }
+    k
+}
+priv fn Un.value(s: Un, c: Gc, i: u64) -> u32 { s.at[s.root(c, i)] }
+
+/// What was found, with type parameters in it replaced by what was found for them; 0 where
+/// something is still missing.
+priv fn Gc.solution(mut c: Gc, mut s: Un) -> Vec<u32> {
+    for _i in 0..s.tps.len() + 1 {
+        let changed = false
+        for i in 0..s.at.len() {
+            if s.at[i] == 0 || !c.t.has_tp(s.at[i]) { continue }
+            let t = c.t.subst(s.at[i], s.tps, s.known())
+            if t != s.at[i] { s.at[i] = t; changed = true }
+        }
+        if !changed { break }
+    }
+    let out: Vec<u32> = []
+    for i in 0..s.at.len() { out.push(if s.at[i] != 0 && c.mentions(s.at[i], s.tps, 0) { 0 } else { s.at[i] }) }
+    out
+}
+priv fn Gc.mentions(mut c: Gc, x: u32, tps: [u32], d: u32) -> bool {
+    if !c.t.has_tp(x) || d > 20 { return false }
+    let none: Vec<u32> = Vec.filled(tps.len(), 0)
+    c.t.unk(c.t.subst(x, tps, none)) && !c.t.unk(x)
+}
+
+/// Finds types for the parameters in `s` that make `x` and `y` the same; `loose` as assigning
+/// allows, `exact` without looking through names.
+pub fn Gc.unify(mut c: Gc, mut s: Un, x0: u32, y0: u32, loose: bool, exact: bool) -> bool {
+    if s.depth > 60 { s.fog = true; return true }
+    s.depth += 1
+    let r = c.unify_in(mut s, x0, y0, loose, exact)
+    s.depth -= 1
+    r
+}
+priv fn Gc.unify_in(mut c: Gc, mut s: Un, x0: u32, y0: u32, loose: bool, exact: bool) -> bool {
+    let x = x0
+    let y = y0
+    if x == y { return true }
+    if x == 0 || y == 0 { s.fog = true; return true }
+    // A declared type matches a literal through what it stands for.
+    if c.t.k(x) == G_NAMED || s.index(c, y) != NO_LEN { let z = x; x = y; y = z }
+    if !exact && c.t.k(y) == G_NAMED && c.t.k(x) != G_NAMED && c.t.k(x) != G_TPARAM && !c.is_iface(x) {
+        y = c.under(y)
+        if y == 0 { s.fog = true; return true }
+        if x == y { return true }
+    }
+    if s.index(c, x) == NO_LEN && s.index(c, y) != NO_LEN { let z = x; x = y; y = z }
+    let i0 = s.index(c, x)
+    if i0 != NO_LEN {
+        let i = s.root(c, i0)
+        let j0 = s.index(c, y)
+        if j0 != NO_LEN {
+            let j = s.root(c, j0)
+            if i == j { return true }
+            if s.at[i] != 0 && s.at[j] != 0 { return c.unify(mut s, s.at[i], s.at[j], loose, exact) }
+            if s.at[i] != 0 { s.at[j] = s.tps[i] } else { s.at[i] = s.tps[j] }
+            return true
+        }
+        let t = s.at[i]
+        if t == 0 { s.at[i] = y; return true }
+        if !c.unify(mut s, t, y, loose, exact) { return false }
+        let xi = c.is_iface(t)
+        let yi = c.is_iface(y)
+        let xn = c.t.k(t) == G_NAMED
+        let yn = c.t.k(y) == G_NAMED
+        if xi && yi {
+            if xn && yn { return c.t.same(t, y) != DIFFER }
+            let tu = c.under(t)
+            let yu = c.under(y)
+            if c.t.at(tu).n != c.t.at(yu).n { return false }
+        } else if xi || yi { return false }
+        // Prefer the declared type, and the channel with a direction.
+        if !exact && !xn {
+            let yu = c.under(y)
+            if yn || c.t.k(yu) == G_CHAN && c.t.at(yu).b != 0 { s.at[i] = y }
+        }
+        return true
+    }
+    let xi = c.is_iface(x)
+    let yi = c.is_iface(y)
+    if !exact && (xi || yi) {
+        let iv = c.under(if xi { x } else { y })
+        let other = if xi { y } else { x }
+        if xi && yi {
+            let yu = c.under(y)
+            let p = c.t.at(iv)
+            let q = c.t.at(yu)
+            if (p.b | q.b) & 2 != 0 { s.fog = true; return true }
+            if p.b & 1 != q.b & 1 || p.a != q.a && !(c.t.has_tp(p.a) || c.t.has_tp(q.a)) { return false }
+            if q.n < p.n { iv = yu; other = x }
+        }
+        if c.t.at(iv).b & 2 != 0 { s.fog = true; return true }
+        let ms = c.t.ws(iv)
+        let j: u64 = 0
+        while j < ms.len() {
+            let m = c.mem_in(other, ms[j], if ms[j + 1] == 0 { c.pkg } else { ms[j + 1] })
+            if m.k == ME_UNKNOWN { s.fog = true; j += 3; continue }
+            if m.k != ME_METHOD || !c.unify(mut s, ms[j + 2], m.ty, false, true) { return false }
+            j += 3
+        }
+        return true
+    }
+    if c.t.k(y) == G_TPARAM { let z = x; x = y; y = z }
+    if c.t.k(x) == G_TPARAM {
+        // One that is not being inferred: what it is made of may still tell something.
+        let u = c.core(x)
+        if u == 0 { s.fog = true; return true }
+        return u != NONE && c.t.k(u) != G_TPARAM && c.unify(mut s, u, y, true, false)
+    }
+    if !c.t.has_tp(x) && !c.t.has_tp(y) {
+        let q = c.t.same(x, y)
+        if q == MAYBE { s.fog = true }
+        if q != DIFFER { return true }
+        if exact { return false }
+    }
+    let a = c.t.at(x)
+    let b = c.t.at(y)
+    let e = loose || exact
+    if a.k != b.k { return false }
+    match a.k {
+        G_PTR | G_SLICE => c.unify(mut s, a.a, b.a, false, e)
+        G_ARRAY => {
+            let m = c.t.length(x)
+            let k = c.t.length(y)
+            if m != k && m != NO_LEN && k != NO_LEN { return false }
+            c.unify(mut s, a.a, b.a, false, e)
+        }
+        G_MAP => c.unify(mut s, a.a, b.a, false, e) && c.unify(mut s, a.b, b.b, false, e)
+        G_CHAN => (a.b == b.b || !exact) && c.unify(mut s, a.a, b.a, false, e)
+        G_FUNC | G_TUPLE | G_NAMED | G_LIST => {
+            if a.n != b.n || a.a != b.a { return false }
+            for k in 0..a.n { if !c.unify(mut s, c.t.w(x, k), c.t.w(y, k), a.k == G_NAMED && loose, if a.k == G_NAMED { exact } else { e }) { return false } }
+            true
+        }
+        G_STRUCT => {
+            if a.n != b.n { return false }
+            let k: u32 = 0
+            while k < a.n {
+                if c.t.w(x, k) != c.t.w(y, k) || c.t.w(x, k + 2) != c.t.w(y, k + 2) || !c.unify(mut s, c.t.w(x, k + 1), c.t.w(y, k + 1), false, e) { return false }
+                k += 4
+            }
+            true
+        }
+        G_IFACE => {
+            if a.n != b.n { return false }
+            let k: u32 = 0
+            while k < a.n { if c.t.w(x, k) != c.t.w(y, k) || !c.unify(mut s, c.t.w(x, k + 2), c.t.w(y, k + 2), false, e) { return false }; k += 3 }
+            true
+        }
+        _ => false
+    }
+}
