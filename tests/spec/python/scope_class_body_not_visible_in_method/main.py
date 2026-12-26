@@ -4,7 +4,7 @@ class Config:
     doubled = limit * 2
 
     def get(self) -> int:
-        return limit  # ERROR undefined name
+        return limit  # ERROR! undefined name
 
     def ok(self) -> int:
         return self.limit + Config.doubled

@@ -3,4 +3,4 @@ def f() -> int:
     return 1
 
 
-x = f() = 2  # ERROR cannot assign to call
+x = f() = 2  # ERROR! cannot assign to call

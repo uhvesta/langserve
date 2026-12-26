@@ -3,4 +3,4 @@ import pkg.sub
 
 pkg.sub.value.bit_length()
 pkg.marker.upper()
-pkg.sub.value.upper()  # ERROR int has no upper
+pkg.sub.value.upper()  # ERROR! int has no upper

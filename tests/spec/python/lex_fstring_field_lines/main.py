@@ -6,4 +6,4 @@ X
 b = f'{
     X
 }'
-b + X  # ERROR
+b + X  # ERROR!

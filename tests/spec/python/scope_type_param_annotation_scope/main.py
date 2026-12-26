@@ -20,4 +20,4 @@ s = Stack[int]()
 s.push(1)
 s.push("x")  # ERROR str not assignable to int
 ident("a").upper()
-print(U)  # ERROR type parameter not visible at module level
+print(U)  # ERROR! type parameter not visible at module level

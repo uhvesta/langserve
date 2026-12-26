@@ -25,4 +25,4 @@ class KwChild(Base):
 
 Redeclares().a.bit_length()
 KwChild(1, d="x").d.upper()
-KwChild(1, 2, "x")  # ERROR d is keyword only
+KwChild(1, 2, "x")  # ERROR! d is keyword only
