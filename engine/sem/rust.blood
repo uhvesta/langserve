@@ -24,6 +24,8 @@ pub struct Span32 { pub at: u32, pub end: u32 }
 pub struct RsSeen { pub r: Ref, pub local: u32 = NONE, pub ty: str = "" }
 
 pub struct RsMemo {
+    /// Only the bodies around this byte are looked at.
+    pub only: u32 = NONE
     /// The parts of a file that `cfg_*!` macros leave out.
     pub offs: Map<u32, Vec<Span32>> = Map.new()
     /// Where the question at hand was asked, for the traits in scope there.
@@ -46,6 +48,12 @@ pub struct RsMemo {
     /// What each impl block is for, and the trait it implements.
     pub impls: Map<Ref, Ref> = Map.new()
     pub traits: Map<Ref, Ref> = Map.new()
+    /// What is declared under a name in impls of the types of a name, by both names.
+    pub items: Map<(u32, u32), Vec<Ref>> = Map.new()
+    pub grouped: Set<u32> = Set.new()
+    /// The imports of a file by the name they give, and its globs.
+    pub uses: Map<(u32, u32), Vec<u32>> = Map.new()
+    pub stars: Map<u32, Vec<u32>> = Map.new()
     /// Types of locals, by file and byte.
     pub locals: Map<Ref, Ty> = Map.new()
     /// Traits that declare a name.
@@ -72,6 +80,7 @@ pub struct RsMemo {
     /// The impls of a trait by the name of the type they are for (0: not a plain name), as found
     /// and as read, and how many there are.
     pub tr_raw: Map<RsKey, Vec<Ref>> = Map.new()
+    pub plain_names: Map<u32, bool> = Map.new()
     pub tr_impls: Map<RsKey, Vec<u32>> = Map.new()
     pub tr_count: Map<Ref, u32> = Map.new()
     pub impl_heads: Map<Ref, u32> = Map.new()
@@ -90,9 +99,12 @@ pub struct RsMemo {
     /// impls by their trait's or type's.
     pub near: Map<u32, Vec<Ref>> = Map.new()
     pub near_own: Map<u32, Vec<Ref>> = Map.new()
+    pub near_file: u32 = NONE
     /// What the checker found for names of bodies, by token, when `keep` is on.
     pub keep: bool = false
-    pub seen: Map<u32, RsSeen> = Map.new()
+    /// By file, its generation and token; and the bodies looked at, by symbol or place of a macro.
+    pub done: Set<(u32, u32, u64)> = Set.new()
+    pub seen: Map<(u32, u32, u32), RsSeen> = Map.new()
     /// The library's source files, by the numbers the embedded interface uses.
     pub paths: Vec<str> = []
     /// Signatures of functions as values, for showing them.
@@ -102,14 +114,6 @@ pub struct RsMemo {
     /// The token being looked at, for problems found later.
     pub here_tok: u32 = NONE
     pub closures: u32 = 0
-}
-
-/// Keeps what other files can use.
-fn RsMemo.next_file(mut m: RsMemo) {
-    if m.names.len() > MEMO_MAX { m = RsMemo {}; return }
-    m.locals.clear()
-    m.busy.clear()
-    m.low = 4294967296
 }
 
 /// Whether items may be written in the body of a declaration.
@@ -315,12 +319,14 @@ pub fn Q.rust_in(mut q: Q, m: Ref, h: u32, ns: u8, depth: u32) -> Hit {
     if q.rs.names.lookup(key) is .Some(hit) { return hit }
     if depth > 24 || q.rs.busy.len() > 60 || q.burn() { q.rs.low = 0; return Hit.none() }
     let n = q.rs.busy.len()
+    let missed = q.missed
     for i in 0..n { if q.rs.busy[i] == key { if i < q.rs.low { q.rs.low = i }; return Hit.absent() } }
     let before = q.rs.low
     q.rs.low = 4294967296
     q.rs.busy.push(key)
     let hit = q.rust_in_now(m, h, ns, depth)
     q.rs.busy.truncate(n)
+    if n == 0 && q.missed > missed && q.rs_cut.len() < 4096 { q.rs_cut.push(key) }
     // An answer holds for later unless it was cut short, or met a lookup that waits for this one.
     if (n == 0 || q.rs.low >= n || hit.def == DEF_SYM) && q.fuel > 0 { q.rs.names.insert(key, hit.clone()) }
     if q.rs.low >= n || before < q.rs.low { q.rs.low = before }
@@ -354,13 +360,24 @@ priv fn Q.rust_in_now(mut q: Q, m: Ref, h: u32, ns: u8, depth: u32) -> Hit {
         spare = hit.clone()
     }
     q.rust_import_scopes(m.file)
-    let n = q.w.x.files[m.file.to_u64()].file.imports.len()
+    if !q.rs.stars.contains(m.file) {
+        let stars: Vec<u32> = []
+        for i in 0..q.w.x.files[m.file.to_u64()].file.imports.len() {
+            let u = q.w.x.files[m.file.to_u64()].file.imports[i]
+            if u.flags & I_STAR != 0 { stars.push(i.to_u32()) } else { q.rs.uses.push_entry((m.file, u.alias_h), i.to_u32()) }
+        }
+        q.rs.stars.insert(m.file, stars)
+    }
     let sure = true
     let globs: Vec<u64> = []
-    for i in 0..n {
+    let near: Vec<u32> = q.rs.uses.lookup((m.file, h)) ?? []
+    let direct = near.len()
+    if q.rs.stars.get_view(m.file) is .Some(v) { for i in 0..v.len() { near.push(v[i]) } }
+    for j in 0..near.len() {
+        let i = near[j].to_u64()
+        let named = j < direct
         let u = q.w.x.files[m.file.to_u64()].file.imports[i]
-        let named = u.flags & I_STAR == 0 && u.alias_h == h
-        if !named && u.flags & I_STAR == 0 || u.flags & I_LOCAL != 0 && !(deep && rust_enclosing(q.w.x.files[m.file.to_u64()].file, u.at) == m.sym) || q.rs.scopes.get_view(m.file) is .Some(v) && v[i] != m.sym { continue }
+        if u.flags & I_LOCAL != 0 && !(deep && rust_enclosing(q.w.x.files[m.file.to_u64()].file, u.at) == m.sym) || q.rs.scopes.get_view(m.file) is .Some(v) && v[i] != m.sym { continue }
         if !named { globs.push(i); continue }
         let hit = q.rust_import(m.file, m.sym, u, ns, depth + 1)
         if hit.found() {
@@ -851,3 +868,41 @@ fn Q.rust_2015(mut q: Q, file: u32) -> bool {
 }
 
 fn ident_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
+
+/// Members named `h` of the types named `own`. Some names have thousands, so they are put in order once.
+pub fn Q.rust_items(mut q: Q, own: u32, h: u32) -> Vec<Ref> {
+    if !q.rs.grouped.contains(own) {
+        q.rs.grouped.insert(own)
+        for r in q.w.x.members_of(own) { let k = q.w.x.files[r.file.to_u64()].file.syms[r.sym.to_u64()].h; q.rs.items.push_entry((own, k), r) }
+    }
+    q.rs.items.lookup((own, h)) ?? []
+}
+
+/// Makes a memo ready for the next file: what depends on where a question is asked goes.
+pub fn RsMemo.next_file(mut m: RsMemo) {
+    if m.names.len() > MEMO_MAX { m = RsMemo { std: m.std }; return }
+    m.locals.clear()
+    m.here = NONE
+    m.scoped = Map.new()
+    m.busy = []
+    m.low = 4294967296
+}
+
+/// After text changed that declares the same as before: what goes by places in it is void.
+pub fn RsMemo.moved(mut m: RsMemo) {
+    m.locals = Map.new()
+    m.offs = Map.new()
+    m.near_file = NONE
+}
+
+/// Looks the names up that were cut short before, now that more is loaded.
+pub fn Q.rust_again(mut q: Q, cut: [RsKey]) {
+    for k in cut {
+        q.fuel = 4000
+        q.depth = 0
+        let _ = q.rust_in(Ref { file: k.file, sym: k.sym }, k.h, k.ns, 0)
+    }
+}
+
+/// What questions about Rust worked out, kept for the next one while the index stays as it was.
+pub struct RsKept { pub decls: u64 = 0, pub edits: u64 = 0, pub rs: RsMemo = RsMemo {}, pub body: RsMemo = RsMemo {} }

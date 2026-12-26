@@ -1,7 +1,8 @@
 # langserve
 
-Language servers for **Go, Java, Python, Rust and Bazel/Starlark**, written in
-[Blood](https://github.com/anomalyco/blood): one binary, one engine, no language runtime needed.
+Language servers for **Go, Java, Python, Rust and Bazel/Starlark**, and for **Bash, Terraform, Helm,
+YAML, TOML, JSON and Markdown**, written in [Blood](https://github.com/anomalyco/blood): one binary,
+one engine, no language runtime needed.
 
 - **LSP server** for editors and **MCP server** for agents, over the same engine.
 - **A library**: open a tree, or hand it sources in memory, and ask.
@@ -122,6 +123,13 @@ python = ["black", "-q", "-"]   # reads standard input; {path} is the file
 
 [schemas]                       # JSON Schemas for YAML, JSON and TOML files, by glob from the root
 "deploy/**/*.yaml" = "schemas/deploy.json"
+
+# "certain" (default) keeps to what is surely wrong. "all" also reports what type checkers do about
+# code that may well run: members that a metaclass, a mixin's other half or an assignment from
+# outside provides, attributes that start as None, names bound on some paths only.
+# Also `--checks` on the command line and the LSP option `python.checks`.
+[python]
+checks = "certain"
 
 # What `langserve dead` must take for used, besides what it knows itself.
 [dead_code]

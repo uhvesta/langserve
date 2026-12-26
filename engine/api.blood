@@ -69,6 +69,10 @@ pub struct Workspace {
     known: Map<u32, Known> = Map.new()
     /// How many of those are not in the cache on disk.
     unsaved: u64 = 0
+    /// Questions about Rust are answered with the type checker; and whether it reports problems too.
+    pub rust_wide: bool = false
+    pub rust_reports: bool = false
+    rust_kept: RsKept = RsKept {}
 }
 
 pub struct Stats { pub files: u64 = 0, pub bytes: u64 = 0, pub cached: u64 = 0, pub kept: u64 = 0, pub walk_ns: u64 = 0, pub parse_ns: u64 = 0, pub index_ns: u64 = 0, pub project_ns: u64 = 0
@@ -266,6 +270,57 @@ pub fn Workspace.ask<R>(ws: Workspace, f: |mut Q| -> R) -> R {
     f(mut q)
 }
 
+/// `settle` for a question about `f`. For Rust, what one question worked out is there for the next.
+priv fn Workspace.settle_in<R>(mut ws: Workspace, f: u32, ask: |mut Q| -> R) -> R needs { std.sys.Fs } {
+    if !ws.rust_wide || !(ws.w.x.files[f.to_u64()].file.lang is .Rust) { return ws.settle(ask) }
+    ws.rust_widen()
+    let heads: Map<Ref, u32> = Map.new()
+    let heads_at = ws.w.x.edits
+    for round in 0..17 {
+        let k = std.mem.replace<RsKept>(mut ws.rust_kept, RsKept {})
+        let q = Q.new(ws.w)
+        if heads_at == ws.w.x.edits { std.mem.swap(mut q.rs_body.impl_heads, mut heads) }
+        if k.decls == ws.w.x.decls && k.rs.std == q.rs.std {
+            std.mem.swap(mut q.rs, mut k.rs)
+            std.mem.swap(mut q.rs_body, mut k.body)
+            q.rs.next_file()
+            if k.edits != ws.w.x.edits { q.rs.moved(); q.rs_body.moved() }
+        }
+        let r = ask(mut q)
+        let want: Vec<Want> = []
+        // An answer that lacked a declaration is not one to go by later. The text of a file is only
+        // read to show things, and nothing of it is kept.
+        let whole = true
+        for n in q.want { if !(n is .Text(_)) { whole = false }; want.push(n.clone()) }
+        if whole { ws.rust_kept = RsKept { decls: ws.w.x.decls, edits: ws.w.x.edits, rs: std.mem.replace<RsMemo>(mut q.rs, RsMemo {}), body: std.mem.replace<RsMemo>(mut q.rs_body, RsMemo {}) } }
+        // Only the place to show is missing: what the bodies say stands.
+        else if !q.rs_lack { ws.rust_kept = RsKept { decls: ws.w.x.decls, edits: ws.w.x.edits, rs: RsMemo { std: q.rs.std }, body: std.mem.replace<RsMemo>(mut q.rs_body, RsMemo {}) } }
+        if want.len() == 0 || round == 16 {
+            if !ws.rust_reports { ws.w.x.hide = ws.w.x.find(RS_API) ?? NONE }
+            return r
+        }
+        let cut = std.mem.replace<Vec<RsKey>>(mut q.rs_cut, [])
+        std.mem.swap(mut q.rs_body.impl_heads, mut heads)
+        heads_at = ws.w.x.edits
+        ws.load(want)
+        // A name may come through several files, each known once the one before is read: they are
+        // followed without asking everything anew for each.
+        for _ in 0..12 {
+            if cut.is_empty() { break }
+            let next: Vec<Want> = []
+            {
+                let q2 = Q.new(ws.w)
+                q2.rust_again(cut)
+                for n in q2.want { next.push(n.clone()) }
+                cut = std.mem.replace<Vec<RsKey>>(mut q2.rs_cut, [])
+            }
+            if next.is_empty() { break }
+            ws.load(next)
+        }
+    }
+    ws.settle(ask)
+}
+
 /// Runs a question, loading what it turns out to need and asking again.
 pub fn Workspace.settle<R>(mut ws: Workspace, f: |mut Q| -> R) -> R needs { std.sys.Fs } {
     for _round in 0..16 {
@@ -284,6 +339,7 @@ pub fn Workspace.settle<R>(mut ws: Workspace, f: |mut Q| -> R) -> R needs { std.
 pub fn Workspace.open(root: str, mode: Mode, langs: u16, use_cache: bool = false) -> Workspace needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
     let ws = Workspace.new()
     ws.w.closed = false
+    ws.rust_wide = true
     ws.root = root.clone()
     ws.w.root = root.clone()
     ws.mode = mode
@@ -465,6 +521,45 @@ priv fn go_sources(d: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for e in std.sys.Fs.list(d) ?? [] { if e.name.ends_with(".go") && !e.name.ends_with("_test.go") { out.push("$d/${e.name}") } }
     out
+}
+
+/// Reads the modules that the imports of Rust files lead to. One leads to the next, and finding
+/// that out from the imports alone is much cheaper than checking the files each time.
+priv fn Workspace.rust_prepare(mut ws: Workspace, ids: Vec<u32>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let todo: Vec<u32> = []
+    for f in ids { if ws.w.x.files[f.to_u64()].file.lang is .Rust { todo.push(f) } }
+    for _round in 0..24 {
+        if todo.len() == 0 { return }
+        let w: World = ws.w
+        let runs: Vec<Vec<u32>> = []
+        let size = todo.len() / 16 + 1
+        for i in 0..todo.len() { if i % size == 0 { runs.push([]) }; runs[i / size].push(todo[i]) }
+        let parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { r =>
+            let q = Q.new(w)
+            let left: Vec<u32> = []
+            for f in r {
+                if bell is .Some(b) && b.rung() { break }
+                let before = q.want.len()
+                q.rs.next_file()
+                q.rust_imports_read(f)
+                if q.want.len() > before { left.push(f) }
+            }
+            (left, q.want.clone())
+        })
+        let next: Vec<u32> = []
+        let want: Vec<Want> = []
+        let seen: Set<Want> = Set.new()
+        for p in move parts {
+            let (left, ws2) = move p
+            // What one file of a run asked for, another may have found missing without a word.
+            next.append_move(move left)
+            for n in ws2 { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
+        }
+        if want.len() == 0 { break }
+        ws.load_all(want, bell)
+        if bell is .Some(b) && b.rung() { return }
+        todo = move next
+    }
 }
 
 priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs } {
@@ -789,12 +884,12 @@ pub fn Workspace.complete(mut ws: Workspace, f: u32, pos: u32) -> Vec<Item> need
 
 pub fn Workspace.definition(mut ws: Workspace, path: str, pos: u32) -> Vec<Loc> needs { std.sys.Fs } {
     let f = ws.w.x.find(path) ?? return []
-    ws.settle({ q => q.definition(f, pos) })
+    ws.settle_in(f, { q => q.definition(f, pos) })
 }
 
 pub fn Workspace.hover(mut ws: Workspace, path: str, pos: u32) -> Option<Hover> needs { std.sys.Fs } {
     let f = ws.w.x.find(path) ?? return .None
-    ws.settle({ q => q.hover(f, pos) })
+    ws.settle_in(f, { q => q.hover(f, pos) })
 }
 
 /// Diagnostics for one file, compiler findings from the build included.
@@ -843,7 +938,7 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
     if java && (ws.w.linked > 0 || paths.len() > 8) { ws.link_java(bell) }
     let ids: Vec<u32> = []
     for t in todo { ids.push(t.file) }
-    if !ids.is_empty() { ws.py_prepare(ids, bell) }
+    if !ids.is_empty() { ws.py_prepare(ids, bell); ws.rust_prepare(ids, bell) }
     ws.stats.rounds.clear()
     if ids.len() > 32 { ws.w.proj.sorted_out() }
     let gos: Vec<u32> = []
@@ -1170,29 +1265,21 @@ pub struct Trace { pub at: u32, pub def: u8, pub loc: Loc, pub ty: str }
 /// Every identifier of a file and what it resolves to.
 pub fn Workspace.trace(mut ws: Workspace, path: str) -> Vec<Trace> needs { std.sys.Fs } {
     let f = ws.w.x.find(path) ?? return []
-    ws.settle({ q =>
+    ws.settle_in(f, { q =>
         let out: Vec<Trace> = []
         if q.doc(f) is .Some(d) {
             if d.lang is .Rust { q.rs_keep(d) }
             let names = if d.lang is .Go { q.go_names(d, NONE) } else { [] }
             for i in 0..d.toks.len() {
-                if d.lang is .Rust && d.toks[i].kind == T_NUM && q.rs.seen.contains(i.to_u32()) { }
+                if d.lang is .Rust && d.toks[i].kind == T_NUM && !(q.rs_seen(f, i) is .None) { }
                 else if d.toks[i].kind != T_IDENT || is_keyword(d.lang, d.toks[i].h) { continue }
                 q.fuel = 4000
                 let h = q.at(d, i)
-                let ty = ""
-                if d.lang is .Rust {
-                    if q.rs.seen.lookup(i.to_u32()) is .Some(x) {
-                        ty = x.ty.clone()
-                        if x.local != NONE { let b = d.toks[x.local.to_u64()]; out.push(Trace { at: d.toks[i].at, def: DEF_LOCAL, loc: Loc { path: path.clone(), at: b.at, end: b.end }, ty: if ty == "" { q.show(h.ty, d.lang) } else { ty } }); continue }
-                        if x.r.file != NONE { h.def = DEF_SYM; h.r = x.r; h.more = [] }
-                    }
-                    if h.def == DEF_SYM { let m = q.rs_home(h.r); h.def = m.def; h.r = m.r }
-                }
+                if d.lang is .Rust && h.def == DEF_SYM { let m = q.rs_home(h.r); h.def = m.def; h.r = m.r }
                 let ls = q.locs(d, h)
                 let l = Loc { path: h.path.clone(), at: 0, end: 0 }
                 if ls.len() > 0 && h.def != DEF_FILE { l = Loc { path: ls[0].path.clone(), at: ls[0].at, end: ls[0].end } }
-                out.push(Trace { at: d.toks[i].at, def: h.def, loc: l, ty: if d.lang is .Go { if i < names.len() { names[i].clone() } else { "" } } else if d.lang is .Java { q.java_trace_ty(d, i, h) } else if d.lang is .Starlark { q.star_type(d, i) } else if ty != "" { ty } else if h.shown != "" { h.shown.clone() } else { q.show(h.ty, d.lang) } })
+                out.push(Trace { at: d.toks[i].at, def: h.def, loc: l, ty: if d.lang is .Go { if i < names.len() { names[i].clone() } else { "" } } else if d.lang is .Java { q.java_trace_ty(d, i, h) } else if d.lang is .Starlark { q.star_type(d, i) } else if h.shown != "" { h.shown.clone() } else { q.show(h.ty, d.lang) } })
             }
         }
         out
@@ -1200,22 +1287,12 @@ pub fn Workspace.trace(mut ws: Workspace, path: str) -> Vec<Trace> needs { std.s
 }
 
 /// The types of the expressions written at byte ranges of a Go file, for measuring.
-pub fn Workspace.types_at(mut ws: Workspace, path: str, spans: Vec<(u32, u32)>, old: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn Workspace.types_at(mut ws: Workspace, path: str, spans: Vec<(u32, u32)>) -> Vec<str> needs { std.sys.Fs } {
     let f = ws.w.x.find(path) ?? return []
     ws.settle({ q =>
         let out: Vec<str> = []
         if q.doc(f) is .Some(d) {
-            if d.lang is .Go && old != "1" { return q.go_types_of(d, spans) }
-            let cx = d.cx()
-            for s in spans {
-                q.fuel = 4000
-                q.doubt = false
-                let a = tok_index(d.toks, s.0)
-                let b = tok_index(d.toks, s.1)
-                // `{...}` in a list takes its type from the list.
-                let t = if is_punct(d.toks[a], LC) { q.go_literal(d, a, 0) } else { q.go_expr(cx, a, b) }
-                out.push(if q.doubt || is_type(t) { "?" } else { q.go_spell(cx, t, 0) })
-            }
+            if d.lang is .Go { return q.go_types_of(d, spans) }
         }
         out
     })
