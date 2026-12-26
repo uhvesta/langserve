@@ -673,7 +673,8 @@ pub fn Q.java_sym_ty(mut q: Q, r: Ref, args: Vec<Ty>) -> Ty {
     if is_callable(y.kind) { return Ty { k: TY_FUNC, r, args: args.clone() } }
     if y.kind == K_VARIANT { return Ty { k: TY_INST, r: Ref { file: r.file, sym: y.parent } } }
     if y.kind != K_FIELD { return Ty {} }
-    java_subst(q.java_sig(r), Ref { file: r.file, sym: y.parent }, args)
+    let t = java_subst(q.java_sig(r), Ref { file: r.file, sym: y.parent }, args)
+    q.java_value(t)
 }
 
 /// The type a method returns or a field has, as written there.
@@ -779,7 +780,8 @@ pub fn Q.java_result(mut q: Q, f: Ty, binds: Vec<Ty>) -> Ty {
     let own = Ref { file: f.r.file, sym: y.parent }
     if y.kind == K_CTOR { return Ty { k: TY_INST, r: own, args: f.args.clone() } }
     let t = java_subst(q.java_sig(f.r), own, f.args)
-    if y.tparams.len > 0 { java_subst(t, f.r, binds) } else { t }
+    let r = if y.tparams.len > 0 { java_subst(t, f.r, binds) } else { t }
+    q.java_value(r)
 }
 
 priv fn java_prim(t: Ty) -> u64 {
@@ -815,7 +817,7 @@ priv fn Q.java_unify(mut q: Q, p: Ty, a: Ty, of: Ref, mut binds: Vec<Ty>, depth:
         if !binds[p.ptr.to_u64()].known() {
             let u = java_boxed(mut q, a)
             // Other arguments and the target may want a supertype.
-            if u.k == TY_INST { u.ptr = 1 }
+            if u.k == TY_INST && depth > 0 { u.ptr = W_LOWER }
             binds[p.ptr.to_u64()] = u
         }
         return
@@ -842,37 +844,97 @@ priv fn Q.java_binds(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<Ty>
     }
     let e = past_group(cx.toks, lp)
     let n = argc(cx.toks, lp).to_u64()
-    if n == 0 || n > 40 { return binds }
+    if n > 40 { return binds }
     let args = java_commas(cx.toks, lp + 1, e - 1)
     let ps = q.java_params_of(f.r)
-    if ps.len() == 0 { return binds }
+    if ps.len() == 0 && n > 0 { return binds }
     q.nesting += 1
-    for pass in 0..2u32 {
-        if pass == 1 && !lambdas { break }
+    // Values, then what needs no parameter types, then what the context wants, then the rest.
+    for pass in 0..4u32 {
+        if pass == 2 {
+            q.java_want(cx, f, lp, e, mut binds)
+            if !lambdas { break }
+            continue
+        }
         for k in 0..n {
-            let shape = arg_shape(cx.toks, args[k], args[k + 1] - 1)
-            if (shape == ARG_VALUE) != (pass == 0) { continue }
+            let (a, b) = (args[k], args[k + 1] - 1)
+            let shape = arg_shape(cx.toks, a, b)
+            let early = shape == ARG_METHOD || is_punct(cx.toks[a], LP) && is_punct(cx.toks[a + 1], RP) || shape == ARG_LAMBDA && java_typed_lambda(cx.toks, a)
+            if pass != (if shape == ARG_VALUE { 0 } else if early { 1 } else { 3 }) { continue }
             let v = y.pmax == 255 && k + 1 >= ps.len()
             let p0 = if v { ps[ps.len() - 1].clone() } else if k < ps.len() { ps[k].clone() } else { continue }
             if !has_var(p0, f.r) { continue }
             let p = java_subst(p0, own, f.args)
             if shape == ARG_VALUE {
-                let a = q.expr(cx, args[k], args[k + 1] - 1)
-                q.java_unify(if v && !a.is_b("array") { p.arg(0) } else { p }, a, f.r, mut binds, 0)
+                let t = q.expr(cx, a, b)
+                q.java_unify(if v && !t.is_b("array") { p.arg(0) } else { p }, t, f.r, mut binds, 0)
             } else if q.java_sam(p) is .Some(m) {
                 // What the body yields fixes the parameter its result has.
                 let own2 = Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }
                 let r = java_subst(q.java_sig(m.r), own2, m.args)
                 if !has_var(r, f.r) { continue }
                 let given: Vec<Ty> = []
-                for x in q.java_params_of(m.r) { given.push(java_subst(java_subst(x, own2, m.args), f.r, binds)) }
-                let got = q.java_body_ty(cx, args[k], args[k + 1] - 1, shape, .Some(given))
+                for x in q.java_params_of(m.r) { given.push(java_plain(java_subst(java_subst(x, own2, m.args), f.r, binds))) }
+                let got = q.java_body_ty(cx, a, b, shape, .Some(given))
                 q.java_unify(r, got, f.r, mut binds, 0)
             }
         }
     }
     q.nesting -= 1
     binds
+}
+
+/// Whether the lambda at `a` writes its parameters' types.
+priv fn java_typed_lambda(toks: [Tok], a: u64) -> bool {
+    if !is_punct(toks[a], LP) { return false }
+    toks[a + 1].kind == T_IDENT && !is_punct(toks[a + 2], COMMA) && !is_punct(toks[a + 2], RP)
+}
+
+/// Learns type parameters of the call `f(...)` at `[lp, e)` from what its context expects.
+priv fn Q.java_want(mut q: Q, cx: Cx, f: Ty, lp: u64, e: u64, mut binds: Vec<Ty>) {
+    let y = q.w.x.sym(f.r)
+    let own = Ref { file: f.r.file, sym: y.parent }
+    let ret = java_subst(q.java_sig(f.r), own, f.args)
+    if !java_unbound(ret, f.r, binds) || e >= cx.toks.len { return }
+    let n = cx.toks[e]
+    if !is_punct(n, SEMI) && !is_punct(n, COMMA) && !is_punct(n, RP) { return }
+    let s = receiver_start(cx.toks, lp - 1, .Java)
+    if s == 0 { return }
+    for b in q.busy { if b == s { return } }
+    q.busy.push(s)
+    let t = q.java_target(cx, s)
+    let _ = try q.busy.pop()
+    if !t.known() || java_rank_of(t) < 99 { return }
+    if ret.k == TY_VAR { q.java_unify(ret, java_plain(t), f.r, mut binds, 0); return }
+    if t.is_b("array") { q.java_unify(ret, t, f.r, mut binds, 0); return }
+    if t.k != TY_INST || ret.k != TY_INST { return }
+    if q.java_as(ret, t.r) is .Some(u) { for i in 0..u.args.len() { if i < t.args.len() { q.java_unify(u.args[i], java_plain(t.args[i]), f.r, mut binds, 0) } } }
+}
+
+priv fn java_unbound(t: Ty, of: Ref, binds: Vec<Ty>) -> bool {
+    if t.k == TY_VAR && t.r == of { return t.ptr.to_u64() >= binds.len() || !binds[t.ptr.to_u64()].known() }
+    for a in t.args { if java_unbound(a, of, binds) { return true } }
+    false
+}
+
+/// How `Ty.ptr` marks a type argument: `? extends X`, `? super X`, or inferred from a value, so
+/// that a supertype may be meant.
+pub const W_EXTENDS: u8 = 1
+pub const W_SUPER: u8 = 2
+pub const W_LOWER: u8 = 3
+
+/// A type argument without its mark.
+pub fn java_plain(t: Ty) -> Ty {
+    if t.ptr == 0 || t.k == TY_VAR { return t.clone() }
+    let u = t.clone()
+    u.ptr = 0
+    u
+}
+
+/// The type of a value declared with type argument `t`: its upper bound.
+pub fn Q.java_value(mut q: Q, t: Ty) -> Ty {
+    if t.k == TY_VAR || t.ptr == 0 { return t.clone() }
+    if t.ptr == W_SUPER { q.java_lang("Object") } else { java_plain(t) }
 }
 
 /// What a lambda's expression or a referenced method yields.
@@ -940,7 +1002,7 @@ pub fn Q.java_lambda_param(mut q: Q, cx: Cx, l: Local) -> Ty {
     let out = Ty {}
     if q.java_sam(target) is .Some(m) {
         let ps = q.java_params_of(m.r)
-        if l.nth.to_u64() < ps.len() { out = java_subst(ps[l.nth.to_u64()], Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }, m.args) }
+        if l.nth.to_u64() < ps.len() { out = java_plain(java_subst(ps[l.nth.to_u64()], Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }, m.args)) }
     }
     q.nesting -= 1
     q.argc = want
@@ -950,6 +1012,11 @@ pub fn Q.java_lambda_param(mut q: Q, cx: Cx, l: Local) -> Ty {
 /// The type the context of the lambda at token `s` expects.
 priv fn Q.java_target(mut q: Q, cx: Cx, s: u64) -> Ty {
     let pr = cx.toks[s - 1]
+    if is_punct(pr, RP) {
+        // `(Runnable) () -> ...`
+        let o = back_group(cx.toks, s - 1)
+        return q.java_type_at(cx, o + 1, s - 1)
+    }
     if is_punct(pr, EQ) && s >= 2 && cx.toks[s - 2].kind == T_IDENT {
         let t = cx.toks[s - 2]
         let v = find_local(cx, t.h, t.at)
@@ -1077,7 +1144,7 @@ priv fn Q.java_given(mut q: Q, cx: Cx, s: u64) -> Option<Vec<Ty>> {
     if q.java_sam(t) is .Some(m) {
         let own = Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }
         let ps: Vec<Ty> = []
-        for p in q.java_params_of(m.r) { ps.push(java_subst(p, own, m.args)) }
+        for p in q.java_params_of(m.r) { ps.push(java_plain(java_subst(p, own, m.args))) }
         out = .Some(ps)
     }
     q.nesting -= 1
@@ -1192,6 +1259,7 @@ priv fn java_pattern_name(cx: Cx, i: u64) -> bool {
 /// What the identifier at token `i` refers to.
 pub fn Q.java_ref(mut q: Q, cx: Cx, i: u64) -> Hit {
     q.at_file = cx.file
+    q.at_sym = q.enclosing(cx.file, cx.toks[i].at)
     let t = cx.toks[i]
     let lp = i + 1
     let made = java_made(cx.toks, i)
@@ -1240,8 +1308,8 @@ pub fn Q.java_ref(mut q: Q, cx: Cx, i: u64) -> Hit {
         if h.found() || ty.known() { return h }
         // Perhaps a qualified type name: `java.util.List`.
         let a = if fresh { s + 1 } else { s }
-        if t.end - cx.toks[a].at < 200 && ident_run(cx.toks, a, i) && lower(cx.src[cx.toks[a].at.to_u64()]) {
-            let c = q.java_class(std.text.from_utf8_lossy(cx.src[cx.toks[a].at.to_u64()..t.end.to_u64()]), cx.file)
+        if t.end - cx.toks[a].at < 200 && ident_run(cx.toks, a, dot) && lower(cx.src[cx.toks[a].at.to_u64()]) {
+            let c = q.java_class("${std.text.from_utf8_lossy(cx.src[cx.toks[a].at.to_u64()..cx.toks[dot - 1].end.to_u64()])}.${std.text.from_utf8_lossy(cx.src[t.at.to_u64()..t.end.to_u64()])}", cx.file)
             if c.file != NONE {
                 let u = q.sym_hit(c, [])
                 if fresh { q.java_ctor(cx, mut u, lp) }
@@ -1355,6 +1423,21 @@ priv fn Q.java_args(mut q: Q, cx: Cx, i: u64) -> Vec<Ty> {
     args
 }
 
+/// Gives each `?` among the arguments the bound its parameter declares.
+priv fn Q.java_wild(mut q: Q, mut t: Ty) {
+    let vars: Vec<Ty> = []
+    for i in 0..t.args.len() {
+        let a = t.args[i]
+        if a.k != TY_INST || a.ptr != W_EXTENDS || q.w.x.sym(a.r).h != JV_OBJECT || a.args.len() > 0 { continue }
+        if vars.len() == 0 { vars = q.java_self(t.r).args.clone() }
+        if i >= vars.len() || q.nesting > 12 { return }
+        q.nesting += 1
+        let b = q.java_bounds(vars[i])
+        q.nesting -= 1
+        if b.len() > 0 && b[0].k == TY_INST { t.args[i] = Ty { k: TY_INST, r: b[0].r, ptr: W_EXTENDS } }
+    }
+}
+
 pub fn Q.java_type_at(mut q: Q, cx: Cx, a0: u64, b: u64) -> Ty {
     let a = a0
     while a + 1 < b && (is_punct(cx.toks[a], AT) || cx.toks[a].kind == T_IDENT && cx.toks[a].h == JV_FINAL) {
@@ -1365,9 +1448,13 @@ pub fn Q.java_type_at(mut q: Q, cx: Cx, a0: u64, b: u64) -> Ty {
     }
     if a < b && is_punct(cx.toks[a], QUES) {
         // A wildcard reads as its bound: enough to find members, and never too few.
-        if a + 2 >= b || cx.toks[a + 1].h != JV_EXTENDS && cx.toks[a + 1].h != JV_SUPER { return Ty {} }
+        if a + 2 >= b || cx.toks[a + 1].h != JV_EXTENDS && cx.toks[a + 1].h != JV_SUPER {
+            let o = q.java_lang("Object")
+            if o.k == TY_INST { o.ptr = W_EXTENDS }
+            return o
+        }
         let u = q.java_type_at(cx, a + 2, b)
-        if u.k == TY_INST { u.ptr = 1 }
+        if u.k == TY_INST || u.is_b("array") { u.ptr = if cx.toks[a + 1].h == JV_SUPER { W_SUPER } else { W_EXTENDS } }
         return u
     }
     if a >= b || cx.toks[a].kind != T_IDENT || q.burn() { return Ty {} }
@@ -1390,9 +1477,15 @@ pub fn Q.java_type_at(mut q: Q, cx: Cx, a0: u64, b: u64) -> Ty {
         if !hit.found() && i + 1 < b && is_punct(cx.toks[i], DOT) {
             // Fully qualified, up to the first segment that is a class.
             let e = i
-            while e + 1 < b && is_punct(cx.toks[e], DOT) && cx.toks[e + 1].kind == T_IDENT {
-                e += 2
-                let r = q.java_class(std.text.from_utf8_lossy(cx.src[t.at.to_u64()..cx.toks[e - 1].end.to_u64()]), cx.file)
+            let dotted = std.text.from_utf8_lossy(cx.src[t.at.to_u64()..t.end.to_u64()])
+            while e + 1 < b && is_punct(cx.toks[e], DOT) {
+                let k = e + 1
+                while k + 1 < b && is_punct(cx.toks[k], AT) { k = past_ann(cx.toks, k) }
+                if k >= b || cx.toks[k].kind != T_IDENT { break }
+                e = k + 1
+                dotted.push(".")
+                dotted.push(std.text.from_utf8_lossy(cx.src[cx.toks[k].at.to_u64()..cx.toks[k].end.to_u64()]))
+                let r = q.java_class(dotted, cx.file)
                 if r.file != NONE { ty = Ty { k: TY_TYPE, r }; break }
             }
             i = e
@@ -1400,10 +1493,13 @@ pub fn Q.java_type_at(mut q: Q, cx: Cx, a0: u64, b: u64) -> Ty {
         while i < b {
             if is_punct(cx.toks[i], LT) {
                 ty.args = q.java_args(cx, i)
+                if ty.k == TY_TYPE || ty.k == TY_INST { q.java_wild(mut ty) }
                 i = past_angles(cx.toks, i)
             } else if is_punct(cx.toks[i], DOT) && i + 1 < b {
                 // `Outer.@Nullable Inner`
-                if is_punct(cx.toks[i + 1], AT) { i += 3; if i >= b { break } } else { i += 1 }
+                i += 1
+                while i < b && is_punct(cx.toks[i], AT) { i = past_ann(cx.toks, i) }
+                if i >= b { break }
                 q.argc = TYPE_ONLY
                 ty = q.member(ty, cx.toks[i].h, cx.file).ty
                 i += 1
