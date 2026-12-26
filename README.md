@@ -63,6 +63,12 @@ locals there. `langserve debug` gives the same tools in a terminal.
 | `build` | asks the build systems for source roots, dependencies and compiler errors |
 | `auto` | `source` at once, upgraded in the background as `build` answers arrive |
 
+The language server is progressive in every language. It answers `initialize` before reading
+anything, works from the sources as soon as they are indexed, checks open files first and the rest of
+the workspace in the background (`background_check = false` turns that off), and takes in each build
+tool's answer the moment it arrives: first the project's shape, then what the compilers say. Requests
+are never held up by a build.
+
 A diagnostic is reported only when the engine knows everything it depends on. If an import, a base
 class or a macro could not be resolved, nothing is claimed about names that might come from it.
 
