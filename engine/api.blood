@@ -75,8 +75,8 @@ pub struct Workspace {
 }
 
 pub struct Stats { pub files: u64 = 0, pub bytes: u64 = 0, pub cached: u64 = 0, pub kept: u64 = 0, pub walk_ns: u64 = 0, pub parse_ns: u64 = 0, pub index_ns: u64 = 0, pub project_ns: u64 = 0
-    /// Files looked at in each round of the last `check_all`, and how many were loaded for it.
-    pub rounds: Vec<u64> = [], pub lacked: Vec<str> = [], pub loaded: u64 = 0
+    /// Files looked at in each round of the last `check_all`, those looked at again, in whole or in part, and how many were loaded for it.
+    pub rounds: Vec<u64> = [], pub twice: Set<u32> = Set.new(), pub loaded: u64 = 0
 }
 
 /// An empty in-memory workspace. Add sources with `put`; nothing touches the disk.
@@ -1061,6 +1061,7 @@ pub fn Workspace.hover(mut ws: Workspace, path: str, pos: u32) -> Option<Hover> 
 pub fn Workspace.check(mut ws: Workspace, path: str) -> Vec<Diag> needs { std.sys.Fs } {
     if ws.mode is .Index { return [] }
     let f = ws.w.x.find(path) ?? return []
+    if ws.rust_reports && ws.w.x.files[f.to_u64()].file.lang is .Rust { ws.rust_widen() }
     let out = ws.settle({ q => if q.w.x.files[f.to_u64()].file.lang.plain() { q.plain_check(f) } else if q.doc(f) is .Some(d) { q.check(d) } else { [] } })
     if ws.w.x.files[f.to_u64()].file.lang is .Python && ws.w.x.files[f.to_u64()].file.diags.len() == 0 {
         let parts = py_check(ws.w, [f])
@@ -1089,6 +1090,7 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
     ws.undone.clear()
     ws.spread()
     if !ws.owed.is_empty() { let owed = std.mem.take<Vec<Want>>(mut ws.owed); ws.load_all(owed, bell) }
+    if ws.rust_reports { for p in paths { if ws.w.x.find(p) is .Some(f) && ws.w.x.files[f.to_u64()].file.lang is .Rust { ws.rust_widen(); break } } }
     for p in paths { if ws.w.x.find(p) is .Some(f) {
         if ws.known.lookup(f) is .Some(k) {
             let ds: Vec<Diag> = []
@@ -1128,6 +1130,7 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         if bell is .Some(b) && !b.waits() { for f in raw { ws.prepared.insert(f) } }
     }
     ws.stats.rounds.clear()
+    ws.stats.twice.clear()
     if ids.len() > 32 { ws.w.proj.sorted_out() }
     let gos: Vec<u32> = []
     let others: Vec<Todo> = []
@@ -1136,7 +1139,16 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
     if !gos.is_empty() { ws.go_check_files(gos, bell, mut found, mut undone) }
     // What is missing for one file is mostly missing for many, and a file that misses something is
     // looked at again, so a sample goes first.
-    let later = in_turns(mut todo, if ids.len() > 0 && ws.w.x.files[ids[0].to_u64()].file.lang is .Rust { 64 } else { 400 })
+    let rust: u64 = 0
+    for f in ids { if ws.w.x.files[f.to_u64()].file.lang is .Rust { rust += 1 } }
+    let whole = ids.len() > 32
+    if whole {
+        let mine: Set<u32> = Set.new()
+        for f in ids { mine.insert(f) }
+        for i in 0..ws.w.x.files.len() { let e = ws.w.x.files[i]; if e.file.lang is .Starlark && !e.external && is_build(base_of(e.path)) && !mine.contains(i.to_u32()) { whole = false } }
+    }
+    let abroad: Vec<(u32, Diag)> = []
+    let later = in_turns(mut todo, if rust * 2 > ids.len() { 64 } else { 400 })
     let more = later.len()
     for turn in 0..16 + more {
         if turn > 0 { todo.append_move(later.pop() ?? []) }
@@ -1145,24 +1157,24 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         let w: World = ws.w
         // Neighbours use the same declarations, so one after the other they cost less.
         let runs = batches(w.x, todo, w.perf)
-        let parts: Vec<Vec<(Todo, Vec<Diag>, Vec<Want>)>> = []
+        let parts: Vec<Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)>> = []
         if bell is .Some(_) && runs.len() == 1 {
             let k = std.mem.replace<StepKept>(mut ws.step_kept, StepKept {})
-            parts.push(check_run(w, todo, runs[0], round < 15, bell, mut k))
+            parts.push(check_run(w, todo, runs[0], round < 15, whole, bell, mut k))
             ws.step_kept = k
         } else { parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { b =>
             let k = StepKept {}
-            check_run(w, todo, b, round < 15, bell, mut k)
+            check_run(w, todo, b, round < 15, whole, bell, mut k)
         }) }
         todo = []
         let short: Vec<Todo> = []
         let want: Vec<Want> = []
         let seen: Set<Want> = Set.new()
         for ps in move parts { for p in move ps {
-            let (left, ds, missing) = move p
+            let (left, ds, missing, more) = move p
             for d in move ds { found.push_entry(left.file, d) }
             if left.cut { left.cut = false; short.push(left); continue }
-            if !left.left() { continue }
+            if !left.left() { abroad.append_move(move more); continue }
             for n in missing { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
             todo.push(left)
         } }
@@ -1177,8 +1189,16 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
             ws.owed.append_move(move want)
             break
         }
-        ws.lack(want, todo.len())
+        for t in todo { let _ = ws.stats.twice.insert(t.file) }
         ws.load_all(want, bell)
+    }
+    for x in move abroad {
+        let (f, d) = move x
+        if ws.w.x.files[f.to_u64()].external || undone.contains(f) { continue }
+        let src = ws_read(ws.w, f) ?? continue
+        let ds = found.remove(f) ?? []
+        st_put_line(src, mut ds, d)
+        found.insert(f, ds)
     }
     ws.w.proj.unsort()
     let py: Vec<u32> = []
@@ -1288,26 +1308,27 @@ priv fn batches(x: Index, todo: Vec<Todo>, perf: Perf) -> Vec<(u64, u64)> {
 
 /// Checks some of the files of `todo` one after the other, starting with what `k` holds and leaving
 /// there what they worked out.
-priv fn check_run(w: World, todo: [Todo], b: (u64, u64), again: bool, bell: Option<view Bell>, mut k: StepKept) -> Vec<(Todo, Vec<Diag>, Vec<Want>)> needs { std.sys.Fs } {
-    let out: Vec<(Todo, Vec<Diag>, Vec<Want>)> = []
+priv fn check_run(w: World, todo: [Todo], b: (u64, u64), again: bool, whole: bool, bell: Option<view Bell>, mut k: StepKept) -> Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)> needs { std.sys.Fs } {
+    let out: Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)> = []
     let last = k.resume(w)
     for i in b.0..b.1 {
         // What the files before worked out stays when a message comes between two files.
-        if bell is .Some(b2) && !b2.begin(todo[i].cuts) { let left = todo[i].clone(); left.cut = true; out.push((left, [], [])); continue }
+        if bell is .Some(b2) && !b2.begin(todo[i].cuts) { let left = todo[i].clone(); left.cut = true; out.push((left, [], [], [])); continue }
         let q = Q.new(w)
         q.inherit(mut last)
         q.near = w.x.path(todo[i].file)
         q.bell = bell
+        q.star.whole = whole
         let left = todo[i].clone()
         let ds = q.check_one(mut left, again)
         if q.rung() {
             // Of a Java file what was done counts.
             if !left.cut { left = todo[i].clone(); left.cut = true; ds.clear() }
             left.cuts += 1
-            out.push((left, ds, q.want.clone()))
+            out.push((left, ds, q.want.clone(), []))
             continue
         }
-        out.push((left, ds, q.want.clone()))
+        out.push((left, ds, q.want.clone(), std.mem.take(mut q.star.abroad)))
         last = q
     }
     k.keep(mut last)
@@ -1340,13 +1361,6 @@ priv fn go_runs(x: Index, files: Vec<u32>) -> Vec<(u64, u64)> {
         if last || size > most && x.files[files[i + 1].to_u64()].dir != e.dir || size > most * 3 { out.push((from, i + 1)); from = i + 1; size = 0 }
     }
     out
-}
-
-fn Workspace.lack(mut ws: Workspace, want: Vec<Want>, n: u64) {
-    let s = "again $n want ${want.len()}:"
-    let k: u64 = 0
-    for w in want { k += 1; if k % (want.len() / 12 + 1) == 0 { s.push(match w { .Dir(p) => " D $p", .Tree(p) => " T $p", .File(p) => " F $p", .Class(c) => " C $c", .Jars => " J", .Text(t) => " X ${ws.w.x.path(t)}", .List(p) => " L $p", .Types(t) => " Y", _ => " ?" }) } }
-    ws.stats.lacked.push(s)
 }
 
 /// Go files are checked a directory at a time: they need the same declarations.
@@ -1406,7 +1420,7 @@ priv fn Workspace.go_check_files(mut ws: Workspace, files: Vec<u32>, bell: Optio
             ws.owed.append_move(move want)
             return
         }
-        ws.lack(want, left.len())
+        for f in left { let _ = ws.stats.twice.insert(f) }
         ws.load_all(want, bell)
     }
 }

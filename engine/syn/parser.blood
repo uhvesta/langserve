@@ -14,10 +14,13 @@ pub struct P {
     pub func: u32
     /// Go constants: the number of the spec, and the type, `=` and end of the last with a value.
     pub run: (u64, u64, u64, u64)
+    /// The runs of `f.text` by their hash, in a table with open places.
+    pool: Vec<(u32, Txt)> = []
+    pooled: u64 = 0
 }
 
 /// Packs a punctuator the way the lexer does.
-pub fn pk(s: str) -> u32 {
+@inline pub fn pk(s: str) -> u32 {
     let h: u32 = 0
     for i in 0..s.len() { h |= s.byte(i).to_u32() << (i.to_u32() * 8) }
     h
@@ -80,8 +83,9 @@ pub fn P.eat_p(mut p: P, h: u32) -> bool {
     } else { false }
 }
 
-@inline pub fn is_open(t: Tok) -> bool { t.kind == T_PUNCT && (t.h == LP || t.h == LB || t.h == LC) }
-@inline pub fn is_close(t: Tok) -> bool { t.kind == T_PUNCT && (t.h == RP || t.h == RB || t.h == RC) }
+// `[` and `{` differ in one bit, and so do `]` and `}`.
+@inline pub fn is_open(t: Tok) -> bool { t.kind == T_PUNCT && (t.h == LP || t.h | 32 == LC) }
+@inline pub fn is_close(t: Tok) -> bool { t.kind == T_PUNCT && (t.h == RP || t.h | 32 == RC) }
 
 /// Index just past the bracket group that opens at `i`. Angle brackets are not counted.
 pub fn past_group(toks: [Tok], i: u64) -> u64 {
@@ -128,21 +132,70 @@ pub fn past_angles(toks: [Tok], i: u64) -> u64 {
 
 pub fn P.skip_angles(mut p: P) { p.i = past_angles(p.toks, p.i) }
 
-pub fn P.put(mut p: P, s: [u8]) { for c in s { p.f.text.push_byte(c) } }
+pub fn P.put(mut p: P, s: [u8]) { p.f.text.push_bytes(s) }
 
 pub fn P.copy_src(mut p: P, a: u64, b: u64) {
-    p.f.text.reserve(b - a)
-    for i in a..b {
-        let c = p.src[i]
-        p.f.text.push_byte(c)
-    }
+    // Out of `p` for a moment: the source is a view that `p` holds as well.
+    let t = std.bytes.Bytes.new()
+    std.mem.swap(mut t, mut p.f.text)
+    t.push_bytes(p.src[a..b])
+    std.mem.swap(mut t, mut p.f.text)
 }
 
+/// `src[a..b]` in the file's text, where the same is there once.
 pub fn P.intern(mut p: P, a: u64, b: u64) -> Txt {
     if b <= a { return Txt {} }
     let at = p.f.text.len().to_u32()
     p.copy_src(a, b)
+    p.settled(at)
+}
+
+/// `src[a..b]` right after what the text ends with, as a part of something longer.
+pub fn P.append(mut p: P, a: u64, b: u64) -> Txt {
+    if b <= a { return Txt {} }
+    let at = p.f.text.len().to_u32()
+    p.copy_src(a, b)
     Txt { at, len: (b - a).to_u32() }
+}
+
+/// What was put at the end of the text from `at` on; an earlier run of the same bytes takes its
+/// place. Runs that follow a `1` belong to what is before them (`rust_side`), and stay.
+@overflow(wrap)
+pub fn P.settled(mut p: P, at: u32) -> Txt {
+    let from = at.to_u64()
+    let end = p.f.text.len()
+    let me = Txt { at, len: (end - from).to_u32() }
+    if end == from { return Txt {} }
+    if p.pool.len() < 2 * (p.pooled + 1) { p.pool_grow() }
+    let all = p.f.text.view_of()
+    if from > 0 && all[from - 1] == 1 || end - from > 400 { return me }
+    let h: u32 = 2166136261
+    for i in from..end { h = (h ^ all[i].to_u32()) * 16777619 }
+    let mask = p.pool.len() - 1
+    let i = (h ^ (h >> 15)).to_u64() & mask
+    while p.pool[i].1.len != 0 {
+        let o = p.pool[i]
+        if o.0 == h && o.1.len == me.len && all[o.1.at.to_u64()..o.1.at.to_u64() + o.1.len.to_u64()] == all[from..end] {
+            p.f.text.truncate(from)
+            return o.1
+        }
+        i = (i + 1) & mask
+    }
+    p.pool[i] = (h, me)
+    p.pooled += 1
+    me
+}
+
+fn P.pool_grow(mut p: P) {
+    let size = if p.pool.len() == 0 { 64 } else { p.pool.len() * 4 }
+    let old = Vec.filled<(u32, Txt)>(size, (0, Txt {}))
+    std.mem.swap(mut old, mut p.pool)
+    for e in old {
+        if e.1.len == 0 { continue }
+        let i = (e.0 ^ (e.0 >> 15)).to_u64() & (size - 1)
+        while p.pool[i].1.len != 0 { i = (i + 1) & (size - 1) }
+        p.pool[i] = e
+    }
 }
 
 /// Text of the tokens `[a, b)`, capped so one giant literal cannot bloat the index.
@@ -170,7 +223,7 @@ pub fn P.init_span(mut p: P, a: u64, b: u64) -> Txt {
     let at = p.f.text.len().to_u32()
     p.f.text.push_byte('=')
     p.copy_src(s, e)
-    Txt { at, len: (e - s + 1).to_u32() }
+    p.settled(at)
 }
 
 /// Declares a symbol named by token `t`; its end is patched by the caller.
@@ -242,7 +295,7 @@ priv fn collect_uses(toks: [Tok], mut table: Vec<u32>, mut out: Vec<u32>) {
             i = (i + 1) & mask
         }
     }
-    out.sort()
+    out.sort_unstable()
 }
 
 /// Reports brackets that do not pair up and literals that never close.
