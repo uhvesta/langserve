@@ -36,28 +36,17 @@ pub fn run_go(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.
     let flags = if e.ok { e.out.trim() } else { getenv("GOFLAGS") }
     for f in std.text.split(flags, " ") { for p in ["-tags=", "--tags="] { if f.starts_with(p) { let list = f[p.len()..].clone(); for t in std.text.split(list, ",") { if t != "" { o.go_tags.push(t.clone()) } } } } }
     let seen = GoSeen { mods: Set.new(), said: Set.new(), missing: Set.new() }
-    let full = true
-    let runs = go_runs(ask, flags, vars)
-    for r in runs { if !go_list(r, ask, mut o, mut seen) { full = false } }
-    // A package of our own modules is not waiting to be downloaded.
-    for x in seen.gone {
-        if !seen.mains.any({ m => x.0 == m || x.0.starts_with("$m/") }) { seen.missing.insert(x.0.clone()); continue }
-        seen.broken += 1
-        for p in go_said("${x.1}: cannot find package \"${x.0}\"", x.2) { o.problems.push(p.clone()) }
-    }
+    for r in go_runs(ask, flags, vars) { go_list(r, ask, mut o, mut seen) }
     let head = "${seen.packages} packages, ${o.mods.len()} modules"
     o.status.detail = if o.status.detail == "" { head } else { "$head; ${o.status.detail}" }
     if seen.broken > 0 { o.fault("${seen.broken} packages do not load or compile") }
     if seen.missing.len() > 0 {
-        full = false
         let some: Vec<str> = []
         for m in seen.missing.items_view() { if some.len() < 3 { some.push(m.clone()) } }
         o.fault("${seen.missing.len()} packages are not downloaded (go mod download), such as ${std.text.join(some, ", ")}")
     }
-    if full && runs.len() > 0 {
-        o.owns = 1 << langserve.Lang.Go.id()
-        if seen.broken == 0 { o.sure = 1 << langserve.Lang.Go.id() }
-    }
+    // Neither `owns` nor `sure`: modules that only other platforms or build tags need are not listed,
+    // while `go.mod` names them.
     o
 }
 
@@ -67,14 +56,16 @@ priv fn go_runs(ask: Ask, flags: str, vars: Vec<str>) -> Vec<GoRun> needs { std.
     let used: Set<str> = Set.new()
     for w in tops(ask.manifests, ["go.work"], ask.root) {
         let dir = langserve.dir_of(w)
-        if used.contains_str(dir) { continue }
+        if dir[ask.root.len()..].contains("/vendor/") || used.contains_str(dir) { continue }
         for u in go_uses(std.text.from_utf8_lossy(std.sys.Fs.read(w) ?? [])) { used.insert(join(dir, u)) }
         out.push(GoRun { dir: dir.clone(), pattern: "work", vars: go_mode(dir, flags, vars) })
     }
     for m in tops(ask.manifests, ["go.mod"], ask.root) {
         let dir = langserve.dir_of(m)
         // Modules inside `testdata` are often broken on purpose.
-        if used.contains_str(dir) || dir[ask.root.len()..].contains("/testdata/") || out.len() >= 64 { continue }
+        if used.contains_str(dir) || dir[ask.root.len()..].contains("/testdata/") || dir[ask.root.len()..].contains("/vendor/") || out.len() >= 64 { continue }
+        // An empty one only keeps a directory out of the module around it.
+        if !std.text.from_utf8_lossy(std.sys.Fs.read(m) ?? []).contains("module") { continue }
         let v = go_mode(dir, flags, vars)
         if out.any({ r => r.pattern == "work" && langserve.under(dir, r.dir) }) { v.push("GOWORK=off") }
         out.push(GoRun { dir: dir.clone(), pattern: "./...", vars: v })
@@ -103,18 +94,16 @@ pub fn go_uses(src: str) -> Vec<str> {
     out
 }
 
-/// Lists one module or workspace. Returns whether everything was listed.
-priv fn go_list(r0: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+/// Lists one module or workspace.
+priv fn go_list(r0: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let r = GoRun { dir: r0.dir.clone(), pattern: r0.pattern.clone(), vars: r0.vars.clone() }
     let got = go_ask(r, ask)
-    let clean = true
     let shadow = ""
     // A manifest go cannot read, or wants changed, is repaired in a copy.
     for i in 0..6 {
         if got.ok || got.missing || got.timed_out { break }
         let bad = go_said(got.err, r.dir)
         if i == 0 {
-            clean = false
             for b in bad { o.problems.push(b.clone()) }
             o.fault("${shorter(r.dir, ask.root)}: ${if bad.len() > 0 { bad[0].msg.clone() } else { first_line(got.err) }}")
         }
@@ -126,9 +115,9 @@ priv fn go_list(r0: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) -> bool n
                 let vars: Vec<str> = []
                 for v in r.vars { vars.push(v.replace("-mod=vendor", "-mod=readonly")) }
                 vars.push("GOWORK=off")
-                let _ = go_list(GoRun { dir, pattern: "./...", vars }, ask, mut o, mut seen)
+                go_list(GoRun { dir, pattern: "./...", vars }, ask, mut o, mut seen)
             }
-            return false
+            return
         }
         if shadow == "" {
             shadow = run_dir()
@@ -147,7 +136,14 @@ priv fn go_list(r0: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) -> bool n
         got = go_ask(r, ask)
     }
     let good: Vec<str> = []
-    let whole = go_read(got.out, r, mut o, mut seen, mut good) && (got.ok || got.missing)
+    let _ = go_read(got.out, r, mut o, mut seen, mut good)
+    // A package of our own modules is not waiting to be downloaded.
+    for x in std.mem.replace<Vec<(str, str, str)>>(mut seen.gone, []) {
+        if !seen.mains.any({ m => x.0 == m || x.0.starts_with("$m/") }) { seen.missing.insert(x.0.clone()); continue }
+        seen.broken += 1
+        for p in go_said("${x.1}: cannot find package \"${x.0}\"", x.2) { o.problems.push(p.clone()) }
+    }
+    seen.mains.clear()
     if got.timed_out { o.fault("${shorter(r.dir, ask.root)}: timed out after ${ask.timeout_ns / 1000000000} s") }
     if ask.diagnose && !got.timed_out && good.len() > 0 {
         let args: Vec<str> = ["go", "list", "-e", "-export", "-test", "-gcflags=-e", "-json=ImportPath,Error"]
@@ -172,7 +168,6 @@ priv fn go_list(r0: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) -> bool n
         }
     }
     if shadow != "" { for n in ["go.mod", "go.sum"] { let _ = try std.sys.Fs.remove("$shadow/$n") }; let _ = try std.sys.Fs.remove(shadow) }
-    whole && clean
 }
 
 priv fn go_ask(r: GoRun, ask: Ask) -> Ran needs { std.sys.Process, std.sys.Env } {
