@@ -8,7 +8,7 @@ def f(a: Iterable[bytes] | AsyncIterable[bytes] | str, b: float | str | None, c:
     if not isinstance(b, str):
         e = b
         print(e)
-             #^ type: int | float | None
+             #^ type: float | int | None
     if isinstance(c, bytes):
         g = c
         print(g)

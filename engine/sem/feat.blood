@@ -60,10 +60,14 @@ pub fn Q.locs(mut q: Q, d: Doc, h: Hit) -> Vec<Loc> {
     out
 }
 
+/// Whether `pos` is in a comment or in blanks before token `i`, of languages where that means nothing.
+fn Doc.between(d: Doc, i: u64, pos: u32) -> bool { (d.lang is .Go || d.lang is .Python) && (pos < d.toks[i].at || pos > d.toks[i].end) }
+
 pub fn Q.definition(mut q: Q, file: u32, pos: u32) -> Vec<Loc> {
     if q.w.x.files[file.to_u64()].file.lang.plain() { return q.plain_definition(file, pos) }
     let d = q.doc_out(file) ?? return []
     let i = d.tok_at(pos)
+    if d.lang is .Python && d.between(i, pos) { q.doc_back(move d); return [] }
     if d.lang is .Rust { q.rs_keep(d, d.toks[i].at) }
     let h = q.at(d, i)
     if d.lang is .Rust && h.def == DEF_SYM { let m = q.rs_home(h.r); h.def = m.def; h.r = m.r }
@@ -176,7 +180,7 @@ fn Q.hover_in(mut q: Q, d: Doc, pos: u32) -> Option<Hover> {
     let i = d.tok_at(pos)
     let t = d.toks[i]
     // Between tokens, as in a comment, there is nothing to tell.
-    if d.lang is .Go && (pos < t.at || pos > t.end) { return .None }
+    if d.between(i, pos) { return .None }
     if d.lang is .Rust { q.rs_keep(d, t.at) }
     let h = q.at(d, i)
     if d.lang is .Rust && h.def == DEF_SYM { let m = q.rs_home(h.r); if m.def == DEF_SYM { h.r = m.r } }
@@ -229,6 +233,7 @@ fn Q.hover_in(mut q: Q, d: Doc, pos: u32) -> Option<Hover> {
         if h.def == DEF_FILE && h.path == "" { return .None }
         return .Some(o)
     }
+    if h.r.file == d.file && is_callable(q.w.x.sym(h.r).kind) { q.lend_doc(d) }
     let u = q.describe(h.r) ?? return .None
     o.code = u.code
     o.doc = u.doc
@@ -280,6 +285,19 @@ priv fn go_text(x: Index, t: Ty, d: u32) -> str {
 /// Everything worth saying about a declaration: header, documentation, inferred result type and
 /// how it can fail.
 pub fn Q.describe(mut q: Q, r: Ref) -> Option<Hover> {
+    if q.described.lookup(r) is .Some(h) { return h }
+    // What was asked before leaves less to spend on this.
+    let first = q.fx.is_empty() && q.docs.is_empty()
+    let missed = q.missed
+    let h = q.describe_now(r)
+    if first && q.missed == missed && !q.rung() {
+        if q.described.len() > 4000 { q.described.clear() }
+        q.described.insert(r, h.clone())
+    }
+    h
+}
+
+priv fn Q.describe_now(mut q: Q, r: Ref) -> Option<Hover> {
     let y = q.w.x.sym(r)
     let src = q.text(r.file) ?? return .None
     let lang = q.w.x.files[r.file.to_u64()].file.lang
@@ -319,7 +337,7 @@ pub fn Q.uses_in(mut q: Q, d: Doc, target: Ref, h: u32, mut out: Vec<Use>) {
 }
 
 /// An unresolved use can only be of a member when it is spelled as one, and the reverse.
-priv fn Q.plausible(q: Q, d: Doc, i: u64, target: Ref) -> bool {
+fn Q.plausible(q: Q, d: Doc, i: u64, target: Ref) -> bool {
     let y = q.w.x.sym(target)
     let dot = i > 0 && (is_punct(d.toks[i - 1], DOT) || is_punct(d.toks[i - 1], PATHSEP))
     let member = y.own != 0 || y.kind == K_METHOD || y.kind == K_FIELD
@@ -328,7 +346,7 @@ priv fn Q.plausible(q: Q, d: Doc, i: u64, target: Ref) -> bool {
 }
 
 /// Whether two declarations are the same method seen through an override.
-priv fn Q.kin(mut q: Q, a: Ref, b: Ref) -> bool {
+fn Q.kin(mut q: Q, a: Ref, b: Ref) -> bool {
     let x = q.w.x.sym(a)
     let y = q.w.x.sym(b)
     if x.h != y.h || x.kind != K_METHOD || y.kind != K_METHOD || x.pmin != y.pmin || x.parent == NONE || y.parent == NONE { return false }
@@ -504,28 +522,59 @@ pub struct Found2 { pub r: Ref, pub score: i64 }
 /// Declarations whose name matches `query`: exact, then prefix, then word starts, then substring,
 /// then scattered letters. Case matters only as a tie-break. Workspace files rank first.
 pub fn Index.search(x: Index, query: str, limit: u64) -> Vec<Ref> {
+    let s = Sought.new(query)
+    let hits: Vec<Found2> = []
+    for f in 0..x.files.len() { s.hits(x, f.to_u32(), 0, [], mut hits) }
+    best_of(move hits, limit)
+}
+
+/// A query taken apart: the name of the owner, if it has one, and where the name itself starts.
+struct Sought { needle: Vec<u8>, cut: u64, own: u32 }
+
+fn Sought.new(query: str) -> Sought {
     let needle: Vec<u8> = std.bytes.of_str(query)
     // `Type.member` narrows by owner.
     let cut = needle.len()
     while cut > 0 && needle[cut - 1] != '.' && needle[cut - 1] != ':' { cut -= 1 }
     let own: u32 = if cut > 1 { hash(needle[last_start(needle, cut)..trim_sep(needle, cut)]) } else { 0 }
-    let n = needle[cut..]
-    let hits: Vec<Found2> = []
-    for f in 0..x.files.len() {
-        let e = x.files[f]
-        if e.path.starts_with("langserve:") { continue }
-        for i in 0..e.file.syms.len() {
-            let y = e.file.syms[i]
-            if y.kind == K_IMPL || (own != 0 && y.own != own) { continue }
-            let s = score(e.file.bytes(y.name), n)
-            if s <= 0 { continue }
-            if e.external { s -= 500 }
-            if y.kind == K_HEADING { s -= 30 }
-            if y.parent == NONE { s += 5 }
-            if is_type_kind(y.kind) { s += 4 }
-            if y.flags & (S_TEST | S_LOCAL) != 0 { s -= 20 }
-            hits.push(Found2 { r: Ref { file: f.to_u32(), sym: i.to_u32() }, score: s })
-        }
+    Sought { needle, cut, own }
+}
+
+fn Sought.last(s: Sought) -> Vec<u8> { s.needle[s.cut..].to_vec() }
+
+/// The declarations of file `f` that match. `letters` has those of each name, where it is known, and
+/// `mask` those a name must have.
+fn Sought.hits(s: Sought, x: Index, f: u32, mask: u32, letters: [u32], mut hits: Vec<Found2>) {
+    let n = s.needle[s.cut..]
+    let e = x.files[f.to_u64()]
+    if e.path.starts_with("langserve:") { return }
+    for i in 0..e.file.syms.len() {
+        if mask != 0 && letters[i] & mask != mask { continue }
+        let y = e.file.syms[i]
+        if y.kind == K_IMPL || (s.own != 0 && y.own != s.own) { continue }
+        let v = score(e.file.bytes(y.name), n)
+        if v <= 0 { continue }
+        if e.external { v -= 500 }
+        if y.kind == K_HEADING { v -= 30 }
+        if y.parent == NONE { v += 5 }
+        if is_type_kind(y.kind) { v += 4 }
+        if y.flags & (S_TEST | S_LOCAL) != 0 { v -= 20 }
+        hits.push(Found2 { r: Ref { file: f, sym: i.to_u32() }, score: v })
+    }
+}
+
+/// The `limit` best of `hits`, those of the same score in the order they came.
+fn best_of(move hits: Vec<Found2>, limit: u64) -> Vec<Ref> {
+    if hits.len() > 4 * limit {
+        // Only those that can make it are put in order.
+        let of: Map<i64, u64> = Map.new()
+        for h in hits { of.insert(h.score, (of.lookup(h.score) ?? 0) + 1) }
+        let scores: Vec<(i64, u64)> = of.into_entries()
+        scores.sort_unstable_by { a, b => b.0.cmp(a.0) }
+        let n: u64 = 0
+        let least: i64 = 0
+        for s in scores { least = s.0; n += s.1; if n >= limit { break } }
+        hits.retain({ h => h.score >= least })
     }
     hits.sort_by { a, b => b.score.cmp(a.score) }
     let out: Vec<Ref> = []
