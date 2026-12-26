@@ -1,0 +1,835 @@
+/// Minimal, optimized RPC JVM client for Gradle Tooling API (and extensible for JDI).
+/// Prefers a pre-built/cached minimal jlink runtime ($LANGSERVE_JAVA_RPC_DIR,
+/// cache, or optional lazy download via $LANGSERVE_JAVA_RPC_URL), then falls back
+/// to compiling the embedded helper once against a local JDK + gradle-tooling-api jar.
+namespace adapters
+
+pub const JAVA_RPC_VERSION: str = "1"
+
+struct JavaRpcEnv {
+    java_bin: str
+    cp: str
+    gradle_home: str
+    source: str
+}
+
+/// Active JSON-RPC connection to the stripped helper JVM.
+pub struct JavaRpc {
+    child: Vec<std.sys.IoChild>
+    buf: std.bytes.Bytes
+    err: str = ""
+    next_id: u64 = 1
+    pub gradle_home: str = ""
+    pub source: str = ""
+}
+
+/// Escapes a string as a JSON string literal (including surrounding quotes).
+pub fn json_quote(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = "\""
+    for c in b {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 0x20 { out.push(" ") }
+        else { out.push_byte(c) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn first_jar(dir: str, prefix: str) -> str needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.starts_with(prefix) && e.name.ends_with(".jar") { return "$dir/${e.name}" }
+    }
+    ""
+}
+
+/// Finds a jar recursively up to depth 3 below `dir` (for Gradle/Maven caches and wrapper dists).
+priv fn find_jar_deep(dir: str, prefix: str, depth: u32) -> str needs { std.sys.Fs } {
+    if depth == 0 { return "" }
+    let direct = first_jar(dir, prefix)
+    if direct != "" { return direct }
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name == "." || e.name == ".." { continue }
+        let sub = "$dir/${e.name}"
+        let hit = find_jar_deep(sub, prefix, depth - 1)
+        if hit != "" { return hit }
+    }
+    ""
+}
+
+/// Loads a pre-built minimal runtime layout: `<dir>/lib/langserve-java-rpc.jar`,
+/// `<dir>/lib/gradle-tooling-api-*.jar`, optional `<dir>/runtime/bin/java`.
+priv fn load_rpc_dir(dir: str, source: str) -> Option<JavaRpcEnv> needs { std.sys.Fs, std.sys.Env } {
+    let lib = "$dir/lib"
+    let rpc_jar = "$lib/langserve-java-rpc.jar"
+    if !(std.sys.Fs.exists(rpc_jar) ?? false) { return .None }
+    let tooling = first_jar(lib, "gradle-tooling-api-")
+    if tooling == "" { return .None }
+    let slf4j = first_jar(lib, "slf4j-api-")
+    let ghome = find_gradle_home()
+    let cp = if ghome != "" { "$rpc_jar:$ghome/lib/*" } else if slf4j != "" { "$rpc_jar:$tooling:$slf4j" } else { "$rpc_jar:$tooling" }
+    let rt_java = "$dir/runtime/bin/java"
+    let java_bin = if std.sys.Fs.exists(rt_java) ?? false { rt_java } else { "java" }
+    .Some(JavaRpcEnv { java_bin, cp, gradle_home: ghome, source: source.clone() })
+}
+
+priv fn find_gradle_home() -> str needs { std.sys.Fs, std.sys.Env } {
+    let env_home = getenv("GRADLE_HOME")
+    if env_home != "" && first_jar("$env_home/lib", "gradle-tooling-api-") != "" { return env_home }
+    let homes: Vec<str> = ["/usr/share/gradle", "/opt/gradle", "/usr/local/opt/gradle/libexec"]
+    for h in homes {
+        if first_jar("$h/lib", "gradle-tooling-api-") != "" { return h.clone() }
+    }
+    let user_home = getenv("GRADLE_USER_HOME")
+    if user_home == "" { user_home = "${getenv("HOME")}/.gradle" }
+    let dists = "$user_home/wrapper/dists"
+    for d in std.sys.Fs.list(dists) ?? [] {
+        for hash_d in std.sys.Fs.list("$dists/${d.name}") ?? [] {
+            for inner in std.sys.Fs.list("$dists/${d.name}/${hash_d.name}") ?? [] {
+                let cand = "$dists/${d.name}/${hash_d.name}/${inner.name}"
+                if first_jar("$cand/lib", "gradle-tooling-api-") != "" { return cand }
+            }
+        }
+    }
+    ""
+}
+
+priv fn find_tooling_jars() -> (str, str, str) needs { std.sys.Fs, std.sys.Env } {
+    let ghome = find_gradle_home()
+    if ghome != "" {
+        let t = first_jar("$ghome/lib", "gradle-tooling-api-")
+        let s = first_jar("$ghome/lib", "slf4j-api-")
+        if t != "" && s != "" { return (t, s, ghome) }
+    }
+    let home = getenv("HOME")
+    let user_home = getenv("GRADLE_USER_HOME")
+    if user_home == "" { user_home = "$home/.gradle" }
+    let t = find_jar_deep("$user_home/caches/modules-2/files-2.1/org.gradle/gradle-tooling-api", "gradle-tooling-api-", 3)
+    if t == "" { t = find_jar_deep("$home/.m2/repository/org/gradle/gradle-tooling-api", "gradle-tooling-api-", 3) }
+    let s = find_jar_deep("$user_home/caches/modules-2/files-2.1/org.slf4j/slf4j-api", "slf4j-api-", 3)
+    if s == "" { s = find_jar_deep("$home/.m2/repository/org/slf4j/slf4j-api", "slf4j-api-", 3) }
+    (t, s, ghome)
+}
+
+priv fn try_download_rpc(cache_dir: str) -> Option<JavaRpcEnv> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let url = getenv("LANGSERVE_JAVA_RPC_URL")
+    if url == "" { return .None }
+    let parent = langserve.dir_of(cache_dir)
+    let _ = try std.sys.Fs.make_dir_all(parent)
+    let run = run_dir()
+    let tgz = "$run/java-rpc.tar.gz"
+    let stage = "$run/stage"
+    let _ = try std.sys.Fs.make_dir_all(stage)
+    let dl = tool(["curl", "-fsSL", "-o", tgz.clone(), url], run, 120000000000)
+    if !dl.ok {
+        let _ = try std.sys.Fs.remove_tree(run)
+        return .None
+    }
+    let untar = tool(["tar", "-xzf", tgz.clone(), "-C", stage.clone(), "--strip-components=1"], run, 60000000000)
+    if !untar.ok {
+        let _ = try std.sys.Fs.remove_tree(run)
+        return .None
+    }
+    let _ = try std.sys.Fs.remove_tree(cache_dir)
+    let mv = tool(["mv", stage.clone(), cache_dir.clone()], parent, 10000000000)
+    let _ = try std.sys.Fs.remove_tree(run)
+    if !mv.ok { return .None }
+    load_rpc_dir(cache_dir, "downloaded")
+}
+
+/// Locates or builds the minimal Java RPC runtime environment.
+fn find_java_rpc(offline: bool) -> Option<JavaRpcEnv> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    // 1. Explicit override directory.
+    let env_dir = getenv("LANGSERVE_JAVA_RPC_DIR")
+    if env_dir != "" {
+        if load_rpc_dir(env_dir, "env") is .Some(e) { return .Some(e) }
+    }
+    // 2. Cached pre-built minimal runtime.
+    let cached = "${langserve.cache_root()}/java-rpc/v$JAVA_RPC_VERSION"
+    if load_rpc_dir(cached, "cache") is .Some(e) { return .Some(e) }
+    // 3. Optional lazy download from release URL when online.
+    if !offline {
+        if try_download_rpc(cached) is .Some(e) { return .Some(e) }
+    }
+    // 4. Local JDK + auto-compile cached helper against discovered gradle-tooling-api jar.
+    let (tooling, slf4j, ghome) = find_tooling_jars()
+    if tooling == "" { return .None }
+    let cp_compile = if slf4j != "" { "$tooling:$slf4j" } else { tooling.clone() }
+    let key = langserve.hash(std.bytes.of_str("$JAVA_RPC_VERSION $cp_compile $JAVA_RPC_SRC"))
+    let dir = "${langserve.cache_root()}/java-rpc/classes/$key"
+    if !(std.sys.Fs.exists("$dir/ok") ?? false) {
+        let src = "$dir/src/langserve/RpcServer.java"
+        if !put_file(src, JAVA_RPC_SRC) { return .None }
+        let r = tool(["javac", "-nowarn", "-proc:none", "-cp", cp_compile.clone(), "-d", dir.clone(), src], dir, 120000000000)
+        if !r.ok { return .None }
+        let _ = put_file("$dir/ok", "ok")
+    }
+    let cp_run = if ghome != "" { "$dir:$ghome/lib/*" } else { "$dir:$cp_compile" }
+    .Some(JavaRpcEnv { java_bin: "java", cp: cp_run, gradle_home: ghome, source: "local-jdk" })
+}
+
+/// Starts the minimal, optimized RPC JVM helper process.
+pub fn JavaRpc.start(offline: bool) -> Option<JavaRpc> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let env = find_java_rpc(offline) ?? return .None
+    let c = std.sys.command(env.java_bin)
+    c.args.push("-Xms8m")
+    c.args.push("-Xmx192m")
+    c.args.push("-XX:+UseSerialGC")
+    c.args.push("-XX:TieredStopAtLevel=1")
+    c.args.push("-XX:+TieredCompilation")
+    c.args.push("-XX:CICompilerCount=1")
+    c.args.push("-Djava.awt.headless=true")
+    c.args.push("-Dorg.gradle.daemon.idletimeout=60000")
+    c.args.push("-cp")
+    c.args.push(env.cp)
+    c.args.push("langserve.RpcServer")
+    let started: Option<std.sys.IoChild> = (try std.sys.spawn_io(c, std.sys.SpawnOptions.piped())).ok()
+    if move started is .Some(k) {
+        let child: Vec<std.sys.IoChild> = Vec.new_linear()
+        child.push_linear(k)
+        return .Some(JavaRpc { child, buf: std.bytes.Bytes.new(), gradle_home: env.gradle_home, source: env.source })
+    }
+    .None
+}
+
+priv fn find_nl(b: [u8]) -> Option<u64> {
+    for i in 0..b.len { if b[i] == '\n' { return .Some(i) } }
+    .None
+}
+
+priv fn JavaRpc.drain_err(mut rpc: JavaRpc) {
+    if rpc.child.len() == 0 { return }
+    let eb = std.bytes.Bytes.new()
+    if (try rpc.child[0].read_stderr_within(mut eb, 0)) is .Ok(n) && n > 0 {
+        rpc.err.push(std.text.from_utf8_lossy(eb.view_of()))
+        if rpc.err.len() > 16384 { rpc.err = rpc.err[rpc.err.len() - 8192..].clone() }
+    }
+}
+
+/// Sends one JSON-RPC request and waits up to `timeout_ns` for the matching newline-delimited response.
+pub fn JavaRpc.call(mut rpc: JavaRpc, method: str, params_json: str, timeout_ns: u64) -> Option<std.json.Value> needs { std.sys.Process } {
+    if rpc.child.len() == 0 { return .None }
+    let id = rpc.next_id
+    rpc.next_id += 1
+    let req = "{\"id\":$id,\"method\":${json_quote(method)},\"params\":$params_json}\n"
+    if (try rpc.child[0].write_all(std.bytes.of_str(req))).is_err() { return .None }
+    let waited: u64 = 0
+    let step: u64 = 200000000
+    while waited < timeout_ns {
+        let v = rpc.buf.view_of()
+        if find_nl(v) is .Some(nl) {
+            let line = std.text.from_utf8_lossy(v[0..nl])
+            rpc.buf.consume(nl + 1)
+            return (try std.json.Value.parse(line)).ok()
+        }
+        let r = try rpc.child[0].read_stdout_within(mut rpc.buf, step)
+        rpc.drain_err()
+        match r {
+            .Ok(n) => { if n == 0 { return .None } },
+            .Err(e) => {
+                if e.kind is .TimedOut || e.is_interrupted() { waited += step }
+                else { return .None }
+            },
+        }
+    }
+    .None
+}
+
+/// Gracefully shuts down the helper JVM and reaps its process.
+pub fn JavaRpc.close(move rpc: JavaRpc) needs { std.sys.Process } {
+    let JavaRpc { child, .. } = move rpc
+    for k in move child {
+        let _ = try k.write_all(std.bytes.of_str("{\"id\":999999,\"method\":\"shutdown\",\"params\":{}}\n"))
+        k.close_stdin()
+        let _ = try k.wait_within(2000000000)
+        k.abort()
+    }
+}
+
+/// Reads a string field from a JSON object value, or `""`.
+pub fn rpc_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+
+/// Reads a bool field from a JSON object value, or `dflt`.
+pub fn rpc_bool(v: std.json.Value, key: str, dflt: bool) -> bool {
+    if v.get_view(key) is .Some(x) { if x.as_bool() is .Some(b) { return b } }
+    dflt
+}
+
+const JAVA_RPC_SRC: str = r#"package langserve;
+
+import java.io.*;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import org.gradle.tooling.*;
+import org.gradle.tooling.model.idea.*;
+
+/**
+ * Minimal newline-delimited JSON-RPC server running inside a stripped JVM.
+ * Redirects System.out to System.err immediately so Gradle/SLF4J logging can
+ * never corrupt the JSON-RPC stdout channel.
+ *
+ * Methods: ping, gradle.model, gradle.compile, jdi.info, shutdown.
+ */
+public class RpcServer {
+    private final Map<String, ProjectConnection> conns = new LinkedHashMap<>();
+    private final PrintStream rpcOut;
+
+    RpcServer(PrintStream rpcOut) {
+        this.rpcOut = rpcOut;
+    }
+
+    public static void main(String[] args) throws Exception {
+        PrintStream rpcOut = new PrintStream(
+            new BufferedOutputStream(new FileOutputStream(FileDescriptor.out)),
+            true,
+            StandardCharsets.UTF_8
+        );
+        System.setOut(System.err);
+        RpcServer server = new RpcServer(rpcOut);
+        try {
+            server.serve(new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)));
+        } finally {
+            server.closeAll();
+        }
+    }
+
+    private void serve(BufferedReader in) throws IOException {
+        String line;
+        while ((line = in.readLine()) != null) {
+            line = line.trim();
+            if (line.isEmpty()) continue;
+            Object id = Long.valueOf(0);
+            try {
+                Object parsed = Json.parse(line);
+                if (!(parsed instanceof Map<?, ?>)) {
+                    respondError(id, "request must be a JSON object");
+                    continue;
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> req = (Map<String, Object>) parsed;
+                if (req.containsKey("id")) id = req.get("id");
+                String method = asString(req.get("method"), "");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> params = req.get("params") instanceof Map<?, ?>
+                    ? (Map<String, Object>) req.get("params")
+                    : Collections.emptyMap();
+
+                if ("shutdown".equals(method)) {
+                    closeAll();
+                    Map<String, Object> res = new LinkedHashMap<>();
+                    res.put("bye", Boolean.TRUE);
+                    respondOk(id, res);
+                    break;
+                }
+                Map<String, Object> res = dispatch(method, params);
+                respondOk(id, res);
+            } catch (Throwable t) {
+                respondError(id, describe(t));
+            }
+        }
+    }
+
+    private Map<String, Object> dispatch(String method, Map<String, Object> params) throws Exception {
+        switch (method) {
+            case "ping": {
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("pong", Boolean.TRUE);
+                res.put("javaVersion", System.getProperty("java.version", ""));
+                res.put("pid", Long.valueOf(ProcessHandle.current().pid()));
+                res.put("capabilities", Arrays.asList("gradle.model", "gradle.compile", "jdi.info"));
+                return res;
+            }
+            case "gradle.model":
+                return gradleModel(params);
+            case "gradle.compile":
+                return gradleCompile(params);
+            case "jdi.info":
+                return jdiInfo();
+            default:
+                throw new IllegalArgumentException("unknown method: " + method);
+        }
+    }
+
+    private ProjectConnection connect(String dir, String gradleHome) throws IOException {
+        File projectDir = new File(dir).getCanonicalFile();
+        String homeKey = gradleHome == null ? "" : gradleHome;
+        String key = projectDir.getPath() + "\0" + homeKey;
+        ProjectConnection existing = conns.get(key);
+        if (existing != null) return existing;
+        GradleConnector connector = GradleConnector.newConnector().forProjectDirectory(projectDir);
+        if (!homeKey.isEmpty()) {
+            connector.useInstallation(new File(homeKey));
+        }
+        ProjectConnection conn = connector.connect();
+        conns.put(key, conn);
+        return conn;
+    }
+
+    private void closeAll() {
+        for (ProjectConnection c : conns.values()) {
+            try {
+                c.close();
+            } catch (Throwable ignored) {}
+        }
+        conns.clear();
+    }
+
+    private Map<String, Object> gradleModel(Map<String, Object> params) throws IOException {
+        String dir = asString(params.get("dir"), "");
+        if (dir.isEmpty()) throw new IllegalArgumentException("missing dir");
+        boolean offline = asBool(params.get("offline"), true);
+        String initPath = asString(params.get("initPath"), "");
+        String gradleHome = asString(params.get("gradleHome"), "");
+        String strategy = asString(params.get("strategy"), "init");
+
+        ProjectConnection conn = connect(dir, gradleHome);
+        String facts = "";
+        String stderr = "";
+        boolean ok = false;
+        String used = strategy;
+
+        if ("init".equals(strategy) && !initPath.isEmpty()) {
+            Path tmpFacts = Files.createTempFile("langserve-gradle-", ".facts");
+            ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            try {
+                List<String> args = new ArrayList<>();
+                args.add("--console=plain");
+                args.add("--no-configuration-cache");
+                args.add("--no-configure-on-demand");
+                args.add("--continue");
+                args.add("-I");
+                args.add(initPath);
+                args.add("-Dlangserve.out=" + tmpFacts.toAbsolutePath().toString());
+                if (offline) args.add("--offline");
+                BuildLauncher build = conn.newBuild()
+                    .forTasks("langserveModel")
+                    .withArguments(args)
+                    .setStandardOutput(outBuf)
+                    .setStandardError(errBuf);
+                build.run();
+                ok = true;
+            } catch (Throwable t) {
+                stderr = errBuf.toString(StandardCharsets.UTF_8);
+                if (stderr.isEmpty()) stderr = describe(t);
+            } finally {
+                try {
+                    if (Files.exists(tmpFacts)) {
+                        facts = Files.readString(tmpFacts, StandardCharsets.UTF_8);
+                    }
+                } catch (Throwable ignored) {}
+                try { Files.deleteIfExists(tmpFacts); } catch (Throwable ignored) {}
+            }
+            if (stderr.isEmpty()) stderr = errBuf.toString(StandardCharsets.UTF_8);
+            if (facts.isEmpty() || !facts.contains("done\n")) {
+                IdeaResult idea = queryIdeaModel(conn, offline);
+                if (idea.ok && !idea.facts.isEmpty()) {
+                    facts = facts.isEmpty() ? idea.facts : (facts + "\n" + idea.facts);
+                    ok = true;
+                    used = "idea-fallback";
+                } else if (stderr.isEmpty()) {
+                    stderr = idea.stderr;
+                }
+            }
+        } else {
+            IdeaResult idea = queryIdeaModel(conn, offline);
+            facts = idea.facts;
+            stderr = idea.stderr;
+            ok = idea.ok;
+            used = "idea";
+        }
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("facts", facts);
+        res.put("stderr", stderr);
+        res.put("ok", Boolean.valueOf(ok));
+        res.put("strategyUsed", used);
+        return res;
+    }
+
+    private static final class IdeaResult {
+        final String facts;
+        final String stderr;
+        final boolean ok;
+        IdeaResult(String facts, String stderr, boolean ok) {
+            this.facts = facts;
+            this.stderr = stderr;
+            this.ok = ok;
+        }
+    }
+
+    private IdeaResult queryIdeaModel(ProjectConnection conn, boolean offline) {
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+        StringBuilder sb = new StringBuilder();
+        try {
+            List<String> args = new ArrayList<>();
+            args.add("--console=plain");
+            if (offline) args.add("--offline");
+            ModelBuilder<IdeaProject> mb = conn.model(IdeaProject.class)
+                .withArguments(args)
+                .setStandardOutput(outBuf)
+                .setStandardError(errBuf);
+            IdeaProject idea = mb.get();
+            Set<String> jars = new LinkedHashSet<>();
+            for (IdeaModule m : idea.getModules()) {
+                String path = m.getGradleProject() != null ? m.getGradleProject().getPath() : ":";
+                String name = ":".equals(path) ? m.getName() : path;
+                File projDir = m.getGradleProject() != null ? m.getGradleProject().getProjectDirectory() : null;
+                for (IdeaContentRoot cr : m.getContentRoots()) {
+                    for (IdeaSourceDirectory sd : cr.getSourceDirectories()) {
+                        File d = sd.getDirectory();
+                        if (d != null && d.isDirectory()) {
+                            appendFact(sb, "root", name, d.getPath(), sd.isGenerated() ? "generated" : "main");
+                        }
+                    }
+                    for (IdeaSourceDirectory td : cr.getTestDirectories()) {
+                        File d = td.getDirectory();
+                        if (d != null && d.isDirectory()) {
+                            appendFact(sb, "root", name, d.getPath(), "test");
+                        }
+                    }
+                }
+                for (IdeaDependency dep : m.getDependencies()) {
+                    if (dep instanceof IdeaSingleEntryLibraryDependency) {
+                        File f = ((IdeaSingleEntryLibraryDependency) dep).getFile();
+                        if (f != null && f.isFile()) jars.add(f.getPath());
+                    }
+                }
+                appendFact(sb, "module", name, projDir != null ? projDir.getPath() : "", "", "true");
+            }
+            for (String j : jars) appendFact(sb, "jar", j);
+            appendFact(sb, "done");
+            return new IdeaResult(sb.toString(), errBuf.toString(StandardCharsets.UTF_8), true);
+        } catch (Throwable t) {
+            String err = errBuf.toString(StandardCharsets.UTF_8);
+            if (err.isEmpty()) err = describe(t);
+            return new IdeaResult(sb.toString(), err, false);
+        }
+    }
+
+    private Map<String, Object> gradleCompile(Map<String, Object> params) throws IOException {
+        String dir = asString(params.get("dir"), "");
+        if (dir.isEmpty()) throw new IllegalArgumentException("missing dir");
+        boolean offline = asBool(params.get("offline"), true);
+        String gradleHome = asString(params.get("gradleHome"), "");
+        List<String> tasks = asStringList(params.get("tasks"));
+        if (tasks.isEmpty()) tasks = Collections.singletonList("testClasses");
+
+        ProjectConnection conn = connect(dir, gradleHome);
+        ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        boolean ok = false;
+        try {
+            List<String> args = new ArrayList<>();
+            args.add("--console=plain");
+            args.add("--continue");
+            if (offline) args.add("--offline");
+            conn.newBuild()
+                .forTasks(tasks.toArray(new String[0]))
+                .withArguments(args)
+                .setStandardOutput(outBuf)
+                .setStandardError(errBuf)
+                .run();
+            ok = true;
+        } catch (Throwable t) {
+            ok = false;
+            if (errBuf.size() == 0) {
+                errBuf.write(describe(t).getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("ok", Boolean.valueOf(ok));
+        res.put("stdout", outBuf.toString(StandardCharsets.UTF_8));
+        res.put("stderr", errBuf.toString(StandardCharsets.UTF_8));
+        return res;
+    }
+
+    private Map<String, Object> jdiInfo() {
+        Map<String, Object> res = new LinkedHashMap<>();
+        List<String> names = new ArrayList<>();
+        boolean available = false;
+        try {
+            Class<?> boot = Class.forName("com.sun.jdi.Bootstrap");
+            Method vmmMethod = boot.getMethod("virtualMachineManager");
+            Object vmm = vmmMethod.invoke(null);
+            Class<?> vmmIf = Class.forName("com.sun.jdi.VirtualMachineManager");
+            Method allConn = vmmIf.getMethod("allConnectors");
+            Class<?> connIf = Class.forName("com.sun.jdi.connect.Connector");
+            Method nameM = connIf.getMethod("name");
+            Object list = allConn.invoke(vmm);
+            if (list instanceof List<?>) {
+                for (Object item : (List<?>) list) {
+                    Object n = nameM.invoke(item);
+                    if (n != null) names.add(String.valueOf(n));
+                }
+            }
+            available = true;
+        } catch (Throwable ignored) {
+            available = false;
+        }
+        res.put("available", Boolean.valueOf(available));
+        res.put("connectors", names);
+        return res;
+    }
+
+    private static void appendFact(StringBuilder sb, Object... parts) {
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append('\t');
+            sb.append(String.valueOf(parts[i]).replaceAll("[\\t\\r\\n]+", " "));
+        }
+        sb.append('\n');
+    }
+
+    private void respondOk(Object id, Object result) {
+        Map<String, Object> msg = new LinkedHashMap<>();
+        msg.put("id", id);
+        msg.put("ok", Boolean.TRUE);
+        msg.put("result", result);
+        rpcOut.println(Json.stringify(msg));
+        rpcOut.flush();
+    }
+
+    private void respondError(Object id, String error) {
+        Map<String, Object> msg = new LinkedHashMap<>();
+        msg.put("id", id);
+        msg.put("ok", Boolean.FALSE);
+        msg.put("error", error == null ? "error" : error);
+        rpcOut.println(Json.stringify(msg));
+        rpcOut.flush();
+    }
+
+    private static String describe(Throwable t) {
+        List<String> parts = new ArrayList<>();
+        for (Throwable c = t; c != null && parts.size() < 5; c = c.getCause()) {
+            String m = c.getMessage();
+            if (m != null && !m.isEmpty() && !parts.contains(m)) parts.add(m);
+        }
+        return parts.isEmpty() ? t.getClass().getSimpleName() : String.join(": ", parts);
+    }
+
+    private static String asString(Object o, String dflt) {
+        return o == null ? dflt : String.valueOf(o);
+    }
+
+    private static boolean asBool(Object o, boolean dflt) {
+        if (o instanceof Boolean) return ((Boolean) o).booleanValue();
+        return dflt;
+    }
+
+    private static List<String> asStringList(Object o) {
+        List<String> out = new ArrayList<>();
+        if (o instanceof List<?>) {
+            for (Object item : (List<?>) o) {
+                if (item != null) out.add(String.valueOf(item));
+            }
+        }
+        return out;
+    }
+
+    /** Minimal RFC-8259 JSON parser and serializer with no external dependencies. */
+    static final class Json {
+        private final String s;
+        private int i;
+
+        private Json(String s) {
+            this.s = s;
+        }
+
+        static Object parse(String s) {
+            Json p = new Json(s);
+            p.ws();
+            Object v = p.value();
+            p.ws();
+            if (p.i != p.s.length()) throw new IllegalArgumentException("trailing JSON at " + p.i);
+            return v;
+        }
+
+        private void ws() {
+            while (i < s.length()) {
+                char c = s.charAt(i);
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') i++;
+                else break;
+            }
+        }
+
+        private Object value() {
+            ws();
+            if (i >= s.length()) throw new IllegalArgumentException("unexpected end of JSON");
+            char c = s.charAt(i);
+            if (c == '{') return object();
+            if (c == '[') return array();
+            if (c == '"') return string();
+            if (c == 't') { expect("true"); return Boolean.TRUE; }
+            if (c == 'f') { expect("false"); return Boolean.FALSE; }
+            if (c == 'n') { expect("null"); return null; }
+            if (c == '-' || (c >= '0' && c <= '9')) return number();
+            throw new IllegalArgumentException("unexpected char '" + c + "' at " + i);
+        }
+
+        private void expect(String lit) {
+            if (!s.startsWith(lit, i)) throw new IllegalArgumentException("expected " + lit + " at " + i);
+            i += lit.length();
+        }
+
+        private Map<String, Object> object() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            i++; // '{'
+            ws();
+            if (i < s.length() && s.charAt(i) == '}') { i++; return m; }
+            while (true) {
+                ws();
+                if (i >= s.length() || s.charAt(i) != '"') throw new IllegalArgumentException("expected key at " + i);
+                String k = string();
+                ws();
+                if (i >= s.length() || s.charAt(i) != ':') throw new IllegalArgumentException("expected ':' at " + i);
+                i++;
+                m.put(k, value());
+                ws();
+                if (i >= s.length()) throw new IllegalArgumentException("unterminated object");
+                char c = s.charAt(i++);
+                if (c == '}') return m;
+                if (c != ',') throw new IllegalArgumentException("expected ',' or '}' at " + (i - 1));
+            }
+        }
+
+        private List<Object> array() {
+            List<Object> a = new ArrayList<>();
+            i++; // '['
+            ws();
+            if (i < s.length() && s.charAt(i) == ']') { i++; return a; }
+            while (true) {
+                a.add(value());
+                ws();
+                if (i >= s.length()) throw new IllegalArgumentException("unterminated array");
+                char c = s.charAt(i++);
+                if (c == ']') return a;
+                if (c != ',') throw new IllegalArgumentException("expected ',' or ']' at " + (i - 1));
+            }
+        }
+
+        private String string() {
+            i++; // '"'
+            StringBuilder b = new StringBuilder();
+            while (i < s.length()) {
+                char c = s.charAt(i++);
+                if (c == '"') return b.toString();
+                if (c == '\\') {
+                    if (i >= s.length()) throw new IllegalArgumentException("unterminated escape");
+                    char e = s.charAt(i++);
+                    switch (e) {
+                        case '"': b.append('"'); break;
+                        case '\\': b.append('\\'); break;
+                        case '/': b.append('/'); break;
+                        case 'b': b.append('\b'); break;
+                        case 'f': b.append('\f'); break;
+                        case 'n': b.append('\n'); break;
+                        case 'r': b.append('\r'); break;
+                        case 't': b.append('\t'); break;
+                        case 'u':
+                            if (i + 4 > s.length()) throw new IllegalArgumentException("bad \\u escape");
+                            b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
+                            i += 4;
+                            break;
+                        default:
+                            throw new IllegalArgumentException("bad escape \\" + e);
+                    }
+                } else {
+                    b.append(c);
+                }
+            }
+            throw new IllegalArgumentException("unterminated string");
+        }
+
+        private Number number() {
+            int start = i;
+            boolean dbl = false;
+            if (s.charAt(i) == '-') i++;
+            while (i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
+            if (i < s.length() && s.charAt(i) == '.') {
+                dbl = true;
+                i++;
+                while (i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
+            }
+            if (i < s.length() && (s.charAt(i) == 'e' || s.charAt(i) == 'E')) {
+                dbl = true;
+                i++;
+                if (i < s.length() && (s.charAt(i) == '+' || s.charAt(i) == '-')) i++;
+                while (i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
+            }
+            String num = s.substring(start, i);
+            if (dbl) return Double.valueOf(num);
+            return Long.valueOf(num);
+        }
+
+        static String stringify(Object v) {
+            StringBuilder b = new StringBuilder();
+            write(b, v);
+            return b.toString();
+        }
+
+        private static void write(StringBuilder b, Object v) {
+            if (v == null) { b.append("null"); return; }
+            if (v instanceof Boolean || v instanceof Number) { b.append(v); return; }
+            if (v instanceof String) { quote(b, (String) v); return; }
+            if (v instanceof Map<?, ?>) {
+                b.append('{');
+                boolean first = true;
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) v).entrySet()) {
+                    if (!first) b.append(',');
+                    first = false;
+                    quote(b, String.valueOf(e.getKey()));
+                    b.append(':');
+                    write(b, e.getValue());
+                }
+                b.append('}');
+                return;
+            }
+            if (v instanceof Collection<?>) {
+                b.append('[');
+                boolean first = true;
+                for (Object item : (Collection<?>) v) {
+                    if (!first) b.append(',');
+                    first = false;
+                    write(b, item);
+                }
+                b.append(']');
+                return;
+            }
+            quote(b, String.valueOf(v));
+        }
+
+        private static void quote(StringBuilder b, String s) {
+            b.append('"');
+            for (int k = 0; k < s.length(); k++) {
+                char c = s.charAt(k);
+                switch (c) {
+                    case '"': b.append("\\\""); break;
+                    case '\\': b.append("\\\\"); break;
+                    case '\b': b.append("\\b"); break;
+                    case '\f': b.append("\\f"); break;
+                    case '\n': b.append("\\n"); break;
+                    case '\r': b.append("\\r"); break;
+                    case '\t': b.append("\\t"); break;
+                    default:
+                        if (c < 0x20) {
+                            b.append(String.format("\\u%04x", (int) c));
+                        } else {
+                            b.append(c);
+                        }
+                }
+            }
+            b.append('"');
+        }
+    }
+}
+"#

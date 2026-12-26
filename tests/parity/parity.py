@@ -323,8 +323,83 @@ def names_go(root, files, opt):
     for l in p.stdout: yield json.loads(l)
 
 
+def names_rust(root, files, opt):
+    """rustc's own answers, from rust/drv as the compiler of the workspace. --dump DIR has those of an
+    earlier run, --at the directory that was compiled then. Needs rustc-dev, llvm-tools and rust-src."""
+    dump, base = opt.get("dump"), os.path.realpath(opt.get("at") or root)
+    if not dump:
+        top = tempfile.mkdtemp(prefix="parity-")
+        dump, base = os.path.join(top, "dump"), os.path.join(os.path.realpath(top), "p")
+        os.mkdir(dump); copy(root, base)
+        lib = run(["rustc", "--print", "sysroot"])[0].strip()
+        env = {**os.environ, "RUSTC_BOOTSTRAP": "1", "DRV_SYSROOT": lib, "DRV_OUT": dump, "LD_LIBRARY_PATH": lib + "/lib", "CARGO_TARGET_DIR": top + "/drv"}
+        subprocess.run(["cargo", "build"], cwd=os.path.join(HERE, "rust/drv"), env=env, check=True)
+        env.update(RUSTC_WORKSPACE_WRAPPER=top + "/drv/debug/drv", CARGO_TARGET_DIR=top + "/target")
+        subprocess.run(["cargo", "check", "--workspace", "--all-targets", "--keep-going", *(opt.get("features") or "").split()], cwd=base, env=env)
+    got, texts, files = collections.defaultdict(set), {}, set(files)
+    def text(p):
+        if p not in texts:
+            try: texts[p] = open(p, "rb").read()
+            except OSError: texts[p] = b""
+        return texts[p]
+    for n in sorted(os.listdir(dump)):
+        p = os.path.join(dump, n)
+        for l in (gzip.open(p, "rt", errors="replace") if n.endswith(".gz") else open(p, errors="replace")):
+            c = l.rstrip("\n").split("\t")
+            f = os.path.normpath(c[0])
+            if len(c) == 7 and f.startswith(base + "/") and f[len(base) + 1:] in files: got[f[len(base) + 1:], int(c[1])].add((c[2], os.path.normpath(c[3]), int(c[4]), c[5], c[6]))
+    if not opt.get("dump"): shutil.rmtree(top, ignore_errors=True)
+    for (f, at), rows in sorted(got.items()):
+        # Several targets compile a file; where they disagree nobody is judged.
+        kind, path, off, _, name = min(rows)
+        kind, _, full = kind.partition("|")
+        if len({r[1:3] for r in rows}) > 1 or kind in ("Err", "Other", "SelfTy") or path in ("<macro>",) or name in KEYWORDS["rust"] or " " in name: continue
+        if path == "<none>" and kind != "Prim" or text(root + "/" + f)[at:at + len(name.encode())] != name.encode(): continue
+        types = {r[3] for r in rows}
+        r = {"file": f, "at": at, "name": name, "type": types.pop() if len(types) == 1 else ""}
+        if kind != "Prim":
+            r["line"] = text(path).count(b"\n", 0, off) + 1 if path.startswith(base) or os.path.exists(path) else 0
+            r["def"] = root + path[len(base):] if path.startswith(base + "/") else path
+            # The trait or type a member belongs to.
+            parts = [x for x in re.split(r"::", re.sub(r"<[^<>]*>", "", re.sub(r"<[^<>]*>", "", re.sub(r"<[^<>]*>", "", full)))) if x]
+            if kind == "Mod": r["of"] = "mod"
+            if kind.startswith("Assoc") and len(parts) > 1: r["of"] = re.sub(r"\W.*", "", parts[-2])
+        yield r
+
+
+def names_java(root, files, opt):
+    only = opt.get("only", "")
+    all_srcs = [p for p in sources("java", root, only) if os.path.basename(p) != "module-info.java" and "/src/testFixtures/" not in p]
+    cp = open(opt["classpath"]).read().strip() if opt.get("classpath") else ""
+    rel = opt.get("release") or "21"
+    with tempfile.NamedTemporaryFile("w", delete=False) as pick_f:
+        for p in files:
+            if os.path.basename(p) != "module-info.java":
+                pick_f.write(os.path.join(root, p) + "\n")
+        pick_path = pick_f.name
+    try:
+        cmd = [
+            "java", "-Xmx3g",
+            "--add-exports=jdk.compiler/com.sun.source.util=ALL-UNNAMED",
+            "--add-exports=jdk.compiler/com.sun.tools.javac.tree=ALL-UNNAMED",
+            "--add-exports=jdk.compiler/com.sun.tools.javac.code=ALL-UNNAMED",
+            "--add-exports=jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED",
+            os.path.join(HERE, "java/Names.java"), rel, cp, pick_path,
+        ]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        p.stdin.write("\n".join(os.path.join(root, s) for s in all_srcs) + "\n")
+        p.stdin.close()
+        for l in p.stdout:
+            l = l.strip()
+            if l: yield json.loads(l)
+        rc = p.wait()
+        if rc != 0: sys.exit("Names.java exited %d" % rc)
+    finally:
+        if os.path.exists(pick_path): os.unlink(pick_path)
+
+
 # Each yields {"file", "at" (byte offset), "name", "def" (path), "line", "type"}; no "def" for what is built in.
-NAMES = {"go": names_go}
+NAMES = {"go": names_go, "rust": names_rust, "java": names_java}
 
 
 def place(p, root):
@@ -337,6 +412,8 @@ def record_names(lang, repo, opt):
     # On the checkout itself: nothing is changed.
     repo = os.path.realpath(repo)
     files = sources(lang, repo, opt.get("only", ""))
+    if lang == "java":
+        files = [p for p in files if os.path.basename(p) != "module-info.java" and "/src/testFixtures/" not in p]
     rnd = random.Random(int(opt.get("seed", 1)))
     pick = set(rnd.sample(files, min(len(files), int(opt.get("files", 150)))))
     out, types = collections.defaultdict(list), {}
@@ -345,7 +422,8 @@ def record_names(lang, repo, opt):
         if f not in pick: continue
         d = r.get("def", "")
         t = r.get("type", "")
-        out[f].append([r["at"], r["name"], d if d.startswith("package ") else place(d, repo) if d else "", r.get("line", 0), types.setdefault(t, len(types))])
+        d_out = d if d.startswith(("package ", "class ")) else place(d, repo) if d else ""
+        out[f].append([r["at"], r["name"], d_out, r.get("line", 0), types.setdefault(t, len(types))] + ([r["of"]] if r.get("of") else []))
     git = lambda *c: run(["git", *c], repo)[0].strip()
     snap = {"lang": lang, "url": git("remote", "get-url", "origin"), "commit": git("rev-parse", "HEAD"), "edits": [], "types": list(types), "names": {f: sorted(v) for f, v in sorted(out.items())}}
     name = "names-%s-%s%s-%s.json.gz" % (lang, os.path.basename(repo), "-" + re.sub(r"\W+", "_", opt["only"].strip("/")) if opt.get("only") else "", opt.get("seed", 1))
@@ -356,7 +434,15 @@ def record_names(lang, repo, opt):
 
 def plain(lang, t):
     """A type as both sides write it: no package paths, no spaces, one spelling for each thing."""
+    if lang == "java":
+        t = re.sub(r"@[\w.]+(?:\([^)]*\))?\s*", "", t)
+        t = re.sub(r"capture#\d+ of ", "capture of ", t)
     t = re.sub(r"\b(?:\w+(?:\.|::))+(?=\w)", "", t)
+    if lang == "rust":
+        t = re.sub(r"^closure fn\(.*", "closure", t)
+        t = re.sub(r"'(?:\w+|\{[^}]*\})\s*", "", re.sub(r"\{closure@[^}]*\}", "closure", t))
+        t = re.sub(r"\bfor<[^<>]*> ?", "", t)
+        t = re.sub(r"\s*\{[^{}]*\}$", "", re.sub(r"<[\s,]+", "<", t)).replace("<>", "")
     if lang == "go": t = re.sub(r"\binterface ?\{\}", "any", re.sub(r"^untyped ", "", t))
     return re.sub(r"\s+", "", t)
 
@@ -370,44 +456,67 @@ def heads(t):
     return t.split(" | ")
 
 
+def in_impl(text, at, trait):
+    """Whether `at` lies in an implementation of `trait`: rustc names the trait's declaration, we
+    show what the receiver runs."""
+    a = max(text.rfind(b"\nimpl", 0, at), text.rfind(b" impl", 0, at))
+    head = text[a:a + 600].split(b"{")[0].decode("utf8", "replace")
+    return a >= 0 and re.search(r"\b" + trait + r"\b[^{]*\bfor\b", head) is not None
+
+
+def run_timed(cmd, env):
+    import time
+    with tempfile.TemporaryFile("w+") as out_f, tempfile.TemporaryFile("w+") as err_f:
+        t0 = time.monotonic()
+        p = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, env=env)
+        _, status, ru = os.wait4(p.pid, 0)
+        elapsed = time.monotonic() - t0
+        out_f.seek(0); err_f.seek(0)
+        return out_f.read(), err_f.read(), os.waitstatus_to_exitcode(status), elapsed, ru.ru_maxrss / 1024.0
+
+
 def compare_names(tool, name, snap, oss, loud, everything):
     repo = os.path.realpath(os.path.join(oss, snap.get("dir") or os.path.basename(snap["url"]).removesuffix(".git")))
     if run(["git", "rev-parse", "HEAD"], repo)[0].strip() != snap["commit"]: print("%s needs %s at %s" % (name, repo, snap["commit"][:10])); return
     with tempfile.NamedTemporaryFile("w") as f:
         f.write("\n".join(repo + "/" + p for p in snap["names"])); f.flush()
-        r = subprocess.run([tool, "trace", "@" + f.name, "--root", repo, "--mode", "source"], capture_output=True, text=True, env={**os.environ, "LANGSERVE_NO_CACHE": "1"})
+        stdout, stderr, rc, elapsed, rss_mb = run_timed([tool, "trace", "@" + f.name, "--root", repo, "--mode", "source"], {**os.environ, "LANGSERVE_NO_CACHE": "1"})
+    if rc not in (0, 1): print("%s exit %d %s" % (name, rc, stderr[-200:])); return
     ours, texts = {}, {}
     def line(p, at):
         if p not in texts:
             try: texts[p] = open(p, "rb").read()
             except OSError: texts[p] = b""
         return texts[p].count(b"\n", 0, at) + 1
-    for l in r.stdout.splitlines():
+    for l in stdout.splitlines():
         c = l.split("\t")
         if len(c) == 6: ours[place(c[0] if c[0][0] == "/" else repo + "/" + c[0], repo), int(c[1])] = c
     defs, tys, show = collections.Counter(), collections.Counter(), collections.defaultdict(list)
     for f, rows in snap["names"].items():
-        for at, word, d, n, t in rows:
+        for at, word, d, n, t, *of in rows:
             want, c = snap["types"][t], ours.get((f, at))
             path = c[3] if c else ""
             # Bazel tells where functions come from, and nothing about other names.
             if d == "" and snap["lang"] == "starlark": k = ""
             elif d == "": k = "same" if "/" not in path or "langserve:" in path else "different"
-            elif d.startswith("package "): k = "unknown" if not path else "same" if d[8:].rsplit("/", 1)[-1].split(".")[0] in path or d[8:] in path else "different"
+            elif d.startswith("package "): d = re.sub(r"/v\d+$", "", d); k = "unknown" if not path else "same" if d[8:].rsplit("/", 1)[-1].split(".")[0] in path or d[8:] in path else "different"
+            elif d.startswith("class "):
+                want_cls = d[6:]
+                k = "unknown" if not path else "same" if path.endswith("/" + want_cls + ".java") or path == want_cls + ".java" else "different"
             elif not path: k = "unknown"
             else:
                 p = path if path[0] == "/" else os.path.join(repo, path)
-                k = "same" if place(p, repo) == d and (n == 0 or line(p, int(c[4])) == n) else "different"
+                k = "same" if place(p, repo) == d and (n == 0 or line(p, int(c[4])) == n) or of == ["mod"] and re.search(r"/%s(/mod)?\.rs$" % word, p) or of and line(p, 0) and in_impl(texts[p], int(c[4]), of[0]) else "different"
             if k: defs[k] += 1
             at_ = "%s:%d %s" % (f, line(repo + "/" + f, at), word)
             if k not in ("", "same"): show["definition " + k].append("%s  want %s:%d  got %s" % (at_, d, n, path and "%s:%d" % (path.replace(repo + "/", ""), line(path if path[0] == "/" else os.path.join(repo, path), int(c[4])))))
             if want in ("", "invalid type"): continue
             have = c[5] if c else ""
-            k = "unknown" if have in ("", "?") else "same" if snap["lang"] == "starlark" and set(want.split("|")) <= set(heads(have)) or plain(snap["lang"], have) == plain(snap["lang"], want) else "different"
+            k = "unknown" if have in ("", "?", "_") else "same" if snap["lang"] == "starlark" and set(want.split("|")) <= set(heads(have)) or plain(snap["lang"], have) == plain(snap["lang"], want) else "different"
             tys[k] += 1
             if k != "same": show["type " + k].append("%s  want %s  got %s" % (at_, want[:110], have[:110]))
     share = lambda c: "same %6.2f%%  unknown %6.2f%%  different %6.2f%%" % tuple(100 * c[k] / max(1, sum(c.values())) for k in ("same", "unknown", "different"))
-    print("%s: %d names\n    definitions  %s\n    types        %s" % (name.replace(".json.gz", ""), sum(defs.values()), share(defs), share(tys)))
+    print("%s: %d names  (%.2fs, %.1f MB RSS)\n    definitions  %s\n    types        %s" % (name.replace(".json.gz", ""), sum(defs.values()), elapsed, rss_mb, share(defs), share(tys)))
     rnd = random.Random(1)
     if loud:
         for k, v in sorted(show.items()):
