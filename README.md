@@ -94,6 +94,9 @@ replaces = ["python"]
 [format]                        # default: gofmt, rustfmt, ruff or black, google-java-format, buildifier
 python = ["black", "-q", "-"]   # reads standard input; {path} is the file
 
+[schemas]                       # JSON Schemas for YAML, JSON and TOML files, by glob from the root
+"deploy/**/*.yaml" = "schemas/deploy.json"
+
 [[debugger]]
 name = "my-debugger"
 languages = ["go"]
