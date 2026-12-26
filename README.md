@@ -1,7 +1,8 @@
 # langserve
 
-Language servers for **Go, Java, Python, Rust and Bazel/Starlark**, written in
-[Blood](https://github.com/anomalyco/blood): one binary, one engine, no language runtime needed.
+Language servers for **Go, Java, Python, Rust and Bazel/Starlark**, and for **Bash, Terraform, Helm,
+YAML, TOML, JSON and Markdown**, written in [Blood](https://github.com/anomalyco/blood): one binary,
+one engine, no language runtime needed.
 
 - **LSP server** for editors and **MCP server** for agents, over the same engine.
 - **A library**: open a tree, or hand it sources in memory, and ask.
