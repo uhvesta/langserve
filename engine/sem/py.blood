@@ -32,11 +32,12 @@ pub struct Memo {
     hits: Map<Key, Hit>
     locals: Map<Ref, Ty>
     bases: Map<Ref, (Vec<Ty>, bool)>
+    mros: Map<Ref, (Vec<Ty>, bool)>
     vals: Map<Ref, Ty>
     rets: Map<Ref, Ty>
 }
 
-pub fn Memo.new() -> Memo { Memo { mods: Map.new(), hits: Map.new(), locals: Map.new(), bases: Map.new(), vals: Map.new(), rets: Map.new() } }
+pub fn Memo.new() -> Memo { Memo { mods: Map.new(), hits: Map.new(), locals: Map.new(), bases: Map.new(), mros: Map.new(), vals: Map.new(), rets: Map.new() } }
 
 pub fn Q.is_py(q: Q, file: u32) -> bool { q.w.x.files[file.to_u64()].file.lang is .Python }
 
@@ -59,6 +60,9 @@ priv fn Q.py_listed(mut q: Q, dir: str) -> bool {
 }
 priv fn Q.py_lists(q: Q, dir: str, name: str) -> bool { if q.w.lists.get_view_str(dir) is .Some(v) { v.contains(name) } else { false } }
 
+/// `name` in `dir`, where no directory means the workspace's own.
+fn in_dir(dir: str, name: str) -> str { if dir == "" { name.clone() } else { "$dir/$name" } }
+
 const AT_NONE: u8 = 0
 const AT_FILE: u8 = 1
 /// A directory without `__init__.py`.
@@ -69,9 +73,9 @@ const AT_WAIT: u8 = 4
 
 /// Looks for the module `rel` (with slashes) below `b`.
 priv fn Q.py_probe(mut q: Q, b: str, rel: str) -> (str, u8) {
-    let stem = if rel.len() == 0 { b.clone() } else { "$b/$rel" }
+    let stem = if rel.len() == 0 { b.clone() } else { in_dir(b, rel) }
     if rel.len() > 0 { for e in [".pyi", "/__init__.pyi", ".py"] { let c = "$stem$e"; if q.w.x.find(c) is .Some(_) { return (c, AT_FILE) } } }
-    let i = "$stem/__init__.py"
+    let i = in_dir(stem, "__init__.py")
     if q.w.x.find(i) is .Some(_) { return (i, AT_FILE) }
     if q.w.closed { return if q.w.x.has_dir(stem) { (stem, AT_DIR) } else { ("", AT_NONE) } }
     // A miss at the top level is settled by one listing.
@@ -281,7 +285,14 @@ pub fn Q.py_scoped(mut q: Q, cx: Cx, owner: u32, h: u32, pos: u32) -> Hit {
         for m in inner { let r = q.py_import(file, m); return if r.def == DEF_ABSENT { Hit.none() } else { r } }
     }
     let r = q.py_name(file, h)
-    if !r.found() && !cx.doc && cls != NONE { let c = q.py_own(Ref { file, sym: cls }, h); if c.found() { return c } }
+    // Loop variables and the like at module level have their value in a `Local` nobody else sees.
+    if cx.doc && q.infer && r.def == DEF_SYM && r.r.file == file && !r.ty.known() && q.w.x.sym(r.r).kind >= K_FIELD && q.w.x.sym(r.r).kind <= K_VAR {
+        let at = q.w.x.sym(r.r).at
+        for k in 0..cx.locals.len { if cx.locals[k].at == at && cx.locals[k].to == at { r.ty = q.py_local(cx, k.to_u32()); break } }
+        return r
+    }
+    // Annotations that are never evaluated may name what the class declares further down.
+    if !r.found() && cls != NONE { let c = q.py_own(Ref { file, sym: cls }, h); if c.found() { return c } }
     r
 }
 
@@ -324,13 +335,24 @@ priv fn Q.py_ran(q: Q, mut c: Hit, pos: u32) -> bool {
 
 /// What class `c` itself declares as `h`.
 priv fn Q.py_own(mut q: Q, c: Ref, h: u32) -> Hit {
-    if !q.w.x.files[c.file.to_u64()].file.mentions(h) { return Hit.absent() }
-    let hits: Vec<Ref> = []
-    for r in q.w.x.kids_of(c, h) { hits.push(r) }
+    let hits = q.py_kids(c, h, true)
     if hits.len() == 0 { return Hit.absent() }
     let hit = q.sym_hit(hits[0], [])
     hit.more = hits[1..].to_vec()
     hit
+}
+
+/// The members `h` of class `c`: what its body binds before what methods assign to `self`, which
+/// `body` leaves out because the class's own scope does not have it.
+priv fn Q.py_kids(q: Q, c: Ref, h: u32, body: bool) -> Vec<Ref> {
+    if !q.w.x.files[c.file.to_u64()].file.mentions(h) { return [] }
+    let hits = q.w.x.kids_of(c, h)
+    if hits.len() == 0 { return hits }
+    let out: Vec<Ref> = []
+    let own: Vec<Ref> = []
+    for r in hits { let y = q.w.x.sym(r); if y.kind == K_FIELD && y.flags & S_STATIC == 0 { own.push(r) } else { out.push(r) } }
+    if !body { out.append_move(move own) }
+    out
 }
 
 pub fn Q.py_name(mut q: Q, file: u32, h: u32) -> Hit {
@@ -384,7 +406,7 @@ priv fn Q.py_child(mut q: Q, dir: str, h: u32) -> Hit {
     }
     if own != "" { return Hit { def: DEF_FILE, path: own.clone(), ty: py_pkg(own) } }
     if q.w.x.subdir(dir, h) is .Some(d) {
-        let i = "$d/__init__.py"
+        let i = in_dir(d, "__init__.py")
         let p = if q.w.x.find(i) is .Some(_) { i } else { d }
         return Hit { def: DEF_FILE, path: p.clone(), ty: py_pkg(p) }
     }
@@ -469,37 +491,83 @@ pub fn Q.py_member(mut q: Q, t: Ty, h: u32, depth: u64) -> Hit {
 }
 
 priv fn Q.py_member_at(mut q: Q, t: Ty, h: u32, depth: u64) -> Hit {
-    if t.ptr != 1 && q.w.x.files[t.r.file.to_u64()].file.mentions(h) {
-        let hits = q.w.x.kids_of(t.r, h)
-        if hits.len() > 0 {
-            let y = q.w.x.sym(hits[0])
-            let hit = q.sym_hit(hits[0], t.args)
-            hit.more = hits[1..].to_vec()
-            // An enum's members are its instances.
-            if t.k == TY_TYPE && y.kind == K_FIELD && y.flags & S_STATIC != 0 && q.py_is_enum(t, 0) { hit.ty = Ty { k: TY_INST, r: t.r } }
-            return hit
-        }
-    }
     if h == H_CLASS { return Hit { def: DEF_BUILTIN, path: "__class__", ty: t.as_type() } }
-    let b = q.py_bases(t)
-    let sure = b.1
-    for u in b.0 {
-        let v = if t.k == TY_TYPE { u.as_type() } else { u.clone() }
-        let m = if u.k == TY_INST { q.py_member(v, h, depth + 1) } else { q.stub_member(v, h, true) }
-        if m.found() { return m }
-        if m.def == DEF_NONE { sure = false }
+    let (order, sure) = q.py_mro(Ty { k: TY_INST, r: t.r, args: t.args.clone() }, depth)
+    for i in 0..order.len() {
+        if i == 0 && t.ptr == 1 { continue }
+        let u = order[i].clone()
+        if u.k != TY_INST {
+            let m = q.stub_member(if t.k == TY_TYPE { u.as_type() } else { u }, h, true)
+            if m.found() { return m }
+            if m.def == DEF_NONE { sure = false }
+            continue
+        }
+        let hits = q.py_kids(u.r, h, false)
+        if hits.len() == 0 { continue }
+        let y = q.w.x.sym(hits[0])
+        let hit = q.sym_hit(hits[0], u.args)
+        hit.more = hits[1..].to_vec()
+        // An enum's members are its instances.
+        if t.k == TY_TYPE && y.kind == K_FIELD && y.flags & S_STATIC != 0 && q.py_is_enum(t, 0) { hit.ty = Ty { k: TY_INST, r: t.r } }
+        return hit
     }
-    if b.0.len() == 0 && sure {
-        let o = q.stub_member(Ty.builtin(if t.k == TY_TYPE { "type" } else { "object" }), h, true)
-        if o.found() { return o }
-    }
+    let o = q.stub_member(Ty.builtin(if t.k == TY_TYPE { "type" } else { "object" }), h, true)
+    if o.found() { return o }
     if !sure { return Hit.none() }
-    let f = q.w.x.files[t.r.file.to_u64()].file
-    for n in [H_GETATTR, H_GETATTRIBUTE, H_CLASS] { if f.mentions(n) && q.w.x.kids_of(t.r, n).len() > 0 { return Hit.none() } }
-    if f.lang is .Python && t.r.file != NONE && q.w.x.files[t.r.file.to_u64()].path == PY_STUB { return Hit.absent() }
-    if q.py_stubbed(t.r.file) { return Hit.none() }
-    if in_sorted(f.stores, PY_DYN_ATTRS) { return Hit.none() }
+    for u in order {
+        if u.k != TY_INST { continue }
+        let f = q.w.x.files[u.r.file.to_u64()].file
+        if q.w.x.files[u.r.file.to_u64()].path == PY_STUB { continue }
+        for n in [H_GETATTR, H_GETATTRIBUTE, H_CLASS] { if f.mentions(n) && q.w.x.kids_of(u.r, n).len() > 0 { return Hit.none() } }
+        if q.py_stubbed(u.r.file) || in_sorted(f.stores, PY_DYN_ATTRS) { return Hit.none() }
+    }
     Hit.absent()
+}
+
+priv fn same_class(a: Ty, b: Ty) -> bool { a.k == b.k && a.r == b.r && a.name == b.name }
+
+/// The classes to search for a member of `t`, itself first, in the order Python uses (C3), and
+/// whether all of them are known.
+pub fn Q.py_mro(mut q: Q, t: Ty, depth: u64) -> (Vec<Ty>, bool) {
+    let plain = t.args.len() == 0
+    if plain { if q.memo.mros.lookup(t.r) is .Some(r) { return r } }
+    let alone: Vec<Ty> = [t.clone()]
+    if depth > 24 || q.burn() { return (alone, false) }
+    // What a class deriving from itself sees.
+    if plain { q.memo.mros.insert(t.r, (alone.clone(), false)) }
+    let (bases, sure) = q.py_bases(t)
+    let lists: Vec<Vec<Ty>> = []
+    for b in bases {
+        if b.k == TY_INST {
+            let (l, s) = q.py_mro(b, depth + 1)
+            if !s { sure = false }
+            lists.push(move l)
+        } else { lists.push([b.clone()]) }
+    }
+    if bases.len() > 1 { lists.push(bases.clone()) }
+    let out = move alone
+    let at: Vec<u64> = Vec.filled<u64>(lists.len(), 0)
+    loop {
+        // The first head that no other list still has further on; any head when there is none.
+        let pick: Option<Ty> = .None
+        let first: Option<Ty> = .None
+        for i in 0..lists.len() {
+            if at[i] >= lists[i].len() { continue }
+            let c = lists[i][at[i]].clone()
+            if first is .None { first = .Some(c.clone()) }
+            let free = true
+            for j in 0..lists.len() { for k in at[j] + 1..lists[j].len() { if same_class(lists[j][k], c) { free = false } } }
+            if free { pick = .Some(c); break }
+        }
+        let c = pick ?? first ?? break
+        for i in 0..lists.len() { if at[i] < lists[i].len() && same_class(lists[i][at[i]], c) { at[i] += 1 } }
+        let dup = false
+        for o in out { if same_class(o, c) { dup = true } }
+        if !dup { out.push(c) }
+    }
+    let r = (out, sure)
+    if plain { q.memo.mros.insert(t.r, r.clone()) }
+    r
 }
 
 /// Whether a file is a type stub, which may leave things out.
@@ -510,7 +578,7 @@ pub fn Q.py_is_enum(mut q: Q, t: Ty, depth: u32) -> bool {
     if depth > 8 || q.burn() { return false }
     for b in q.py_bases(Ty { k: TY_INST, r: t.r }).0 {
         if b.k != TY_INST { continue }
-        if q.w.x.sym(b.r).h == hash(b"Enum") && q.w.x.path(b.r.file).ends_with("/enum.py") { return true }
+        if q.w.x.sym(b.r).h == hash(b"Enum") && base_of(q.w.x.path(b.r.file)) == "enum.py" { return true }
         if q.py_is_enum(b, depth + 1) { return true }
     }
     false
@@ -887,7 +955,7 @@ pub fn Q.py_missing(mut q: Q, d: Doc, i: u64) -> bool {
     }
     if !q.py_firm(d, i) { return false }
     let r = q.unary(d.cx(), s, i - 1).0
-    if (r.k == TY_INST || r.k == TY_TYPE) && q.py_below(r.r, t.h) { return false }
+    if (r.k == TY_INST || r.k == TY_TYPE) && (q.py_below(r.r, t.h) || q.py_loose(d, r)) { return false }
     true
 }
 
@@ -940,6 +1008,22 @@ pub fn Q.py_arity(mut q: Q, d: Doc, i: u64, h: Hit) -> Option<str> {
     } else if y.kind == K_FUNC && (q.w.x.stored(y.h) || !q.py_firm(d, i)) { return .None }
     let want = if y.pmax == 255 { "at least ${y.pmin}" } else if y.pmin == y.pmax { "${y.pmin}" } else { "${y.pmin} to ${y.pmax}" }
     .Some("'${d.tok_text(i)}' takes $want argument(s), got $n")
+}
+
+/// Whether a class without bases looks like one to be mixed into others: it asks `super()`, or its
+/// file hands it around as a value.
+priv fn Q.py_loose(q: Q, d: Doc, t: Ty) -> bool {
+    let y = q.w.x.sym(t.r)
+    if y.ty.len > 0 { return false }
+    if t.ptr == 1 { return true }
+    if t.r.file != d.file { return false }
+    for k in 1..d.toks.len() - 1 {
+        if d.toks[k].h != y.h || d.toks[k].kind != T_IDENT || d.toks[k].at == y.at { continue }
+        let a = d.toks[k - 1]
+        let b = d.toks[k + 1]
+        if (is_punct(a, COLON) || is_punct(a, COMMA) || is_punct(a, LP) || is_punct(a, LB) || is_punct(a, EQ)) && (is_punct(b, COMMA) || is_close(b) || is_punct(a, EQ) && b.flags & F_BOL != 0) { return true }
+    }
+    false
 }
 
 /// Resolves token `i` again without shortcuts; true when no step of it was a guess.
