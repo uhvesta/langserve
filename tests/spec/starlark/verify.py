@@ -24,13 +24,14 @@ REPO_CACHE = os.environ.get('REPOSITORY_CACHE')
 CERTS = '/etc/ssl/certs/java/cacerts'
 
 BOILERPLATE = re.compile(
-    r'^ERROR: (Build did NOT complete|command succeeded, but (not all targets|there were errors)|'
-    r'Analysis of target .* failed|Analysis of aspect .* failed|Build failed|'
+    r'^ERROR: (Build did NOT complete|command succeeded, but (not all targets|there were (errors|loading phase errors))|'
+    r'.*target depends on an already-reported cycle|Errors encountered while applying Starlark transition|Analysis of target .* failed|Analysis of aspect .* failed|Build failed|'
     r'Couldn\'t complete|Evaluation of query|Analysis failed|cycles detected during target parsing)')
 
 # summaries Bazel prints next to an error it has already located
 SUMMARY = re.compile(r'^ERROR: (package contains errors|error loading package \'[^\']*\': malformed load statements|'
-                     r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping )')
+                     r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping |Error computing the main repository mapping: error executing MODULE|error evaluating module extension |'
+                     r'error loading package \'[^\']*\': file \S+ contains \.bzl load visibility violations|/\S+/BUILD(\.bazel)?: no such target |no such package )')
 
 
 def is_source(name):
@@ -78,7 +79,7 @@ def instrument(ws, types):
         probe = 'print("@T%d@", type(%s))' % (n, name)
         ind = code[:len(code) - len(code.lstrip())]
         body = code.strip()
-        if re.match(r'(\w+\s*,\s*)*%s(\s*,\s*\w+)*\s*=[^=]' % name, body):
+        if re.match(r'[\w\s,()\[\]]*?(?<!\w)%s(?!\w)[\w\s,()\[\]]*=[^=]' % name, body):
             hash_at = body.find('  #')
             if hash_at >= 0:
                 body = body[:hash_at]
@@ -109,6 +110,7 @@ class Runner:
     def __init__(self, tmp):
         self.tmp = os.path.realpath(tmp)
         self.ws = os.path.join(self.tmp, 'ws')
+        self.run_id = os.urandom(6).hex()
         # Registries are served over HTTP: Bazel 9.1 crashes (URI.getHost() is null) when a read
         # from a file:// registry is slow enough to report progress, as on a busy machine.
         self.url = None
@@ -161,7 +163,7 @@ class Runner:
         # a different trailing comment per case, so no cached evaluation is reused between cases
         for rel in sources(self.ws):
             with open(os.path.join(self.ws, rel), 'a', encoding='utf-8') as f:
-                f.write('\n# %s\n' % nonce)
+                f.write('\n# %s %s\n' % (nonce, self.run_id))
 
     def locate(self, path, line):
         p = os.path.realpath(path)
@@ -182,14 +184,19 @@ class Runner:
         return ['\n'.join(b) for b in out]
 
     def where(self, block):
-        frames = [self.locate(f, n) for f, n in re.findall(r'File "([^"]+)", line (\d+)', block)]
-        frames = [f for f in frames if f]
+        found = re.findall(r'File "([^"]+)", line (\d+).*(?:\n\t\t(.*))?', block)
+        # a symbolic macro adds a frame at its own definition: the mistake is the call of the macro
+        if len(found) > 1 and re.search(r'= macro\($', found[-1][2].rstrip()):
+            found.pop()
+        frames = [self.locate(f, n) for f, n, _ in found]
+        frames = [f for i, f in enumerate(frames) if f and f not in frames[:i]]
         # for a call that does not fit, Bazel adds a frame for the callee: the mistake is the call
-        if len(frames) > 1 and re.search(r'^Error: (\w+\(\) (missing|accepts|got|does not)|function \S+ called recursively)', block, re.M):
+        if len(frames) > 1 and re.search(r'^Error: (\w+\(\) (missing|accepts|got|does not)|function \S+ called recursively|got unexpected field .* in call to instantiate provider|\w+: unexpected positional arguments)', block, re.M):
             frames.pop()
         if frames:
             return frames[-1]
-        for f, n in re.findall(r'(/[^\s:"\']+):(\d+):\d+', block):
+        # "... is attempted at FILE" names the use; an earlier position in the text is the definition
+        for f, n in re.findall(r' at (/[^\s:"\']+):(\d+):\d+', block)[::-1] + re.findall(r'(/[^\s:"\']+):(\d+):\d+', block):
             at = self.locate(f, n)
             if at:
                 return at
@@ -208,12 +215,21 @@ class Runner:
                 m = re.search(r'@T(\d+)@ (\S+)', b)
                 if m:
                     seen_types[int(m.group(1))] = m.group(2)
+            # some errors of an analysis only come as the detail of a warning
+            b = re.sub(r'^WARNING: errors encountered while analyzing target .*\n(?=\S)', 'ERROR: ', b)
             if not b.startswith('ERROR: ') or re.search(r'previously declared[\w -]* here$', b.rstrip()):
                 continue
+            if BOILERPLATE.match(re.sub(r'^ERROR: /\S+:\d+:\d+: ', 'ERROR: ', b)):
+                continue
             at = self.where(b)
+            # Bazel does not move the position to a call of a non-callable value: it shows the
+            # enclosing def, and the marker stands on the call below it
+            if at and at not in errors and re.search(r"^Error: '\w+' object is not callable", b, re.M):
+                below = sorted(e for e in errors if e[0] == at[0] and e[1] > at[1])
+                at = below[0] if below else at
             if at:
                 got.setdefault(at, b)
-            elif not BOILERPLATE.match(b):
+            else:
                 loose.append(b)
         for at in sorted(set(got) - errors):
             problems.append('unexpected error at %s:%d\n    %s' % (at[0], at[1], got[at][:900].replace('\n', '\n    ')))
@@ -224,9 +240,9 @@ class Runner:
                 problems.append('no unlocated error containing %r (%s:%d)' % (text, rel, line))
         for b in loose:
             explained = any(text in b for _, _, text in unlocated)
-            if not explained and not (got and SUMMARY.match(b)):
+            if not explained and not ((got or unlocated) and SUMMARY.match(b)):
                 problems.append('unexplained error: ' + b[:600])
-        if r.returncode not in (0, 1):
+        if r.returncode in (33, 36, 37) or r.returncode < 0:
             problems.append('bazel stopped with status %d: %s' % (r.returncode, r.stderr[:2000]))
         elif r.returncode != 0 and not (errors or unlocated):
             problems.append('bazel failed (%d): %s' % (r.returncode, r.stderr[-900:]))

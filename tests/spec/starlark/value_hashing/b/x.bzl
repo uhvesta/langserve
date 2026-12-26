@@ -1,7 +1,4 @@
-# Hashing: a tuple holding a list.
-def g():
-    d = {}
-    d[(1, [2])] = 1
-
+# Hashing: a tuple is hashable only if its elements are.
 def f():
-    return g()  # ERROR bad call
+    d = {}
+    d[(1, [2])] = 1  # ERROR unhashable element

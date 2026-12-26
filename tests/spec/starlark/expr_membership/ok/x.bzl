@@ -7,4 +7,6 @@ def f():
     d = 1 in {"a": 1}
     e = 2 in range(3)
     g = None in set([1])
-    return a, b, c, d, e, g
+    h = "a" in range(3)
+#   ^ type: bool
+    return a, b, c, d, e, g, h

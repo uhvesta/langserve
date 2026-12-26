@@ -1,0 +1,489 @@
+"""How close langserve comes to the compilers, on real repositories with mistakes put into them.
+
+    parity.py record LANG REPO [--count N] [--seed N] [--only PREFIX] [--classpath FILE] [--release N]
+        copies the checkout REPO, puts N mistakes into it (0: as it is), asks the compiler, and keeps
+        the mistakes and the compiler's answers in snapshots/. Needs the compiler; done once.
+    parity.py compare BINARY [-v | -m] [--oss DIR] [SNAPSHOT...]
+        makes the same tree again and compares langserve with the snapshot. No compiler needed.
+        -v shows samples of what differs, -m all of it.
+    parity.py names LANG REPO [--files N] [--seed N] [--only PREFIX] ...
+        asks the compiler for the definition and type of every name in N files (default 150), and
+        keeps them as a snapshot, for `compare` like the others.
+    parity.py show SNAPSHOT DIR
+        makes the tree of a snapshot in DIR.
+
+Lines are compared, not messages. For Python the answer is a vote of four type checkers: what three
+report is wrong, what none reports is right, and the rest is left out.
+"""
+import collections, concurrent.futures, gzip, json, os, random, re, shutil, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EXT = {"go": (".go",), "java": (".java",), "python": (".py",), "rust": (".rs",)}
+SKIP = {".git", "node_modules", "testdata", "target", "__pycache__", "third_party", "vendor"}
+KEYWORDS = {
+    "go": "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false iota _ append len cap make new panic",
+    "java": "abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null var yield record sealed permits when",
+    "python": "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield self cls match case _ print",
+    "rust": "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while yield macro_rules _ derive cfg test",
+}
+KEYWORDS = {k: set(v.split()) for k, v in KEYWORDS.items()}
+STRINGS = {
+    "go": r'//[^\n]*|/\*.*?\*/|`[^`]*`|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'',
+    "java": r'//[^\n]*|/\*.*?\*/|"""(?:\\.|.)*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'',
+    "python": r'#[^\n]*|(?i:[rbfut]{0,2})(?:"""(?:\\.|.)*?"""|\'\'\'(?:\\.|.)*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')',
+    "rust": r'//[^\n]*|/\*.*?\*/|b?r(?P<h>#*)".*?"(?P=h)|b?"(?:\\.|[^"\\])*"|b?\'(?:\\[^\n\']+|[^\'\\\n])\'|\'\w+',
+}
+TOKEN = {k: re.compile("(?P<s>" + v + r")|(?P<w>[A-Za-z_]\w*!?)|(?P<n>\d[\w.]*)|(?P<ws>\s+)|(?P<p>->|=>|::|:=|==|!=|<=|>=|&&|\|\||[+\-*/%]=|\.\.\.?|.)", re.S) for k, v in STRINGS.items()}
+
+
+def lines_of(lang, text):
+    """Tokens of code on each line: (kind, start, end, text)."""
+    out, line, bol = collections.defaultdict(list), 1, 0
+    for m in TOKEN[lang].finditer(text):
+        t = m.group()
+        if m.lastgroup != "ws" and "\n" not in t and not t.startswith(("//", "/*")) and not (lang == "python" and t[0] == "#"):
+            out[line].append((m.lastgroup if m.lastgroup != None and m.group("s") is None else "s", m.start() - bol, m.end() - bol, t))
+        n = t.count("\n")
+        if n: line += n; bol = m.start() + t.rfind("\n") + 1
+    return out
+
+
+def mistakes(lang, row, toks, words, rnd):
+    """Every way one line can be broken that keeps its brackets in balance: (kind, new line)."""
+    kw, out = KEYWORDS[lang], []
+    def put(kind, a, b, new): out.append((kind, row[:a] + new + row[b:]))
+    if not toks or row.lstrip().startswith(("import", "package", "from ", "use ", "#", "@", "mod ", "extern")): return out
+    text = [t[3] for t in toks]
+    for i, (k, a, b, t) in enumerate(toks):
+        before, after = text[i - 1] if i else "", text[i + 1] if i + 1 < len(toks) else ""
+        if k == "w" and t not in kw and not t.endswith("!"):
+            member = before in (".", "::")
+            put("misspelt member" if member else "misspelt name", a, b, t + "Zq")
+            # Another name of this file, which exists and mostly has another type.
+            other = rnd.choice(words)
+            if other != t: put("other member" if member else "other name", a, b, other)
+        elif k == "s" and t[0] in "\"'" and (lang != "rust" or t[0] == '"') and lang != "java" or k == "s" and t[0] == '"': put("number for string", a, b, "42")
+        elif k == "n": put("string for number", a, b, '"zq"')
+        elif k == "p":
+            if t in ("&&", "||"): put("operator", a, b, "+")
+            elif t in ("==", "!=", "<", ">") and before != "" and after not in ("", ">", ","): put("operator", a, b, "&&" if lang != "python" else "+")
+            elif t in ("+", "-", "*") and i and toks[i - 1][0] in "wn" and before not in kw: put("operator", a, b, "&&" if lang != "python" else "@")
+            elif t == "(" and i and toks[i - 1][0] == "w" and before not in kw:
+                # The arguments of a call on one line.
+                depth, commas, j = 1, [], i + 1
+                while j < len(toks) and depth:
+                    x = toks[j][3]
+                    if x in "([{": depth += 1
+                    elif x in ")]}": depth -= 1
+                    elif x == "," and depth == 1: commas.append(j)
+                    j += 1
+                if depth: continue
+                end = toks[j - 1][1]
+                if j - 1 == i + 1: put("argument too many", b, b, "42"); continue
+                put("argument too many", end, end, ", 42")
+                last = commas[-1] if commas else i
+                put("argument missing", toks[last][1] if commas else b, end, "")
+                if len(commas) == 1:
+                    c = toks[commas[0]]
+                    x, y = row[b:c[1]].strip(), row[c[2]:end].strip()
+                    if x != y and y: put("arguments swapped", b, end, y + ", " + x)
+    balanced = all(text.count(a) == text.count(b) for a, b in ("()", "[]", "{}"))
+    end = text[-1]
+    if balanced and end not in (",", "{", "(", "\\", ":", "&&", "||", "+", ".", "=", "|") and text[0] not in ("}", ")", "]", ".", "case", "default", "type", "func", "fn", "def", "class", "->", "else", "&&", "||", "+", "?", ":", "|", "where"):
+        if lang in ("java", "rust") and end == ";" or lang == "go" or lang == "python" and text[0] not in ("elif", "except", "pass", "and", "or", "for", "if", "in", "is", "not"):
+            pad = row[:len(row) - len(row.lstrip())]
+            put("statement gone", 0, len(row), pad + ("pass" if lang == "python" else ""))
+    if text[0] == "return" and len(toks) > 1 and balanced:
+        tail = toks[-1][1] if end == ";" else len(row)
+        put("returns nothing", toks[0][2], tail, "")
+        put("returns another", toks[1][1], tail, "42" if text[1][0] in "\"'`" else '"zq"')
+    return out
+
+
+def sources(lang, root, only):
+    out = []
+    for base, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP and not d.startswith("."))
+        for n in sorted(names):
+            p = os.path.relpath(os.path.join(base, n), root)
+            if n.endswith(EXT[lang]) and p.startswith(only) and not os.path.islink(os.path.join(root, p)): out.append(p)
+    return out
+
+
+def read(p): return open(p, encoding="utf-8", errors="surrogateescape").read()
+
+
+def write(p, text):
+    # The copy shares files with the checkout.
+    if os.path.lexists(p): os.unlink(p)
+    open(p, "w", encoding="utf-8", errors="surrogateescape").write(text)
+
+
+def copy(src, dst):
+    """A copy that shares its larger and its source files with the checkout."""
+    code = tuple(e for v in EXT.values() for e in v)
+    def one(a, b):
+        if not a.endswith(code) and os.path.getsize(a) < 1 << 20: return shutil.copy2(a, b)
+        try: os.link(a, b)
+        except OSError: shutil.copy2(a, b)
+    shutil.copytree(src, dst, symlinks=True, copy_function=one, ignore=shutil.ignore_patterns(".git", "node_modules"))
+
+
+def apply(root, edits):
+    by = collections.defaultdict(list)
+    for e in edits: by[e["file"]].append(e)
+    for f, es in by.items():
+        ls = read(os.path.join(root, f)).split("\n")
+        for e in es:
+            if ls[e["line"] - 1] != e["old"]: sys.exit("%s:%d is not what the snapshot was made from" % (f, e["line"]))
+            ls[e["line"] - 1] = e["new"]
+        write(os.path.join(root, f), "\n".join(ls))
+
+
+def choose(lang, root, files, count, rnd):
+    """One mistake in each of `count` files, all kinds alike often."""
+    edits, seen = [], collections.Counter()
+    files = files[:]
+    rnd.shuffle(files)
+    while files and len(edits) < count:
+        f = files.pop()
+        text = read(os.path.join(root, f))
+        if "Code generated" in text[:500] or len(text) > 400000: continue
+        rows, toks = text.split("\n"), lines_of(lang, text)
+        words = sorted({t[3] for l in toks.values() for t in l if t[0] == "w" and t[3] not in KEYWORDS[lang] and not t[3].endswith("!")})
+        if len(words) < 8: continue
+        ways = collections.defaultdict(list)
+        for n in rnd.sample(sorted(toks), min(len(toks), 60)):
+            if n <= len(rows) and rows[n - 1].isprintable() or "\t" in rows[n - 1]:
+                for kind, new in mistakes(lang, rows[n - 1], toks[n], words, rnd): ways[kind].append((n, new))
+        if not ways: continue
+        kind = min(sorted(ways), key=lambda k: (seen[k], k))
+        seen[kind] += 1
+        n, new = rnd.choice(ways[kind])
+        edits.append({"file": f, "line": n, "kind": kind, "old": rows[n - 1], "new": new})
+    return sorted(edits, key=lambda e: e["file"])
+
+
+# ---- What the compilers say: (files they checked, {file: {line: [message]}}).
+
+class Answers:
+    def __init__(self, root): self.root, self.files, self.at = os.path.realpath(root), set(), collections.defaultdict(lambda: collections.defaultdict(list))
+    def rel(self, p):
+        p = os.path.normpath(os.path.join(self.root, p))
+        return p[len(self.root) + 1:] if p.startswith(self.root + "/") else None
+    def checked(self, p):
+        p = self.rel(p)
+        if p: self.files.add(p)
+    def error(self, p, line, msg):
+        p = self.rel(p)
+        msg = msg.replace(self.root + "/", "")[:200]
+        if p and msg not in self.at[p][str(line)]: self.at[p][str(line)].append(msg)
+
+
+def run(cmd, cwd=None, **kw):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, **kw)
+    return r.stdout, r.stderr
+
+
+def ask_go(root, files, opt):
+    exe = os.path.join(tempfile.gettempdir(), "langserve-parity-go")
+    if not os.path.exists(exe): subprocess.run(["go", "build", "-o", exe, "."], cwd=os.path.join(HERE, "go"), check=True)
+    out, err = run([exe, root, opt.get("only") and "./%s/..." % opt["only"].rstrip("/") or "./..."])
+    a = Answers(root)
+    for l in out.splitlines():
+        r = json.loads(l)
+        if "checked" in r: a.checked(r["checked"])
+        elif "line" in r: a.error(r["file"], r["line"], r["msg"])
+        else:
+            p = r["at"].rsplit(":", 2)
+            if len(p) == 3: a.error(p[0], p[1], r["msg"])
+    if not a.files: sys.exit("go: " + err[-2000:])
+    return a
+
+
+def ask_java(root, files, opt):
+    cp = open(opt["classpath"]).read().strip() if opt.get("classpath") else ""
+    out, err = run(["java", "-Xmx3g", "--add-exports=jdk.compiler/com.sun.source.util=ALL-UNNAMED", os.path.join(HERE, "java/Check.java"), opt.get("release") or "21", cp], input="\n".join(os.path.join(root, f) for f in files))
+    a = Answers(root)
+    for f in files: a.checked(f)
+    for l in out.splitlines():
+        p = l.split("\t", 2)
+        if len(p) == 3 and p[0]: a.error(*p)
+        else: print("javac:", l[:300])
+    if "Exception" in err: sys.exit(err[-3000:])
+    return a
+
+
+def rust_crates(root):
+    m = json.loads(run(["cargo", "metadata", "--format-version", "1", "--no-deps"], root)[0])
+    names = {p["name"]: os.path.dirname(p["manifest_path"]) for p in m["packages"]}
+    return {n: (os.path.relpath(d, os.path.realpath(root)), {x["name"] for p in m["packages"] if p["name"] == n for x in p["dependencies"]} & set(names)) for n, d in names.items()}
+
+
+def ask_rust(root, files, opt):
+    env = {**os.environ, "CARGO_TARGET_DIR": os.path.join(tempfile.gettempdir(), "langserve-parity-target")}
+    out, err = run(["cargo", "check", "--workspace", "--all-targets", "--keep-going", "--message-format=json", *(opt.get("features") or "").split()], root, env=env)
+    a = Answers(root)
+    done = 0
+    for l in out.splitlines():
+        r = json.loads(l) if l.startswith("{") else {}
+        done += r.get("reason") == "compiler-artifact"
+        if r.get("reason") != "compiler-message" or r["message"]["level"] != "error": continue
+        m = r["message"]
+        for s in m["spans"]:
+            if not s["is_primary"]: continue
+            # An error inside a macro belongs to where it was used.
+            while s.get("expansion") and not (a.rel(s["file_name"]) and os.path.exists(os.path.join(root, s["file_name"]))): s = s["expansion"]["span"]
+            a.error(s["file_name"], s["line_start"], "%s%s" % ((m["code"]["code"] + ": ") if m.get("code") else "", m["message"]))
+    if not done: sys.exit(err[-3000:])
+    # The compiler writes down which files it read.
+    for base, _, names in os.walk(env["CARGO_TARGET_DIR"]):
+        for n in names:
+            if n.endswith(".d"):
+                for p in re.split(r"(?<!\\)\s+", read(os.path.join(base, n))):
+                    p = p.rstrip(":")
+                    if p.endswith(".rs") and os.path.exists(os.path.join(root, p)): a.checked(p)
+    shutil.rmtree(env["CARGO_TARGET_DIR"], ignore_errors=True)
+    return a
+
+
+def ask_python(root, files, opt):
+    a, votes, said = Answers(root), collections.defaultdict(set), collections.defaultdict(list)
+    lst = [os.path.join(root, f) for f in files]
+    for f in files: a.checked(f)
+    tool = lambda n: os.environ.get(n.upper()) or shutil.which(n) or sys.exit("no " + n)
+    def vote(who, p, line, msg):
+        p = a.rel(p)
+        if p: votes[p, int(line)].add(who); said[p, int(line)].append("%s: %s" % (who, msg.replace("\n", " ")[:120]))
+    # The rules of each checker, not those of the project.
+    for n in ("pyproject.toml", "setup.cfg", "mypy.ini", ".mypy.ini", "tox.ini", "pyrightconfig.json", "ty.toml", "pyrefly.toml"):
+        if os.path.exists(os.path.join(root, n)): os.unlink(os.path.join(root, n))
+    write(os.path.join(root, "pyrightconfig.json"), '{"typeCheckingMode": "standard"}')
+    for d in json.loads(run([tool("pyright"), "--outputjson", "--level", "error", "."], root)[0])["generalDiagnostics"]:
+        if d["severity"] == "error": vote("pyright", d["file"], d["range"]["start"]["line"] + 1, d["message"])
+    write(os.path.join(root, "pyrefly.toml"), 'project-includes = ["**/*.py"]\n')
+    for d in json.loads(run([tool("pyrefly"), "check", "--output-format", "json"], root)[0])["errors"]:
+        if d.get("severity", "error") == "error": vote("pyrefly", d["path"], d["line"], d["description"])
+    for l in run([tool("ty"), "check", "--output-format", "concise", "."], root)[0].splitlines():
+        m = re.match(r"(.+?):(\d+):\d+: error\[(.*)", l)
+        if m: vote("ty", *m.groups())
+    for l in run([tool("zuban"), "check", "--check-untyped-defs", "."], root)[0].splitlines():
+        m = re.match(r"(.+?):(\d+)(?::\d+)?: error: (.*)", l)
+        if m: vote("zuban", *m.groups())
+    os.unlink(os.path.join(root, "pyrefly.toml"))
+    for (p, line), who in votes.items():
+        # One or two of four: nobody is judged on that line.
+        # A library that is not installed here says nothing about the code.
+        absent = re.search(r"could not be resolved|Cannot find (implementation|module)|unresolved-import|missing-import", " ".join(said[p, line]))
+        a.at[p][str(line)] = said[p, line] if len(who) >= 3 and not absent else ["?"]
+    return a
+
+
+def record(lang, repo, opt):
+    repo, seed, count = os.path.abspath(repo), int(opt.get("seed", 1)), int(opt.get("count", 200))
+    rnd, only = random.Random(seed), opt.get("only", "")
+    root = os.path.join(tempfile.mkdtemp(prefix="parity-"), "p")
+    try:
+        copy(repo, root)
+        files = sources(lang, root, only)
+        pool = files
+        if lang == "rust" and count:
+            # A crate that does not compile hides the ones that depend on it: break none below another.
+            crates, broken = rust_crates(root), []
+            def needs(n, seen):
+                for d in crates[n][1] - seen: seen.add(d); needs(d, seen)
+                return seen
+            for n in rnd.sample(sorted(crates), len(crates)):
+                if all(n not in needs(b, set()) and b not in needs(n, set()) for b in broken): broken.append(n)
+            dirs = {crates[n][0] for n in broken}
+            inner = {d for d, _ in crates.values()}
+            home = lambda f: max((d for d in inner if d == "." or f.startswith(d + "/")), key=lambda d: 0 if d == "." else len(d), default=None)
+            pool = [f for f in files if home(f) in dirs]
+        edits = choose(lang, root, pool, count, rnd)
+        apply(root, edits)
+        a = {"go": ask_go, "java": ask_java, "rust": ask_rust, "python": ask_python}[lang](root, files, opt)
+        git = lambda *c: run(["git", *c], repo)[0].strip()
+        snap = {"lang": lang, "url": git("remote", "get-url", "origin"), "commit": git("rev-parse", "HEAD"), "seed": seed, "only": only,
+                "edits": edits, "checked": sorted(a.files), "errors": {f: {l: m[:2] for l, m in sorted(v.items(), key=lambda x: int(x[0]))} for f, v in sorted(a.at.items())}}
+        name = "%s-%s%s-%d-%d.json.gz" % (lang, os.path.basename(repo), "-" + re.sub(r"\W+", "_", only.strip("/")) if only else "", len(edits), seed)
+        out = os.path.join(HERE, "snapshots", name)
+        with open(out, "wb") as f, gzip.GzipFile(fileobj=f, mode="wb", mtime=0) as z: z.write(json.dumps(snap, separators=(",", ":")).encode())
+        n = sum(m != ["?"] for v in snap["errors"].values() for m in v.values())
+        print("%s: %d mistakes, %d lines with errors, %d files checked, %d bytes" % (name, len(edits), n, len(a.files), os.path.getsize(out)))
+    finally:
+        shutil.rmtree(os.path.dirname(root), ignore_errors=True)
+
+
+# ---- Every name: definition and type.
+
+def names_go(root, files, opt):
+    exe = os.path.join(tempfile.mkdtemp(), "names")
+    subprocess.run(["go", "build", "-o", exe, "."], cwd=os.path.join(HERE, "go"), check=True)
+    p = subprocess.Popen([exe, "-names", root, opt.get("only") and "./%s/..." % opt["only"].rstrip("/") or "./..."], stdout=subprocess.PIPE, text=True)
+    for l in p.stdout: yield json.loads(l)
+
+
+# Each yields {"file", "at" (byte offset), "name", "def" (path), "line", "type"}; no "def" for what is built in.
+NAMES = {"go": names_go}
+
+
+def place(p, root):
+    """A file as both sides write it: from the root, or the last parts of a library's path."""
+    if p.startswith(root + "/"): return p[len(root) + 1:]
+    return "/" + "/".join(p.split("/")[-2:])
+
+
+def record_names(lang, repo, opt):
+    # On the checkout itself: nothing is changed.
+    repo = os.path.realpath(repo)
+    files = sources(lang, repo, opt.get("only", ""))
+    rnd = random.Random(int(opt.get("seed", 1)))
+    pick = set(rnd.sample(files, min(len(files), int(opt.get("files", 150)))))
+    out, types = collections.defaultdict(list), {}
+    for r in NAMES[lang](repo, sorted(pick), opt):
+        f = place(r["file"] if r["file"].startswith("/") else repo + "/" + r["file"], repo)
+        if f not in pick: continue
+        d = r.get("def", "")
+        t = r.get("type", "")
+        out[f].append([r["at"], r["name"], d if d.startswith("package ") else place(d, repo) if d else "", r.get("line", 0), types.setdefault(t, len(types))])
+    git = lambda *c: run(["git", *c], repo)[0].strip()
+    snap = {"lang": lang, "url": git("remote", "get-url", "origin"), "commit": git("rev-parse", "HEAD"), "edits": [], "types": list(types), "names": {f: sorted(v) for f, v in sorted(out.items())}}
+    name = "names-%s-%s%s-%s.json.gz" % (lang, os.path.basename(repo), "-" + re.sub(r"\W+", "_", opt["only"].strip("/")) if opt.get("only") else "", opt.get("seed", 1))
+    path = os.path.join(HERE, "snapshots", name)
+    with open(path, "wb") as f, gzip.GzipFile(fileobj=f, mode="wb", mtime=0) as z: z.write(json.dumps(snap, separators=(",", ":")).encode())
+    print("%s: %d names in %d files, %d bytes" % (name, sum(map(len, out.values())), len(out), os.path.getsize(path)))
+
+
+def plain(lang, t):
+    """A type as both sides write it: no package paths, no spaces, one spelling for each thing."""
+    t = re.sub(r"\b(?:\w+(?:\.|::))+(?=\w)", "", t)
+    if lang == "go": t = re.sub(r"\binterface ?\{\}", "any", re.sub(r"^untyped ", "", t))
+    return re.sub(r"\s+", "", t)
+
+
+def compare_names(tool, name, snap, oss, loud, everything):
+    repo = os.path.realpath(os.path.join(oss, os.path.basename(snap["url"]).removesuffix(".git")))
+    if run(["git", "rev-parse", "HEAD"], repo)[0].strip() != snap["commit"]: print("%s needs %s at %s" % (name, repo, snap["commit"][:10])); return
+    with tempfile.NamedTemporaryFile("w") as f:
+        f.write("\n".join(repo + "/" + p for p in snap["names"])); f.flush()
+        r = subprocess.run([tool, "trace", "@" + f.name, "--root", repo, "--mode", "source"], capture_output=True, text=True, env={**os.environ, "LANGSERVE_NO_CACHE": "1"})
+    ours, texts = {}, {}
+    def line(p, at):
+        if p not in texts:
+            try: texts[p] = open(p, "rb").read()
+            except OSError: texts[p] = b""
+        return texts[p].count(b"\n", 0, at) + 1
+    for l in r.stdout.splitlines():
+        c = l.split("\t")
+        if len(c) == 6: ours[place(c[0] if c[0][0] == "/" else repo + "/" + c[0], repo), int(c[1])] = c
+    defs, tys, show = collections.Counter(), collections.Counter(), collections.defaultdict(list)
+    for f, rows in snap["names"].items():
+        for at, word, d, n, t in rows:
+            want, c = snap["types"][t], ours.get((f, at))
+            path = c[3] if c else ""
+            if d == "": k = "same" if "/" not in path or "langserve:" in path else "different"
+            elif d.startswith("package "): k = "unknown" if not path else "same" if d[8:].rsplit("/", 1)[-1].split(".")[0] in path or d[8:] in path else "different"
+            elif not path: k = "unknown"
+            else:
+                p = path if path[0] == "/" else os.path.join(repo, path)
+                k = "same" if place(p, repo) == d and (n == 0 or line(p, int(c[4])) == n) else "different"
+            defs[k] += 1
+            at_ = "%s:%d %s" % (f, line(repo + "/" + f, at), word)
+            if k != "same": show["definition " + k].append("%s  want %s:%d  got %s" % (at_, d, n, path and "%s:%d" % (path.replace(repo + "/", ""), line(path if path[0] == "/" else os.path.join(repo, path), int(c[4])))))
+            if want in ("", "invalid type"): continue
+            have = c[5] if c else ""
+            k = "unknown" if have in ("", "?") else "same" if plain(snap["lang"], have) == plain(snap["lang"], want) else "different"
+            tys[k] += 1
+            if k != "same": show["type " + k].append("%s  want %s  got %s" % (at_, want[:110], have[:110]))
+    share = lambda c: "same %6.2f%%  unknown %6.2f%%  different %6.2f%%" % tuple(100 * c[k] / max(1, sum(c.values())) for k in ("same", "unknown", "different"))
+    print("%s: %d names\n    definitions  %s\n    types        %s" % (name.replace(".json.gz", ""), sum(defs.values()), share(defs), share(tys)))
+    rnd = random.Random(1)
+    if loud:
+        for k, v in sorted(show.items()):
+            for l in v if everything else rnd.sample(v, min(len(v), 20)): print("  %s: %s" % (k, l))
+
+
+def load(p):
+    if not os.path.exists(p): p = os.path.join(HERE, "snapshots", p)
+    return json.loads(gzip.open(p).read())
+
+
+def tree(snap, oss, dst):
+    repo = os.path.join(oss, os.path.basename(snap["url"]).removesuffix(".git"))
+    if not os.path.isdir(repo): return "no checkout: git clone %s %s" % (snap["url"], repo)
+    head = run(["git", "rev-parse", "HEAD"], repo)[0].strip()
+    if head != snap["commit"]: return "%s is at %s, the snapshot needs %s" % (repo, head[:10], snap["commit"][:10])
+    copy(repo, dst)
+    apply(dst, snap["edits"])
+
+
+# What a message is about, for counting.
+def kind_of(m):
+    m = re.sub(r"^(pyright|ty|zuban|pyrefly): ", "", m)
+    c = re.match(r"E\d{4}|[a-z]+(?:\.[a-z]+)+(?=: )", m)
+    if c and c[0][0] != "E": return c[0]
+    m = re.sub(r"\"[^\"]*\"|`[^`]*`|'[^']*'|\([^)]*\)|\[[^\]]*\]", "_", m)
+    m = re.sub(r"\b[\w./*]*[./*\d][\w./*]*\b", "_", m)
+    return re.sub(r"\s+", " ", m)[:64].strip()
+
+
+def compare(tool, names, oss, loud, everything):
+    print("%-44s%18s%9s%10s" % ("", "errors caught", "false", "seconds"))
+    for name in names:
+        snap = load(name)
+        if "names" in snap: compare_names(tool, os.path.basename(name), snap, oss, loud, everything); continue
+        top = tempfile.mkdtemp(prefix="parity-")
+        root = os.path.join(os.path.realpath(top), "p")
+        try:
+            why = tree(snap, oss, root)
+            if why: print("%-44s%s" % (os.path.basename(name)[:-8], why)); continue
+            import time
+            t = time.time()
+            r = subprocess.run([tool, "check", "--root", root, "--mode", "source"], capture_output=True, text=True, env={**os.environ, "LANGSERVE_NO_CACHE": "1"})
+            t = time.time() - t
+            if r.returncode not in (0, 1): print("%-44sexit %d %s" % (name, r.returncode, r.stderr[-200:])); continue
+            checked, want, unsure = set(snap["checked"]), {}, set()
+            for f, v in snap["errors"].items():
+                for l, m in v.items():
+                    if m == ["?"]: unsure.add((f, int(l)))
+                    elif f in checked: want[f, int(l)] = m[0]
+            got = {}
+            for l in r.stdout.splitlines():
+                m = re.match(r"\s*(\S.*?):(\d+):(\d+): error: (.*)", l)
+                if m:
+                    p = m[1].replace(root + "/", "")
+                    if p in checked and (p, int(m[2])) not in unsure: got[p, int(m[2])] = m[4]
+            missed, false = sorted(k for k in want if k not in got), sorted(k for k in got if k not in want)
+            print("%-44s%8d of %6d%9d%10.1f" % (os.path.basename(name).replace(".json.gz", ""), len(want) - len(missed), len(want), len(false), t))
+            if not loud: continue
+            made = {(e["file"], e["line"]): e for e in snap["edits"]}
+            total, hit = collections.Counter(), collections.Counter()
+            for k, m in want.items(): total[kind_of(m)] += 1; hit[kind_of(m)] += k in got
+            for k, n in total.most_common(None if everything else 25): print("    %4d of %4d  %s" % (hit[k], n, k))
+            rnd = random.Random(1)
+            some = lambda ks: ks if everything else sorted(rnd.sample(ks, min(len(ks), 15)))
+            row = lambda k: read(os.path.join(root, k[0])).split("\n")[k[1] - 1].strip()[:140]
+            for k in some(false): print("  FALSE  %s:%d %s\n           %s" % (*k, got[k][:160], row(k)))
+            for k in some(missed): print("  missed %s:%d %s%s\n           %s" % (*k, want[k][:160], "  (was: %s)" % made[k]["old"].strip()[:100] if k in made else "", row(k)))
+        finally:
+            shutil.rmtree(top, ignore_errors=True)
+
+
+def main(args):
+    flags, opt, rest = set(), {}, []
+    it = iter(args)
+    for a in it:
+        if a in ("-v", "-m"): flags.add(a)
+        elif a.startswith("--"): opt[a[2:]] = next(it)
+        else: rest.append(a)
+    oss = opt.get("oss") or os.environ.get("LANGSERVE_OSS") or "/home/user/oss"
+    if rest[:1] == ["record"] and len(rest) == 3: record(rest[1], rest[2], opt)
+    elif rest[:1] == ["names"] and len(rest) == 3: record_names(rest[1], rest[2], opt)
+    elif rest[:1] == ["compare"] and len(rest) > 1:
+        names = rest[2:] or sorted(n for n in os.listdir(os.path.join(HERE, "snapshots")) if n.endswith(".gz"))
+        compare(os.path.abspath(rest[1]), names, oss, bool(flags), "-m" in flags)
+    elif rest[:1] == ["show"] and len(rest) == 3: sys.exit(tree(load(rest[1]), oss, rest[2]))
+    else: sys.exit(__doc__)
+
+
+main(sys.argv[1:])
