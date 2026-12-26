@@ -16,6 +16,8 @@ pub struct JArg {
     pub gives: Ty = Ty {}
     /// Its type does not depend on where it is passed.
     pub fixed: bool = false
+    /// A lambda with explicit parameter types or zero parameters.
+    pub explicit: bool = false
 }
 
 /// The arguments of the call being resolved; `on` is false when nothing is known of them.
@@ -55,7 +57,10 @@ priv fn Q.java_arg(mut q: Q, cx: Cx, a: u64, b: u64) -> JArg {
     // The body, past the arrow.
     i += 1
     if i >= b { return o }
-    if (o.n == 0 || java_typed_lambda(cx.toks, a)) && q.nesting < 6 { o.gives = q.java_body_ty(cx, a, b, shape, .None) }
+    if (o.n == 0 || java_typed_lambda(cx.toks, a)) {
+        o.explicit = true
+        if q.nesting < 6 { o.gives = q.java_body_ty(cx, a, b, shape, .None) }
+    }
     if is_punct(cx.toks[i], LC) {
         o.body = java_block_yields(cx.toks, i)
         return o
@@ -261,6 +266,7 @@ pub fn Q.java_same_erased(mut q: Q, a: Ty, b: Ty) -> bool {
 pub const PICK_NONE: u8 = 0
 pub const PICK_SURE: u8 = 1
 pub const PICK_GUESS: u8 = 2
+pub const PICK_AMBIG: u8 = 3
 
 /// The candidate the arguments choose, and how sure that is.
 pub fn Q.java_choose(mut q: Q, cs: Vec<JCand>, a: JArgs) -> (u64, u8) {
@@ -320,7 +326,7 @@ pub fn Q.java_choose(mut q: Q, cs: Vec<JCand>, a: JArgs) -> (u64, u8) {
             }
             if best { return (i, if maybe { PICK_GUESS } else { PICK_SURE }) }
         }
-        // Nothing decides: rather one that takes objects than one that takes numbers.
+        // Nothing decides: check whether this is a genuine ambiguity before guessing.
         let at = fit[0]
         let low: u64 = 1000
         for i in fit {
@@ -328,6 +334,44 @@ pub fn Q.java_choose(mut q: Q, cs: Vec<JCand>, a: JArgs) -> (u64, u8) {
             for k in 0..n { if !a.v[k].ty.known() && a.v[k].shape == ARG_VALUE && java_rank_of(nth_param(ps[i], k, phase == 2)) < 99 { c += 2 } }
             if c < low { low = c; at = i }
         }
+        let can_ambig = !maybe && !q.doubt
+        if can_ambig {
+            for k in 0..n {
+                if !((a.v[k].shape == ARG_VALUE && a.v[k].ty.known()) || a.v[k].shape == ARG_LAMBDA) { can_ambig = false; break }
+            }
+        }
+        if can_ambig {
+            for i in fit {
+                if cs[i].raw || q.w.x.sym(cs[i].r).tparams.len > 0 { can_ambig = false; break }
+                if ps[i].len() == 0 && q.w.x.sym(cs[i].r).pmax > 0 { can_ambig = false; break }
+                for p in ps[i] { if !p.known() { can_ambig = false; break } }
+                if !can_ambig { break }
+            }
+        }
+        if can_ambig {
+            let maximal: Vec<u64> = []
+            for i in fit {
+                let dom = false
+                for j in fit {
+                    if i == j { continue }
+                    if q.java_nearer(cs[j], ps[j], cs[i], ps[i], a, phase == 2) && !q.java_nearer(cs[i], ps[i], cs[j], ps[j], a, phase == 2) {
+                        dom = true
+                        break
+                    }
+                }
+                if !dom { maximal.push(i) }
+            }
+            if maximal.len() < 2 { can_ambig = false }
+            else {
+                for mi in 0..maximal.len() {
+                    if !can_ambig { break }
+                    for mj in mi + 1..maximal.len() {
+                        if q.java_same_params(cs[maximal[mi]], cs[maximal[mj]]) { can_ambig = false; break }
+                    }
+                }
+            }
+        }
+        if can_ambig { return (at, PICK_AMBIG) }
         return (at, PICK_GUESS)
     }
     (0, PICK_NONE)
@@ -367,7 +411,17 @@ pub fn Q.java_takes(mut q: Q, p: Ty, a: JArg, c: JCand, strict: bool) -> u8 {
         if a.n != NONE && a.n != y.pmin.to_u32() + (if y.pmax == 255 { 1 } else { 0 }) { return MISFIT }
         let r = q.java_sig(m.r)
         if !r.known() || a.body == 0 { return UNSURE }
-        return if a.body & (if r.is_b("void") { 1u8 } else { 2 }) != 0 { FITS } else { MISFIT }
+        if a.body & (if r.is_b("void") { 1u8 } else { 2 }) == 0 { return MISFIT }
+        if a.gives.known() && !q.doubt {
+            let own = Ref { file: m.r.file, sym: y.parent }
+            let g = java_subst(r, own, m.args)
+            let ret = q.java_loose(g, c)
+            if ret.known() && !ret.is_b("void") {
+                let narrow_ok = java_rank_of(a.gives) >= 1 && java_rank_of(a.gives) <= 3 && java_rank_of(q.java_unboxed(ret)) <= 2
+                if !narrow_ok && q.java_goes(java_plain(ret), a.gives) == MISFIT { return MISFIT }
+            }
+        }
+        return FITS
     }
     if !a.ty.known() { return UNSURE }
     let prim = java_rank_of(a.ty) < 99
@@ -419,6 +473,7 @@ priv fn Q.java_nearer(mut q: Q, c: JCand, ps: Vec<Ty>, d: JCand, ds: Vec<Ty>, a:
         if !s.known() || !t.known() { return false }
         if s.k == t.k && s.r == t.r && s.name == t.name && !s.is_b("array") { continue }
         if k < n && a.v[k].shape != ARG_VALUE && s.k == TY_INST && t.k == TY_INST && !q.java_is_sub(s.r, t.r) {
+            if a.v[k].shape == ARG_LAMBDA && !a.v[k].explicit { return false }
             if q.java_is_sub(t.r, s.r) { return false }
             let x = q.java_sam(s) ?? return false
             let y = q.java_sam(t) ?? return false
@@ -449,8 +504,9 @@ pub fn Q.java_pick(mut q: Q, cs: Vec<JCand>, a: JArgs) -> Hit {
     let (i, how) = q.java_choose(cs, a)
     let hit = q.sym_hit(cs[i].r, cs[i].args)
     hit.weak = how == PICK_NONE
+    hit.ambig = how == PICK_AMBIG
     for k in 0..cs.len() { if k != i { hit.more.push(cs[k].r) } }
-    if how == PICK_GUESS && cs.len() > 1 {
+    if (how == PICK_GUESS || how == PICK_AMBIG) && cs.len() > 1 {
         // Ones that agree on the result are as good as one.
         let t = q.java_sig(cs[i].r)
         for c in cs { let u = q.java_sig(c.r); if u.k != t.k || u.r != t.r || u.name != t.name || u.args.len() != t.args.len() { hit.vague = true } }
