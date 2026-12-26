@@ -114,6 +114,7 @@ pub enum Want {
 pub struct World {
     /// The workspace's directory; empty when it is only in memory.
     pub root: str = ""
+    pub perf: Perf = .Balanced
     pub x: Index
     pub proj: Project
     /// Nothing exists beyond what was put in: no wants, no disk.
@@ -153,12 +154,69 @@ pub fn World.py_stale(mut w: World) { w.facts.clear(); w.spots.clear() }
 
 pub fn World.new() -> World { World { x: Index.new(), proj: Project.new(), closed: false, tried: Set.new(), texts: Map.new(), lines: [], line_of: Map.new(), jar_classes: Map.new(), jars_known: false, lists: Map.new(), here: Set.new(), facts: Map.new(), spots: Map.new() } }
 
+/// What to spend on checks.
+@derive(Copy, Eq, Show)
+pub enum Perf {
+    /// Least memory: one thread, and little kept from one package to the next.
+    Efficient
+    /// All cores while someone waits, one for what goes on in the background.
+    Balanced
+    /// All cores for everything, and more kept.
+    Instant
+}
+
+pub fn Perf.parse(s: str) -> Option<Perf> {
+    match s { "efficient" => .Some(.Efficient), "balanced" => .Some(.Balanced), "instant" => .Some(.Instant), _ => .None }
+}
+
+/// How many Go types one worker keeps before it starts anew.
+fn Perf.go_types(p: Perf) -> u64 { match p { .Efficient => 60000, .Balanced => 400000, .Instant => 1600000 } }
+
+/// About how many bytes of Python work are kept for the next question.
+fn Perf.py_bytes(p: Perf) -> u64 { match p { .Efficient => 40000000, .Balanced => 120000000, .Instant => 500000000 } }
+
+/// How many Rust names, and how many Java signatures, are kept from file to file.
+fn Perf.rust_names(p: Perf) -> u64 { match p { .Efficient => 8000, .Balanced => 30000, .Instant => 120000 } }
+fn Perf.java_sigs(p: Perf) -> u64 { match p { .Efficient => 2000, .Balanced => 20000, .Instant => 100000 } }
+
+/// How much source one worker takes at a time. What it learned is dropped after that.
+fn Perf.batch_bytes(p: Perf) -> u64 { match p { .Efficient => 150000, .Balanced => 300000, .Instant => 600000 } }
+
 /// Rung by a server's reader when a message comes in, so that checks in the background give way.
-pub struct Bell { waiting: std.sync.Atomic<u32> }
-pub fn Bell.new() -> Bell { Bell { waiting: std.sync.Atomic.new<u32>(0) } }
+/// A file that takes little time is finished all the same, so that what it was the first to work out
+/// is there for the next one.
+pub struct Bell {
+    waiting: std.sync.Atomic<u32>
+    /// When the file being checked has had its time.
+    until: std.sync.Atomic<u64>
+    /// Someone was told to stop, so everyone is until the message is taken.
+    told: std.sync.Atomic<u32>
+}
+pub fn Bell.new() -> Bell { Bell { waiting: std.sync.Atomic.new<u32>(0), until: std.sync.Atomic.new<u64>(0), told: std.sync.Atomic.new<u32>(0) } }
 pub fn Bell.ring(b: Bell) { let _ = std.sync.Atomic.fetch_add<u32>(b.waiting, 1, std.sync.Ordering.Relaxed) }
-pub fn Bell.heard(b: Bell) { let _ = std.sync.Atomic.fetch_sub<u32>(b.waiting, 1, std.sync.Ordering.Relaxed) }
-pub fn Bell.rung(b: Bell) -> bool { std.sync.Atomic.load<u32>(b.waiting, std.sync.Ordering.Relaxed) != 0 }
+/// A file is begun: false when it had better not be. One that was cut short `cuts` times gets more
+/// time each time.
+pub fn Bell.begin(b: Bell, cuts: u32 = 0) -> bool {
+    if b.waits() { return false }
+    std.sync.Atomic.store<u64>(b.until, std.perf.now_ns() + (FILE_TIME << (if cuts > 6 { 6 } else { cuts }).to_u64()), std.sync.Ordering.Relaxed)
+    true
+}
+/// Whether a message waits, whatever is being done.
+pub fn Bell.waits(b: Bell) -> bool { std.sync.Atomic.load<u32>(b.waiting, std.sync.Ordering.Relaxed) != 0 }
+pub fn Bell.heard(b: Bell) {
+    std.sync.Atomic.store<u32>(b.told, 0, std.sync.Ordering.Relaxed)
+    std.sync.Atomic.store<u64>(b.until, 0, std.sync.Ordering.Relaxed)
+    let _ = std.sync.Atomic.fetch_sub<u32>(b.waiting, 1, std.sync.Ordering.Relaxed) }
+/// Whether to stop, in the middle of a file too.
+pub fn Bell.rung(b: Bell) -> bool {
+    if !b.waits() { return false }
+    if std.sync.Atomic.load<u32>(b.told, std.sync.Ordering.Relaxed) != 0 { return true }
+    if std.perf.now_ns() < std.sync.Atomic.load<u64>(b.until, std.sync.Ordering.Relaxed) { return false }
+    std.sync.Atomic.store<u32>(b.told, 1, std.sync.Ordering.Relaxed)
+    true
+}
+/// How long a file is checked before a message may cut it short.
+const FILE_TIME: u64 = 30000000
 
 /// One resolution. `want` collects what was missing; the caller loads it and asks again.
 pub struct Q {
@@ -189,6 +247,8 @@ pub struct Q {
     pub line_of: Map<Ref, u32>
     sigs: Map<Ref, Ty>
     psigs: Map<Ref, Vec<Ty>>
+    /// Whether one of these was worked out with nothing left to spend, so that it may fall short.
+    pub tired: bool = false
     ranges: Map<u64, Ty>
     range_file: u32
     nesting: u32
@@ -238,9 +298,62 @@ pub fn Q.new(w: World) -> Q { Q { w, want: [], asked: Set.new(), missed: 0, fuel
 /// files checked one after the other share it.
 pub fn Q.inherit(mut q: Q, mut old: Q) {
     std.mem.swap(mut q.rs_body, mut old.rs_body)
-    if !old.want.is_empty() { return }
+    // These are kept only when nothing was missing for them.
+    if !old.tired && old.sigs.len() + old.psigs.len() < q.w.perf.java_sigs() {
+        std.mem.swap(mut q.sigs, mut old.sigs)
+        std.mem.swap(mut q.psigs, mut old.psigs)
+    }
+    if !old.want.is_empty() {
+        // Who loads whom is the same for all.
+        if old.star.live.linked && !old.star.live.unsure { q.star.live.linked = true; q.star.live.users = std.mem.replace(mut old.star.live.users, Map.new()) }
+        // Parsed files depend on their text alone.
+        if old.star.files.len() < 4000 { q.star.files = std.mem.replace(mut old.star.files, []); q.star.slot = std.mem.replace(mut old.star.slot, Map.new()) }
+        return
+    }
+    if old.lines.len() < q.w.perf.java_sigs() {
+        std.mem.swap(mut q.lines, mut old.lines)
+        std.mem.swap(mut q.line_of, mut old.line_of)
+    }
     q.rs = std.mem.replace<RsMemo>(mut old.rs, RsMemo {})
-    q.rs.next_file()
+    q.rs.next_file(q.w.perf.rust_names())
+    // Starlark files that were read, and packages that were run, are of use to the next file.
+    if old.star.steps > 0 && old.star.live.objs.len() < 3000000 && !old.star.keep { q.star = std.mem.replace<StarMemo>(mut old.star, StarMemo {}) }
+}
+
+/// What checks worked out about declarations, for the files of the next step.
+pub struct StepKept {
+    decls: u64 = 0
+    edits: u64 = 0
+    rs: RsMemo = RsMemo {}
+    body: RsMemo = RsMemo {}
+    sigs: Map<Ref, Ty> = Map.new()
+    psigs: Map<Ref, Vec<Ty>> = Map.new()
+    lines: Vec<Line> = []
+    line_of: Map<Ref, u32> = Map.new()
+    pub go: GoKept = GoKept {}
+}
+
+/// A `Q` to `inherit` from, which has what `k` holds if no declaration changed since.
+pub fn StepKept.resume(mut k: StepKept, w: World) -> Q {
+    let q = Q.new(w)
+    if k.decls == w.x.decls && k.edits == w.x.edits && k.rs.std == q.rs.std { k.trade(mut q) }
+    q
+}
+
+fn StepKept.trade(mut k: StepKept, mut q: Q) {
+    std.mem.swap(mut q.rs, mut k.rs)
+    std.mem.swap(mut q.rs_body, mut k.body)
+    std.mem.swap(mut q.sigs, mut k.sigs)
+    std.mem.swap(mut q.psigs, mut k.psigs)
+    std.mem.swap(mut q.lines, mut k.lines)
+    std.mem.swap(mut q.line_of, mut k.line_of)
+}
+
+/// Keeps what `q`, the last of a run, holds.
+pub fn StepKept.keep(mut k: StepKept, mut q: Q) {
+    let go = std.mem.replace<GoKept>(mut k.go, GoKept {})
+    k = StepKept { decls: q.w.x.decls, edits: q.w.x.edits, go }
+    if q.want.is_empty() && !q.tired { k.trade(mut q) }
 }
 
 /// The text of an indexed file, asking for it when it is not at hand.

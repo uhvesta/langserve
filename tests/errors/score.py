@@ -8,14 +8,26 @@ A DIR is one project or a tree of them (default: every one next to this file and
 In Markdown the comments are `<!-- ERROR reason -->` and `<!-- ^ type: T -->`.
 - `expected_graph.json`: the Bazel module graph, counted as a definition.
 - `//^ def: 12` or `//^ def: other.go:12`: where its definition is.
+../spec/bcr.txt has what the Bazel Central Registry says about the modules that Bazel itself needs,
+without what does not matter here, and names of files it does not have, so that nothing is downloaded.
 """
-import collections, concurrent.futures, json, os, re, subprocess, sys
+import atexit, collections, concurrent.futures, json, os, re, shutil, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 args = [a for a in sys.argv[1:] if a != "-v"]
 loud = "-v" in sys.argv
 tool = os.path.abspath(args[0])
 ENDS = (".go", ".py", ".pyi", ".rs", ".java", ".bzl", ".scl", ".bazel", ".tf", ".tofu", ".tfvars", ".hcl", ".md", ".yaml", ".yml", ".tpl", ".json", ".jsonc", ".toml", ".sh", ".bash", ".bats", "BUILD", "WORKSPACE")
+
+CACHE = tempfile.mkdtemp(prefix="langserve-score-")
+atexit.register(shutil.rmtree, CACHE, True)
+registry = os.path.join(here, "..", "spec", "bcr.txt")
+if os.path.exists(registry):
+    for part in ("\n" + open(registry).read()).split("\n== ")[1:]:
+        name, _, text = part.partition("\n")
+        f = os.path.join(CACHE, "registry", name)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f, "w") as out: out.write(text)
 
 
 def projects(top):
@@ -38,7 +50,7 @@ def lsp(root, asks):
         put({"id": i, "method": "textDocument/" + m, "params": {"textDocument": {"uri": "file://" + path}, "position": {"line": line, "character": col}}})
     put({"id": "s", "method": "shutdown"})
     put({"method": "exit"})
-    env = {**os.environ, "LANGSERVE_NO_CACHE": "1"}
+    env = {**os.environ, "LANGSERVE_NO_CACHE": "1", "LANGSERVE_CACHE": CACHE}
     try:
         raw = subprocess.run([tool, "serve", "--root", root, "--mode", "source"], input=b"".join(out), capture_output=True, timeout=60, env=env).stdout
     except subprocess.TimeoutExpired:
@@ -98,7 +110,7 @@ def judge(d):
                 m = re.match(r"\s*(?://|#|<!--)\s*\^+ *(type|def): *(.+?)\s*(?:-->)?$", l)
                 if m: asks.append((p, code, l.index("^"), m[1], m[2]))
                 else: code = i
-    env = {**os.environ, "LANGSERVE_NO_CACHE": "1"}
+    env = {**os.environ, "LANGSERVE_NO_CACHE": "1", "LANGSERVE_CACHE": CACHE}
     r = collections.Counter(projects=1, want=len(want))
     notes = []
     try:
