@@ -8,7 +8,7 @@ class Base<T> {
 }
 
 class Str extends Base<String> {}
-class Int extends Base<Integer> {}
+class Int extends Base<Integer> {} // ERROR two inherited methods get one signature
 
 class Main {
     void f(Str s, Int i, List<Integer> li, Collection<Integer> ci) {

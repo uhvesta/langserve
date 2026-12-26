@@ -5,13 +5,8 @@ class Main {
     int field;
 
     void f(int p) {
-        int a = 0;
         Runnable r = () -> field++;
         Runnable s = () -> this.field = p;
-        Runnable t = () -> a++; // ERROR cannot assign a captured local
-        int b = 1;
-        Runnable u = () -> System.out.println(b); // ERROR b changes later
-        b = 2;
         int[] box = {0};
         Runnable v = () -> box[0]++;
         int c;

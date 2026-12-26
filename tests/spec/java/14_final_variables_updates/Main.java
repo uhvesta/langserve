@@ -4,7 +4,7 @@ class Main {
     final int[] data = new int[2];
 
     void h() {
-        for (final int i = 0; i < 1;) {
+        for (final int i = 0; i < data.length;) {
             i++; // ERROR final loop variable
         }
         data[0] = 1;

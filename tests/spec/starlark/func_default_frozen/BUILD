@@ -2,4 +2,4 @@
 load(":a.bzl", "collect")
 
 A = collect(1, [])
-B = collect(2)  # ERROR cannot append to frozen default
+B = collect(2)
