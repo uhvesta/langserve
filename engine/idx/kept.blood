@@ -1,0 +1,187 @@
+/// What checking found, kept on disk. Opening a project again, or another checkout of the same
+/// repository, checks only the files that what changed in between can reach.
+namespace langserve
+
+const KEPT_MAGIC: u64 = 0x315450454b53474c
+
+/// What checking `key`'s contents found.
+pub struct Known { pub key: u64, pub diags: Vec<Diag> }
+
+struct Kept { base: u64, names: Vec<(u32, u32, u8)>, outside: Vec<(str, i64)>, files: Vec<(str, u64, Vec<Diag>)> }
+
+priv fn rel(root: str, d: str) -> str { if under(d, root) { d[root.len()..].clone() } else { d.clone() } }
+priv fn stamp(d: str) -> i64 needs { std.sys.Fs } {
+    // `stat` answers for a link itself.
+    let to: Option<str> = try std.sys.Fs.resolve(d)
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(to ?? return 0)
+    if st is .Some(s) { stamp_of(s) } else { 0 }
+}
+
+/// Which build of this program is running; 0 when that cannot be told.
+priv fn own_stamp() -> i64 needs { std.sys.Fs, std.sys.Env } {
+    let s = stamp("/proc/self/exe")
+    if s != 0 { return s }
+    let args = std.os.args()
+    if args.len() == 0 { return 0 }
+    let me = args[0].clone()
+    if me.contains("/") { return stamp(me) }
+    let path = std.sys.Env.var("PATH") ?? ""
+    for d in path.split(":") { let got = stamp("$d/$me"); if got != 0 { return got } }
+    0
+}
+
+/// Everything besides sources that answers depend on: the project model, the libraries, this
+/// program. Paths under the root are taken relative to it. 0 when unknown: nothing is kept then.
+fn world_base(ws: Workspace) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let me = own_stamp()
+    if me == 0 { return 0 }
+    let p = ws.w.proj
+    let o = "$SNAP_VERSION ${ws.langs} ${p.sure} ${p.go_minor}\n"
+    o.push("$me\n${rel(ws.root, p.goroot)}\n${p.java_home}\n")
+    for t in p.go_tags { o.push(t); o.push(" ") }
+    for s in p.skips { o.push(rel(ws.root, s)); o.push("\n") }
+    for m in p.mods {
+        o.push("${m.lang.id()} ${m.name} ${rel(ws.root, m.dir)} ${rel(ws.root, m.root)} ${m.version} ${m.external} ${m.sure} ${m.space}")
+        // Installing something into a library directory changes its stamp.
+        if !under(m.dir, ws.root) { o.push(" ${stamp(m.dir)}") }
+        for a in m.deps { o.push(" ${a.name}=${a.to}") }
+        o.push("\n")
+    }
+    for c in p.classpath { o.push("${rel(ws.root, c)} ${stamp(c)}\n") }
+    std.hash.wyhash(std.bytes.of_str(o), 11)
+}
+
+/// Sum of the declarations of every name in the workspace, sorted by name.
+fn world_names(x: Index, root: str) -> Vec<(u32, u32, u8)> {
+    let rows: Vec<(u32, u32, u8)> = []
+    let dirs: Set<str> = Set.new()
+    for i in 0..x.files.len() {
+        let e = x.files[i]
+        // A removed file leaves an empty entry without a version.
+        if e.external || e.file.size == 0 && e.version == 0 { continue }
+        // The names it can be imported by, and the directories that exist because of it.
+        let b = base_of(e.path)
+        let where_ = (std.hash.wyhash(std.bytes.of_str(rel(root, e.path)), 3) & 0xffffffff).to_u32()
+        rows.push((hash(std.bytes.of_str(b[0..std.text.find(b, ".") ?? b.len()])), where_, R_NAME))
+        let d = dir_of(e.path)
+        // What the checkout itself is called is nobody's business.
+        if d != root { rows.push((hash(std.bytes.of_str(base_of(d))), where_, R_NAME)) }
+        while d.len() > root.len() && under(d, root) && dirs.insert(d.clone()) {
+            rows.push((hash(std.bytes.of_str(base_of(d))), (std.hash.wyhash(std.bytes.of_str(rel(root, d)), 4) & 0xffffffff).to_u32(), R_NAME))
+            d = dir_of(d)
+        }
+        if e.file.size == 0 { continue }
+        // Where a name is declared matters as much as how.
+        let at = (std.hash.wyhash(std.bytes.of_str(base_of(e.path)), 3) & 0xffffffff).to_u32()
+        for r in outline_of(e.file) { rows.push((r.0, (std.hash.mix64((r.1.to_u64() << 32) | at.to_u64()) & 0xffffffff).to_u32(), r.2)) }
+    }
+    rows.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(u32, u32, u8)> = []
+    for r in rows {
+        let n = out.len()
+        if n > 0 && out[n - 1].0 == r.0 { out[n - 1].1 = out[n - 1].1.wrapping_add(r.1); if r.2 > out[n - 1].2 { out[n - 1].2 = r.2 } } else { out.push(r) }
+    }
+    out
+}
+
+/// Takes in what an earlier run kept, for every file it still holds for. How many.
+pub fn Workspace.recall(mut ws: Workspace) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    ws.track = true
+    if ws.mode is .Index { return 0 }
+    let base = world_base(ws)
+    let dir = snap_dir(ws.root)
+    let mine = kept_name(ws.root, ws.langs)
+    let best = ""
+    let when: i64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.ends_with(".kept") { continue }
+        if e.name == mine { best = mine; break }
+        let st = std.sys.Fs.stat("$dir/${e.name}") ?? continue
+        if best == "" || st.modified.ns > when { best = e.name.clone(); when = st.modified.ns }
+    }
+    if best == "" { return 0 }
+    let b = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into("$dir/$best", mut b)).is_err() { return 0 }
+    let got = read_kept(b) ?? return 0
+    if got.base != base || base == 0 { return 0 }
+    for o in got.outside {
+        if stamp(o.0) != o.1 { return 0 }
+    }
+    // Names declared differently now than then.
+    let diff: Map<u32, u8> = Map.new()
+    for n in outline_diff(got.names, world_names(ws.w.x, ws.root)) { widen(mut diff, n.0, n.1) }
+    let hit: Set<u32> = Set.new()
+    if !diff.is_empty() { for f in reach(ws.w.x, diff, false) ?? return 0 { hit.insert(f) } }
+    let Kept { files, .. } = move got
+    let n: u64 = 0
+    let fresh: Map<u32, Known> = Map.new()
+    for r in move files {
+        let (path, key, diags) = move r
+        let f = ws.w.x.find("${ws.root}/$path") ?? continue
+        let e = ws.w.x.files[f.to_u64()]
+        if e.key != key || key == 0 || e.text is .Some(_) || hit.contains(f) { continue }
+        fresh.insert(f, Known { key, diags })
+        n += 1
+    }
+    ws.known = fresh
+    n
+}
+
+/// Keeps what is known for the next time.
+pub fn Workspace.keep(mut ws: Workspace) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if ws.unsaved == 0 { return false }
+    ws.unsaved = 0
+    let base = world_base(ws)
+    if base == 0 { return false }
+    let b: Vec<u8> = []
+    w64(mut b, KEPT_MAGIC)
+    w64(mut b, 0)
+    w64(mut b, base)
+    let names = world_names(ws.w.x, ws.root)
+    w32(mut b, names.len().to_u32())
+    for n in names { w32(mut b, n.0); w32(mut b, n.1); w32(mut b, n.2.to_u32()) }
+    let outs: Vec<u32> = []
+    for i in 0..ws.w.x.files.len() { let e = ws.w.x.files[i]; if e.external && e.path.starts_with("/") { outs.push(i.to_u32()) } }
+    w32(mut b, outs.len().to_u32())
+    for i in outs {
+        let p = ws.w.x.path(i)
+        wstr(mut b, p)
+        w64(mut b, stamp(p).to_u64())
+    }
+    let ids: Vec<u32> = []
+    for f in ws.known.keys_view() { ids.push(f) }
+    ids.sort_unstable()
+    w32(mut b, ids.len().to_u32())
+    for f in ids {
+        let k = ws.known.lookup(f) ?? continue
+        wstr(mut b, ws.w.x.path(f)[ws.root.len() + 1..])
+        w64(mut b, k.key)
+        w32(mut b, k.diags.len().to_u32())
+        for d in k.diags { w32(mut b, d.at); w32(mut b, d.end); w32(mut b, d.sev.to_u32()); wstr(mut b, d.code); wstr(mut b, d.msg) }
+    }
+    let sum = std.hash.wyhash(b[16..], 4)
+    for i in 0..8u64 { b[8 + i] = ((sum >> (8 * i)) & 255).to_u8() }
+    let dir = snap_dir(ws.root)
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    (try std.sys.Fs.write_atomic("$dir/${kept_name(ws.root, ws.langs)}", b)).is_ok()
+}
+
+priv fn kept_name(root: str, langs: u16) -> str { "${snap_name(root, langs)}.kept" }
+
+priv fn read_kept(b: [u8]) -> Option<Kept> {
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u64() != KEPT_MAGIC { return .None }
+    let sum = r.u64()
+    if b.len() < 16 || std.hash.wyhash(b[16..], 4) != sum { return .None }
+    let k = Kept { base: r.u64(), names: [], outside: [], files: [] }
+    for _i in 0..r.count(12) { k.names.push((r.u32(), r.u32(), (r.u32() & 3).to_u8())) }
+    for _i in 0..r.count(12) { k.outside.push((r.str(), r.u64().to_i64())) }
+    for _i in 0..r.count(16) {
+        let rel = r.str()
+        let key = r.u64()
+        let ds: Vec<Diag> = []
+        for _j in 0..r.count(20) { ds.push(Diag { at: r.u32(), end: r.u32(), sev: (r.u32() & 255).to_u8(), code: r.str(), msg: r.str() }) }
+        k.files.push((rel, key, ds))
+    }
+    if r.bad { .None } else { .Some(k) }
+}

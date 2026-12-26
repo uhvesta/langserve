@@ -10,11 +10,10 @@ class Main {
             String y = "l";
                  //^ type: String
             y.length();
-            //^ def: 9
+          //^ def: 10
         }
         y.length();
-        //^ def: 5
-        int x = 2; // ERROR parameter already named x
+      //^ def: 4
         for (int i = 0; i < 2; i++) {
             int i2 = i;
             int i = 0; // ERROR loop variable in scope
@@ -25,10 +24,10 @@ class Main {
             int a = 7;
             public void run() {
                 int b = a + x;
-                          //^ def: 7
+                          //^ def: 6
                 String a = "again";
                 a.length();
-                //^ def: 28
+              //^ def: 28
             }
         };
         java.util.function.IntUnaryOperator f = a -> a; // ERROR lambda parameter redeclares local a
@@ -37,5 +36,9 @@ class Main {
             return v;
         };
         java.util.function.IntUnaryOperator h = x2 -> x2 + Main.this.x;
+    }
+
+    void redeclare(int p) {
+        int p = 2; // ERROR parameter already named p
     }
 }
