@@ -14,7 +14,8 @@ impl<'tcx> V<'tcx> {
         let o = self.tcx.sess.source_map().lookup_byte_offset(sp.lo());
         let n = o.sf.name.prefer_local_unconditionally().to_string();
         let n = if n.starts_with('/') || n.starts_with('<') { n } else { format!("{}/{}", std::env::current_dir().unwrap().display(), n) };
-        Some((n, o.pos.0))
+        // Counted in the file as it is: the compiler counts without the CR of CRLF.
+        Some((n, o.sf.original_relative_byte_pos(sp.lo()).0))
     }
     fn emit(&mut self, id: Ident, kind: &str, def: Option<Span>, ty: String) {
         if id.span.from_expansion() || id.span.is_dummy() { return }
