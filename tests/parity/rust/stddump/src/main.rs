@@ -288,8 +288,12 @@ impl<'tcx> D<'tcx> {
         let mut done = HashSet::new();
         let mut adts: Vec<DefId> = self.path.keys().copied().collect(); adts.sort_by_key(|d| (d.krate.as_u32(), d.index.as_u32()));
         let mut inh: Vec<DefId> = vec![];
-        for d in adts { if matches!(self.tcx.def_kind(d), DefKind::Struct | DefKind::Enum | DefKind::Union) { inh.extend(self.tcx.inherent_impls(d)); } }
         let mut simp: Vec<rustc_middle::ty::fast_reject::SimplifiedType> = vec![];
+        for d in adts {
+            if matches!(self.tcx.def_kind(d), DefKind::Struct | DefKind::Enum | DefKind::Union) { inh.extend(self.tcx.inherent_impls(d)); }
+            // `impl dyn Any`.
+            if matches!(self.tcx.def_kind(d), DefKind::Trait) { inh.extend(self.tcx.inherent_impls(d)); simp.push(rustc_middle::ty::fast_reject::SimplifiedType::Trait(d)) }
+        }
         { use rustc_middle::ty::fast_reject::SimplifiedType as S; use rustc_middle::ty::Mutability::*;
           simp.extend([S::Bool, S::Char, S::Str, S::Array, S::Slice, S::Never, S::Ptr(Mut), S::Ptr(Not), S::Ref(Mut), S::Ref(Not)]);
           for i in [ty::IntTy::I8, ty::IntTy::I16, ty::IntTy::I32, ty::IntTy::I64, ty::IntTy::I128, ty::IntTy::Isize] { simp.push(S::Int(i)) }
