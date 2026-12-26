@@ -1,0 +1,303 @@
+/// Parsed files kept between runs and shared by every checkout of a repository.
+///
+/// A snapshot holds one checkout's parse results in a single file. Opening a checkout reads its
+/// own snapshot, or the newest one of the same repository: files whose size, times and inode are
+/// unchanged are taken as they are, others are read and looked up by content before being parsed.
+/// Snapshots are only ever a shortcut: a missing, foreign or damaged one costs a parse.
+namespace langserve
+
+const SNAP_MAGIC: u64 = 0x3130494c53474e4c
+/// Bump when a parser or this layout changes.
+pub const SNAP_VERSION: u64 = 2
+const SNAP_KEEP: u64 = 8
+
+struct SnapRow { rel: str, stamp: i64, key: u64, at: u64, len: u64, sum: u64 }
+
+/// Holds a file mapping: `Snapshot.close` it.
+pub linear struct Snapshot { map: std.ReadMap, rows: Vec<SnapRow>, by_rel: Map<str, u32>, by_key: Map<u64, u32>, own: bool, mtime: i64 }
+
+pub fn Snapshot.none() -> Snapshot { Snapshot { map: std.ReadMap.empty(), rows: [], by_rel: Map.new(), by_key: Map.new(), own: false, mtime: 0 } }
+
+fn w32(mut b: Vec<u8>, v: u32) { b.push_u32_le(v) }
+fn w64(mut b: Vec<u8>, v: u64) { b.push_u32_le((v & 0xffffffff).to_u32()); b.push_u32_le((v >> 32).to_u32()) }
+fn wtxt(mut b: Vec<u8>, t: Txt) { w32(mut b, t.at); w32(mut b, t.len) }
+fn wstr(mut b: Vec<u8>, s: str) { w32(mut b, s.len().to_u32()); b.push_bytes(std.bytes.of_str(s)) }
+
+/// Bounds-checked reader: past the end it yields zeros and remembers.
+struct SnapRd { b: [u8], i: u64, bad: bool }
+
+@inline fn SnapRd.u32(mut r: SnapRd) -> u32 {
+    if r.i + 4 > r.b.len { r.bad = true; return 0 }
+    let v = r.b[r.i].to_u32() | (r.b[r.i + 1].to_u32() << 8) | (r.b[r.i + 2].to_u32() << 16) | (r.b[r.i + 3].to_u32() << 24)
+    r.i += 4
+    v
+}
+fn SnapRd.u64(mut r: SnapRd) -> u64 { let a = r.u32().to_u64(); a | (r.u32().to_u64() << 32) }
+@inline fn SnapRd.txt(mut r: SnapRd, lim: u32) -> Txt {
+    let t = Txt { at: r.u32(), len: r.u32() }
+    if t.at.to_u64() + t.len.to_u64() > lim.to_u64() { r.bad = true; return Txt {} }
+    t
+}
+fn SnapRd.str(mut r: SnapRd) -> str {
+    let n = r.u32().to_u64()
+    if n > r.b.len || r.i + n > r.b.len { r.bad = true; return "" }
+    let s = std.text.from_utf8_lossy(r.b[r.i..r.i + n])
+    r.i += n
+    s
+}
+/// A count of items of at least `size` bytes each, refused when the rest cannot hold them.
+fn SnapRd.count(mut r: SnapRd, size: u64) -> u64 {
+    let n = r.u32().to_u64()
+    if n * size > r.b.len - r.i { r.bad = true; return 0 }
+    n
+}
+
+pub fn encode_file(f: File, mut b: Vec<u8>) {
+    w32(mut b, f.lang.id().to_u32())
+    w32(mut b, f.size)
+    let text = f.text.view_of()
+    w32(mut b, text.len.to_u32())
+    b.push_bytes(text)
+    wtxt(mut b, f.pkg); wtxt(mut b, f.cond)
+    w32(mut b, f.syms.len().to_u32())
+    for s in f.syms {
+        w32(mut b, s.h); w32(mut b, s.own); w32(mut b, s.parent)
+        wtxt(mut b, s.name); wtxt(mut b, s.ty); wtxt(mut b, s.tparams)
+        w32(mut b, s.at); w32(mut b, s.start); w32(mut b, s.head); w32(mut b, s.end)
+        w32(mut b, s.kind.to_u32() | (s.flags.to_u32() << 8) | (s.pmin.to_u32() << 24))
+        w32(mut b, s.pmax.to_u32())
+    }
+    w32(mut b, f.imports.len().to_u32())
+    for m in f.imports {
+        wtxt(mut b, m.path); wtxt(mut b, m.name); wtxt(mut b, m.alias)
+        w32(mut b, m.alias_h); w32(mut b, m.at); w32(mut b, m.end)
+        w32(mut b, m.level.to_u32() | (m.flags.to_u32() << 8))
+    }
+    w32(mut b, f.uses.len().to_u32())
+    for u in f.uses { w32(mut b, u) }
+    w32(mut b, f.diags.len().to_u32())
+    for d in f.diags { w32(mut b, d.at); w32(mut b, d.end); w32(mut b, d.sev.to_u32()); wstr(mut b, d.code); wstr(mut b, d.msg) }
+}
+
+pub fn decode_file(b: [u8], lang: Lang) -> Option<File> {
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u32() != lang.id().to_u32() { return .None }
+    let f = File.new(lang)
+    f.size = r.u32()
+    let n = r.count(1)
+    f.text.push_bytes(b[r.i..r.i + n])
+    r.i += n
+    let lim = n.to_u32()
+    f.pkg = r.txt(lim)
+    f.cond = r.txt(lim)
+    let ns = r.count(60)
+    f.syms = Vec.with_capacity(ns)
+    for _i in 0..ns {
+        let s = Sym { h: r.u32(), own: r.u32(), parent: r.u32(), name: r.txt(lim), ty: r.txt(lim), tparams: r.txt(lim), at: r.u32(), start: r.u32(), head: r.u32(), end: r.u32(), kind: 0 }
+        let k = r.u32()
+        s.kind = (k & 255).to_u8()
+        s.flags = ((k >> 8) & 0xffff).to_u16()
+        s.pmin = (k >> 24).to_u8()
+        s.pmax = (r.u32() & 255).to_u8()
+        if s.parent != NONE && s.parent.to_u64() >= ns { r.bad = true }
+        f.syms.push(s)
+    }
+    let ni = r.count(40)
+    for _i in 0..ni {
+        let m = Imp { path: r.txt(lim), name: r.txt(lim), alias: r.txt(lim), alias_h: r.u32(), at: r.u32(), end: r.u32() }
+        let k = r.u32()
+        m.level = (k & 255).to_u8()
+        m.flags = ((k >> 8) & 255).to_u8()
+        f.imports.push(m)
+    }
+    let nu = r.count(4)
+    f.uses = Vec.with_capacity(nu)
+    for _i in 0..nu { f.uses.push(r.u32()) }
+    let nd = r.count(20)
+    for _i in 0..nd { f.diags.push(Diag { at: r.u32(), end: r.u32(), sev: (r.u32() & 255).to_u8(), code: r.str(), msg: r.str() }) }
+    if r.bad { .None } else { .Some(f) }
+}
+
+fn pos(x: i64) -> u64 { if x < 0 { 0 } else { x.to_u64() } }
+
+/// What tells one state of a file from another without reading it.
+pub fn stamp_of(s: std.sys.Stat) -> i64 {
+    let h = std.hash.mix64(pos(s.modified.ns) ^ std.hash.mix64(s.len ^ std.hash.mix64(s.inode ^ std.hash.mix64(pos(s.changed.ns)))))
+    // Zero means unknown.
+    (h >> 1).to_i64() | 1
+}
+
+/// Names the repository a checkout belongs to: its origin, else its shared git directory, else
+/// the directory itself.
+pub fn repo_id(root: str) -> u64 needs { std.sys.Fs } {
+    let git = "$root/.git"
+    if slurp(git) is .Some(t) && t.starts_with("gitdir:") {
+        let line = std.text.split(t, "\n")[0].clone()
+        let p = line[7..].trim()
+        git = if p.starts_with("/") { p } else { "$root/$p" }
+        if slurp("$git/commondir") is .Some(c) { let d = c.trim(); git = if d.starts_with("/") { d } else { "$git/$d" } }
+    }
+    if slurp("$git/config") is .Some(c) {
+        let origin = false
+        for l in std.text.split(c, "\n") {
+            let s = l.trim()
+            if s.starts_with("[") { origin = s.contains("remote \"origin\"") }
+            else if origin && s.starts_with("url") {
+                let at = std.text.find(s, "=") ?? continue
+                let url = s[at + 1..].trim()
+                if url.ends_with(".git") { url = url[0..url.len() - 4].clone() }
+                return std.hash.wyhash(std.bytes.of_str(url), 7)
+            }
+        }
+        return std.hash.wyhash(std.bytes.of_str(std.sys.Fs.resolve(git) ?? git), 7)
+    }
+    std.hash.wyhash(std.bytes.of_str(root), 7)
+}
+
+priv fn snap_dir(root: str) -> str needs { std.sys.Fs, std.sys.Env } { "${cache_root()}/index/v$SNAP_VERSION/${repo_id(root)}" }
+priv fn snap_name(root: str, langs: u8) -> str { "${std.hash.wyhash(std.bytes.of_str(root), 9)}-$langs.snap" }
+
+pub fn open_snapshot(root: str, langs: u8) -> Snapshot needs { std.sys.Fs, std.sys.Env } {
+    let dir = snap_dir(root)
+    let mine = snap_name(root, langs)
+    let best = ""
+    let when: i64 = 0
+    let own = false
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.ends_with(".snap") { continue }
+        let st = std.sys.Fs.stat("$dir/${e.name}") ?? continue
+        if e.name == mine { best = mine; when = st.modified.ns; own = true; break }
+        if best == "" || st.modified.ns > when { best = e.name.clone(); when = st.modified.ns }
+    }
+    if best == "" { return Snapshot.none() }
+    read_snapshot("$dir/$best", own, when) ?? Snapshot.none()
+}
+
+pub fn Snapshot.close(move s: Snapshot) needs { std.sys.Fs } {
+    let Snapshot { map, .. } = move s
+    let _ = try std.ReadMap.close(move map)
+}
+
+pub fn read_snapshot(path: str, own: bool, mtime: i64) -> Option<Snapshot> needs { std.sys.Fs } {
+    let m: Option<std.ReadMap> = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))
+    if move m is .Some(map) {
+        let toc = read_toc(map.view_of())
+        if move toc is .Some(rows) {
+            let s = Snapshot { map, rows, by_rel: Map.new(), by_key: Map.new(), own, mtime }
+            for i in 0..s.rows.len() {
+                s.by_key.insert(s.rows[i].key, i.to_u32())
+                s.by_rel.insert(s.rows[i].rel.clone(), i.to_u32())
+            }
+            return .Some(s)
+        }
+        let _ = try std.ReadMap.close(move map)
+    }
+    .None
+}
+
+priv fn read_toc(b: [u8]) -> Option<Vec<SnapRow>> {
+    let rows: Vec<SnapRow> = []
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u64() != SNAP_MAGIC || r.u64() != SNAP_VERSION { return .None }
+    let toc = r.u64()
+    let sum = r.u64()
+    if r.bad || toc < 32 || toc > b.len || std.hash.wyhash(b[toc..], 1) != sum { return .None }
+    r.i = toc
+    let n = r.count(44)
+    for _i in 0..n {
+        let rel = r.str()
+        let w = SnapRow { rel, stamp: (r.u64() & 0x7fffffffffffffff).to_i64(), key: r.u64(), at: r.u64(), len: r.u64(), sum: r.u64() }
+        if r.bad || w.at > toc || w.len > toc - w.at { return .None }
+        rows.push(w)
+    }
+    .Some(rows)
+}
+
+pub fn Snapshot.len(s: Snapshot) -> u64 { s.rows.len() }
+
+priv fn Snapshot.take(s: Snapshot, i: u32, lang: Lang) -> Option<File> {
+    let w = s.rows[i.to_u64()]
+    let b = s.map.view_of()
+    if w.at + w.len > b.len { return .None }
+    let blob = b[w.at..w.at + w.len]
+    if std.hash.wyhash(blob, 2) != w.sum { return .None }
+    decode_file(blob, lang)
+}
+
+/// Loads or parses `paths` on every core.
+pub fn load_all(root: str, paths: [str], s: Snapshot) -> Vec<Parsed> needs { std.sys.Fs, std.tasks.Tasks } {
+    let step: u64 = 32
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < paths.len() { starts.push(i); i += step }
+    let skip = root.len() + 1
+    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { at =>
+        let sc = Scratch.new()
+        let buf = std.bytes.Bytes.new()
+        let out: Vec<Parsed> = []
+        let end = if at + step < paths.len() { at + step } else { paths.len() }
+        for k in at..end {
+            let path = paths[k]
+            let lang = detect(base_of(path)) ?? continue
+            let st = std.sys.Fs.stat(path) ?? continue
+            if st.len > MAX_FILE { continue }
+            let stamp = stamp_of(st)
+            // A file written in the last moments before the snapshot may have changed again
+            // within one clock tick, so it is read again.
+            if s.own && st.modified.ns < s.mtime - 2000000000 && path.len() > skip && s.by_rel.lookup_str(path[skip..]) is .Some(r) && s.rows[r.to_u64()].stamp == stamp {
+                if s.take(r, lang) is .Some(f) { out.push(Parsed { path: path.clone(), file: f, key: s.rows[r.to_u64()].key, stamp, reused: true }); continue }
+            }
+            buf.clear()
+            if (try std.sys.Fs.read_into(path, mut buf)).is_err() { continue }
+            let key = std.hash.wyhash(buf, lang.id().to_u64())
+            if s.by_key.lookup(key) is .Some(r) && s.take(r, lang) is .Some(f) && f.size.to_u64() == buf.len() {
+                out.push(Parsed { path: path.clone(), file: f, key, stamp, reused: true })
+                continue
+            }
+            out.push(Parsed { path: path.clone(), file: parse(lang, buf, false, mut sc), key, stamp })
+        }
+        out
+    })
+    let all: Vec<Parsed> = Vec.with_capacity(paths.len())
+    for p in move parts { all.append_move(move p) }
+    all
+}
+
+/// Writes the index's own files as this checkout's snapshot, and drops the oldest snapshots of
+/// the repository beyond a few. Answers whether it was written.
+pub fn save_snapshot(root: str, langs: u8, x: Index) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let ids: Vec<u32> = []
+    for i in 0..x.files.len() { if !x.files[i].external && x.files[i].text is .None && x.files[i].version != 0 && under(x.files[i].path, root) { ids.push(i.to_u32()) } }
+    let parts = std.tasks.par_map_dynamic(ids.view_of(), 64, { i =>
+        let b: Vec<u8> = []
+        encode_file(x.files[i.to_u64()].file, mut b)
+        let sum = std.hash.wyhash(b, 2)
+        (b, sum)
+    })
+    let out: Vec<u8> = []
+    w64(mut out, SNAP_MAGIC); w64(mut out, SNAP_VERSION); w64(mut out, 0); w64(mut out, 0)
+    let toc: Vec<u8> = []
+    w32(mut toc, ids.len().to_u32())
+    for k in 0..ids.len() {
+        let e = x.files[ids[k].to_u64()]
+        wstr(mut toc, e.path[root.len() + 1..])
+        w64(mut toc, pos(e.version)); w64(mut toc, e.key); w64(mut toc, out.len()); w64(mut toc, parts[k].0.len()); w64(mut toc, parts[k].1)
+        out.push_bytes(parts[k].0)
+    }
+    let at = out.len()
+    let sum = std.hash.wyhash(toc, 1)
+    out.push_bytes(toc)
+    for i in 0..8u64 {
+        out[16 + i] = ((at >> (8 * i)) & 255).to_u8()
+        out[24 + i] = ((sum >> (8 * i)) & 255).to_u8()
+    }
+    let dir = snap_dir(root)
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    let name = snap_name(root, langs)
+    if (try std.sys.Fs.write_atomic("$dir/$name", out)).is_err() { return false }
+    let old: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(dir) ?? [] { if e.name.ends_with(".snap") && e.name != name { let st = std.sys.Fs.stat("$dir/${e.name}") ?? continue; old.push((st.modified.ns, e.name.clone())) } }
+    old.sort_by { a, b => b.0.cmp(a.0) }
+    for i in SNAP_KEEP - 1..old.len() { let _ = try std.sys.Fs.remove("$dir/${old[i].1}") }
+    true
+}

@@ -79,7 +79,7 @@ pub fn Workspace.settle<R>(mut ws: Workspace, f: |mut Q| -> R) -> R needs { std.
 }
 
 /// Finds and indexes everything under `root`.
-pub fn Workspace.open(root: str, mode: Mode, langs: u8) -> Workspace needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+pub fn Workspace.open(root: str, mode: Mode, langs: u8, use_cache: bool = false) -> Workspace needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
     let ws = Workspace.new()
     ws.w.closed = false
     ws.root = root.clone()
@@ -91,14 +91,17 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u8) -> Workspace needs { std
     let t1 = std.perf.now_ns()
     ws.stats.walk_ns = t1 - t0
     let Found { sources, manifests } = move found
-    let ps = parse_all(sources)
+    let snap = if use_cache { open_snapshot(root, langs) } else { Snapshot.none() }
+    let ps = load_all(root, sources, snap)
+    Snapshot.close(move snap)
     let t2 = std.perf.now_ns()
     ws.stats.parse_ns = t2 - t1
     ws.stats.files = ps.len()
     for p in move ps {
-        let Parsed { path, file, key } = move p
+        let Parsed { path, file, key, stamp, reused } = move p
         ws.stats.bytes += file.size.to_u64()
-        let _ = ws.w.x.put(path, move file, false, .None, 0, key)
+        if reused { ws.stats.cached += 1 }
+        let _ = ws.w.x.put(path, move file, false, .None, stamp, key)
     }
     ws.manifests = manifests
     let t3 = std.perf.now_ns()
@@ -106,6 +109,48 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u8) -> Workspace needs { std
     if mode != .Index { ws.rescan() }
     ws.stats.project_ns = std.perf.now_ns() - t3
     ws
+}
+
+/// Stores the parse results for the next run and for other checkouts, when enough is new.
+pub fn Workspace.save(ws: Workspace) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    if ws.stats.files < ws.stats.cached + 1 + ws.stats.files / 50 { return false }
+    save_snapshot(ws.root, ws.langs, ws.w.x)
+}
+
+/// Brings the index up to date with the disk: new, changed and deleted files. Answers how many.
+pub fn Workspace.sync(mut ws: Workspace) -> u64 needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let Found { sources, manifests } = discover(ws.root, ws.langs)
+    let x: Index = ws.w.x
+    let stale = std.tasks.par_map_dynamic(sources.view_of(), 64, { p =>
+        if x.find(p) is .Some(f) {
+            let e = x.files[f.to_u64()]
+            if e.text is .Some(_) { return false }
+            let st = std.sys.Fs.stat(p) ?? return true
+            stamp_of(st) != e.version
+        } else { true }
+    })
+    let todo: Vec<str> = []
+    for i in 0..sources.len() { if stale[i] { todo.push(sources[i].clone()) } }
+    let gone: Vec<str> = []
+    let here: Set<str> = Set.new()
+    for s in sources { here.insert(s.clone()) }
+    for e in ws.w.x.files { if !e.external && e.text is .None && e.version != 0 && !here.contains(e.path) { gone.push(e.path.clone()) } }
+    let n = todo.len() + gone.len()
+    let builds = manifests != ws.manifests
+    for p in todo { let b = base_of(p); if b == "MODULE.bazel" || b == "WORKSPACE" || b.ends_with(".bazel") { builds = true } }
+    let none = Snapshot.none()
+    let fresh = load_all(ws.root, todo, none)
+    Snapshot.close(move none)
+    for p in move fresh {
+        let Parsed { path, file, key, stamp, .. } = move p
+        if ws.w.x.find(path) is .Some(f) { let _ = ws.w.texts.remove(f) }
+        let _ = ws.w.x.put(path, move file, false, .None, stamp, key)
+    }
+    for p in gone { ws.w.x.remove(p) }
+    if n > 0 { ws.w.tried.clear() }
+    ws.manifests = manifests
+    if builds && !(ws.mode is .Index) { ws.rescan() }
+    n
 }
 
 /// Reads the build files again.
@@ -351,6 +396,54 @@ priv fn ws_read(w: World, f: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if e.text is .Some(t) { return .Some(t.clone()) }
     let b = std.bytes.Bytes.new()
     if (try std.sys.Fs.read_into(e.path, mut b)).is_err() { .None } else { .Some(b.view_of().to_vec()) }
+}
+
+pub struct Caller { pub from: Ref, pub sites: Vec<Loc>, pub sure: bool }
+
+/// Declarations that use `target`, with the places they do.
+pub fn Workspace.callers(mut ws: Workspace, target: Ref) -> Vec<Caller> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<Caller> = []
+    let own = ws.w.x.loc(target)
+    for u in ws.uses_of(target) {
+        if u.loc == own { continue }
+        let f = ws.w.x.find(u.loc.path) ?? continue
+        let from = ws.w.x.around(f, u.loc.at)
+        if from.sym == NONE { continue }
+        let at = out.len()
+        for i in 0..out.len() { if out[i].from == from { at = i; break } }
+        if at < out.len() { out[at].sites.push(u.loc.clone()); if u.sure { out[at].sure = true } } else { out.push(Caller { from, sites: [u.loc.clone()], sure: u.sure }) }
+    }
+    out
+}
+
+/// The declaration named at `pos`, following the definition when `pos` is a use.
+pub fn Workspace.symbol_at(mut ws: Workspace, path: str, pos: u32) -> Option<Ref> needs { std.sys.Fs } {
+    let f = ws.w.x.find(path) ?? return .None
+    let r = ws.settle({ q => q.use_target(f, pos).0 })
+    if r.file == NONE { .None } else { .Some(r) }
+}
+
+/// Forgets what was looked for and not found, and reopens the class path, after the project model
+/// changed.
+pub fn Workspace.reset_paths(mut ws: Workspace) {
+    ws.w.tried.clear()
+    ws.jars.clear()
+    ws.jars_open = false
+}
+
+/// Uses of the name at `pos` within its own file.
+pub fn Workspace.uses_here(mut ws: Workspace, path: str, pos: u32) -> Vec<Use> needs { std.sys.Fs } {
+    let f = ws.w.x.find(path) ?? return []
+    ws.settle({ q =>
+        let got = q.use_target(f, pos)
+        if got.0.file == NONE { got.1 } else {
+            let out: Vec<Use> = []
+            if q.doc(f) is .Some(d) { let h = q.w.x.sym(got.0).h; q.uses_in(d, got.0, h, mut out) }
+            let sure: Vec<Use> = []
+            for u in out { if u.sure { sure.push(Use { loc: u.loc.clone(), sure: true }) } }
+            sure
+        }
+    })
 }
 
 /// How one identifier resolved, for measuring the resolver against a compiler's answers.
