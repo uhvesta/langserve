@@ -9,6 +9,9 @@ pub struct Server {
     pub perf: str = ""
     /// The level was given with the command or by the editor, so the project's file has no say.
     fixed: bool = false
+    /// What the editor said about hints on failures, and whether it can be told to ask again.
+    hints: Option<adapters.ErrorHints> = .None
+    renews: bool = false
     /// Background steps in a row that finished nothing.
     stuck: u32 = 0
     /// How many files the next step takes: fewer when messages cut the last one short.
@@ -360,9 +363,12 @@ fn Server.initialize(mut s: Server, id: std.json.Value, p: std.json.Value) needs
     if conf.mode != "" && langserve.Mode.parse(conf.mode) is .Some(m) { mode = m }
     if langserve.Mode.parse(jstr(p, "initializationOptions.mode")) is .Some(m) { mode = m }
     if adapters.py_checks(jstr(p, "initializationOptions.python.checks")) is .Some(all) { conf.py_all = all }
+    if adapters.rust_checks(jstr(p, "initializationOptions.rust.checks")) is .Some(off) { conf.rust_off = off }
     s.root = root
     s.mode = mode
     s.t.conf = conf
+    s.renews = jbool(p, "capabilities.workspace.inlayHint.refreshSupport")
+    s.take_hints(jstr(p, "initializationOptions.hints.errors"))
     s.pending = true
     let enc = if s.utf8 { "utf-8" } else { "utf-16" }
     s.reply(id, "{\"capabilities\":{\"positionEncoding\":\"$enc\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"implementationProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\",\"/\",\"@\",\"#\",\"(\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"renameProvider\":{\"prepareProvider\":true},\"callHierarchyProvider\":true,\"inlayHintProvider\":true,\"documentLinkProvider\":{},\"foldingRangeProvider\":true,\"selectionRangeProvider\":true,\"typeHierarchyProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},\"semanticTokensProvider\":{\"legend\":$LEGEND,\"full\":true,\"range\":true},\"executeCommandProvider\":{\"commands\":[\"langserve.build\",\"langserve.status\"]}},\"serverInfo\":{\"name\":\"langserve\",\"version\":\"$VERSION\"}}")
@@ -571,6 +577,11 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
             s.affected()
         }
         "textDocument/didSave" => { s.affected(); if s.t.ws.mode is .Build || s.t.ws.mode is .Auto { s.want_build = true } }
+        "workspace/didChangeConfiguration" => {
+            let k = jstr(p, "settings.langserve.hints.errors")
+            s.take_hints(if k == "" { jstr(p, "settings.hints.errors") } else { k })
+            s.renew_hints()
+        }
         "workspace/didChangeWatchedFiles" => {
             let builds = false
             for c in jlist(p, "changes") {
@@ -584,6 +595,8 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
                 let perf = s.t.conf.performance.clone()
                 s.t.conf = adapters.read_config(s.t.ws.root)
                 if s.fixed { s.t.conf.performance = perf }
+                if s.hints is .Some(h) { s.t.conf.error_hints = h }
+                s.renew_hints()
                 s.t.ws.w.perf = langserve.Perf.parse(s.t.conf.performance) ?? .Balanced
                 for e in s.t.conf.errors.clone() { s.notify("window/showMessage", "{\"type\":2,\"message\":${std.json.encode(e)}}") }
                 if !(s.t.ws.w.perf is .Instant) { s.t.ws.ahead = langserve.Ahead {} }
@@ -780,8 +793,20 @@ fn Server.rename(mut s: Server, id: std.json.Value, p: std.json.Value) needs { s
     if maybe > 0 { s.notify("window/showMessage", "{\"type\":2,\"message\":\"$maybe possible use(s) could not be resolved and were left alone\"}") }
 }
 
-/// After a function's signature: failures it can have that its declaration does not say.
+/// Takes `hints.errors` of an editor's settings, which goes before the project's.
+fn Server.take_hints(mut s: Server, k: str) {
+    if k == "" { return }
+    if adapters.ErrorHints.parse(k) is .Some(h) { s.t.conf.error_hints = h.clone(); s.hints = .Some(h) }
+    else { s.notify("window/showMessage", "{\"type\":2,\"message\":${std.json.encode("langserve: unknown hints.errors '$k' (off, functions or calls)")}}") }
+}
+
+/// The editor asks again for the hints it shows.
+fn Server.renew_hints(mut s: Server) { if s.renews { s.out.push("{\"jsonrpc\":\"2.0\",\"id\":\"hints\",\"method\":\"workspace/inlayHint/refresh\"}") } }
+
+/// Failures, where the client wants them: after a function's signature those its declaration does
+/// not say, and after each call those that can come out of it.
 fn Server.inlay(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
+    if s.t.conf.error_hints is .Off { s.reply(id, "[]"); return }
     let path = path_of(jstr(p, "textDocument.uri"))
     let f = s.t.ws.w.x.find(path) ?? { s.reply(id, "[]"); return }
     let src = s.t.ws.text(path) ?? []
@@ -803,6 +828,13 @@ fn Server.inlay(mut s: Server, id: std.json.Value, p: std.json.Value) needs { st
         let q = ls.point(src, at.to_u32(), s.utf8)
         if o.len() > 1 { o.push(",") }
         o.push("{\"position\":{\"line\":${q.0},\"character\":${q.1}},\"label\":${std.json.encode(names[i])},\"paddingLeft\":true}")
+    }
+    if s.t.conf.error_hints is .Calls {
+        for c in s.t.ws.settle({ q => q.call_fails(f, a, b) }) {
+            let q = ls.point(src, c.end, s.utf8)
+            if o.len() > 1 { o.push(",") }
+            o.push("{\"position\":{\"line\":${q.0},\"character\":${q.1}},\"label\":${std.json.encode(c.label)},\"tooltip\":${std.json.encode(c.detail)},\"paddingLeft\":true}")
+        }
     }
     o.push("]")
     s.reply(id, o)

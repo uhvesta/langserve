@@ -2,12 +2,15 @@ package langserve;
 
 import java.io.*;
 import java.lang.reflect.Method;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import javax.tools.*;
+import com.sun.source.util.JavacTask;
 import org.gradle.tooling.*;
 import org.gradle.tooling.model.idea.*;
 
@@ -16,7 +19,7 @@ import org.gradle.tooling.model.idea.*;
  * Redirects System.out to System.err immediately so Gradle/SLF4J logging can
  * never corrupt the JSON-RPC stdout channel.
  *
- * Methods: ping, gradle.model, gradle.compile, jdi.info, shutdown.
+ * Methods: ping, gradle.model, gradle.compile, javac.process, javac.plugins, jdi.info, shutdown.
  */
 public class RpcServer {
     private final Map<String, ProjectConnection> conns = new LinkedHashMap<>();
@@ -92,13 +95,17 @@ public class RpcServer {
                 res.put("pong", Boolean.TRUE);
                 res.put("javaVersion", System.getProperty("java.version", ""));
                 res.put("pid", Long.valueOf(ProcessHandle.current().pid()));
-                res.put("capabilities", Arrays.asList("gradle.model", "gradle.compile", "gradle.diagnose-single-pass", "gradle.cancel", "jdi.info"));
+                res.put("capabilities", Arrays.asList("gradle.model", "gradle.compile", "gradle.diagnose-single-pass", "gradle.cancel", "javac.process", "javac.plugins", "jdi.info"));
                 return res;
             }
             case "gradle.model":
                 return gradleModel(params);
             case "gradle.compile":
                 return gradleCompile(params);
+            case "javac.process":
+                return javacProcess(params);
+            case "javac.plugins":
+                return javacPlugins(params);
             case "jdi.info":
                 return jdiInfo();
             default:
@@ -404,6 +411,153 @@ public class RpcServer {
         res.put("timedOut", Boolean.valueOf(timedOut));
         res.put("stdout", outBuf.toString(StandardCharsets.UTF_8));
         res.put("stderr", errBuf.toString(StandardCharsets.UTF_8));
+        return res;
+    }
+
+    private static List<String> filterJavacOpts(List<String> raw, boolean allowPlugin) {
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < raw.size(); i++) {
+            String o = raw.get(i);
+            if (o == null || o.isEmpty()) continue;
+            if (o.startsWith("-A") || o.equals("--enable-preview") || o.startsWith("-Xlint")
+                || (allowPlugin && o.startsWith("-Xplugin:"))) {
+                out.add(o);
+            } else if ((o.equals("-processor") || o.equals("--release") || o.equals("-source") || o.equals("-target"))
+                && i + 1 < raw.size()) {
+                out.add(o);
+                out.add(raw.get(++i));
+            }
+        }
+        return out;
+    }
+
+    private static List<Map<String, Object>> collectDiagnostics(DiagnosticCollector<JavaFileObject> diags) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            JavaFileObject src = d.getSource();
+            m.put("file", src != null ? src.getName() : "");
+            m.put("line", Long.valueOf(d.getLineNumber()));
+            m.put("col", Long.valueOf(d.getColumnNumber()));
+            m.put("kind", d.getKind() != null ? d.getKind().name().toLowerCase(Locale.ROOT) : "error");
+            m.put("code", d.getCode() != null ? d.getCode() : "");
+            m.put("message", d.getMessage(Locale.ROOT));
+            out.add(m);
+        }
+        return out;
+    }
+
+    private Map<String, Object> javacProcess(Map<String, Object> params) throws IOException {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) throw new IllegalStateException("no system JavaCompiler (jdk.compiler missing)");
+        List<String> files = asStringList(params.get("files"));
+        List<String> cp = asStringList(params.get("classpath"));
+        List<String> pp = asStringList(params.get("processorPath"));
+        List<String> rawOpts = asStringList(params.get("options"));
+        String outDir = asString(params.get("outDir"), "");
+        if (outDir.isEmpty()) throw new IllegalArgumentException("missing outDir");
+        Path outPath = Paths.get(outDir);
+        Path clsPath = outPath.resolve(".cls");
+        Files.createDirectories(outPath);
+        Files.createDirectories(clsPath);
+
+        List<String> opts = new ArrayList<>();
+        opts.add("-proc:only");
+        opts.add("-s");
+        opts.add(outPath.toAbsolutePath().toString());
+        opts.add("-d");
+        opts.add(clsPath.toAbsolutePath().toString());
+        if (!cp.isEmpty()) {
+            opts.add("-cp");
+            opts.add(String.join(File.pathSeparator, cp));
+        }
+        if (!pp.isEmpty()) {
+            opts.add("-processorpath");
+            opts.add(String.join(File.pathSeparator, pp));
+        }
+        opts.addAll(filterJavacOpts(rawOpts, false));
+
+        DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+        StringWriter logBuf = new StringWriter();
+        boolean ok = false;
+        try (StandardJavaFileManager fm = compiler.getStandardFileManager(diags, Locale.ROOT, StandardCharsets.UTF_8)) {
+            Iterable<? extends JavaFileObject> units = fm.getJavaFileObjectsFromStrings(files);
+            JavaCompiler.CompilationTask task = compiler.getTask(logBuf, fm, diags, opts, null, units);
+            ok = Boolean.TRUE.equals(task.call());
+        }
+        List<String> generated = new ArrayList<>();
+        try (java.util.stream.Stream<Path> walk = Files.walk(outPath)) {
+            walk.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".java"))
+                .sorted()
+                .forEach(p -> generated.add(p.toAbsolutePath().toString()));
+        }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("ok", Boolean.valueOf(ok));
+        res.put("generatedDir", outPath.toAbsolutePath().toString());
+        res.put("generatedFiles", generated);
+        res.put("diagnostics", collectDiagnostics(diags));
+        if (logBuf.getBuffer().length() > 0) res.put("output", logBuf.toString());
+        return res;
+    }
+
+    private static final class DiscardJavaFileObject extends SimpleJavaFileObject {
+        DiscardJavaFileObject(String name) {
+            super(URI.create("mem:///" + name.replace('\\', '/').replaceAll("[^A-Za-z0-9._/$\\-]", "_")), Kind.CLASS);
+        }
+        @Override
+        public OutputStream openOutputStream() {
+            return OutputStream.nullOutputStream();
+        }
+    }
+
+    private static final class DiscardFileManager extends ForwardingJavaFileManager<StandardJavaFileManager> {
+        DiscardFileManager(StandardJavaFileManager delegate) {
+            super(delegate);
+        }
+        @Override
+        public JavaFileObject getJavaFileForOutput(Location location, String className, JavaFileObject.Kind kind, FileObject sibling) {
+            if (location == StandardLocation.CLASS_OUTPUT) {
+                return new DiscardJavaFileObject(className.replace('.', '/') + kind.extension);
+            }
+            return new DiscardJavaFileObject(className.replace('.', '/') + ".out");
+        }
+    }
+
+    private Map<String, Object> javacPlugins(Map<String, Object> params) throws IOException {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) throw new IllegalStateException("no system JavaCompiler (jdk.compiler missing)");
+        List<String> files = asStringList(params.get("files"));
+        List<String> cp = asStringList(params.get("classpath"));
+        List<String> pp = asStringList(params.get("processorPath"));
+        List<String> rawOpts = asStringList(params.get("options"));
+
+        List<String> opts = new ArrayList<>();
+        opts.add("-proc:none");
+        if (!cp.isEmpty()) {
+            opts.add("-cp");
+            opts.add(String.join(File.pathSeparator, cp));
+        }
+        if (!pp.isEmpty()) {
+            opts.add("-processorpath");
+            opts.add(String.join(File.pathSeparator, pp));
+        }
+        opts.addAll(filterJavacOpts(rawOpts, true));
+
+        DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+        StringWriter logBuf = new StringWriter();
+        boolean ok = false;
+        try (StandardJavaFileManager baseFm = compiler.getStandardFileManager(diags, Locale.ROOT, StandardCharsets.UTF_8);
+             DiscardFileManager fm = new DiscardFileManager(baseFm)) {
+            Iterable<? extends JavaFileObject> units = baseFm.getJavaFileObjectsFromStrings(files);
+            JavacTask task = (JavacTask) compiler.getTask(logBuf, fm, diags, opts, null, units);
+            task.parse();
+            task.analyze();
+            ok = diags.getDiagnostics().stream().noneMatch(d -> d.getKind() == Diagnostic.Kind.ERROR);
+        }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("ok", Boolean.valueOf(ok));
+        res.put("diagnostics", collectDiagnostics(diags));
+        if (logBuf.getBuffer().length() > 0) res.put("output", logBuf.toString());
         return res;
     }
 
