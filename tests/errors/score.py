@@ -6,6 +6,7 @@ A DIR is one project or a tree of them (default: every one next to this file and
 - `// ERROR reason` at the end of a line: it must be reported, and lines without it must not be.
 - `//^ type: T` below a line: the type shown for what the caret points at.
 In Markdown the comments are `<!-- ERROR reason -->` and `<!-- ^ type: T -->`.
+- `expected_graph.json`: the Bazel module graph, counted as a definition.
 - `//^ def: 12` or `//^ def: other.go:12`: where its definition is.
 """
 import collections, concurrent.futures, json, os, re, subprocess, sys
@@ -14,7 +15,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 args = [a for a in sys.argv[1:] if a != "-v"]
 loud = "-v" in sys.argv
 tool = os.path.abspath(args[0])
-ENDS = (".go", ".py", ".pyi", ".rs", ".java", ".bzl", ".bazel", ".tf", ".tofu", ".tfvars", ".hcl", ".md", ".yaml", ".yml", ".tpl", ".json", ".jsonc", ".toml", ".sh", ".bash", ".bats", "BUILD", "WORKSPACE")
+ENDS = (".go", ".py", ".pyi", ".rs", ".java", ".bzl", ".scl", ".bazel", ".tf", ".tofu", ".tfvars", ".hcl", ".md", ".yaml", ".yml", ".tpl", ".json", ".jsonc", ".toml", ".sh", ".bash", ".bats", "BUILD", "WORKSPACE")
 
 
 def projects(top):
@@ -52,6 +53,35 @@ def lsp(root, asks):
     return got
 
 
+def module_graph(root, want, env):
+    """Which Bazel module depends on which, as `bazel mod graph` says and as we do, without bazel_tools."""
+    edges = set()
+    def walk(n):
+        for x in n.get("dependencies", []):
+            edges.add((n["key"], x["key"]))
+            walk(x)
+    walk(want)
+    # Bazel shows a cycle once, without the edge that closes it.
+    out = subprocess.run([tool, "bazel", "--root", root], capture_output=True, text=True, env=env, timeout=60).stdout
+    key, deps, now = {}, {}, None
+    for l in out.split("\n"):
+        if l.startswith("    @"):
+            if now: deps[now].append(l.split(" -> @@")[1])
+        elif l.startswith("1 "):
+            _, now, version = l.split(" ")[:3]
+            deps[now] = []
+            key[now] = "<root>" if now == "<root>" else "%s@%s" % (now.split("+")[0], "_" if version == "-" else version)
+        else: now = None  # a workspace inside this one
+    got, todo, seen = set(), [("<root>", ())], set()
+    while todo:
+        m, above = todo.pop()
+        for x in deps.get(m, []):
+            if x in ("", m, "bazel_tools") or x not in key or x in above: continue
+            got.add((key[m], key[x]))
+            if x not in seen: seen.add(x); todo.append((x, above + (m,)))
+    return edges, got
+
+
 def squash(t): return re.sub(r"\s+", "", t)
 
 
@@ -81,6 +111,12 @@ def judge(d):
     r["false"] = len(got.keys() - want.keys())
     for k in sorted(got.keys() - want.keys()): notes.append("false   %s:%d %s" % (*k, got[k]))
     for k in sorted(want.keys() - got.keys()): notes.append("missed  %s:%d %s" % (*k, want[k]))
+    graph = os.path.join(d, "expected_graph.json")
+    if os.path.exists(graph):
+        r["def"] += 1
+        want_edges, got_edges = module_graph(d, json.load(open(graph)), env)
+        if want_edges == got_edges: r["def_ok"] += 1
+        else: notes.append("graph   missing %s, extra %s" % (sorted(want_edges - got_edges), sorted(got_edges - want_edges)))
     answers = lsp(d, asks) if asks else {}
     for i, (p, line, col, kind, right) in enumerate(asks):
         a = answers.get(i)

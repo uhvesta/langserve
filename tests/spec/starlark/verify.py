@@ -30,13 +30,13 @@ BOILERPLATE = re.compile(
 
 # summaries Bazel prints next to an error it has already located
 SUMMARY = re.compile(r'^ERROR: (package contains errors|error loading package \'[^\']*\': malformed load statements|'
-                     r'error loading package \'[^\']*\': (compilation|initialization) of module|Skipping |Error computing the main repository mapping: error executing MODULE|Error computing the main repository mapping: syntax error in MODULE|error evaluating module extension |'
+                     r'error loading package \'[^\']*\': (compilation|initialization) of module|error loading package \'[^\']*\': module \'[^\']*\' has invalid load statements|error evaluating REPO.bazel file|Skipping |Error computing the main repository mapping: error executing MODULE|Error computing the main repository mapping: syntax error in MODULE|error evaluating module extension |'
                      r'error loading package \'[^\']*\': file \S+ contains \.bzl load visibility violations|/\S+/BUILD(\.bazel)?: no such target |no such package )')
 
 
 def is_source(name):
     b = os.path.basename(name)
-    return b in ('BUILD', 'BUILD.bazel', 'MODULE.bazel', 'REPO.bazel') or name.endswith(('.bzl', '.MODULE.bazel'))
+    return b in ('BUILD', 'BUILD.bazel', 'MODULE.bazel', 'REPO.bazel') or name.endswith(('.bzl', '.scl', '.MODULE.bazel'))
 
 
 def sources(root):
