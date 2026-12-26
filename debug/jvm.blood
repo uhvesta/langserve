@@ -1,7 +1,7 @@
 /// Java debugging: answers the same requests as a debug adapter, by talking to the JVM directly.
 namespace debugger
 
-const J_CAPS: str = r#"{"supportsConfigurationDoneRequest":true,"supportsFunctionBreakpoints":true,"supportsConditionalBreakpoints":true,"supportsHitConditionalBreakpoints":true,"supportsLogPoints":true,"supportsSetExpression":true,"exceptionBreakpointFilters":[{"filter":"uncaught","label":"Uncaught exceptions","default":true},{"filter":"caught","label":"Caught exceptions","default":false}]}"#
+const J_CAPS: str = r#"{"supportsConfigurationDoneRequest":true,"supportsFunctionBreakpoints":true,"supportsConditionalBreakpoints":true,"supportsHitConditionalBreakpoints":true,"supportsLogPoints":true,"supportsSetExpression":true,"exceptionBreakpointFilters":[{"filter":"unhandled","label":"Not caught by a test"},{"filter":"uncaught","label":"Uncaught exceptions","default":true},{"filter":"caught","label":"Caught exceptions","default":false}]}"#
 
 fn Session.java(mut s: Session, command: str, args: std.json.Value) -> std.json.Value needs { std.sys.Host } fails { Fault } {
     match command {
@@ -46,6 +46,13 @@ fn Session.java(mut s: Session, command: str, args: std.json.Value) -> std.json.
             let v = s.jassign(text_of(args, "expression"), text_of(args, "value"), t, d)?
             s.jshow("", v)
         },
+        "watch" => s.jwatch(args)?,
+        "unwatch" => {
+            let id = int_of(args, "id").to_u64()
+            s.jclear(21, id)
+            s.jvm.watches = [w.clone() for w in s.jvm.watches if w.id != id]
+            .Null
+        },
         "disconnect" => {
             if s.jvm.up {
                 if bool_at(args, "terminateDebuggee") ?? true { let b = std.bytes.Bytes.new(); b.push_u32_be(143); let _ = try s.jcall(1, 10, b) }
@@ -60,6 +67,12 @@ fn Session.java(mut s: Session, command: str, args: std.json.Value) -> std.json.
 
 fn Session.jroots(mut s: Session, args: std.json.Value) {
     for p in strs_of(args, "sourcePaths") { s.jvm.roots.push(p.clone()) }
+    // Where Maven and Gradle keep the source of what is on the class path.
+    for c in strs_of(args, "classpath") {
+        for mark in ["/target/", "/build/", "/out/", "/bin/"] {
+            if (try "$c/".find(mark)) is .Ok(i) { let top = "$c/"[..i].clone(); for p in ["/src/main/java", "/src/test/java", "/src", ""] { let r = "$top$p"; if !s.jvm.roots.contains(r) { s.jvm.roots.push(r) } } }
+        }
+    }
     for p in ["", "/src/main/java", "/src/test/java", "/src", "/java", "/javatests"] { s.jvm.roots.push("${s.cwd}$p") }
 }
 
@@ -99,7 +112,7 @@ fn Session.jlaunch(mut s: Session, args: std.json.Value) needs { std.sys.Host } 
         std.sys.Fs.make_dir_all(out) ?? ()
         let javac = std.sys.which("javac", .BinaryOnly) ?? fail Fault { msg: "javac is not installed; install a JDK or launch a compiled class" }
         let c = std.sys.command(javac)
-        for a in ["-g", "-d", out.clone(), "-sourcepath", root.clone()] { c.args.push(a.clone()) }
+        for a in ["-J-XX:TieredStopAtLevel=1", "-J-Xshare:auto", "-proc:none", "-g", "-d", out.clone(), "-sourcepath", root.clone()] { c.args.push(a.clone()) }
         if cp.len() > 0 { c.args.push("-cp"); c.args.push(std.text.join(cp, ":")) }
         c.args.push(program.clone())
         c.cwd = s.cwd.clone()
@@ -205,12 +218,18 @@ fn Session.jevent(mut s: Session, mut r: Rd) needs { std.sys.Host } fails { Faul
     let marks: Vec<(u64, u64, u64)> = []
     let thrown: Option<(JVal, bool)> = .None
     let prepared: Vec<(u64, str)> = []
+    let writes: Vec<(u64, JVal, JVal)> = []
+    let caught_in: u64 = 0
     for _ in 0..n {
         let kind = r.u8()
         let req = r.u32()
         match kind {
             1 | 2 => { on = r.id(); r.at += 25; marks.push((kind.to_u64(), req, on)) },
-            4 => { on = r.id(); r.at += 25; let v = r.value(); let _ = r.u8(); r.at += 8; thrown = .Some((v, r.id() != 0)); r.at += 8 },
+            4 => { on = r.id(); r.at += 25; let v = r.value(); let _ = r.u8(); let catcher = r.id(); thrown = .Some((v, r.id() != 0)); r.at += 8; caught_in = catcher },
+            21 => {
+                on = r.id(); r.at += 25; let _ = r.u8(); r.at += 16; let who = r.value(); let v = r.value()
+                writes.push((req, who, v))
+            },
             8 => { let _ = r.id(); let _ = r.u8(); let c = r.id(); let sig = r.text(); let _ = r.u32(); prepared.push((c, sig)) },
             90 | 6 | 7 => { let _ = r.id() },
             99 => {},
@@ -241,9 +260,42 @@ fn Session.jevent(mut s: Session, mut r: Rd) needs { std.sys.Host } fails { Faul
         if stop == "" { stop = if s.jvm.breaks[at].function != "" { "function breakpoint" } else { "breakpoint" } }
         hits.push(std.json.Value.from_i64(s.jvm.breaks[at].id))
     }
+    for (req, who, v) in writes {
+        for w in s.jvm.watches.clone() {
+            if w.id != req { continue }
+            let old: JVal = if who.bits != 0 { s.jfield(who.bits, w.field) ?? J_NULL } else { s.jstatic(w.class, w.field) ?? J_NULL }
+            if old.bits == v.bits { continue }
+            let was = clip(s.jobject_text(old, true) ?? "?", 200)
+            let now = clip(s.jobject_text(v, true) ?? "?", 200)
+            stop = "data breakpoint"
+            detail = "${w.name}: $was -> $now, about to be written"
+            for i in 0..s.breaks.len() { if s.breaks[i].watch != "" && s.breaks[i].remote == req.to_i64() { s.breaks[i].last = now.clone() } }
+            hits.push(std.json.Value.from_i64(req.to_i64()))
+        }
+    }
+    if thrown is .Some(x) && x.1 && s.jvm.unhandled {
+        let c = s.jclass(caught_in)?
+        let sig = s.jvm.classes[c].sig.clone()
+        // Reflection and the runner pass a failure on; what is thrown inside the library on the way is its own affair.
+        let relay = sig.starts_with("Ljdk/internal/reflect/") || sig.starts_with("Ljava/lang/reflect/") || sig.starts_with("Lorg/junit/") || sig.starts_with("Ljunit/")
+        let wanted = !relay
+        if relay {
+            // Thrown by the runner for itself, or just what the test expects.
+            s.jframes(on)?
+            wanted = true
+            for f in s.jvm.frames.clone() {
+                let fc = s.jclass(f.class)?
+                let fs = s.jvm.classes[fc].sig.clone()
+                if fs.contains("/ExpectException;") || fs.contains("/AssertThrows;") || fs.contains("/ExpectedException") { wanted = true; break }
+                if fs == "LLangserveTest;" { break }
+                if !is_library(fs) && !fs.starts_with("Lorg/junit/") && !fs.starts_with("Ljunit/") { wanted = false }
+            }
+        }
+        if wanted || s.jvm.blamed.contains(x.0.bits) || s.jobject_text(x.0, false)?.contains("TestAbortedException") { thrown = .None } else { s.jvm.blamed.push(x.0.bits) }
+    }
     if thrown is .Some(x) {
         stop = "exception"
-        detail = "${if x.1 { "" } else { "uncaught " }}${s.jobject_text(x.0, true) ?? "exception"}"
+        detail = "${if x.1 && s.jvm.unhandled { "not caught by the test: " } else if x.1 { "" } else { "uncaught " }}${s.jobject_text(x.0, true) ?? "exception"}"
     }
     if stop == "" {
         if policy == 2 && s.jvm.up && on + prepared.len() != 0 { s.jresume_once()? }
@@ -386,12 +438,15 @@ fn Session.jset_catch(mut s: Session, filters: Vec<str>) needs { std.sys.Host } 
     if s.jvm.catcher != 0 { let q = s.jvm.catcher; s.jvm.catcher = 0; s.jclear(4, q) }
     let caught = filters.contains("caught")
     let uncaught = filters.contains("uncaught")
+    // For tests: stop as well when it is the test runner or the library that catches.
+    s.jvm.unhandled = filters.contains("unhandled") && !caught
+    let caught = caught || s.jvm.unhandled
     if !caught && !uncaught { return }
     let b = std.bytes.Bytes.new()
     b.push_byte(4)
     b.push_byte(2)
     // Class loading throws and catches inside the library all the time.
-    let skip: Vec<str> = if caught { ["java.*", "javax.*", "jdk.*", "sun.*", "com.sun.*"] } else { [] }
+    let skip: Vec<str> = if caught && !s.jvm.unhandled { ["java.*", "javax.*", "jdk.*", "sun.*", "com.sun.*"] } else { [] }
     b.push_u32_be(1 + skip.len().to_u32())
     b.push_byte(8); b.push_u64_be(0); b.push_byte(if caught { 1 } else { 0 }); b.push_byte(if uncaught { 1 } else { 0 })
     for p in skip { b.push_byte(6); put_text(mut b, p) }
@@ -566,7 +621,8 @@ fn Session.jsource(mut s: Session, c: u64) -> str needs { std.sys.Host } {
     let slash: u64 = 0
     for i in 0..sig.len() { if sig.byte(i) == '/' { slash = i } }
     let rel = if slash == 0 { file.clone() } else { "${sig[1..slash]}/$file" }
-    for b in s.jvm.breaks { if b.file == rel || b.file.ends_with("/$rel") { return b.file.clone() } }
+    for b in s.jvm.breaks { if b.file == rel || b.file.ends_with("/$rel") { return b.file.clone() }; if base_name(b.file) == file && !is_library(sig) && (std.sys.Fs.exists(b.file) ?? false) { let (pkg, _) = java_outline(b.file); if slash > 0 && pkg.replace(".", "/") == sig[1..slash] { return b.file.clone() } } }
+    if s.home != "" && !is_library(sig) { let p = "${s.home}/$file"; if std.sys.Fs.exists(p) ?? false { let (pkg, _) = java_outline(p); if pkg.replace(".", "/") == (if slash == 0 { "" } else { sig[1..slash].clone() }) { return p } } }
     if is_library(sig) { return rel }
     for r in s.jvm.roots { let p = "$r/$rel"; if std.sys.Fs.exists(p) ?? false { return p } }
     rel
@@ -779,7 +835,15 @@ fn Session.jobject_text(mut s: Session, v: JVal, deep: bool) -> str needs { std.
         let none: Vec<JVal> = []
         if s.jcall_named(v, "toString", none) is .Some(t) && t.tag == 's' { return clip(s.jtext(t.bits)?.replace("\n", " "), 300) }
     }
-    if !deep { return "$name@${v.bits}" }
+    if sig.contains("$$$$Lambda") { return "a lambda" }
+    if !deep {
+        // What a collection holds is worth seeing one level further down too.
+        if sig.starts_with("Ljava/util/") && s.jvm.event_thread != 0 {
+            let none: Vec<JVal> = []
+            if s.jcall_named(v, "toString", none) is .Some(t) && t.tag == 's' { let x = s.jtext(t.bits)?.replace("\n", " "); return clip(x, 100) }
+        }
+        return "$name@${v.bits}"
+    }
     if sig.starts_with("Ljava/util/") {
         // Without running its methods, a collection's size says more than its insides.
         for (n, x) in s.jfields(v, c)? { if n == "size" { return "$name of size ${x.bits}" } }
@@ -815,4 +879,51 @@ fn Session.jshow(mut s: Session, name: str, v: JVal) -> std.json.Value needs { s
         o.s("type", type_text(b.to_str() ?? "", true))
     }
     o.done()
+}
+
+/// Starts watching the field that an expression such as `m.count`, `count` or `Main.total` names.
+fn Session.jwatch(mut s: Session, args: std.json.Value) -> std.json.Value needs { std.sys.Host } fails { Fault } {
+    let (t, d) = s.jspot(int_of(args, "frameId"))?
+    let expr = text_of(args, "expression").trim().clone()
+    let dot = expr.len()
+    for i in 0..expr.len() { if expr.byte(i) == '.' { dot = i } }
+    let name = if dot < expr.len() { expr[dot + 1..].trim().clone() } else { expr.clone() }
+    for i in 0..name.len() { if !is_word(name.byte(i)) { fail Fault { msg: "Java can watch fields such as m.count or Main.total, not '$expr'" } } }
+    if dot == expr.len() { for (n, _, _) in s.jframe_vars(t, d)? { if n == name { fail Fault { msg: "'$name' is a local variable, which only its own method can write: Java can watch fields only; set breakpoints where the method assigns it" } } } }
+    let holder = if dot < expr.len() { s.jeval(expr[..dot], t, d)? } else {
+        let f = s.jframe(t, d)?
+        let vars = s.jframe_vars(t, d)?
+        if vars.len() > 0 && vars[0].0 == "this" { vars[0].2 } else { JVal { tag: J_CLASS, bits: f.class } }
+    }
+    if holder.tag != J_CLASS && (!holder.is_ref() || holder.bits == 0) { fail Fault { msg: "'${expr[..if dot < expr.len() { dot } else { 0 }]}' is not an object" } }
+    let c = if holder.tag == J_CLASS { s.jclass(holder.bits)? } else { s.jclass_of(holder)? }
+    for _ in 0..30 {
+        s.jmembers(c)?
+        for f in s.jvm.classes[c].fields.clone() {
+            if f.name != name { continue }
+            let fixed = f.mods & 8 != 0
+            let class = s.jvm.classes[c].id
+            let id = s.jwatch_field(class, f.id, if fixed || holder.tag == J_CLASS { 0 } else { holder.bits })?
+            s.jvm.watches.push(JWatch { id, object: if fixed || holder.tag == J_CLASS { 0 } else { holder.bits }, class, field: f.id, name: expr.clone() })
+            let o = Obj.new()
+            o.n("id", id.to_i64())
+            let v: JVal = if fixed { s.jstatic(class, f.id)? } else if holder.tag == J_CLASS { J_NULL } else { s.jfield(holder.bits, f.id)? }
+            o.s("value", clip(s.jobject_text(v, true) ?? "?", 200))
+            return o.done()
+        }
+        let up = s.jvm.classes[c].parent
+        if up == 0 { break }
+        c = s.jclass(up)?
+    }
+    fail Fault { msg: "there is no field '$name' in ${type_text(s.jvm.classes[c].sig, true)}" }
+}
+
+/// Asks for an event before each write of a field, of one object when `object` is not 0.
+fn Session.jwatch_field(mut s: Session, class: u64, field: u64, object: u64) -> u64 needs { std.sys.Host } fails { Fault } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(21); b.push_byte(2); b.push_u32_be(if object != 0 { 2 } else { 1 })
+    b.push_byte(9); b.push_u64_be(class); b.push_u64_be(field)
+    if object != 0 { b.push_byte(11); b.push_u64_be(object) }
+    let r = s.jcall(15, 1, b)?
+    r.u32()
 }

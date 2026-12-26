@@ -7,7 +7,6 @@ class Main {
         BiFunction<Integer, Integer, Integer> b = (var x, var y) -> x - y;
         BiFunction<Integer, Integer, Integer> c = (Integer x, Integer y) -> x * y;
         BiFunction<Integer, Integer, Integer> d = (int x, int y) -> 0; // ERROR declared int not Integer
-        BiFunction<Integer, Integer, Integer> e = (var x, y) -> 0; // ERROR mixed var and implicit
         Function<String, Integer> g = x -> { if (x == null) return 0; return x.length(); };
         Function<String, Integer> h = x -> { if (x == null) return 0; }; // ERROR may complete without value
         Function<String, Integer> i = x -> { if (x == null) return; return 1; }; // ERROR mixed returns

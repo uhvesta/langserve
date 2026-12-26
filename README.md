@@ -54,6 +54,16 @@ evaluation for Go (delve), Python (debugpy), Rust and native programs (gdb or ll
 in, needs only a JDK). Each answer says why the program stopped and shows the source, stack and
 locals there. `langserve debug` gives the same tools in a terminal.
 
+- `test` in `debug_launch` runs one test by name: a Go test or subtest, a Rust test (from a Cargo
+  directory or a test binary), a pytest or a JUnit test. It also stops where the test fails.
+- A single `.c`, `.cpp` or `.rs` file is compiled first; a `.jar` is started as it is.
+- A breakpoint with `watch` stops when a variable, field or element is written (gdb, delve, Java,
+  and Python 3.12 or later; not lldb).
+- `debug_run_to` runs to a line once. `debug_why` tells which statement last wrote a value, by
+  running a program started under gdb a second time in the background.
+- `debug_attach` takes a process id, or the port of `dlv --headless`, `debugpy --listen`,
+  `gdbserver` or a JVM with jdwp.
+
 ## Modes
 
 | mode | what it does |
