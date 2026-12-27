@@ -1,0 +1,921 @@
+/// Semantic resolution for C, C++, Objective-C and Swift:
+/// definitions, inferred types, member access (`.` / `->` / `::`),
+/// typedef/using unwrapping, header resolution (and `.h` by includers),
+/// macro expansion provenance, C++ overloads, templates on demand cached by interned args,
+/// `auto` inference, and lambdas.
+namespace langserve
+
+/// Per-question C-family memo tables.
+pub struct CfMemo {
+    /// Cached template instantiations keyed by interned `(Ref, "<arg1,arg2>")` string.
+    pub insts: Map<str, Ty>
+    /// Cached `#include` resolutions: `(from_file, include_path) -> target_file` (`NONE` if missing).
+    pub incs: Map<str, u32>
+    /// Cached transitive header list per file.
+    pub headers: Map<u32, Vec<u32>>
+    /// Cached includer list for `.h`/`.hpp` files (`header_file -> files that include it`).
+    pub includers: Map<u32, Vec<u32>>
+    /// Cached inactive preprocessor byte ranges per file (`(start, end)`).
+    pub inactive: Map<u32, Vec<(u32, u32)>>
+    /// Cached active `#define` macros at end of each file.
+    pub pp_macros: Map<u32, Vec<PpMacro>>
+}
+
+pub fn CfMemo.new() -> CfMemo {
+    CfMemo { insts: Map.new(), incs: Map.new(), headers: Map.new(), includers: Map.new(), inactive: Map.new(), pp_macros: Map.new() }
+}
+
+const CF_MAX_INC_DEPTH: u32 = 12
+const CF_MAX_HEADERS: u64 = 128
+const SEM_CF_FAR: u32 = hash(b"FAR")
+const SEM_CF_NEAR: u32 = hash(b"NEAR")
+
+/// C/C++ builtin primitive type names recognized during type resolution.
+priv fn cf_is_builtin_ty(name: str) -> bool {
+    match name {
+        "void" | "bool" | "_Bool" | "char" | "short" | "int" | "long" | "float" | "double"
+        | "signed" | "unsigned" | "wchar_t" | "char8_t" | "char16_t" | "char32_t"
+        | "size_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" | "uintptr_t"
+        | "int8_t" | "int16_t" | "int32_t" | "int64_t"
+        | "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t"
+        | "FILE" | "va_list" | "nullptr_t" | "time_t" | "off_t" | "pid_t" | "mode_t"
+        | "z_size_t" | "z_crc_t" => true,
+        _ => false,
+    }
+}
+
+/// Normalizes multi-word C integer types (e.g. `unsigned long int` -> `unsigned long`).
+priv fn cf_normalize_prim(words: Vec<str>) -> str {
+    let has_unsigned = false
+    let has_signed = false
+    let longs: u32 = 0
+    let has_short = false
+    let has_char = false
+    let has_int = false
+    let has_double = false
+    let has_float = false
+    let has_void = false
+    let has_bool = false
+    for w in words {
+        if w == "unsigned" { has_unsigned = true }
+        else if w == "signed" { has_signed = true }
+        else if w == "long" { longs += 1 }
+        else if w == "short" { has_short = true }
+        else if w == "char" { has_char = true }
+        else if w == "int" { has_int = true }
+        else if w == "double" { has_double = true }
+        else if w == "float" { has_float = true }
+        else if w == "void" { has_void = true }
+        else if w == "bool" || w == "_Bool" { has_bool = true }
+        else { return "" }
+    }
+    if has_void { return "void" }
+    if has_bool { return "bool" }
+    if has_float { return "float" }
+    if has_double { return if longs > 0 { "long double" } else { "double" } }
+    if has_char {
+        if has_unsigned { return "unsigned char" }
+        if has_signed { return "signed char" }
+        return "char"
+    }
+    let pfx = if has_unsigned { "unsigned " } else if has_signed { "signed " } else { "" }
+    if has_short { return "${pfx}short" }
+    if longs >= 2 { return "${pfx}long long" }
+    if longs == 1 { return "${pfx}long" }
+    if has_int { return "${pfx}int" }
+    if has_unsigned { return "unsigned int" }
+    if has_signed { return "signed int" }
+    ""
+}
+
+/// Formats a C-family `Ty` using C/C++ syntax (e.g. `const char *`, `z_stream *`, `Vec<int>`).
+pub fn Q.cf_show(q: Q, t: Ty) -> str {
+    if t.k == TY_UNKNOWN { return "?" }
+    if t.k == TY_VAR { return t.name.clone() }
+    let s = ""
+    if t.k == TY_INST || t.k == TY_TYPE || t.k == TY_FUNC { s = q.w.x.name(t.r) }
+    else { s = t.name.clone() }
+    if t.k == TY_BUILTIN && s == "array" && t.args.len() == 1 {
+        return "${q.cf_show(t.args[0])}[]"
+    }
+    if t.args.len() > 0 && t.k != TY_FUNC {
+        s.push("<")
+        for i in 0..t.args.len() {
+            if i > 0 { s.push(", ") }
+            s.push(q.cf_show(t.args[i]))
+        }
+        s.push(">")
+    }
+    if t.ptr > 0 {
+        s.push(" ")
+        for _i in 0..t.ptr { s.push("*") }
+    }
+    s
+}
+
+// ---- Include resolution & header-by-includer context
+
+/// Resolves an `#include` path from `from_file`.
+pub fn Q.cf_resolve_include(mut q: Q, from_file: u32, inc_path: str, angle: bool) -> Option<u32> {
+    if inc_path.len() == 0 { return .None }
+    let key = "$from_file\t${if angle { "1" } else { "0" }}\t$inc_path"
+    if q.cf.incs.lookup_str(key) is .Some(cached) {
+        return if cached == NONE { .None } else { .Some(cached) }
+    }
+    let from_path = q.w.x.path(from_file)
+    let from_dir = dir_of(from_path)
+    // 1. Relative to the including file for quoted includes (and first fallback).
+    if !angle && from_dir != "" {
+        let cand = normal("$from_dir/$inc_path")
+        if q.w.x.find(cand) is .Some(id) { q.cf.incs.insert(key, id); return .Some(id) }
+    }
+    // 2. Project include directories (`compile_commands.json` + guessed dirs).
+    for d in q.w.proj.cf_includes {
+        let cand = normal("$d/$inc_path")
+        if q.w.x.find(cand) is .Some(id) { q.cf.incs.insert(key, id); return .Some(id) }
+    }
+    // 3. Relative to including file for angle includes (common in zlib/C projects).
+    if angle && from_dir != "" {
+        let cand = normal("$from_dir/$inc_path")
+        if q.w.x.find(cand) is .Some(id) { q.cf.incs.insert(key, id); return .Some(id) }
+    }
+    // 4. Match by basename among indexed C-family files.
+    let base = base_of(inc_path)
+    for i in 0..q.w.x.files.len() {
+        let e = q.w.x.files[i]
+        if e.file.lang.cc_like() && base_of(e.path) == base && e.path.ends_with(inc_path) {
+            q.cf.incs.insert(key, i.to_u32())
+            return .Some(i.to_u32())
+        }
+    }
+    // Request from disk if not loaded yet.
+    if !angle && from_dir != "" {
+        let cand = normal("$from_dir/$inc_path")
+        if !q.tried(.File(cand.clone())) { q.need(.File(cand)) }
+    }
+    q.cf.incs.insert(key, NONE)
+    .None
+}
+
+/// Returns transitively included headers for `file` in include order (cycle-safe, bounded).
+pub fn Q.cf_headers(mut q: Q, file: u32) -> Vec<u32> {
+    if q.cf.headers.lookup(file) is .Some(hs) { return hs }
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    seen.insert(file)
+    let work: Vec<(u32, u32)> = [(file, 0)]
+    let wi: u64 = 0
+    while wi < work.len() && out.len() < CF_MAX_HEADERS {
+        let cur = work[wi].0
+        let dep = work[wi].1
+        wi += 1
+        if dep >= CF_MAX_INC_DEPTH { continue }
+        let imps = q.w.x.files[cur.to_u64()].file.imports.clone()
+        for m in imps {
+            if m.flags & I_STAR != 0 { continue } // `using namespace`
+            let path = q.w.x.files[cur.to_u64()].file.str_of(m.path)
+            if q.cf_resolve_include(cur, path, m.level != 0) is .Some(hid) {
+                if seen.insert(hid) {
+                    out.push(hid)
+                    work.push((hid, dep + 1))
+                }
+            }
+        }
+    }
+    q.cf.headers.insert(file, out.clone())
+    out
+}
+
+/// Finds source files that `#include` header `hfile` so `.h` files resolve in includer context.
+pub fn Q.cf_includers(mut q: Q, hfile: u32) -> Vec<u32> {
+    if q.cf.includers.lookup(hfile) is .Some(inc) { return inc }
+    let out: Vec<u32> = []
+    let hpath = q.w.x.path(hfile)
+    let hbase = base_of(hpath)
+    if !hbase.ends_with(".h") && !hbase.ends_with(".hpp") && !hbase.ends_with(".hh") && !hbase.ends_with(".hxx") {
+        q.cf.includers.insert(hfile, out.clone())
+        return out
+    }
+    let hbase_h = hash(std.bytes.of_str(hbase))
+    for i in 0..q.w.x.files.len() {
+        let fid = i.to_u32()
+        if fid == hfile { continue }
+        let f = q.w.x.files[i].file
+        if !f.lang.cc_like() { continue }
+        for m in f.imports {
+            if m.alias_h == hbase_h {
+                out.push(fid)
+                if out.len() >= 16 { break }
+            }
+        }
+        if out.len() >= 16 { break }
+    }
+    q.cf.includers.insert(hfile, out.clone())
+    out
+}
+
+/// Returns whether a `.h` file is included by any C++ file (so C++ features apply inside it).
+pub fn Q.cf_effective_lang(mut q: Q, file: u32) -> Lang {
+    let l = q.w.x.files[file.to_u64()].file.lang
+    if l is .C && base_of(q.w.x.path(file)).ends_with(".h") {
+        for inc in q.cf_includers(file) {
+            if q.w.x.files[inc.to_u64()].file.lang is .Cpp { return .Cpp }
+        }
+    }
+    l
+}
+
+// ---- Macro environment & hover provenance
+
+/// Collects `#define` macros visible inside `file` (from `-D`, included headers, and `file` itself).
+pub fn Q.cf_macro_env(mut q: Q, file: u32) -> PpEnv {
+    let env = PpEnv.new()
+    for df in q.w.proj.cf_defines {
+        let h = hash(std.bytes.of_str(df.0))
+        env.define(PpMacro { name: df.0.clone(), h, body: df.1.clone() })
+    }
+    let files: Vec<u32> = []
+    let hdrs = q.cf_headers(file)
+    // Reverse so closer includes override earlier ones; current file wins last.
+    let k = hdrs.len()
+    while k > 0 { k -= 1; files.push(hdrs[k]) }
+    files.push(file)
+    for fid in files {
+        let f = q.w.x.files[fid.to_u64()].file
+        for i in 0..f.syms.len() {
+            let y = f.syms[i]
+            if y.kind != K_MACRO { continue }
+            let name = f.str_of(y.name)
+            let is_func = y.flags & S_CLSM != 0
+            let params: Vec<str> = []
+            let param_hs: Vec<u32> = []
+            let variadic = false
+            if is_func && y.tparams.len > 0 {
+                let ps = f.str_of(y.tparams)
+                for raw in std.text.split(ps, ",") {
+                    let pn = raw.trim()
+                    if pn == "..." { variadic = true }
+                    else if pn.len() > 0 {
+                        if pn.ends_with("...") {
+                            variadic = true
+                            pn = pn[0..pn.len() - 3].trim()
+                        }
+                        if pn.len() > 0 {
+                            params.push(pn.clone())
+                            param_hs.push(hash(std.bytes.of_str(pn)))
+                        }
+                    }
+                }
+            }
+            env.define(PpMacro {
+                name, h: y.h, params, param_hs, variadic, is_func,
+                body: f.str_of(y.ty),
+                at: y.start, name_at: y.at, name_end: y.at + y.name.len, end: y.end,
+                file: fid,
+            })
+        }
+    }
+    env
+}
+
+/// Computes hover info for a macro invocation at token `i`, showing both `#define` and expansion.
+pub fn Q.cf_macro_hover(mut q: Q, d: Doc, i: u64) -> Option<Hover> {
+    if !d.lang.cc_like() || i >= d.toks.len() || d.toks[i].kind != T_IDENT { return .None }
+    let t = d.toks[i]
+    // Don't expand the name on its own `#define NAME` line.
+    if i >= 2 && is_punct(d.toks[i - 2], HASH) && d.toks[i - 1].kind == T_IDENT && d.toks[i - 1].h == PP_H_DEFINE {
+        return .None
+    }
+    let env = q.cf_macro_env(d.file)
+    let exp = pp_expand_at(env, d.src.view_of(), d.toks.view_of(), i, d.file) ?? return .None
+    let code = if exp.expanded.len() > 0 {
+        "${exp.def_line}\n\n// expands to:\n${exp.expanded}"
+    } else {
+        exp.def_line.clone()
+    }
+    let ty = "macro"
+    if exp.expanded.len() > 0 {
+        let esrc = std.bytes.of_str(exp.expanded)
+        let etoks: Vec<Tok> = []
+        lex(d.lang, esrc, mut etoks)
+        if etoks.len() >= 2 && etoks[0].kind == T_NUM && etoks[1].kind == T_EOF {
+            let dummy_ls: Vec<Local> = []
+            let dummy_ord: Vec<u32> = []
+            let ecx = Cx { src: esrc, toks: etoks.view_of(), locals: dummy_ls.view_of(), order: dummy_ord.view_of(), file: d.file, lang: d.lang, owner: NONE, env: Env {} }
+            ty = q.cf_show(num_ty(ecx, etoks[0]))
+        } else if etoks.len() >= 2 && etoks[0].kind == T_STR && etoks[1].kind == T_EOF {
+            ty = "const char *"
+        }
+    }
+    .Some(Hover { at: t.at, end: t.end, lang: d.lang, code, doc: "", fails: "", ty })
+}
+
+// ---- Symbol lookup (definitions preferred over forward declarations)
+
+priv fn cf_first_ident(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    let j = i
+    while j < b.len() && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z') || (b[j] >= '0' && b[j] <= '9') || b[j] == '_') { j += 1 }
+    s[i..j].clone()
+}
+
+priv fn cf_seed_std_pp(mut env: PpEnv) {
+    env.define(PpMacro { name: "__STDC__", h: hash(b"__STDC__"), body: "1" })
+    env.define(PpMacro { name: "__STDC_VERSION__", h: hash(b"__STDC_VERSION__"), body: "201710L" })
+    env.define(PpMacro { name: "__CHAR_BIT__", h: hash(b"__CHAR_BIT__"), body: "8" })
+    env.define(PpMacro { name: "__SIZEOF_SHORT__", h: hash(b"__SIZEOF_SHORT__"), body: "2" })
+    env.define(PpMacro { name: "__SIZEOF_INT__", h: hash(b"__SIZEOF_INT__"), body: "4" })
+    env.define(PpMacro { name: "__SIZEOF_LONG__", h: hash(b"__SIZEOF_LONG__"), body: "8" })
+    env.define(PpMacro { name: "__SIZEOF_LONG_LONG__", h: hash(b"__SIZEOF_LONG_LONG__"), body: "8" })
+}
+
+priv fn Q.cf_inactive_ranges_rec(mut q: Q, file: u32, depth: u32) -> (Vec<(u32, u32)>, Vec<PpMacro>) {
+    if q.cf.inactive.lookup(file) is .Some(rs) {
+        return (rs, q.cf.pp_macros.lookup(file) ?? [])
+    }
+    if depth > 8 { return ([], []) }
+    let src = q.text(file) ?? return ([], [])
+    let env = PpEnv.new()
+    cf_seed_std_pp(mut env)
+    for df in q.w.proj.cf_defines {
+        let h = hash(std.bytes.of_str(df.0))
+        env.define(PpMacro { name: df.0.clone(), h, body: df.1.clone() })
+    }
+    let hdrs = q.cf_headers(file)
+    let k = hdrs.len()
+    while k > 0 {
+        k -= 1
+        let (_, hmacs) = q.cf_inactive_ranges_rec(hdrs[k], depth + 1)
+        for m in hmacs { env.define(m.clone()) }
+    }
+    let toks: Vec<Tok> = []
+    lex(q.w.x.files[file.to_u64()].file.lang, src.view_of(), mut toks)
+    let info = pp_scan(src.view_of(), toks.view_of(), file)
+    let out: Vec<(u32, u32)> = []
+    let stack: Vec<(bool, bool, bool, u32)> = []
+    let mi: u64 = 0
+    let ui: u64 = 0
+    for c in info.conds {
+        let cur_active = if stack.len() == 0 { true } else { stack[stack.len() - 1].2 }
+        while mi < info.macros.len() && info.macros[mi].at < c.at {
+            if cur_active { env.define(info.macros[mi].clone()) }
+            mi += 1
+        }
+        while ui < info.undefs.len() && info.undefs[ui].1 < c.at {
+            if cur_active { env.undef(info.undefs[ui].0) }
+            ui += 1
+        }
+        if c.kind == PP_IF || c.kind == PP_IFDEF || c.kind == PP_IFNDEF {
+            let parent = cur_active
+            let cond_val = if !parent { false }
+                else if c.kind == PP_IFDEF { env.defined(hash(std.bytes.of_str(cf_first_ident(c.expr)))) }
+                else if c.kind == PP_IFNDEF { !env.defined(hash(std.bytes.of_str(cf_first_ident(c.expr)))) }
+                else { pp_eval_expr(c.expr, env) != 0 }
+            let active = parent && cond_val
+            let start = if !active { c.end } else { NONE }
+            stack.push((parent, cond_val, active, start))
+        } else if c.kind == PP_ELIF || c.kind == PP_ELSE {
+            if stack.len() == 0 { continue }
+            let top = stack[stack.len() - 1]
+            if !top.2 && top.3 != NONE { out.push((top.3, c.at)) }
+            let cond_val = if !top.0 || top.1 { false }
+                else if c.kind == PP_ELSE { true }
+                else { pp_eval_expr(c.expr, env) != 0 }
+            let active = top.0 && !top.1 && cond_val
+            let taken = top.1 || cond_val
+            let start = if !active { c.end } else { NONE }
+            stack[stack.len() - 1] = (top.0, taken, active, start)
+        } else if c.kind == PP_ENDIF {
+            if stack.len() == 0 { continue }
+            let top = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if !top.2 && top.3 != NONE && c.at > top.3 { out.push((top.3, c.at)) }
+        }
+    }
+    let tail_active = if stack.len() == 0 { true } else { stack[stack.len() - 1].2 }
+    while mi < info.macros.len() {
+        if tail_active { env.define(info.macros[mi].clone()) }
+        mi += 1
+    }
+    while ui < info.undefs.len() {
+        if tail_active { env.undef(info.undefs[ui].0) }
+        ui += 1
+    }
+    let flen = src.len().to_u32()
+    for top in stack {
+        if !top.2 && top.3 != NONE && flen > top.3 { out.push((top.3, flen)) }
+    }
+    let macs: Vec<PpMacro> = []
+    for m in env.macros.values_view() { macs.push(m.clone()) }
+    q.cf.inactive.insert(file, out.clone())
+    q.cf.pp_macros.insert(file, macs.clone())
+    (out, macs)
+}
+
+priv fn Q.cf_inactive_ranges(mut q: Q, file: u32) -> Vec<(u32, u32)> {
+    q.cf_inactive_ranges_rec(file, 0).0
+}
+
+priv fn cf_in_ranges(at: u32, ranges: Vec<(u32, u32)>) -> bool {
+    for rg in ranges {
+        if at >= rg.0 && at < rg.1 { return true }
+    }
+    false
+}
+
+priv fn Q.cf_pick_best(mut q: Q, refs: Vec<Ref>) -> Hit {
+    if refs.is_empty() { return Hit.none() }
+    let check_pp = refs.len() >= 2
+    let best = refs[0]
+    let best_score: i64 = -1
+    let more: Vec<Ref> = []
+    for r in refs {
+        let y = q.w.x.sym(r)
+        let inactive = if check_pp && (y.kind == K_MACRO || y.kind == K_ALIAS) {
+            cf_in_ranges(y.at, q.cf_inactive_ranges(r.file))
+        } else { false }
+        let sc: i64 = if inactive { 0 } else if y.flags & S_BODY != 0 { 10 } else if y.kind != K_MACRO { 5 } else { 1 }
+        if sc > best_score {
+            if best_score >= 0 { more.push(best) }
+            best = r
+            best_score = sc
+        } else if r != best {
+            more.push(r)
+        }
+    }
+    let ty = q.cf_sym_ty(best, [])
+    Hit { def: DEF_SYM, r: best, ty, more }
+}
+
+/// Resolves an unqualified name `h` in `file` inside `owner`.
+pub fn Q.cf_name(mut q: Q, file: u32, owner: u32, h: u32) -> Hit {
+    // 1. Inside enclosing class/struct/namespace (and base classes).
+    let scope = owner
+    let sdepth: u32 = 0
+    while scope != NONE && sdepth < 16 {
+        let sy_kind = q.w.x.files[file.to_u64()].file.syms[scope.to_u64()].kind
+        let sy_parent = q.w.x.files[file.to_u64()].file.syms[scope.to_u64()].parent
+        let hits: Vec<Ref> = []
+        for r in q.w.x.within(file, h) {
+            if q.w.x.sym(r).parent == scope { hits.push(r) }
+        }
+        if !hits.is_empty() {
+            if q.argc != NONE && hits.len() > 1 { return q.cf_pick_overload(hits, q.argc) }
+            return q.cf_pick_best(hits)
+        }
+        if sy_kind == K_CLASS || sy_kind == K_STRUCT {
+            let mh = q.cf_member(Ty { k: TY_INST, r: Ref { file, sym: scope } }, h, file)
+            if mh.found() { return mh }
+        }
+        scope = sy_parent
+        sdepth += 1
+    }
+
+    // 2. Top-level / same-file symbols (prefer definitions with bodies).
+    let local_hits: Vec<Ref> = []
+    for r in q.w.x.within(file, h) {
+        let y = q.w.x.sym(r)
+        if y.parent == NONE || y.kind == K_VARIANT { local_hits.push(r) }
+    }
+    if !local_hits.is_empty() {
+        if q.argc != NONE && local_hits.len() > 1 { return q.cf_pick_overload(local_hits, q.argc) }
+        return q.cf_pick_best(local_hits)
+    }
+
+    // 3. Transitively included headers.
+    let hdr_hits: Vec<Ref> = []
+    for hid in q.cf_headers(file) {
+        for r in q.w.x.within(hid, h) {
+            let y = q.w.x.sym(r)
+            if y.parent == NONE || y.kind == K_VARIANT { hdr_hits.push(r) }
+        }
+    }
+    // 4. `using namespace` imports (C++).
+    let f = q.w.x.files[file.to_u64()].file
+    for m in f.imports {
+        if m.flags & I_STAR == 0 { continue }
+        let ns_name = f.str_of(m.path)
+        let ns_h = hash(std.bytes.of_str(last_seg(ns_name)))
+        for nr in q.w.x.named(ns_h) {
+            if q.w.x.sym(nr).kind != K_MODULE { continue }
+            for mr in q.w.x.kids_of(nr, h) { hdr_hits.push(mr) }
+        }
+    }
+    if !hdr_hits.is_empty() {
+        if q.argc != NONE && hdr_hits.len() > 1 { return q.cf_pick_overload(hdr_hits, q.argc) }
+        return q.cf_pick_best(hdr_hits)
+    }
+
+    // 5. If inside a `.h` file, check includers' headers/definitions!
+    for inc in q.cf_includers(file) {
+        for r in q.w.x.within(inc, h) {
+            let y = q.w.x.sym(r)
+            if y.parent == NONE || y.kind == K_VARIANT { hdr_hits.push(r) }
+        }
+        if hdr_hits.is_empty() {
+            for hid in q.cf_headers(inc) {
+                if hid == file { continue }
+                for r in q.w.x.within(hid, h) {
+                    let y = q.w.x.sym(r)
+                    if y.parent == NONE || y.kind == K_VARIANT { hdr_hits.push(r) }
+                }
+            }
+        }
+        if !hdr_hits.is_empty() { return q.cf_pick_best(hdr_hits) }
+    }
+
+    // 6. Workspace C-family fallback (e.g. definitions in sibling `.c`/`.cpp` files).
+    let dir = q.w.x.files[file.to_u64()].dir
+    let ws_hits: Vec<Ref> = []
+    let same_dir_hits: Vec<Ref> = []
+    for r in q.w.x.named(h) {
+        let rf = q.w.x.files[r.file.to_u64()]
+        if !rf.file.lang.cfamily() { continue }
+        let y = q.w.x.sym(r)
+        if y.parent != NONE && y.kind != K_VARIANT { continue }
+        if y.flags & S_STATIC != 0 && r.file != file { continue }
+        if rf.dir == dir { same_dir_hits.push(r) }
+        ws_hits.push(r)
+    }
+    if !same_dir_hits.is_empty() {
+        if q.argc != NONE && same_dir_hits.len() > 1 { return q.cf_pick_overload(same_dir_hits, q.argc) }
+        return q.cf_pick_best(same_dir_hits)
+    }
+    if !ws_hits.is_empty() {
+        if q.argc != NONE && ws_hits.len() > 1 { return q.cf_pick_overload(ws_hits, q.argc) }
+        return q.cf_pick_best(ws_hits)
+    }
+    Hit.none()
+}
+
+/// Picks the best overload matching argument count `argc`.
+priv fn Q.cf_pick_overload(mut q: Q, cands: Vec<Ref>, argc: u32) -> Hit {
+    let best = cands[0]
+    let best_score: i64 = -1000
+    let more: Vec<Ref> = []
+    for r in cands {
+        let y = q.w.x.sym(r)
+        let sc: i64 = 0
+        if is_callable(y.kind) {
+            if argc != NONE && argc >= y.pmin.to_u32() && argc <= y.pmax.to_u32() {
+                sc += 100
+                if y.pmax == argc.to_u8() && y.pmin == argc.to_u8() { sc += 20 } // exact arity beats default/variadic
+            } else if argc != NONE {
+                sc -= 50
+            }
+            if y.flags & S_BODY != 0 { sc += 5 }
+        }
+        if sc > best_score {
+            if best_score > -1000 { more.push(best) }
+            best = r
+            best_score = sc
+        } else if r != best {
+            more.push(r)
+        }
+    }
+    Hit { def: DEF_SYM, r: best, ty: q.cf_sym_ty(best, []), more }
+}
+
+// ---- Symbol & type resolution (with typedef unwrapping & template instantiation caching)
+
+pub fn Q.cf_sym_ty(mut q: Q, r: Ref, args: Vec<Ty>) -> Ty {
+    if q.depth > 24 || q.burn() { return Ty {} }
+    let f = q.w.x.files[r.file.to_u64()].file
+    let y = f.syms[r.sym.to_u64()]
+    if y.kind == K_ALIAS {
+        if y.ty.len == 0 { return Ty { k: TY_TYPE, r, args: args.clone() } }
+        let env = q.cf_env_for(r, args)
+        let target = q.cf_eval_type_str(r.file, y.parent, move env, f.str_of(y.ty))
+        if target.known() { return target.as_type() }
+        return Ty { k: TY_TYPE, r, args: args.clone() }
+    }
+    if is_type_kind(y.kind) { return Ty { k: TY_TYPE, r, args: args.clone() } }
+    if y.kind == K_MODULE { return Ty { k: TY_PKG, r, name: "cf:${f.str_of(y.name)}" } }
+    if is_callable(y.kind) || y.kind == K_MACRO { return Ty { k: TY_FUNC, r, args: args.clone() } }
+    if y.kind == K_VARIANT {
+        if y.parent != NONE { return Ty { k: TY_INST, r: Ref { file: r.file, sym: y.parent } } }
+        return Ty.builtin("int")
+    }
+    if y.kind == K_FIELD || y.kind == K_VAR || y.kind == K_CONST {
+        if y.ty.len == 0 { return Ty {} }
+        let env = q.cf_env_for(r, args)
+        let s = f.str_of(y.ty)
+        q.depth += 1
+        let t = if s.starts_with("=") { q.cf_eval_expr_str(r.file, y.parent, move env, s[1..].clone()) }
+            else { q.cf_eval_type_str(r.file, y.parent, move env, s) }
+        q.depth -= 1
+        return t
+    }
+    Ty {}
+}
+
+pub fn Q.cf_ret_ty(mut q: Q, f: Ty) -> Ty {
+    if f.k != TY_FUNC || q.depth > 24 || q.burn() { return Ty {} }
+    let file = q.w.x.files[f.r.file.to_u64()].file
+    let y = file.syms[f.r.sym.to_u64()]
+    if y.kind == K_CTOR { return Ty { k: TY_INST, r: Ref { file: f.r.file, sym: y.parent }, args: f.args.clone() } }
+    if y.kind == K_MACRO { return Ty {} }
+    if y.ty.len == 0 { return Ty {} }
+    let env = q.cf_env_for(f.r, f.args)
+    q.depth += 1
+    let rt = q.cf_eval_type_str(f.r.file, if y.parent == NONE { f.r.sym } else { y.parent }, move env, file.str_of(y.ty))
+    q.depth -= 1
+    rt
+}
+
+priv fn Q.cf_env_for(q: Q, r: Ref, args: Vec<Ty>) -> Env {
+    let e = Env {}
+    if r.sym == NONE { return e }
+    let f = q.w.x.files[r.file.to_u64()].file
+    let own = enclosing_type(f, r.sym)
+    let tp = if own != NONE { f.syms[own.to_u64()].tparams } else { Txt {} }
+    let names = cf_tparam_names(f, tp)
+    for i in 0..names.len() {
+        e.hs.push(names[i])
+        e.ts.push(if i < args.len() { args[i].clone() } else { Ty {} })
+    }
+    let y = f.syms[r.sym.to_u64()]
+    if y.tparams.len > 0 && is_callable(y.kind) {
+        for h in cf_tparam_names(f, y.tparams) {
+            e.hs.push(h)
+            e.ts.push(Ty {})
+        }
+    }
+    e
+}
+
+/// Extracts C++ template parameter names from `typename T, class U = int, int N`.
+priv fn cf_tparam_names(f: File, tp: Txt) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if tp.len == 0 { return out }
+    let src = f.bytes(tp)
+    let toks: Vec<Tok> = []
+    lex(.Cpp, src, mut toks)
+    let parts = split_commas(toks, 0, if toks.len() > 0 { toks.len() - 1 } else { 0 })
+    for i in 0..parts.len() - 1 {
+        let a = parts[i]
+        let b = parts[i + 1] - 1
+        // Strip default `= ...`
+        let end = b
+        for k in a..b { if is_punct(toks[k], EQ) { end = k; break } }
+        if end > a && toks[end - 1].kind == T_IDENT {
+            out.push(toks[end - 1].h)
+        }
+    }
+    out
+}
+
+/// Caches a C++ template instantiation by interned `(Ref, "<args>")` key.
+pub fn Q.cf_instantiate(mut q: Q, r: Ref, move args: Vec<Ty>) -> Ty {
+    let key = "${r.file}:${r.sym}<"
+    for i in 0..args.len() {
+        if i > 0 { key.push(",") }
+        key.push(q.cf_show(args[i]))
+    }
+    key.push(">")
+    if q.cf.insts.lookup_str(key) is .Some(t) { return t }
+    let t = Ty { k: TY_INST, r, args }
+    if q.cf.insts.len() < 4096 { q.cf.insts.insert(key, t.clone()) }
+    t
+}
+
+/// Evaluates a C/C++ type string in `(file, owner, env)`.
+pub fn Q.cf_eval_type_str(mut q: Q, file: u32, owner: u32, move env: Env, text: str) -> Ty {
+    if text.len() == 0 || q.depth > 24 || q.burn() { return Ty {} }
+    let src = std.bytes.of_str(text)
+    let toks: Vec<Tok> = []
+    lex(.Cpp, src, mut toks)
+    let n = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+    if n == 0 { return Ty {} }
+    let none: Vec<Local> = []
+    let ord: Vec<u32> = []
+    let cx = Cx { src, toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file, lang: q.w.x.files[file.to_u64()].file.lang, owner, env }
+    q.cf_type_at(cx, 0, n)
+}
+
+/// Evaluates an expression string (e.g. `auto` initializer) in `(file, owner, env)`.
+priv fn Q.cf_eval_expr_str(mut q: Q, file: u32, owner: u32, move env: Env, text: str) -> Ty {
+    if text.len() == 0 || q.depth > 24 || q.burn() { return Ty {} }
+    let src = std.bytes.of_str(text)
+    let toks: Vec<Tok> = []
+    lex(.Cpp, src, mut toks)
+    let n = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+    if n == 0 { return Ty {} }
+    let none: Vec<Local> = []
+    let ord: Vec<u32> = []
+    let cx = Cx { src, toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file, lang: q.w.x.files[file.to_u64()].file.lang, owner, env }
+    q.expr(cx, 0, n)
+}
+
+/// Parses a C/C++ type at token range `[a, b)` into a `Ty`, preserving pointer depth and unwrapping typedefs.
+pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
+    if a >= b || q.depth > 24 || q.burn() { return Ty {} }
+    let ptr: u8 = 0
+    let is_arr = false
+    let i = a
+    let prim_words: Vec<str> = []
+    let base_ty = Ty {}
+    let saw_tag = false
+
+    while i < b {
+        let t = cx.toks[i]
+        if t.kind == T_PUNCT {
+            if t.h == STAR { if ptr < 16 { ptr += 1 }; i += 1; continue }
+            if t.h == AMP || t.h == pk("&&") { i += 1; continue }
+            if t.h == LB { is_arr = true; i = past_group(cx.toks, i); continue }
+            if t.h == PATHSEP && i + 1 < b && cx.toks[i + 1].kind == T_IDENT {
+                if base_ty.k == TY_PKG || base_ty.k == TY_INST || base_ty.k == TY_TYPE {
+                    let m = q.cf_member(base_ty, cx.toks[i + 1].h, cx.file)
+                    if m.found() { base_ty = m.ty.instance() }
+                } else {
+                    let h2 = q.cf_name(cx.file, cx.owner, cx.toks[i + 1].h)
+                    if h2.found() { base_ty = h2.ty.instance() }
+                }
+                i += 2
+                continue
+            }
+            if t.h == LT && (base_ty.k == TY_INST || base_ty.k == TY_TYPE) {
+                let ge = past_angles(cx.toks, i)
+                if ge > i + 1 && is_punct(cx.toks[ge - 1], GT) {
+                    let parts = split_commas(cx.toks, i + 1, ge - 1)
+                    let args: Vec<Ty> = []
+                    for k in 0..parts.len() - 1 {
+                        q.depth += 1
+                        args.push(q.cf_type_at(cx, parts[k], parts[k + 1] - 1))
+                        q.depth -= 1
+                    }
+                    base_ty = q.cf_instantiate(base_ty.r, move args)
+                    i = ge
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        if t.kind == T_IDENT {
+            let h = t.h
+            if cf_is_spec(h) || h == CF_TYPENAME || h == SEM_CF_FAR || h == SEM_CF_NEAR { i += 1; continue }
+            if h == CF_ATTR || h == CF_DECLSPEC || h == CF_ALIGNAS {
+                i += 1
+                if i < b && is_punct(cx.toks[i], LP) { i = past_group(cx.toks, i) }
+                continue
+            }
+            if h == CF_STRUCT || h == CF_UNION || h == CX_ENUM || h == CF_CLASS { saw_tag = true; i += 1; continue }
+            let word = std.text.from_utf8_lossy(cx.src[t.at.to_u64()..t.end.to_u64()])
+            if !saw_tag && !base_ty.known() && (h == CF_VOID || h == CF_BOOL || h == CF_CBOOL || h == CF_CHAR || h == CF_SHORT || h == CF_INT || h == CF_LONG || h == CF_SIGNED || h == CF_UNSIGNED || h == CF_FLOAT || h == CF_DOUBLE) {
+                prim_words.push(word)
+                i += 1
+                continue
+            }
+            if h == CF_AUTO { return Ty {} }
+            if !base_ty.known() {
+                if cx.env.get(h) is .Some(tv) {
+                    base_ty = tv
+                    i += 1
+                    continue
+                }
+                if !saw_tag && cf_is_builtin_ty(word) {
+                    base_ty = Ty.builtin(word)
+                    i += 1
+                    continue
+                }
+                let hit = q.cf_name(cx.file, cx.owner, h)
+                if hit.def == DEF_SYM {
+                    let sym = q.w.x.sym(hit.r)
+                    if sym.kind == K_ALIAS && sym.ty.len > 0 {
+                        // Unwrap typedef / using chain (keeping pointer depth).
+                        q.depth += 1
+                        let resolved = q.cf_sym_ty(hit.r, []).instance()
+                        q.depth -= 1
+                        if resolved.known() {
+                            base_ty = resolved
+                        } else {
+                            base_ty = Ty { k: TY_INST, r: hit.r }
+                        }
+                    } else if sym.kind == K_MODULE {
+                        base_ty = Ty { k: TY_PKG, r: hit.r, name: "cf:$word" }
+                    } else if is_type_kind(sym.kind) {
+                        base_ty = Ty { k: TY_INST, r: hit.r }
+                    } else if sym.kind == K_MACRO {
+                        if sym.ty.len == 0 || sym.flags & S_CLSM != 0 {
+                            i += 1
+                            continue
+                        }
+                        let mt = q.w.x.files[hit.r.file.to_u64()].file.str_of(sym.ty).trim()
+                        if mt == "" || mt == "const" || mt.starts_with("__attribute__") || mt.starts_with("__declspec") {
+                            i += 1
+                            continue
+                        }
+                        q.depth += 1
+                        let eval_t = q.cf_eval_type_str(hit.r.file, sym.parent, Env {}, mt)
+                        q.depth -= 1
+                        if eval_t.known() {
+                            base_ty = eval_t
+                        } else {
+                            i += 1
+                            continue
+                        }
+                    }
+                } else if saw_tag {
+                    base_ty = Ty.builtin("struct $word")
+                } else {
+                    base_ty = Ty.builtin(word)
+                }
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+
+    let out = if base_ty.known() { base_ty }
+        else if prim_words.len() > 0 {
+            let n = cf_normalize_prim(prim_words)
+            if n != "" { Ty.builtin(n) } else { Ty {} }
+        } else { Ty {} }
+
+    if out.known() {
+        let total_ptr = out.ptr.to_u64() + ptr.to_u64()
+        out.ptr = if total_ptr > 16 { 16 } else { total_ptr.to_u8() }
+        if is_arr && out.ptr == 0 { out = Ty.of("array", [out]) }
+    }
+    out
+}
+
+// ---- Member lookup (fields, methods, nested types, base classes, template substitution)
+
+pub fn Q.cf_member(mut q: Q, t: Ty, h: u32, from: u32) -> Hit {
+    let seen: Set<Ref> = Set.new()
+    q.cf_member_rec(t, h, from, 0, mut seen)
+}
+
+priv fn Q.cf_member_rec(mut q: Q, t: Ty, h: u32, from: u32, depth: u32, mut seen: Set<Ref>) -> Hit {
+    if depth > 16 || q.burn() { return Hit.none() }
+    if t.k == TY_PKG && t.r.file != NONE {
+        let hits: Vec<Ref> = []
+        for r in q.w.x.kids_of(t.r, h) { hits.push(r) }
+        if !hits.is_empty() {
+            if q.argc != NONE && hits.len() > 1 { return q.cf_pick_overload(hits, q.argc) }
+            return q.cf_pick_best(hits)
+        }
+        // Namespace may span multiple files/headers!
+        let ns_h = q.w.x.sym(t.r).h
+        for nr in q.w.x.named(ns_h) {
+            if nr == t.r || q.w.x.sym(nr).kind != K_MODULE { continue }
+            for r in q.w.x.kids_of(nr, h) { hits.push(r) }
+        }
+        if !hits.is_empty() {
+            if q.argc != NONE && hits.len() > 1 { return q.cf_pick_overload(hits, q.argc) }
+            return q.cf_pick_best(hits)
+        }
+        return Hit.none()
+    }
+    if t.k != TY_INST && t.k != TY_TYPE { return Hit.none() }
+    if !seen.insert(t.r) { return Hit.none() }
+
+    let y = q.w.x.sym(t.r)
+    // Unwrap typedef / using alias to its underlying struct/class.
+    if y.kind == K_ALIAS {
+        let u = q.cf_sym_ty(t.r, t.args).instance()
+        if u.k == TY_INST && u.r != t.r {
+            return q.cf_member_rec(u, h, from, depth + 1, mut seen)
+        }
+        return Hit.none()
+    }
+
+    // 1. Direct children of `t.r`.
+    let hits: Vec<Ref> = []
+    for r in q.w.x.kids_of(t.r, h) { hits.push(r) }
+    // 2. Out-of-line C++ methods with `own == y.h`.
+    for r in q.w.x.members_of(y.h) {
+        if q.w.x.sym(r).h == h && !hits.contains(r) { hits.push(r) }
+    }
+    if !hits.is_empty() {
+        let h0 = if q.argc != NONE && hits.len() > 1 { q.cf_pick_overload(hits, q.argc) } else { q.cf_pick_best(hits) }
+        if t.args.len() > 0 && h0.def == DEF_SYM {
+            h0.ty = q.cf_sym_ty(h0.r, t.args)
+        }
+        return h0
+    }
+
+    // 3. C++ base classes (`public Base, protected Other<T>`).
+    if y.ty.len > 0 && (y.kind == K_CLASS || y.kind == K_STRUCT || y.kind == K_INTERFACE) {
+        let bases = q.w.x.files[t.r.file.to_u64()].file.str_of(y.ty)
+        let env = q.cf_env_for(t.r, t.args)
+        for raw in std.text.split(bases, ",") {
+            let btxt = raw.trim()
+            for kw in ["public ", "protected ", "private ", "virtual "] {
+                if btxt.starts_with(kw) { btxt = btxt[kw.len()..].trim() }
+            }
+            if btxt.len() == 0 { continue }
+            let bt = q.cf_eval_type_str(t.r.file, y.parent, env.clone(), btxt)
+            if bt.k == TY_INST {
+                let bh = q.cf_member_rec(bt, h, from, depth + 1, mut seen)
+                if bh.found() { return bh }
+            }
+        }
+    }
+    Hit.none()
+}

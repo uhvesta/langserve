@@ -1,0 +1,201 @@
+/// C/C++/Objective-C/Swift build reading: parses `compile_commands.json` when present,
+/// and guesses include directories from sources/headers when no build exists.
+/// Broken or malformed build files never break the server.
+namespace langserve
+
+/// Per-file compile settings extracted from `compile_commands.json`.
+pub struct CfCompileCmd {
+    /// Path relative to workspace root (or basename if outside).
+    pub file: str
+    /// Include directories (`-I`, `-isystem`, `-iquote`).
+    pub includes: Vec<str> = []
+    /// Preprocessor defines (`-DNAME` / `-DNAME=VAL`).
+    pub defines: Vec<(str, str)> = []
+    /// Language standard flag if specified (e.g. `c11`, `c++20`).
+    pub std_flag: str = ""
+}
+
+/// Scans `root` and `manifests` for `compile_commands.json` and header directories.
+pub fn scan_cfamily(root: str, manifests: Vec<str>, x: Index, mut p: Project) needs { std.sys.Fs } {
+    let found_cc = false
+    for m in manifests {
+        if base_of(m) == "compile_commands.json" {
+            if slurp(m) is .Some(txt) {
+                if parse_compile_commands(txt, root, mut p) {
+                    found_cc = true
+                    p.status.push(Status { adapter: "compile_commands", dir: dir_of(m), ok: true, detail: "${p.cf_cmds.len()} entries" })
+                } else {
+                    p.status.push(Status { adapter: "compile_commands", dir: dir_of(m), ok: false, detail: "malformed JSON; using source layout" })
+                }
+            }
+        }
+    }
+    // Also check common build output dirs directly under root (`build/compile_commands.json`, `out/compile_commands.json`).
+    if !found_cc {
+        for sub in ["compile_commands.json", "build/compile_commands.json", "out/compile_commands.json", "cmake-build-debug/compile_commands.json"] {
+            let path = "$root/$sub"
+            if slurp(path) is .Some(txt) {
+                if parse_compile_commands(txt, root, mut p) {
+                    found_cc = true
+                    p.status.push(Status { adapter: "compile_commands", dir: dir_of(path), ok: true, detail: "${p.cf_cmds.len()} entries" })
+                    break
+                } else {
+                    p.status.push(Status { adapter: "compile_commands", dir: dir_of(path), ok: false, detail: "malformed JSON; using source layout" })
+                }
+            }
+        }
+    }
+    // Always add root and guessed include directories as fallback (or sole source when no build exists).
+    guess_cfamily_includes(root, x, mut p)
+}
+
+/// Parses a `compile_commands.json` string into `p.cf_cmds`, `p.cf_includes`, and `p.cf_defines`.
+/// Returns false if JSON cannot be parsed as an array; never traps on malformed entries.
+pub fn parse_compile_commands(txt: str, root: str, mut p: Project) -> bool {
+    let val = std.json.Value.parse(txt) ?? return false
+    if !val.is_array() { return false }
+    let inc_seen: Set<str> = Set.new()
+    for d in p.cf_includes { inc_seen.insert(d.clone()) }
+    for i in 0..val.len() {
+        let entry = val.at_view(i) ?? continue
+        let dir = if entry.get_view("directory") is .Some(v) && v.as_str() is .Some(s) { s } else { root.clone() }
+        let file = if entry.get_view("file") is .Some(v) && v.as_str() is .Some(s) { s } else { continue }
+        let abs_file = if file.starts_with("/") { normal(file) } else { normal("$dir/$file") }
+        let rel_file = if root.len() > 0 && under(abs_file, root) { abs_file[root.len() + 1..].clone() } else { base_of(abs_file) }
+        let args: Vec<str> = []
+        if entry.get_view("arguments") is .Some(arr) && arr.is_array() {
+            for k in 0..arr.len() {
+                if arr.at_view(k) is .Some(a) && a.as_str() is .Some(s) { args.push(s.clone()) }
+            }
+        } else if entry.get_view("command") is .Some(cv) && cv.as_str() is .Some(cs) {
+            args = split_shell_cmd(cs)
+        }
+        let cmd = extract_cf_flags(args, dir)
+        cmd.file = rel_file
+        for inc in cmd.includes {
+            if !inc_seen.contains(inc) {
+                inc_seen.insert(inc.clone())
+                p.cf_includes.push(inc.clone())
+            }
+        }
+        for df in cmd.defines {
+            let exists = false
+            for old in p.cf_defines { if old.0 == df.0 { exists = true; break } }
+            if !exists { p.cf_defines.push(df.clone()) }
+        }
+        p.cf_cmds.push(cmd)
+    }
+    true
+}
+
+/// Extracts `-I`, `-isystem`, `-iquote`, `-D`, `-U`, `-std=` from a compiler argv list.
+pub fn extract_cf_flags(args: Vec<str>, dir: str) -> CfCompileCmd {
+    let cmd = CfCompileCmd { file: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-I" || a == "-isystem" || a == "-iquote" || a == "-idirafter" {
+            if i + 1 < args.len() {
+                cmd.includes.push(cf_join(dir, args[i + 1]))
+                i += 2
+                continue
+            }
+        } else if a.starts_with("-I") && a.len() > 2 {
+            cmd.includes.push(cf_join(dir, a[2..].clone()))
+        } else if a.starts_with("-isystem") && a.len() > 8 {
+            cmd.includes.push(cf_join(dir, a[8..].clone()))
+        } else if a.starts_with("-iquote") && a.len() > 7 {
+            cmd.includes.push(cf_join(dir, a[7..].clone()))
+        } else if a == "-D" && i + 1 < args.len() {
+            cmd.defines.push(cf_split_define(args[i + 1]))
+            i += 2
+            continue
+        } else if a.starts_with("-D") && a.len() > 2 {
+            cmd.defines.push(cf_split_define(a[2..].clone()))
+        } else if a.starts_with("-std=") && a.len() > 5 {
+            cmd.std_flag = a[5..].clone()
+        }
+        i += 1
+    }
+    cmd
+}
+
+priv fn cf_join(dir: str, p: str) -> str {
+    if p.starts_with("/") { normal(p) } else if dir == "" { normal(p) } else { normal("$dir/$p") }
+}
+
+priv fn cf_split_define(d: str) -> (str, str) {
+    if (try std.text.find(d, "=")).ok() is .Some(eq) {
+        (d[0..eq].clone(), d[eq + 1..].clone())
+    } else {
+        (d.clone(), "1")
+    }
+}
+
+/// Splits a shell-style compiler command line honoring quotes and backslash escapes.
+pub fn split_shell_cmd(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    let n = b.len()
+    while i < n {
+        while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') { i += 1 }
+        if i >= n { break }
+        let cur: Vec<u8> = []
+        let quote: u8 = 0
+        while i < n {
+            let c = b[i]
+            if quote != 0 {
+                if c == quote { quote = 0; i += 1; continue }
+                if c == '\\' && quote == '"' && i + 1 < n { cur.push(b[i + 1]); i += 2; continue }
+                cur.push(c)
+                i += 1
+                continue
+            }
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' { break }
+            if c == '"' || c == '\'' { quote = c; i += 1; continue }
+            if c == '\\' && i + 1 < n { cur.push(b[i + 1]); i += 2; continue }
+            cur.push(c)
+            i += 1
+        }
+        out.push(std.text.from_utf8_lossy(cur))
+    }
+    out
+}
+
+/// Guesses include directories from the indexed source/header files when no build database is present.
+pub fn guess_cfamily_includes(root: str, x: Index, mut p: Project) {
+    let seen: Set<str> = Set.new()
+    for d in p.cf_includes { seen.insert(d.clone()) }
+    if root != "" && !seen.contains(root) {
+        seen.insert(root.clone())
+        p.cf_includes.push(root.clone())
+    }
+    for sub in ["include", "inc", "src", "headers"] {
+        let cand = if root == "" { sub.clone() } else { "$root/$sub" }
+        if !seen.contains(cand) && x.dir_id(cand) is .Some(_) {
+            seen.insert(cand.clone())
+            p.cf_includes.push(cand)
+        }
+    }
+    for e in x.files {
+        if !e.file.lang.cc_like() { continue }
+        let b = base_of(e.path)
+        if b.ends_with(".h") || b.ends_with(".hpp") || b.ends_with(".hh") || b.ends_with(".hxx") {
+            let d = dir_of(e.path)
+            if d != "" && !seen.contains(d) && p.cf_includes.len() < 128 {
+                seen.insert(d.clone())
+                p.cf_includes.push(d)
+            }
+        }
+    }
+}
+
+/// Finds the `CfCompileCmd` matching `path`, if any.
+pub fn Project.cf_cmd_for(p: Project, root: str, path: str) -> Option<view CfCompileCmd> {
+    let rel = if root.len() > 0 && under(path, root) { path[root.len() + 1..] } else { path[..] }
+    for i in 0..p.cf_cmds.len() {
+        if p.cf_cmds[i].file == rel || p.cf_cmds[i].file == path { return .Some(p.cf_cmds[i]) }
+    }
+    .None
+}

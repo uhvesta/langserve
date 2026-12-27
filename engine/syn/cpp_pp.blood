@@ -1,0 +1,837 @@
+/// C/C++/Objective-C preprocessor model: directives, include guards, conditionals,
+/// macro expansion with source provenance, and header sharing by relevant macros.
+namespace langserve
+
+pub const PP_IF: u8 = 1
+pub const PP_IFDEF: u8 = 2
+pub const PP_IFNDEF: u8 = 3
+pub const PP_ELIF: u8 = 4
+pub const PP_ELSE: u8 = 5
+pub const PP_ENDIF: u8 = 6
+
+/// A single `#define` macro stored as data (never holds absolute paths).
+pub struct PpMacro {
+    pub name: str
+    pub h: u32
+    pub params: Vec<str> = []
+    pub param_hs: Vec<u32> = []
+    pub variadic: bool = false
+    pub is_func: bool = false
+    /// Replacement list source text (with backslash continuations folded to spaces).
+    pub body: str = ""
+    /// Byte offsets in the defining file: `#define` start, name start/end, directive end.
+    pub at: u32 = 0
+    pub name_at: u32 = 0
+    pub name_end: u32 = 0
+    pub end: u32 = 0
+    /// Defining file id in the index (`NONE` when standalone/in-memory).
+    pub file: u32 = NONE
+}
+
+/// An `#include` directive kept as data.
+pub struct PpInclude {
+    pub path: str
+    pub angle: bool
+    pub at: u32
+    pub end: u32
+    pub path_at: u32
+    pub path_end: u32
+}
+
+/// A conditional directive (`#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, `#endif`).
+pub struct PpCond {
+    pub kind: u8
+    /// Condition text after keyword (empty for `#else`/`#endif`).
+    pub expr: str
+    /// Token index of `#`, and token index after the directive line.
+    pub tok_a: u64
+    pub tok_b: u64
+    pub at: u32
+    pub end: u32
+}
+
+/// Detected include guard for a header (`#pragma once` or `#ifndef GUARD / #define GUARD ... #endif`).
+pub struct PpGuard {
+    pub pragma_once: bool = false
+    pub guard_name: str = ""
+    pub guard_h: u32 = 0
+}
+
+pub fn PpGuard.guarded(g: PpGuard) -> bool { g.pragma_once || g.guard_h != 0 }
+
+/// Complete preprocessor outline extracted from a single lex pass of a file.
+pub struct PpInfo {
+    pub guard: PpGuard = PpGuard {}
+    pub macros: Vec<PpMacro> = []
+    pub undefs: Vec<(u32, u32)> = []
+    pub includes: Vec<PpInclude> = []
+    pub conds: Vec<PpCond> = []
+    /// Sorted distinct identifier hashes referenced in `#if`/`#ifdef`/`#ifndef`/`#elif`.
+    pub cond_refs: Vec<u32> = []
+}
+
+/// Macro environment passed through includes and header sharing.
+pub struct PpEnv {
+    pub macros: Map<u32, PpMacro>
+    /// Files already skipped due to `#pragma once` or active include guard.
+    pub guarded_files: Set<u32>
+}
+
+pub fn PpEnv.new() -> PpEnv { PpEnv { macros: Map.new(), guarded_files: Set.new() } }
+
+pub fn PpEnv.define(mut e: PpEnv, move m: PpMacro) { e.macros.insert(m.h, m) }
+pub fn PpEnv.undef(mut e: PpEnv, h: u32) { let _ = e.macros.remove(h) }
+pub fn PpEnv.defined(e: PpEnv, h: u32) -> bool { e.macros.contains(h) }
+pub fn PpEnv.get(e: PpEnv, h: u32) -> Option<PpMacro> { e.macros.lookup(h) }
+
+/// Key for sharing a parsed header under identical relevant macros.
+@derive(Copy, Eq, Hash)
+pub struct PpShareKey { pub file: u32, pub macro_hash: u64 }
+
+/// Cache of parsed headers keyed by `(file, relevant_macro_hash)`.
+pub struct PpHeaderCache {
+    pub entries: Map<PpShareKey, u32>
+}
+
+pub fn PpHeaderCache.new() -> PpHeaderCache { PpHeaderCache { entries: Map.new() } }
+
+/// One piece of a macro expansion retaining original source provenance.
+pub struct PpPiece {
+    pub text: str
+    /// Source file/offset where this piece originated (call site arg or macro def body).
+    pub from_file: u32
+    pub from_at: u32
+    pub from_end: u32
+    pub from_arg: bool
+}
+
+/// Result of expanding one macro invocation at a call site.
+pub struct PpExpansion {
+    pub name: str
+    pub def_file: u32
+    pub def_at: u32
+    pub def_end: u32
+    pub def_line: str
+    pub call_at: u32
+    pub call_end: u32
+    pub expanded: str
+    pub pieces: Vec<PpPiece> = []
+}
+
+/// End of the logical preprocessor directive starting at byte `from` (respecting `\` continuations
+/// and block comments). Returns `(line_end_byte, has_cont)`.
+pub fn pp_directive_end(src: [u8], from: u64) -> u64 {
+    let i = from
+    let n = src.len
+    while i < n {
+        let c = src[i]
+        if c == '\\' {
+            let j = i + 1
+            while j < n && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r') { j += 1 }
+            if j < n && src[j] == '\n' { i = j + 1; continue }
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && src[i + 1] == '/' {
+            while i < n && src[i] != '\n' { i += 1 }
+            return i
+        }
+        if c == '/' && i + 1 < n && src[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(src[i] == '*' && src[i + 1] == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        if c == '\n' { return i }
+        i += 1
+    }
+    n
+}
+
+/// Advances token index `i` past the logical preprocessor line ending at byte `end_byte`.
+pub fn pp_past_dir_toks(toks: [Tok], from: u64, end_byte: u32) -> u64 {
+    let i = from
+    while i < toks.len && toks[i].kind != T_EOF && toks[i].at < end_byte { i += 1 }
+    i
+}
+
+/// Folds `\` + newline continuations and strips comments from directive text.
+pub fn pp_clean_line(raw: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let n = raw.len
+    let in_str: u8 = 0
+    while i < n {
+        let c = raw[i]
+        if in_str != 0 {
+            out.push(c)
+            if c == '\\' && i + 1 < n { out.push(raw[i + 1]); i += 2; continue }
+            if c == in_str { in_str = 0 }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' { in_str = c; out.push(c); i += 1; continue }
+        if c == '\\' {
+            let j = i + 1
+            while j < n && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\r') { j += 1 }
+            if j < n && raw[j] == '\n' {
+                if out.len() > 0 && out[out.len() - 1] != ' ' { out.push(' ') }
+                i = j + 1
+                continue
+            }
+        }
+        if c == '/' && i + 1 < n && raw[i + 1] == '/' { break }
+        if c == '/' && i + 1 < n && raw[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(raw[i] == '*' && raw[i + 1] == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            if out.len() > 0 && out[out.len() - 1] != ' ' { out.push(' ') }
+            continue
+        }
+        if c == '\r' || c == '\n' || c == '\t' {
+            if out.len() > 0 && out[out.len() - 1] != ' ' { out.push(' ') }
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out).trim()
+}
+
+/// Checks if token `i` starts a preprocessor directive (`#` at start of physical line,
+/// respecting backslash line continuations from the previous line).
+@inline pub fn pp_is_dir(toks: [Tok], i: u64) -> bool {
+    i < toks.len && is_punct(toks[i], HASH) && toks[i].flags & F_NL != 0
+}
+
+priv fn pp_add_ref(mut refs: Vec<u32>, h: u32) {
+    if h == 0 || h == PP_H_DEFINED { return }
+    refs.push(h)
+}
+
+const PP_H_DEFINE: u32 = hash(b"define")
+const PP_H_UNDEF: u32 = hash(b"undef")
+const PP_H_INCLUDE: u32 = hash(b"include")
+const PP_H_INCLUDE_NEXT: u32 = hash(b"include_next")
+const PP_H_IMPORT: u32 = hash(b"import")
+const PP_H_IF: u32 = hash(b"if")
+const PP_H_IFDEF: u32 = hash(b"ifdef")
+const PP_H_IFNDEF: u32 = hash(b"ifndef")
+const PP_H_ELIF: u32 = hash(b"elif")
+const PP_H_ELSE: u32 = hash(b"else")
+const PP_H_ENDIF: u32 = hash(b"endif")
+const PP_H_PRAGMA: u32 = hash(b"pragma")
+const PP_H_ONCE: u32 = hash(b"once")
+const PP_H_DEFINED: u32 = hash(b"defined")
+const PP_H_VA_ARGS: u32 = hash(b"__VA_ARGS__")
+
+/// Scans a pre-lexed file once and collects all preprocessor directives as data.
+pub fn pp_scan(src: [u8], toks: [Tok], file_id: u32 = NONE) -> PpInfo {
+    let info = PpInfo {}
+    let i: u64 = 0
+    let n = toks.len
+    let cond_depth: i64 = 0
+    let saw_code_before_guard = false
+    let guard_open_depth: i64 = -1
+    let guard_cand = ""
+    let guard_cand_h: u32 = 0
+    let guard_confirmed = false
+    let guard_closed_at: u64 = 0
+    let saw_code_after_guard = false
+    while i < n && toks[i].kind != T_EOF {
+        if !pp_is_dir(toks, i) {
+            if guard_closed_at > 0 { saw_code_after_guard = true }
+            if info.conds.len() == 0 { saw_code_before_guard = true }
+            i += 1
+            continue
+        }
+        let hash_tok = toks[i]
+        let dir_end = pp_directive_end(src, hash_tok.at.to_u64()).to_u32()
+        let next_i = pp_past_dir_toks(toks, i + 1, dir_end)
+        if i + 1 >= next_i || toks[i + 1].kind != T_IDENT {
+            i = next_i
+            continue
+        }
+        let kw = toks[i + 1]
+        if kw.h == PP_H_PRAGMA {
+            if i + 2 < next_i && toks[i + 2].kind == T_IDENT && toks[i + 2].h == PP_H_ONCE {
+                info.guard.pragma_once = true
+            }
+        } else if kw.h == PP_H_DEFINE {
+            if i + 2 < next_i && toks[i + 2].kind == T_IDENT {
+                let nt = toks[i + 2]
+                let name = std.text.from_utf8_lossy(src[nt.at.to_u64()..nt.end.to_u64()])
+                let m = PpMacro {
+                    name, h: nt.h,
+                    at: hash_tok.at, name_at: nt.at, name_end: nt.end, end: dir_end, file: file_id,
+                }
+                let body_start = nt.end.to_u64()
+                // Function-like macro: `(` must immediately follow the name with no whitespace.
+                if i + 3 < next_i && is_punct(toks[i + 3], LP) && toks[i + 3].at == nt.end {
+                    m.is_func = true
+                    let k = i + 4
+                    while k < next_i && !is_punct(toks[k], RP) {
+                        let pt = toks[k]
+                        if pt.kind == T_IDENT {
+                            m.params.push(std.text.from_utf8_lossy(src[pt.at.to_u64()..pt.end.to_u64()]))
+                            m.param_hs.push(pt.h)
+                            if k + 1 < next_i && is_punct(toks[k + 1], ELLIPSIS) { m.variadic = true }
+                        } else if is_punct(pt, ELLIPSIS) {
+                            m.variadic = true
+                        }
+                        k += 1
+                    }
+                    if k < next_i && is_punct(toks[k], RP) { body_start = toks[k].end.to_u64() }
+                }
+                if body_start < dir_end.to_u64() {
+                    m.body = pp_clean_line(src[body_start..dir_end.to_u64()])
+                }
+                if guard_open_depth == 0 && !guard_confirmed && nt.h == guard_cand_h {
+                    guard_confirmed = true
+                }
+                info.macros.push(m)
+            }
+        } else if kw.h == PP_H_UNDEF {
+            if i + 2 < next_i && toks[i + 2].kind == T_IDENT {
+                info.undefs.push((toks[i + 2].h, hash_tok.at))
+            }
+        } else if kw.h == PP_H_INCLUDE || kw.h == PP_H_INCLUDE_NEXT || kw.h == PP_H_IMPORT {
+            if pp_parse_include(src, hash_tok.at, kw.end, dir_end) is .Some(inc) {
+                info.includes.push(inc)
+            }
+        } else if kw.h == PP_H_IF || kw.h == PP_H_IFDEF || kw.h == PP_H_IFNDEF || kw.h == PP_H_ELIF || kw.h == PP_H_ELSE || kw.h == PP_H_ENDIF {
+            let kind: u8 = if kw.h == PP_H_IF { PP_IF }
+                else if kw.h == PP_H_IFDEF { PP_IFDEF }
+                else if kw.h == PP_H_IFNDEF { PP_IFNDEF }
+                else if kw.h == PP_H_ELIF { PP_ELIF }
+                else if kw.h == PP_H_ELSE { PP_ELSE }
+                else { PP_ENDIF }
+            let expr = if kw.end < dir_end && (kind == PP_IF || kind == PP_IFDEF || kind == PP_IFNDEF || kind == PP_ELIF) {
+                pp_clean_line(src[kw.end.to_u64()..dir_end.to_u64()])
+            } else { "" }
+            info.conds.push(PpCond { kind, expr, tok_a: i, tok_b: next_i, at: hash_tok.at, end: dir_end })
+            if kind == PP_IF || kind == PP_IFDEF || kind == PP_IFNDEF {
+                if kind == PP_IFNDEF && cond_depth == 0 && !saw_code_before_guard && guard_cand_h == 0 && i + 2 < next_i && toks[i + 2].kind == T_IDENT {
+                    guard_open_depth = 0
+                    guard_cand_h = toks[i + 2].h
+                    guard_cand = std.text.from_utf8_lossy(src[toks[i + 2].at.to_u64()..toks[i + 2].end.to_u64()])
+                }
+                cond_depth += 1
+            } else if kind == PP_ELSE || kind == PP_ELIF {
+                if cond_depth == 1 && guard_open_depth == 0 { guard_confirmed = false; guard_open_depth = -1 }
+            } else if kind == PP_ENDIF {
+                cond_depth -= 1
+                if cond_depth == 0 && guard_confirmed { guard_closed_at = next_i }
+                if cond_depth < 0 { cond_depth = 0 }
+            }
+            if kind != PP_ELSE && kind != PP_ENDIF {
+                for k in i + 2..next_i {
+                    if toks[k].kind == T_IDENT { pp_add_ref(mut info.cond_refs, toks[k].h) }
+                }
+            }
+        }
+        i = next_i
+    }
+    if guard_confirmed && guard_closed_at > 0 && !saw_code_after_guard && cond_depth == 0 {
+        info.guard.guard_name = guard_cand
+        info.guard.guard_h = guard_cand_h
+    }
+    info.cond_refs.sort_unstable()
+    dedup_u32(mut info.cond_refs)
+    info
+}
+
+priv fn dedup_u32(mut v: Vec<u32>) {
+    if v.len() <= 1 { return }
+    let w: u64 = 1
+    for i in 1..v.len() {
+        if v[i] != v[w - 1] { v[w] = v[i]; w += 1 }
+    }
+    v.truncate(w)
+}
+
+priv fn pp_parse_include(src: [u8], dir_at: u32, after_kw: u32, dir_end: u32) -> Option<PpInclude> {
+    let i = after_kw.to_u64()
+    let end = dir_end.to_u64()
+    while i < end && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r') { i += 1 }
+    if i >= end { return .None }
+    let c = src[i]
+    if c == '"' || c == '<' {
+        let close: u8 = if c == '"' { '"' } else { '>' }
+        let start = i + 1
+        let j = start
+        while j < end && src[j] != close && src[j] != '\n' { j += 1 }
+        if j <= start || j >= end { return .None }
+        let path = std.text.from_utf8_lossy(src[start..j])
+        return .Some(PpInclude { path, angle: c == '<', at: dir_at, end: dir_end, path_at: start.to_u32(), path_end: j.to_u32() })
+    }
+    .None
+}
+
+/// Computes a hash of only the macros referenced by `info`'s conditionals (and guard),
+/// so parsed headers under identical relevant macros can share cached results.
+pub fn pp_relevant_hash(info: PpInfo, env: PpEnv) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for rh in info.cond_refs {
+        if env.macros.get_view(rh) is .Some(m) {
+            h = std.hash.mix64(h ^ rh.to_u64() ^ 1)
+            h = std.hash.wyhash(std.bytes.of_str(m.body), h)
+        }
+    }
+    h
+}
+
+/// Formats a macro definition as shown in hover.
+pub fn PpMacro.signature(m: PpMacro) -> str {
+    let out = "#define ${m.name}"
+    if m.is_func {
+        out.push("(")
+        for i in 0..m.params.len() {
+            if i > 0 { out.push(", ") }
+            out.push(m.params[i])
+        }
+        if m.variadic {
+            if m.params.len() > 0 { out.push(", ") }
+            out.push("...")
+        }
+        out.push(")")
+    }
+    if m.body.len() > 0 { out.push(" ${m.body}") }
+    out
+}
+
+/// Parses a C integer literal (decimal, hex, octal, binary, ignoring integer suffixes).
+priv fn pp_parse_int(s: [u8]) -> i64 {
+    if s.len == 0 { return 0 }
+    let i: u64 = 0
+    let base: i64 = 10
+    if s.len >= 2 && s[0] == '0' {
+        let c1 = s[1] | 32
+        if c1 == 'x' { base = 16; i = 2 }
+        else if c1 == 'b' { base = 2; i = 2 }
+        else if s[1] >= '0' && s[1] <= '7' { base = 8; i = 1 }
+    }
+    let val: i64 = 0
+    while i < s.len {
+        let c = s[i]
+        if c == '\'' { i += 1; continue }
+        let d: i64 = if c >= '0' && c <= '9' { (c - '0').to_i64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i64() }
+            else { break }
+        if d >= base { break }
+        val = val.wrapping_mul(base).wrapping_add(d)
+        i += 1
+    }
+    val
+}
+
+struct PpExpr {
+    src: [u8]
+    toks: [Tok]
+    i: u64
+    env: view PpEnv
+    depth: u32
+}
+
+priv fn PpExpr.peek(e: PpExpr) -> Tok {
+    if e.i < e.toks.len { e.toks[e.i] } else { Tok { at: 0, end: 0, h: 0, kind: T_EOF, flags: 0 } }
+}
+priv fn PpExpr.bump(mut e: PpExpr) { if e.i < e.toks.len { e.i += 1 } }
+priv fn PpExpr.at_p(e: PpExpr, h: u32) -> bool { let t = e.peek(); t.kind == T_PUNCT && t.h == h }
+
+/// Evaluates a C preprocessor `#if` / `#elif` constant expression to `i64`.
+pub fn pp_eval_expr(expr_text: str, env: PpEnv) -> i64 {
+    if expr_text.len() == 0 { return 0 }
+    let src = std.bytes.of_str(expr_text)
+    let toks: Vec<Tok> = []
+    lex(.C, src, mut toks)
+    let e = PpExpr { src, toks: toks.view_of(), i: 0, env, depth: 0 }
+    e.ternary()
+}
+
+priv fn PpExpr.ternary(mut e: PpExpr) -> i64 {
+    let c = e.log_or()
+    if e.at_p(QUES) {
+        e.bump()
+        let a = e.ternary()
+        let b: i64 = 0
+        if e.at_p(COLON) { e.bump(); b = e.ternary() }
+        return if c != 0 { a } else { b }
+    }
+    c
+}
+
+priv fn PpExpr.log_or(mut e: PpExpr) -> i64 {
+    let v = e.log_and()
+    while e.at_p(pk("||")) { e.bump(); let r = e.log_and(); v = if v != 0 || r != 0 { 1 } else { 0 } }
+    v
+}
+
+priv fn PpExpr.log_and(mut e: PpExpr) -> i64 {
+    let v = e.bit_or()
+    while e.at_p(pk("&&")) { e.bump(); let r = e.bit_or(); v = if v != 0 && r != 0 { 1 } else { 0 } }
+    v
+}
+
+priv fn PpExpr.bit_or(mut e: PpExpr) -> i64 {
+    let v = e.bit_xor()
+    while e.at_p(PIPE) { e.bump(); v = v | e.bit_xor() }
+    v
+}
+
+priv fn PpExpr.bit_xor(mut e: PpExpr) -> i64 {
+    let v = e.bit_and()
+    while e.at_p(94) { e.bump(); v = v ^ e.bit_and() }
+    v
+}
+
+priv fn PpExpr.bit_and(mut e: PpExpr) -> i64 {
+    let v = e.eq_op()
+    while e.at_p(AMP) { e.bump(); v = v & e.eq_op() }
+    v
+}
+
+priv fn PpExpr.eq_op(mut e: PpExpr) -> i64 {
+    let v = e.rel_op()
+    loop {
+        if e.at_p(pk("==")) { e.bump(); let r = e.rel_op(); v = if v == r { 1 } else { 0 } }
+        else if e.at_p(pk("!=")) { e.bump(); let r = e.rel_op(); v = if v != r { 1 } else { 0 } }
+        else { break }
+    }
+    v
+}
+
+priv fn PpExpr.rel_op(mut e: PpExpr) -> i64 {
+    let v = e.shift_op()
+    loop {
+        if e.at_p(LT) { e.bump(); let r = e.shift_op(); v = if v < r { 1 } else { 0 } }
+        else if e.at_p(GT) { e.bump(); let r = e.shift_op(); v = if v > r { 1 } else { 0 } }
+        else if e.at_p(pk("<=")) { e.bump(); let r = e.shift_op(); v = if v <= r { 1 } else { 0 } }
+        else if e.at_p(pk(">=")) { e.bump(); let r = e.shift_op(); v = if v >= r { 1 } else { 0 } }
+        else { break }
+    }
+    v
+}
+
+priv fn PpExpr.shift_op(mut e: PpExpr) -> i64 {
+    let v = e.add_op()
+    loop {
+        if e.at_p(LT) && e.i + 1 < e.toks.len && is_punct(e.toks[e.i + 1], LT) && e.toks[e.i + 1].at == e.peek().end {
+            e.bump(); e.bump()
+            let r = e.add_op()
+            v = v << (if r >= 0 && r < 64 { r } else { 0i64 })
+        } else if e.at_p(GT) && e.i + 1 < e.toks.len && is_punct(e.toks[e.i + 1], GT) && e.toks[e.i + 1].at == e.peek().end {
+            e.bump(); e.bump()
+            let r = e.add_op()
+            v = v >> (if r >= 0 && r < 64 { r } else { 0i64 })
+        } else { break }
+    }
+    v
+}
+
+priv fn PpExpr.add_op(mut e: PpExpr) -> i64 {
+    let v = e.mul_op()
+    loop {
+        if e.at_p(PLUS) { e.bump(); v = v.wrapping_add(e.mul_op()) }
+        else if e.at_p(MINUS) { e.bump(); v = v.wrapping_sub(e.mul_op()) }
+        else { break }
+    }
+    v
+}
+
+priv fn PpExpr.mul_op(mut e: PpExpr) -> i64 {
+    let v = e.unary()
+    loop {
+        if e.at_p(STAR) { e.bump(); v = v.wrapping_mul(e.unary()) }
+        else if e.at_p(47) { e.bump(); let r = e.unary(); v = if r == 0 { 0 } else { v / r } }
+        else if e.at_p(37) { e.bump(); let r = e.unary(); v = if r == 0 { 0 } else { v % r } }
+        else { break }
+    }
+    v
+}
+
+priv fn PpExpr.unary(mut e: PpExpr) -> i64 {
+    if e.depth > 32 { return 0 }
+    if e.at_p(BANG) { e.bump(); e.depth += 1; let v = e.unary(); e.depth -= 1; return if v == 0 { 1 } else { 0 } }
+    if e.at_p(TILDE) { e.bump(); e.depth += 1; let v = e.unary(); e.depth -= 1; return v ^ -1i64 }
+    if e.at_p(MINUS) { e.bump(); e.depth += 1; let v = e.unary(); e.depth -= 1; return 0i64.wrapping_sub(v) }
+    if e.at_p(PLUS) { e.bump(); e.depth += 1; let v = e.unary(); e.depth -= 1; return v }
+    e.primary()
+}
+
+priv fn PpExpr.primary(mut e: PpExpr) -> i64 {
+    let t = e.peek()
+    if t.kind == T_EOF { return 0 }
+    if t.kind == T_NUM {
+        e.bump()
+        return pp_parse_int(e.src[t.at.to_u64()..t.end.to_u64()])
+    }
+    if t.kind == T_CHAR {
+        e.bump()
+        let s = e.src[t.at.to_u64()..t.end.to_u64()]
+        if s.len >= 3 { return s[1].to_i64() }
+        return 0
+    }
+    if e.at_p(LP) {
+        e.bump()
+        e.depth += 1
+        let v = e.ternary()
+        e.depth -= 1
+        if e.at_p(RP) { e.bump() }
+        return v
+    }
+    if t.kind == T_IDENT {
+        e.bump()
+        if t.h == PP_H_DEFINED {
+            if e.at_p(LP) {
+                e.bump()
+                let id = e.peek()
+                if id.kind == T_IDENT { e.bump() }
+                if e.at_p(RP) { e.bump() }
+                return if id.kind == T_IDENT && e.env.defined(id.h) { 1 } else { 0 }
+            }
+            let id = e.peek()
+            if id.kind == T_IDENT { e.bump(); return if e.env.defined(id.h) { 1 } else { 0 } }
+            return 0
+        }
+        if t.h == hash(b"true") { return 1 }
+        if t.h == hash(b"false") { return 0 }
+        if e.depth < 16 && e.env.macros.get_view(t.h) is .Some(m) {
+            if !m.is_func {
+                let sub_src = std.bytes.of_str(m.body)
+                let sub_toks: Vec<Tok> = []
+                lex(.C, sub_src, mut sub_toks)
+                let sub = PpExpr { src: sub_src, toks: sub_toks.view_of(), i: 0, env: e.env, depth: e.depth + 1 }
+                return sub.ternary()
+            }
+        }
+        return 0
+    }
+    e.bump()
+    0
+}
+
+/// Computes per-conditional active state for `info`, returning a list of `(byte_start, byte_end)`
+/// inactive regions that should be skipped under `env`.
+pub fn pp_inactive_ranges(info: PpInfo, env: PpEnv, file_len: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    // Stack of (parent_active, branch_taken, current_active, inactive_start).
+    let stack: Vec<(bool, bool, bool, u32)> = []
+    for c in info.conds {
+        if c.kind == PP_IF || c.kind == PP_IFDEF || c.kind == PP_IFNDEF {
+            let parent = if stack.len() == 0 { true } else { stack[stack.len() - 1].2 }
+            let cond_val = if !parent { false }
+                else if c.kind == PP_IFDEF { env.defined(hash(std.bytes.of_str(first_ident(c.expr)))) }
+                else if c.kind == PP_IFNDEF { !env.defined(hash(std.bytes.of_str(first_ident(c.expr)))) }
+                else { pp_eval_expr(c.expr, env) != 0 }
+            let active = parent && cond_val
+            let start = if !active { c.end } else { NONE }
+            stack.push((parent, cond_val, active, start))
+        } else if c.kind == PP_ELIF || c.kind == PP_ELSE {
+            if stack.len() == 0 { continue }
+            let top = stack[stack.len() - 1]
+            if !top.2 && top.3 != NONE { out.push((top.3, c.at)) }
+            let cond_val = if !top.0 || top.1 { false }
+                else if c.kind == PP_ELSE { true }
+                else { pp_eval_expr(c.expr, env) != 0 }
+            let active = top.0 && !top.1 && cond_val
+            let taken = top.1 || cond_val
+            let start = if !active { c.end } else { NONE }
+            stack[stack.len() - 1] = (top.0, taken, active, start)
+        } else if c.kind == PP_ENDIF {
+            if stack.len() == 0 { continue }
+            let top = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if !top.2 && top.3 != NONE && c.at > top.3 { out.push((top.3, c.at)) }
+        }
+    }
+    for top in stack {
+        if !top.2 && top.3 != NONE && file_len > top.3 { out.push((top.3, file_len)) }
+    }
+    out
+}
+
+priv fn first_ident(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    let j = i
+    while j < b.len() && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z') || (b[j] >= '0' && b[j] <= '9') || b[j] == '_') { j += 1 }
+    s[i..j].clone()
+}
+
+/// Parses arguments of a function-like macro invocation starting at `(` token index `lp`.
+/// Returns `(arg_texts, arg_spans, next_tok_idx)`.
+priv fn pp_read_args(src: [u8], toks: [Tok], lp: u64) -> (Vec<str>, Vec<(u32, u32)>, u64) {
+    let args: Vec<str> = []
+    let spans: Vec<(u32, u32)> = []
+    if lp >= toks.len || !is_punct(toks[lp], LP) { return (args, spans, lp) }
+    let i = lp + 1
+    let depth: i64 = 0
+    let cur_a = toks[i].at
+    let cur_b = cur_a
+    let any = false
+    while i < toks.len && toks[i].kind != T_EOF {
+        let t = toks[i]
+        if is_open(t) { depth += 1; any = true; cur_b = t.end }
+        else if is_close(t) {
+            if depth == 0 && is_punct(t, RP) {
+                if any || args.len() > 0 {
+                    args.push(std.text.from_utf8_lossy(src[cur_a.to_u64()..cur_b.to_u64()]).trim())
+                    spans.push((cur_a, cur_b))
+                }
+                return (args, spans, i + 1)
+            }
+            if depth > 0 { depth -= 1 }
+            any = true
+            cur_b = t.end
+        } else if is_punct(t, COMMA) && depth == 0 {
+            args.push(std.text.from_utf8_lossy(src[cur_a.to_u64()..cur_b.to_u64()]).trim())
+            spans.push((cur_a, cur_b))
+            i += 1
+            if i < toks.len { cur_a = toks[i].at; cur_b = cur_a }
+            any = false
+            continue
+        } else {
+            if !any { cur_a = t.at; any = true }
+            cur_b = t.end
+        }
+        i += 1
+    }
+    (args, spans, i)
+}
+
+/// Expands a macro invocation at token `idx` of `src`/`toks` using `env`.
+/// Preserves exact source provenance for hover and go-to-definition.
+pub fn pp_expand_at(env: PpEnv, src: [u8], toks: [Tok], idx: u64, call_file: u32 = NONE) -> Option<PpExpansion> {
+    if idx >= toks.len || toks[idx].kind != T_IDENT { return .None }
+    let t = toks[idx]
+    let m = env.get(t.h) ?? return .None
+    let args: Vec<str> = []
+    let arg_spans: Vec<(u32, u32)> = []
+    let call_end = t.end
+    if m.is_func {
+        if idx + 1 >= toks.len || !is_punct(toks[idx + 1], LP) { return .None }
+        let read = pp_read_args(src, toks, idx + 1)
+        args = read.0
+        arg_spans = read.1
+        if read.2 > idx { call_end = toks[read.2 - 1].end }
+    }
+    let seen: Vec<u32> = [m.h]
+    let pieces: Vec<PpPiece> = []
+    let expanded = pp_subst(env, m, args, arg_spans, call_file, mut seen, 0, mut pieces)
+    .Some(PpExpansion {
+        name: m.name.clone(),
+        def_file: m.file,
+        def_at: m.name_at,
+        def_end: m.name_end,
+        def_line: m.signature(),
+        call_at: t.at,
+        call_end,
+        expanded,
+        pieces,
+    })
+}
+
+priv fn pp_subst(env: PpEnv, m: PpMacro, args: Vec<str>, arg_spans: Vec<(u32, u32)>, call_file: u32, mut seen: Vec<u32>, depth: u32, mut pieces: Vec<PpPiece>) -> str {
+    if depth > 12 || m.body.len() == 0 { return "" }
+    let bsrc = std.bytes.of_str(m.body)
+    let btoks: Vec<Tok> = []
+    lex(.C, bsrc, mut btoks)
+    let out = ""
+    let i: u64 = 0
+    let n = if btoks.len() > 0 { btoks.len() - 1 } else { 0 }
+    while i < n && out.len() < 2048 {
+        let bt = btoks[i]
+        let btxt = std.text.from_utf8_lossy(bsrc[bt.at.to_u64()..bt.end.to_u64()])
+        // Stringizing `#param`.
+        if is_punct(bt, HASH) && i + 1 < n && btoks[i + 1].kind == T_IDENT {
+            let p = pp_find_param(m, btoks[i + 1].h)
+            if p >= 0 && p.to_u64() < args.len() {
+                let s = "\"${args[p.to_u64()]}\""
+                pp_append_piece(mut out, s, i > 0, false, call_file, arg_spans[p.to_u64()].0, arg_spans[p.to_u64()].1, true, mut pieces)
+                i += 2
+                continue
+            }
+        }
+        // Token pasting `##`: glue directly onto previous output with no space.
+        if is_punct(bt, HASH) && i + 1 < n && is_punct(btoks[i + 1], HASH) && btoks[i + 1].at == bt.end {
+            i += 2
+            if i < n {
+                let rt = btoks[i]
+                let rtxt = std.text.from_utf8_lossy(bsrc[rt.at.to_u64()..rt.end.to_u64()])
+                if rt.kind == T_IDENT {
+                    let p = pp_find_param(m, rt.h)
+                    if p >= 0 && p.to_u64() < args.len() { rtxt = args[p.to_u64()].clone() }
+                }
+                out.push(rtxt)
+                i += 1
+                continue
+            }
+            continue
+        }
+        let glue = i > 0 && btoks[i - 1].end == bt.at
+        if bt.kind == T_IDENT {
+            let p = pp_find_param(m, bt.h)
+            if p >= 0 && p.to_u64() < args.len() {
+                let val = args[p.to_u64()].clone()
+                pp_append_piece(mut out, val, !glue, false, call_file, arg_spans[p.to_u64()].0, arg_spans[p.to_u64()].1, true, mut pieces)
+                i += 1
+                continue
+            }
+            if bt.h == PP_H_VA_ARGS && m.variadic {
+                let va = ""
+                for k in m.params.len()..args.len() {
+                    if va.len() > 0 { va.push(", ") }
+                    va.push(args[k])
+                }
+                pp_append_piece(mut out, va, !glue, false, call_file, m.name_at, m.name_end, true, mut pieces)
+                i += 1
+                continue
+            }
+            // Nested macro expansion with recursion guard.
+            if !seen.contains(bt.h) && env.macros.get_view(bt.h) is .Some(nm) {
+                if !nm.is_func {
+                    seen.push(nm.h)
+                    let sub_args: Vec<str> = []
+                    let sub_spans: Vec<(u32, u32)> = []
+                    let sub_out = pp_subst(env, nm, sub_args, sub_spans, call_file, mut seen, depth + 1, mut pieces)
+                    seen.truncate(seen.len() - 1)
+                    pp_append_piece(mut out, sub_out, !glue, false, nm.file, nm.name_at, nm.name_end, false, mut pieces)
+                    i += 1
+                    continue
+                } else if i + 1 < n && is_punct(btoks[i + 1], LP) {
+                    let read = pp_read_args(bsrc, btoks.view_of(), i + 1)
+                    seen.push(nm.h)
+                    let sub_out = pp_subst(env, nm, read.0, read.1, call_file, mut seen, depth + 1, mut pieces)
+                    seen.truncate(seen.len() - 1)
+                    pp_append_piece(mut out, sub_out, !glue, false, nm.file, nm.name_at, nm.name_end, false, mut pieces)
+                    i = read.2
+                    continue
+                }
+            }
+        }
+        pp_append_piece(mut out, btxt, !glue && i > 0, false, m.file, m.at + bt.at, m.at + bt.end, false, mut pieces)
+        i += 1
+    }
+    out.trim()
+}
+
+priv fn pp_find_param(m: PpMacro, h: u32) -> i64 {
+    for i in 0..m.param_hs.len() { if m.param_hs[i] == h { return i.to_i64() } }
+    -1
+}
+
+priv fn pp_append_piece(mut out: str, text: str, sp: bool, _paste: bool, from_file: u32, from_at: u32, from_end: u32, from_arg: bool, mut pieces: Vec<PpPiece>) {
+    if sp && out.len() > 0 && text.len() > 0 {
+        let last = out.byte(out.len() - 1)
+        let first = text.byte(0)
+        let need = (ident_byte(last) && ident_byte(first)) || last == ',' || last == ';'
+        if need { out.push(" ") }
+    }
+    out.push(text)
+    if pieces.len() < 128 {
+        pieces.push(PpPiece { text: text.clone(), from_file, from_at, from_end, from_arg })
+    }
+}

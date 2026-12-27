@@ -1,0 +1,283 @@
+namespace langserve
+
+test "cfamily preprocessor guards and conditionals" {
+    let hdr = """
+        #ifndef MY_HDR_H
+        #define MY_HDR_H
+        #define VER 2
+        #if VER >= 2 && defined(MY_HDR_H)
+        int v2_fn(void);
+        #else
+        int v1_fn(void);
+        #endif
+        #endif
+        """
+    let toks: Vec<Tok> = []
+    lex(.C, std.bytes.of_str(hdr), mut toks)
+    let info = pp_scan(std.bytes.of_str(hdr), toks.view_of(), 0)
+    assert info.guard.guarded() && info.guard.guard_name == "MY_HDR_H"
+    assert info.macros.len() == 2
+
+    let env = PpEnv.new()
+    for m in info.macros { env.define(m.clone()) }
+    assert pp_eval_expr("VER + 3 * 2 == 8", env) == 1
+    assert pp_eval_expr("defined(VER) && !defined(NOPE)", env) == 1
+    let inactive = pp_inactive_ranges(info, env, hdr.len().to_u32())
+    assert inactive.len() >= 1
+
+    let h1 = pp_relevant_hash(info, env)
+    env.define(PpMacro { name: "UNRELATED", h: hash(b"UNRELATED"), body: "99" })
+    let h2 = pp_relevant_hash(info, env)
+    assert h1 == h2
+    env.define(PpMacro { name: "VER", h: hash(b"VER"), body: "3" })
+    let h3 = pp_relevant_hash(info, env)
+    assert h1 != h3
+}
+
+test "cfamily preprocessor pragma once and macro expansion" {
+    let src = """
+        #pragma once
+        #define BASE 10
+        #define ADD(a, b) ((a) + (b) + BASE)
+        #define STR(x) #x
+        #define PASTE(a, b) a##b
+        int x = ADD(1, 2);
+        const char *s = STR(hello);
+        int xy = PASTE(foo, bar);
+        """
+    let b = std.bytes.of_str(src)
+    let toks: Vec<Tok> = []
+    lex(.C, b, mut toks)
+    let info = pp_scan(b, toks.view_of(), 7)
+    assert info.guard.pragma_once && info.guard.guarded()
+    let env = PpEnv.new()
+    for m in info.macros { env.define(m.clone()) }
+
+    let add_idx: u64 = 0
+    for i in 0..toks.len() {
+        if toks[i].kind == T_IDENT && toks[i].h == hash(b"ADD") && toks[i].at > 100 {
+            add_idx = i
+            break
+        }
+    }
+    assert add_idx > 0
+    let exp = pp_expand_at(env, b, toks.view_of(), add_idx, 7)
+    assert exp is .Some(_)
+    if exp is .Some(e) {
+        assert e.def_file == 7
+        assert e.expanded.contains("10")
+        assert e.expanded.contains("1") && e.expanded.contains("2")
+        assert e.def_line.starts_with("#define ADD(a, b)")
+    }
+}
+
+test "cfamily zlib idioms and k&r parsing" {
+    let src = """
+        #define ZLIB_VERSION "1.3.1"
+        typedef unsigned char Bytef;
+        typedef unsigned int uInt;
+        typedef unsigned long uLong;
+        typedef struct z_stream_s {
+            z_const Bytef *next_in;
+            uInt avail_in;
+            uLong total_in;
+        } z_stream;
+        typedef z_stream *z_streamp;
+        ZEXTERN int ZEXPORT deflate OF((z_streamp strm, int level));
+        local int helper(x, y)
+            int x;
+            int y;
+        {
+            return x + y;
+        }
+        """
+    let sc = Scratch.new()
+    let f = parse(.C, std.bytes.of_str(src), true, mut sc)
+    let names: Vec<str> = []
+    for i in 0..f.syms.len() { names.push(f.sym_name(i.to_u32())) }
+    assert names.contains("ZLIB_VERSION")
+    assert names.contains("Bytef")
+    assert names.contains("z_stream_s")
+    assert names.contains("z_stream")
+    assert names.contains("z_streamp")
+    assert names.contains("next_in")
+    assert names.contains("deflate")
+    assert names.contains("helper")
+}
+
+test "cfamily hover macro expansion and go-to-definition" {
+    provide { std.sys.SystemFs } {
+        let ws = Workspace.new()
+        assert ws.put("/m/defs.h", "#pragma once\n#define SCALE(x) ((x) * 4)\ntypedef unsigned long uLong;\nstruct Buf { uLong len; };\n")
+        assert ws.put("/m/app.c", "#include \"defs.h\"\nint use(struct Buf *b) {\n    return SCALE(b->len);\n}\n")
+        let app = ws.w.x.find("/m/app.c") ?? 0
+        let src = ws.w.x.files[app.to_u64()].text.clone() ?? []
+        let scale_at = (try std.text.find(std.text.from_utf8_lossy(src), "SCALE")).ok() ?? 0
+        let hov = ws.hover("/m/app.c", scale_at.to_u32())
+        assert hov is .Some(_)
+        if hov is .Some(h) {
+            assert h.code.contains("#define SCALE(x)")
+            assert h.code.contains("expands to:")
+        }
+        let defs = ws.definition("/m/app.c", scale_at.to_u32())
+        assert defs.len() > 0 && defs[0].path == "/m/defs.h"
+
+        let len_at = (try std.text.find(std.text.from_utf8_lossy(src), "len")).ok() ?? 0
+        let ldefs = ws.definition("/m/app.c", len_at.to_u32())
+        assert ldefs.len() > 0 && ldefs[0].path == "/m/defs.h"
+    }
+}
+
+test "cfamily cpp overloads templates auto and failure facts" {
+    provide { std.sys.SystemFs } {
+        let ws = Workspace.new()
+        assert ws.put("/m/math.hpp", """
+            #pragma once
+            namespace m {
+            template<typename T>
+            struct Box {
+                T val;
+                T get() const noexcept { return val; }
+            };
+            int f(int a) noexcept;
+            int f(int a, int b) throw(int);
+            void f_open();
+            void f_may() noexcept(false);
+            }
+            """)
+        assert ws.put("/m/math.cpp", """
+            #include "math.hpp"
+            namespace m {
+            int f(int a) noexcept { return a; }
+            int f(int a, int b) throw(int) { throw a; }
+            void f_open() { unknown_ext(); }
+            void f_may() noexcept(false) {}
+            int demo() {
+                Box<int> b;
+                auto x = b.get();
+                return f(x);
+            }
+            }
+            """)
+        let cpp = ws.w.x.find("/m/math.cpp") ?? 0
+        let f1: Ref = Ref { file: NONE, sym: NONE }
+        let f2: Ref = Ref { file: NONE, sym: NONE }
+        let fo: Ref = Ref { file: NONE, sym: NONE }
+        let fm: Ref = Ref { file: NONE, sym: NONE }
+        let fs = ws.w.x.files[cpp.to_u64()].file
+        for i in 0..fs.syms.len() {
+            let y = fs.syms[i]
+            let n = fs.sym_name(i.to_u32())
+            if n == "f" && y.pmin == 1 { f1 = Ref { file: cpp, sym: i.to_u32() } }
+            if n == "f" && y.pmin == 2 { f2 = Ref { file: cpp, sym: i.to_u32() } }
+            if n == "f_open" { fo = Ref { file: cpp, sym: i.to_u32() } }
+            if n == "f_may" { fm = Ref { file: cpp, sym: i.to_u32() } }
+        }
+        assert f1.file != NONE && f2.file != NONE && fo.file != NONE && fm.file != NONE
+
+        let fx1 = ws.settle({ q => q.cfamily_fx(f1, 2) })
+        assert fx1.state is .CannotFail && fx1.is_noexcept
+
+        let fx2 = ws.settle({ q => q.cfamily_fx(f2, 2) })
+        assert fx2.state is .Exact && fx2.errors.len() == 1
+
+        let fxo = ws.settle({ q => q.cfamily_fx(fo, 2) })
+        assert fxo.state is .MaybeOthers
+
+        let fxm = ws.settle({ q => q.cfamily_fx(fm, 2) })
+        assert fxm.state is .MaybeOthers
+
+        // Template instantiation caching by interned args.
+        let box_r = Ref { file: NONE, sym: NONE }
+        let hpp = ws.w.x.find("/m/math.hpp") ?? 0
+        let hf = ws.w.x.files[hpp.to_u64()].file
+        for i in 0..hf.syms.len() {
+            if hf.sym_name(i.to_u32()) == "Box" { box_r = Ref { file: hpp, sym: i.to_u32() } }
+        }
+        assert box_r.file != NONE
+        let cached = ws.settle({ q =>
+            let _ = q.cf_instantiate(box_r, [Ty.builtin("int")])
+            let _ = q.cf_instantiate(box_r, [Ty.builtin("int")])
+            let _ = q.cf_instantiate(box_r, [Ty.builtin("double")])
+            q.cf.insts.len()
+        })
+        assert cached == 2
+    }
+}
+
+test "cfamily objc and swift failure facts" {
+    provide { std.sys.SystemFs } {
+        let ws = Workspace.new()
+        assert ws.put("/m/a.m", "@interface A\n- (int)load:(NSError **)err;\n- (void)plain;\n@end\n")
+        assert ws.put("/m/b.swift", "func ok() -> Int { return 1 }\nfunc typed() throws(MyErr) -> Int { return 1 }\nfunc any_err() throws -> Int { return 1 }\nfunc never_err() throws(Never) -> Int { return 1 }\n")
+        let mf = ws.w.x.find("/m/a.m") ?? 0
+        let sf = ws.w.x.find("/m/b.swift") ?? 0
+        let load_r = Ref { file: NONE, sym: NONE }
+        let plain_r = Ref { file: NONE, sym: NONE }
+        for i in 0..ws.w.x.files[mf.to_u64()].file.syms.len() {
+            let n = ws.w.x.files[mf.to_u64()].file.sym_name(i.to_u32())
+            if n == "load" { load_r = Ref { file: mf, sym: i.to_u32() } }
+            if n == "plain" { plain_r = Ref { file: mf, sym: i.to_u32() } }
+        }
+        assert load_r.file != NONE && plain_r.file != NONE
+        let fxl = ws.settle({ q => q.cfamily_fx(load_r, 1) })
+        assert fxl.state is .MaybeOthers && fxl.has_nserror_out
+        let fxp = ws.settle({ q => q.cfamily_fx(plain_r, 1) })
+        assert fxp.state is .CannotFail
+
+        let sw_items: Vec<(str, Ref)> = []
+        let sw = ws.w.x.files[sf.to_u64()].file
+        for i in 0..sw.syms.len() {
+            sw_items.push((sw.sym_name(i.to_u32()), Ref { file: sf, sym: i.to_u32() }))
+        }
+        for it in sw_items {
+            let n = it.0
+            let r = it.1
+            let fx = ws.settle({ q => q.cfamily_fx(r, 1) })
+            if n == "ok" || n == "never_err" { assert fx.state is .CannotFail }
+            else if n == "typed" { assert fx.state is .Exact && fx.errors.len() == 1 && fx.errors[0].name == "MyErr" }
+            else if n == "any_err" { assert fx.state is .MaybeOthers && fx.swift_throws }
+        }
+    }
+}
+
+test "cfamily compile_commands parsing and broken tolerance" {
+    let p = Project.new()
+    let json = """
+        [
+          { "directory": "/proj/build", "arguments": ["clang", "-I../include", "-isystem", "/sys/inc", "-DFOO=42", "-DBAR", "-std=c11", "src/a.c"], "file": "../src/a.c" },
+          { "directory": "/proj", "command": "clang++ -I\"my inc\" -DTEST=1 -std=c++20 b.cpp", "file": "b.cpp" }
+        ]
+        """
+    assert parse_compile_commands(json, "/proj", mut p)
+    assert p.cf_cmds.len() == 2
+    assert p.cf_includes.contains("/proj/include")
+    assert p.cf_includes.contains("/sys/inc")
+    assert p.cf_includes.contains("/proj/my inc")
+    assert p.cf_cmds[0].std_flag == "c11"
+    assert p.cf_cmds[1].std_flag == "c++20"
+
+    let p2 = Project.new()
+    assert !parse_compile_commands("{ broken json", "/proj", mut p2)
+}
+
+test "cfamily broken input never traps" {
+    let samples: Vec<str> = [
+        "#if 1\n#define A(x) x\nstruct S { int a; void f(int b) { A(b); } };\n#endif\n",
+        "namespace n { template<class T> class C : public B<T> { public: T x; auto f() -> T { return x; } }; }\n",
+        "typedef struct { int a; } *P;\nZEXTERN int ZEXPORT g OF((P p, int n));\n",
+    ]
+    let sc = Scratch.new()
+    for s in samples {
+        let b = std.bytes.of_str(s)
+        let n = b.len()
+        for k in 0..10u64 {
+            let cut = n * k / 10
+            let part = b[0..cut].to_vec()
+            let _ = parse(.C, part, true, mut sc)
+            let _ = parse(.Cpp, part, true, mut sc)
+            let _ = parse(.ObjC, part, true, mut sc)
+            let _ = parse(.Swift, part, true, mut sc)
+        }
+    }
+}
