@@ -10,7 +10,8 @@ one engine, no language runtime needed.
   are enough. The real build tools (go, cargo, maven, gradle, bazel, python) make it exact when
   asked, and whatever part of them fails, the rest is still used.
 - **Shows how functions fail** beside what they return: Rust error types and panics, Java checked
-  and unchecked exceptions, Python `raise`, Go error values, Starlark `fail`, followed through calls.
+  and unchecked exceptions, Python `raise` and what builtins and the library raise (`open`, `int`,
+  `json.loads`), Go error values, Starlark `fail`, followed through calls, without what is caught.
 
 ```
 func (h *HugoSites) Build(config BuildCfg, events ...fsnotify.Event) (err error)
