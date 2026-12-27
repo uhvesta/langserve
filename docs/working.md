@@ -3,11 +3,20 @@
 Very fast language servers written in [Blood](https://github.com/anomalyco/blood). They answer from the sources alone, better with a build
 system, and never fall over on failures. Usable as a library, from an editor (LSP) and by language models (MCP).
 
+## What it is for
+Understanding code: what a name is, what type it has, who uses it, what it calls, and how it can fail. Checking types is a
+means to that, not the aim. When choosing work, ask whether it makes an answer about real code righter, clearer or faster.
+
 ## Order of work
-1. **The same index as the compiler.** For every name in valid, real code: the same definition, and the same inferred type. Wrong is
-   worse than unknown, unknown is worse than right.
-2. **Three modes**, once the answers are right: efficient (least memory), balanced, instant (fastest at any cost).
-3. **Full type checker parity**: every error of the compiler, on the same line, and no others.
+1. **The same index as the compiler.** For every name and expression in valid, real code: the same definition, the same uses and the
+   same inferred type. Wrong is worse than unknown, unknown is worse than right.
+2. **How code fails**, shown where it is written: for every function and call the errors it can give (exceptions, error values, panics),
+   which of them, from where they come, and whether they are handled here. Known, "may also fail otherwise" and "cannot fail"
+   are three different answers, and the reader must see which one it is.
+3. **At once.** First answers before the project is read, better ones as it goes on, never one that is taken back.
+4. **Three modes**: efficient (least memory), balanced, instant (fastest at any cost).
+5. **Errors of the compiler.** Never say that good code is broken. Finding more mistakes comes last, except where it costs nothing
+   because the types are there already.
 
 ## How it is measured
 - `python3 tests/errors/score.py build/langserve tests/spec/<lang>`: small cases; `verify.py` there checks the cases themselves against
