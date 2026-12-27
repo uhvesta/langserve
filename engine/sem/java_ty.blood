@@ -99,6 +99,51 @@ pub fn JavaImports.new() -> JavaImports {
     }
 }
 
+/// 256-bit Bloom filter over member name hashes (2 bits per hash) for fast negative lookups.
+@derive(Copy)
+pub struct JBloom { pub w0: u64 = 0, pub w1: u64 = 0, pub w2: u64 = 0, pub w3: u64 = 0 }
+
+pub fn JBloom.empty() -> JBloom { JBloom {} }
+
+pub fn JBloom.all() -> JBloom {
+    let m: u64 = 18446744073709551615
+    JBloom { w0: m, w1: m, w2: m, w3: m }
+}
+
+@inline pub fn JBloom.set_bit(mut b: JBloom, idx: u32) {
+    let mask = 1u64 << (idx & 63).to_u64()
+    let w = (idx >> 6) & 3
+    if w == 0 { b.w0 |= mask }
+    else if w == 1 { b.w1 |= mask }
+    else if w == 2 { b.w2 |= mask }
+    else { b.w3 |= mask }
+}
+
+@inline pub fn JBloom.has_bit(b: JBloom, idx: u32) -> bool {
+    let mask = 1u64 << (idx & 63).to_u64()
+    let w = (idx >> 6) & 3
+    if w == 0 { (b.w0 & mask) != 0 }
+    else if w == 1 { (b.w1 & mask) != 0 }
+    else if w == 2 { (b.w2 & mask) != 0 }
+    else { (b.w3 & mask) != 0 }
+}
+
+@inline pub fn JBloom.add(mut b: JBloom, h: u32) {
+    b.set_bit(h & 255)
+    b.set_bit((h >> 8) & 255)
+}
+
+@inline pub fn JBloom.has(b: JBloom, h: u32) -> bool {
+    b.has_bit(h & 255) && b.has_bit((h >> 8) & 255)
+}
+
+@inline pub fn JBloom.or_with(mut b: JBloom, o: JBloom) {
+    b.w0 |= o.w0
+    b.w1 |= o.w1
+    b.w2 |= o.w2
+    b.w3 |= o.w3
+}
+
 /// One type parameter of a Java class or method: `(name_hash, ordinal, interned_name_id)`.
 @derive(Copy)
 pub struct JTParam { pub h: u32, pub idx: u8, pub name: u32, pub a: u32, pub b: u32 }
@@ -122,11 +167,47 @@ pub struct JPool {
     pub file_mod: Map<u32, u32>
     pub mod_ok: Map<u64, bool>
     pub here_memo: Map<HereKey, (u32, u32)>
-    pub imp_memo: Map<u32, JavaImports>
+    pub cls_bloom: Map<u64, JBloom>
+    pub wline_bloom: Vec<(u8, JBloom)>
+    pub qline_bloom: Vec<(u8, JBloom)>
+    pub imps: Vec<JavaImports>
+    pub imp_of: Vec<u32>
+    pub bounds_memo: Map<BoundKey, Vec<Ty>>
+    pub psig_meta: Map<u64, u32>
+    /// 1-slot MRU cache for `Q.java_line` (never holds `missed` lines).
+    pub last_line_r: Ref = NOWHERE
+    pub last_line_id: u32 = NONE
+    /// 2-slot MRU cache for `Q.java_tparams_range`.
+    pub tp_r0: Ref = NOWHERE
+    pub tp_rng0: (u32, u32)
+    pub tp_r1: Ref = NOWHERE
+    pub tp_rng1: (u32, u32)
     /// Cached parsed `@interface` metadata (keyed by `(file << 32) | sym`).
     pub ann_meta: Map<u64, JAnnMeta>
-    /// Per-file cache of whether a Java file imports `lombok`.
-    pub lombok_files: Map<u32, bool>
+    /// Per-file cache of whether a Java file imports `lombok` (0 = unknown, 1 = no, 2 = yes).
+    pub lombok_files: Vec<u8>
+    /// Cached `Q.java_collides` results (keyed by `(file << 32) | sym`).
+    pub collides_jars_known: bool = false
+    pub collides_memo: Map<u64, bool>
+    /// 4-slot Java enclosing-declaration interval cache (cleared on `next_file`).
+    pub enc_file: u32 = NONE
+    pub enc_idx: u8 = 0
+    pub enc_lo: [u32; 4] = [0, 0, 0, 0]
+    pub enc_hi: [u32; 4] = [0, 0, 0, 0]
+    pub enc_sym: [u32; 4] = [NONE, NONE, NONE, NONE]
+    pub enc_built: bool = false
+    pub enc_mono: bool = true
+    pub enc_starts: Vec<u32>
+    pub enc_ends: Vec<u32>
+    pub enc_ids: Vec<u32>
+    /// Per-file 64-bit bloom over `L_TPARAM` local name hashes.
+    pub tparam_file: u32 = NONE
+    pub tparam_bloom: u64 = 0
+    /// Flat per-file 64-bit bloom over local type name hashes.
+    pub ltype_bloom: Vec<(u8, u64)>
+    /// 64-slot direct-mapped L1 cache for `java_cls_bloom`.
+    pub cb_k: [u64; 64] = [0; 64]
+    pub cb_v: [JBloom; 64]
 
     // Relation memo tables keyed by packed `(a_id << 32) | b_id` or `SubKey`.
     pub sub_memo: Map<SubKey, bool>
@@ -154,8 +235,8 @@ pub struct JAnnMeta {
     pub src_ok: bool,
     pub is_rep: bool,
     pub has_tgt: bool,
-    pub targets: Set<u32>,
-    pub elems: Set<u32>,
+    pub targets: u16,
+    pub elems: Vec<u32>,
     pub reqs: Vec<u32>,
 }
 
@@ -176,9 +257,38 @@ pub fn JPool.new() -> JPool {
         file_mod: Map.new(),
         mod_ok: Map.new(),
         here_memo: Map.new(),
-        imp_memo: Map.new(),
+        cls_bloom: Map.new(),
+        wline_bloom: [],
+        qline_bloom: [],
+        imps: [],
+        imp_of: [],
+        bounds_memo: Map.new(),
+        psig_meta: Map.new(),
+        last_line_r: NOWHERE,
+        last_line_id: NONE,
+        tp_r0: NOWHERE,
+        tp_rng0: (0, 0),
+        tp_r1: NOWHERE,
+        tp_rng1: (0, 0),
         ann_meta: Map.new(),
-        lombok_files: Map.new(),
+        lombok_files: [],
+        collides_jars_known: false,
+        collides_memo: Map.new(),
+        enc_file: NONE,
+        enc_idx: 0,
+        enc_lo: [0, 0, 0, 0],
+        enc_hi: [0, 0, 0, 0],
+        enc_sym: [NONE, NONE, NONE, NONE],
+        enc_built: false,
+        enc_mono: true,
+        enc_starts: [],
+        enc_ends: [],
+        enc_ids: [],
+        tparam_file: NONE,
+        tparam_bloom: 0,
+        ltype_bloom: [],
+        cb_k: [0; 64],
+        cb_v: [JBloom {}; 64],
         sub_memo: Map.new(),
         goes_memo: Map.new(),
         same_memo: Map.new(),
@@ -218,6 +328,20 @@ pub fn JPool.next_file(mut p: JPool, file: u32) {
     if p.jref_file != file {
         p.jref_file = file
         p.jrefs.clear()
+        p.tparam_file = NONE
+        p.tparam_bloom = 0
+    }
+    if p.enc_file != file {
+        p.enc_file = file
+        p.enc_idx = 0
+        p.enc_lo = [0, 0, 0, 0]
+        p.enc_hi = [0, 0, 0, 0]
+        p.enc_sym = [NONE, NONE, NONE, NONE]
+        p.enc_built = false
+        p.enc_mono = true
+        p.enc_starts.clear()
+        p.enc_ends.clear()
+        p.enc_ids.clear()
     }
 }
 
@@ -229,8 +353,15 @@ pub fn JPool.trim(mut p: JPool, limit: u64) {
     if p.same_erased_memo.len() > limit { p.same_erased_memo.clear() }
     if p.find_memo.len() > limit { p.find_memo.clear() }
     if p.here_memo.len() > limit { p.here_memo.clear(); p.refs.clear() }
+    if p.bounds_memo.len() > limit { p.bounds_memo.clear() }
+    if p.psig_meta.len() > limit * 4 { p.psig_meta.clear() }
+    if p.cls_bloom.len() > limit * 8 { p.cls_bloom.clear() }
+    if p.wline_bloom.len() > 65536 { p.wline_bloom.clear() }
+    if p.qline_bloom.len() > 65536 { p.qline_bloom.clear() }
+    if p.ltype_bloom.len() > 65536 { p.ltype_bloom.clear() }
     if p.sub_memo.len() > limit { p.sub_memo.clear() }
-    if p.imp_memo.len() > 64 { p.imp_memo.clear() }
+    if p.collides_memo.len() > limit { p.collides_memo.clear() }
+    if p.imps.len() > 2048 { p.imps.clear(); p.imp_of.clear() }
 }
 
 @inline pub fn JPool.g(p: JPool, id: u32) -> JTyNode { p.nodes[id.to_u64()] }
@@ -238,6 +369,11 @@ pub fn JPool.trim(mut p: JPool, limit: u64) {
 @inline pub fn JPool.at(p: JPool, list: u32, i: u32) -> u32 { p.lists[(list + 1 + i).to_u64()] }
 
 @inline pub fn jpair_key(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+@inline pub fn jref_key(r: Ref) -> u64 { (r.file.to_u64() << 32) | r.sym.to_u64() }
+
+pub const PSIG_NEEDS_SUB: u32 = 2147483648
+pub const PSIG_ERASED_OK: u32 = 1073741824
+pub const PSIG_LIST_MASK: u32 = 1073741823
 
 pub fn JPool.text(mut p: JPool, s: str) -> u32 {
     if s.len() == 0 { return 0 }
@@ -419,6 +555,53 @@ pub fn Q.jty_list_from(mut q: Q, args: [Ty]) -> u32 {
     q.jt.list(buf.view_of())
 }
 
+pub fn ty_needs_sub(t: Ty) -> bool {
+    if t.k == TY_VAR || t.w == W_SUPER { return true }
+    for a in t.args { if ty_needs_sub(a) { return true } }
+    false
+}
+
+pub fn Q.jty_erased(mut q: Q, t: Ty) -> u32 {
+    match t.k {
+        TY_INST => {
+            if t.r.file == NONE || t.name.len() > 0 { return JT_UNK }
+            q.jt.inst(t.r, 0, 0)
+        }
+        TY_TYPE => {
+            if t.r.file == NONE || t.name.len() > 0 { return JT_UNK }
+            q.jt.ty_of(t.r)
+        }
+        TY_BUILTIN => {
+            if t.name == "array" {
+                if t.args.len() == 0 { return JT_UNK }
+                let e = q.jty_erased(t.args[0])
+                return if e == JT_UNK { JT_UNK } else { q.jt.array(e, 0) }
+            }
+            if t.name == "void" { return JT_VOID }
+            if t.name == "null" { return JT_NULL }
+            for i in 0..8u32 { if t.name == JV_PRIM_NAMES[i.to_u64()] { return JT_INT + i } }
+            JT_UNK
+        }
+        _ => JT_UNK
+    }
+}
+
+pub fn Q.java_psig_meta_compute(mut q: Q, ps: [Ty]) -> u32 {
+    let ns = false
+    for p in ps { if ty_needs_sub(p) { ns = true; break } }
+    if ns { return PSIG_NEEDS_SUB }
+    let ids: Vec<u32> = []
+    let ok = ps.len() > 0
+    for p in ps {
+        let id = q.jty_erased(p)
+        if id == JT_UNK { ok = false; break }
+        ids.push(id)
+    }
+    if !ok { return 0 }
+    let lid = q.jt.list(ids.view_of())
+    if lid > 0 && lid <= PSIG_LIST_MASK { PSIG_ERASED_OK | lid } else { 0 }
+}
+
 /// Converts an interned `JTy` id back to a shared `Ty` (for boundaries like `Hit.ty`, `Q.expr`).
 pub fn Q.jty_to(q: Q, id: u32) -> Ty {
     if id == JT_UNK { return Ty {} }
@@ -498,7 +681,15 @@ pub fn Q.jty_var_name(q: Q, r: Ref, idx: u8) -> str {
 
 /// Parses and memoizes all type parameters of class/method `r` once into flat `q.jt.tps`.
 pub fn Q.java_tparams_range(mut q: Q, r: Ref) -> (u32, u32) {
-    if q.jt.tp_memo.lookup(r) is .Some(rng) { return rng }
+    if r == q.jt.tp_r0 { return q.jt.tp_rng0 }
+    if r == q.jt.tp_r1 { return q.jt.tp_rng1 }
+    if q.jt.tp_memo.lookup(r) is .Some(rng) {
+        q.jt.tp_r1 = q.jt.tp_r0
+        q.jt.tp_rng1 = q.jt.tp_rng0
+        q.jt.tp_r0 = r
+        q.jt.tp_rng0 = rng
+        return rng
+    }
     let raw: Vec<(u32, u8, u32, u32, str)> = []
     let y = q.w.x.sym(r)
     if y.tparams.len > 0 {
@@ -540,23 +731,32 @@ pub fn Q.java_tparams_range(mut q: Q, r: Ref) -> (u32, u32) {
     }
     let rng = (start, q.jt.tps.len().to_u32() - start)
     q.jt.tp_memo.insert(r, rng)
+    q.jt.tp_r1 = q.jt.tp_r0
+    q.jt.tp_rng1 = q.jt.tp_rng0
+    q.jt.tp_r0 = r
+    q.jt.tp_rng0 = rng
     rng
 }
 
 /// Builds and caches the compact import lookup maps for Java file `file` once.
 pub fn Q.java_imports(mut q: Q, file: u32) -> view JavaImports {
-    if !q.jt.imp_memo.contains(file) {
+    let fi = file.to_u64()
+    if fi >= q.jt.imp_of.len() {
+        while q.jt.imp_of.len() <= fi { q.jt.imp_of.push(0) }
+    }
+    let slot = q.jt.imp_of[fi]
+    if slot == 0 {
         let imps = JavaImports.new()
-        let n = q.w.x.files[file.to_u64()].file.imports.len()
+        let n = q.w.x.files[fi].file.imports.len()
         for i in 0..n {
-            let m = q.w.x.files[file.to_u64()].file.imports[i]
+            let m = q.w.x.files[fi].file.imports[i]
             let idx = i.to_u32()
             if m.flags & I_STAR != 0 {
                 if m.flags & I_STATIC != 0 {
                     imps.static_stars.push(q.w.x.str_of(file, m.path))
                 } else {
                     let ps = q.w.x.str_of(file, m.path)
-                    let pk_h = hash(q.w.x.files[file.to_u64()].file.bytes(m.path))
+                    let pk_h = hash(q.w.x.files[fi].file.bytes(m.path))
                     let np = !q.w.x.has_pkg(ps)
                     imps.type_stars.push(JStarImp { pkg_h: pk_h, not_pkg: np, path: ps })
                 }
@@ -566,7 +766,9 @@ pub fn Q.java_imports(mut q: Q, file: u32) -> view JavaImports {
                 imps.type_exact.insert(m.alias_h, idx)
             }
         }
-        q.jt.imp_memo.insert(file, imps)
+        q.jt.imps.push(imps)
+        slot = q.jt.imps.len().to_u32()
+        q.jt.imp_of[fi] = slot
     }
-    q.jt.imp_memo.get_view(file) ?? q.jt.empty_imps
+    q.jt.imps[(slot - 1).to_u64()]
 }
