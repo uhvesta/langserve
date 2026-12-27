@@ -654,10 +654,11 @@ def plain(lang, t, collapse_async=False):
         t = re.sub(r"@[\w.]+(?:\([^)]*\))?\s*", "", t)
         t = re.sub(r"capture#\d+ of ", "capture of ", t)
         t = re.sub(r"\.\s+", ".", t)
+    if lang == "rust":
+        t = re.sub(r"\{closure#\d+\}::", "", t)
     t = re.sub(r"\b(?:\w+(?:\.|::))+(?=\w)", "", t)
     if lang == "rust":
         t = _rust_strip_for(t)
-        t = re.sub(r"\{closure#\d+\}::", "", t)
         t = re.sub(r"\{closure@[^}]*\}", "closure", re.sub(r"\{async block@[^}]*\}", "async", t))
         t = _rust_strip_futures(_rust_strip_closures(t), collapse_async)
         t = re.sub(r"\+\s*'(?:\w+|\{[^}]*\})\s*", "", t)
