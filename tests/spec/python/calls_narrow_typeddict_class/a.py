@@ -1,4 +1,4 @@
-# narrowing: a TypedDict (dict at runtime) is disjoint from a non-dict class
+# narrowing: a TypedDict (dict at runtime) narrowed by isinstance(x, MockSchema) yields MockSchema, not <subclass of ...>
 from typing import Mapping, TypedDict
 
 
@@ -22,4 +22,6 @@ def f(x: SchemaTD | MockSchema) -> None:
 def g(x: SchemaTD) -> None:
     if isinstance(x, MockSchema):
         z = x
-#       ^ type: variable z: Never
+#       ^ type: variable z: MockSchema
+        x.rebuild()
+#         ^ def: a.py:13
