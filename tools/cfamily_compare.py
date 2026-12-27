@@ -2,7 +2,7 @@
 """Compare langserve C/C++ definitions, fields, parameters & types against clang/clang++ -ast-dump=json.
 
 Usage:
-    python3 tools/cfamily_compare.py <langserve-bin> <repo-root> [max-files] [--lang auto|c|cpp] [--std c++17|c++20] [--files f1,f2,...]
+    python3 tools/cfamily_compare.py <langserve-bin> <repo-root> [max-files] [--lang auto|c|cpp] [--std c++17|c++20] [--files f1,f2,...] [--define NAME[=VAL]]
 """
 import argparse
 import json
@@ -51,6 +51,11 @@ def norm_ty(s: str) -> str:
     s = re.sub(r"\s*\*\s*", " *", s)
     while "* *" in s:
         s = s.replace("* *", "**")
+    s = re.sub(r"\(\s*(\*+)\s*\)", r"(\1)", s)
+    s = re.sub(r"\(\s*(\*+)", r"(\1", s)
+    s = re.sub(r"\*\s+\(\*", "*(", s)
+    s = re.sub(r"(\w)\(\*", r"\1 (*", s)
+    s = re.sub(r"(\(\*+\))\s+\(", r"\1(", s)
     s = re.sub(r"\s*&\s*", " &", s)
     s = s.replace("& &", "&&")
     s = re.sub(r"\bunsigned long long int\b", "unsigned long long", s)
@@ -65,6 +70,39 @@ def norm_ty(s: str) -> str:
     s = re.sub(r"\bunsigned\b(?!\s+(?:long|short|int|char)\b)", "unsigned int", s)
     s = re.sub(r"\b_Bool\b", "bool", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+def expand_typedefs(t: str, typedef_map: Dict[str, str], max_iters: int = 4) -> str:
+    t = norm_ty(t)
+    if not t or not typedef_map:
+        return t
+    for _ in range(max_iters):
+        changed = False
+
+        def repl(m: re.Match) -> str:
+            nonlocal changed
+            name = m.group(1)
+            rep = typedef_map.get(name)
+            if rep and rep != name and not re.search(rf"\b{re.escape(name)}\b", rep):
+                changed = True
+                return rep
+            return name
+
+        nxt = norm_ty(re.sub(r"\b([A-Za-z_]\w*)\b", repl, t))
+        if not changed or nxt == t:
+            return nxt
+        t = nxt
+    return t
+
+
+def types_equal(want: str, got: str, typedef_map: Dict[str, str]) -> bool:
+    want_n = norm_ty(want)
+    got_n = norm_ty(got)
+    if got_n == want_n:
+        return True
+    if typedef_map and (re.search(r"\(\*+\)", want_n) or re.search(r"\(\*+\)", got_n)):
+        return expand_typedefs(want_n, typedef_map) == expand_typedefs(got_n, typedef_map)
+    return False
 
 
 @dataclass
@@ -250,13 +288,14 @@ def clang_extract(
     inc_args: List[str],
     is_cpp: bool = False,
     cpp_std: str = "c++17",
+    def_args: Optional[List[str]] = None,
 ) -> ClangFileData:
     cmd = ["clang++" if is_cpp else "clang"]
     if is_cpp:
         cmd.append(f"-std={cpp_std}")
     if path.endswith((".h", ".hh", ".hpp", ".hxx")):
         cmd += ["-x", "c++-header" if is_cpp else "c-header"]
-    cmd += ["-Xclang", "-ast-dump=json", "-fsyntax-only", *inc_args, path]
+    cmd += ["-Xclang", "-ast-dump=json", "-fsyntax-only", *inc_args, *(def_args or []), path]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if not p.stdout.strip().startswith("{"):
         return ClangFileData()
@@ -432,18 +471,70 @@ def clang_extract(
     return data
 
 
+_TRAILING_FN_QUALS = {
+    "const",
+    "volatile",
+    "override",
+    "final",
+    "noexcept",
+    "throw",
+    "__attribute__",
+    "__attribute",
+}
+
+
+def _strip_wrapper_macros(decl: str) -> str:
+    s = decl.strip()
+    while True:
+        m = re.match(r"^([A-Za-z_]\w*)\s*\(", s)
+        if not m or m.group(1) in TYPE_KEYWORDS:
+            break
+        start = m.end() - 1
+        depth = 0
+        end = -1
+        for i in range(start, len(s)):
+            if s[i] == "(":
+                depth += 1
+            elif s[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end < 0:
+            break
+        rest = s[end + 1 :].strip()
+        if not rest or rest[0] in (":", "=", "{", ";", ",") or rest.startswith("->"):
+            break
+        if re.match(r"^\(\s*(?:[A-Za-z_]\w*\s+)?\*+\s*[A-Za-z_]\w*", rest):
+            s = rest
+            continue
+        before_delim = re.split(r"[\(\[=;\{]", rest, maxsplit=1)[0].strip()
+        toks = re.findall(r"[A-Za-z_]\w*", before_delim)
+        if any(t not in _TRAILING_FN_QUALS for t in toks):
+            s = rest
+            continue
+        break
+    return s
+
+
 def _extract_decl_ident(decl: str, is_field: bool = False) -> Optional[str]:
     if decl.startswith("#define "):
         m = re.match(r"#define\s+([A-Za-z_]\w*)", decl)
         return m.group(1) if m else None
-    fp = re.match(r"^[^(]*\(\s*(?:[A-Za-z_]\w*\s+)?\*+\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\)\s*\(", decl)
+    decl = re.sub(r"\bOF\s*\(\(", "(", decl)
+    fp_pat = r"^[^(]*\(\s*(?:[A-Za-z_]\w*\s+)?\*+\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\)\s*\("
+    fp = re.match(fp_pat, decl)
+    if fp:
+        return fp.group(1)
+    decl = _strip_wrapper_macros(decl)
+    fp = re.match(fp_pat, decl)
     if fp:
         return fp.group(1)
     if is_field:
         # Bitfields use single `:`; avoid splitting `::`
-        head = re.split(r"[\(\[=;\{]|(?<!:):(?!:)", decl, 1)[0].strip()
+        head = re.split(r"[\(\[=;\{]|(?<!:):(?!:)", decl, maxsplit=1)[0].strip()
     else:
-        head = re.split(r"[\(\[=;\{]", decl, 1)[0].strip()
+        head = re.split(r"[\(\[=;\{]", decl, maxsplit=1)[0].strip()
     ids = re.findall(r"[A-Za-z_]\w*", head)
     return ids[-1] if ids else None
 
@@ -727,6 +818,13 @@ def main():
     parser.add_argument("--lang", choices=["auto", "c", "cpp"], default="auto", help="Language mode")
     parser.add_argument("--std", choices=["c++17", "c++20"], default="c++17", help="C++ standard for clang++")
     parser.add_argument("--files", default="", help="Comma-separated list of files relative to repo root")
+    parser.add_argument(
+        "--define", "-D",
+        action="append",
+        default=[],
+        dest="defines",
+        help="Macro definition (NAME or NAME=VAL) passed as -D to clang/clang++",
+    )
     args = parser.parse_args()
 
     bin_path = os.path.abspath(args.bin_path)
@@ -740,6 +838,7 @@ def main():
     is_cpp = lang == "cpp"
     files = discover_files(root, is_cpp, explicit_files, limit)
     inc_args = build_inc_args(root)
+    def_args = [d if d.startswith("-D") else f"-D{d}" for d in args.defines]
 
     if not files:
         print(f"No {lang.upper()} source files found under {root}", file=sys.stderr)
@@ -778,7 +877,7 @@ def main():
     file_asts: Dict[str, ClangFileData] = {}
     for fn in files:
         fp = os.path.join(root, fn)
-        file_asts[fn] = clang_extract(fp, root, inc_args, is_cpp=is_cpp, cpp_std=args.std)
+        file_asts[fn] = clang_extract(fp, root, inc_args, is_cpp=is_cpp, cpp_std=args.std, def_args=def_args)
 
     # Collect typedef map from headers & TUs for canonical type equivalence
     global_td: Dict[str, str] = {}
@@ -786,7 +885,7 @@ def main():
     for h in sorted(os.listdir(root)):
         hp = os.path.join(root, h)
         if os.path.isfile(hp) and h.endswith(hdr_exts):
-            hd = clang_extract(hp, root, inc_args, is_cpp=is_cpp, cpp_std=args.std)
+            hd = clang_extract(hp, root, inc_args, is_cpp=is_cpp, cpp_std=args.std, def_args=def_args)
             global_td.update(hd.typedefs)
     for d in file_asts.values():
         global_td.update(d.included_typedefs)
@@ -914,9 +1013,10 @@ def main():
             # Return type check
             want_ret = canon(cf.ret_ty, ref.typedefs)
             got_ret = canon(blk.ty, ref.typedefs)
+            ret_td = {**global_td, **ref.typedefs} if ref.typedefs else global_td
             if not got_ret or got_ret == "?":
                 ret_unknown += 1
-            elif got_ret == want_ret:
+            elif types_equal(want_ret, got_ret, ret_td):
                 ret_right += 1
             else:
                 ret_wrong += 1
@@ -965,7 +1065,7 @@ def main():
                 else:
                     want_fty = canon(fld.ty)
                     got_fty = canon(field_blocks[0].ty)
-                    if got_fty == want_fty:
+                    if types_equal(want_fty, got_fty, global_td):
                         field_ty_right += 1
                     else:
                         field_ty_wrong += 1

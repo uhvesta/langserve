@@ -98,6 +98,20 @@ pub fn Q.cf_show(q: Q, t: Ty) -> str {
     if t.k == TY_BUILTIN && s == "array" && t.args.len() == 1 {
         return "${q.cf_show(t.args[0])}[]"
     }
+    if t.k == TY_BUILTIN && s == "array_n" && t.args.len() == 2 {
+        return "${q.cf_show(t.args[0])}[${t.args[1].name}]"
+    }
+    if t.k == TY_BUILTIN && s == "fnptr" && t.args.len() >= 1 {
+        let ret_s = q.cf_show(t.args[0])
+        let out = "$ret_s (*)("
+        if ret_s.ends_with("*") { out = "$ret_s(*)(" }
+        for i in 1..t.args.len() {
+            if i > 1 { out.push(", ") }
+            out.push(q.cf_show(t.args[i]))
+        }
+        out.push(")")
+        return out
+    }
     if t.args.len() > 0 && t.k != TY_FUNC {
         s.push("<")
         for i in 0..t.args.len() {
@@ -612,6 +626,7 @@ pub fn Q.cf_sym_ty(mut q: Q, r: Ref, args: Vec<Ty>) -> Ty {
 }
 
 pub fn Q.cf_ret_ty(mut q: Q, f: Ty) -> Ty {
+    if f.k == TY_BUILTIN && f.name == "fnptr" && f.args.len() >= 1 { return f.args[0].clone() }
     if f.k != TY_FUNC || q.depth > 24 || q.burn() { return Ty {} }
     let file = q.w.x.files[f.r.file.to_u64()].file
     let y = file.syms[f.r.sym.to_u64()]
@@ -709,11 +724,264 @@ priv fn Q.cf_eval_expr_str(mut q: Q, file: u32, owner: u32, move env: Env, text:
     q.expr(cx, 0, n)
 }
 
+priv fn cf_is_dec_int(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 { return false }
+    for c in b {
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn cf_parse_dim_int(s: [u8]) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    let i: u64 = 0
+    let base: i64 = 10
+    let hex = false
+    if s.len() >= 2 && s[0] == '0' {
+        let c1 = s[1] | 32
+        if c1 == 'x' { base = 16; hex = true; i = 2 }
+        else if c1 == 'b' { base = 2; i = 2 }
+        else if s[1] >= '0' && s[1] <= '7' { base = 8; i = 1 }
+    }
+    let val: i64 = 0
+    let digits = false
+    while i < s.len() {
+        let c = s[i]
+        if c == '\'' { i += 1; continue }
+        if c == '.' || (!hex && (c | 32) == 'e') { return .None }
+        let d: i64 = if c >= '0' && c <= '9' { (c - '0').to_i64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i64() }
+            else { -1 }
+        if d >= 0 && d < base {
+            digits = true
+            val = val.wrapping_mul(base).wrapping_add(d)
+            i += 1
+            continue
+        }
+        if !digits { return .None }
+        while i < s.len() {
+            let sc = s[i] | 32
+            if sc != 'u' && sc != 'l' { return .None }
+            i += 1
+        }
+        break
+    }
+    if !digits { return .None }
+    .Some(val)
+}
+
+struct CfConstExpr {
+    src: [u8]
+    toks: [Tok]
+    i: u64
+    depth: u32
+}
+
+priv fn CfConstExpr.peek(e: CfConstExpr) -> Tok {
+    if e.i < e.toks.len { e.toks[e.i] } else { Tok { at: 0, end: 0, h: 0, kind: T_EOF, flags: 0 } }
+}
+priv fn CfConstExpr.bump(mut e: CfConstExpr) { if e.i < e.toks.len { e.i += 1 } }
+priv fn CfConstExpr.at_p(e: CfConstExpr, h: u32) -> bool { let t = e.peek(); t.kind == T_PUNCT && t.h == h }
+
+priv fn CfConstExpr.shift_op(mut e: CfConstExpr) -> Option<i64> {
+    let v = e.add_op() ?? return .None
+    loop {
+        if e.at_p(LT) && e.i + 1 < e.toks.len && is_punct(e.toks[e.i + 1], LT) && e.toks[e.i + 1].at == e.peek().end {
+            e.bump(); e.bump()
+            let r = e.add_op() ?? return .None
+            if r < 0 || r >= 63 { return .None }
+            v = v << r
+        } else if e.at_p(GT) && e.i + 1 < e.toks.len && is_punct(e.toks[e.i + 1], GT) && e.toks[e.i + 1].at == e.peek().end {
+            e.bump(); e.bump()
+            let r = e.add_op() ?? return .None
+            if r < 0 || r >= 63 { return .None }
+            v = v >> r
+        } else { break }
+    }
+    .Some(v)
+}
+
+priv fn CfConstExpr.add_op(mut e: CfConstExpr) -> Option<i64> {
+    let v = e.mul_op() ?? return .None
+    loop {
+        if e.at_p(PLUS) {
+            e.bump()
+            let r = e.mul_op() ?? return .None
+            v = v.wrapping_add(r)
+        } else if e.at_p(MINUS) {
+            e.bump()
+            let r = e.mul_op() ?? return .None
+            v = v.wrapping_sub(r)
+        } else { break }
+    }
+    .Some(v)
+}
+
+priv fn CfConstExpr.mul_op(mut e: CfConstExpr) -> Option<i64> {
+    let v = e.unary() ?? return .None
+    loop {
+        if e.at_p(STAR) {
+            e.bump()
+            let r = e.unary() ?? return .None
+            v = v.wrapping_mul(r)
+        } else if e.at_p(47) {
+            e.bump()
+            let r = e.unary() ?? return .None
+            if r == 0 { return .None }
+            v = v / r
+        } else if e.at_p(37) {
+            e.bump()
+            let r = e.unary() ?? return .None
+            if r == 0 { return .None }
+            v = v % r
+        } else { break }
+    }
+    .Some(v)
+}
+
+priv fn CfConstExpr.unary(mut e: CfConstExpr) -> Option<i64> {
+    if e.depth > 32 { return .None }
+    if e.at_p(MINUS) {
+        e.bump()
+        e.depth += 1
+        let v = e.unary()
+        e.depth -= 1
+        return match v { .Some(x) => .Some(0i64.wrapping_sub(x)), .None => .None }
+    }
+    if e.at_p(PLUS) {
+        e.bump()
+        e.depth += 1
+        let v = e.unary()
+        e.depth -= 1
+        return v
+    }
+    e.primary()
+}
+
+priv fn CfConstExpr.primary(mut e: CfConstExpr) -> Option<i64> {
+    let t = e.peek()
+    if t.kind == T_NUM {
+        e.bump()
+        return cf_parse_dim_int(e.src[t.at.to_u64()..t.end.to_u64()])
+    }
+    if e.at_p(LP) {
+        e.bump()
+        e.depth += 1
+        let v = e.shift_op()
+        e.depth -= 1
+        let val = v ?? return .None
+        if !e.at_p(RP) { return .None }
+        e.bump()
+        return .Some(val)
+    }
+    .None
+}
+
+priv fn cf_eval_const_int(expr_text: str) -> Option<i64> {
+    if expr_text.len() == 0 { return .None }
+    let src = std.bytes.of_str(expr_text)
+    let toks: Vec<Tok> = []
+    lex(.C, src, mut toks)
+    let e = CfConstExpr { src, toks: toks.view_of(), i: 0, depth: 0 }
+    let v = e.shift_op() ?? return .None
+    if e.peek().kind != T_EOF { return .None }
+    .Some(v)
+}
+
+priv fn Q.cf_eval_dim(mut q: Q, cx: Cx, raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 || cf_is_dec_int(trimmed) || q.depth > 20 || q.burn() { return trimmed }
+    let cur = trimmed.clone()
+    for _iter in 0..4u32 {
+        let cbytes = std.bytes.of_str(cur)
+        let toks: Vec<Tok> = []
+        lex(.C, cbytes, mut toks)
+        let n = if toks.len() > 0 { toks.len() - 1 } else { 0 }
+        if n == 0 { break }
+        let has_id = false
+        for ti in 0..n {
+            if toks[ti].kind == T_IDENT { has_id = true; break }
+        }
+        if !has_id { break }
+        let next_s = ""
+        let prev_end: u64 = 0
+        let changed = false
+        for ti in 0..n {
+            let tk = toks[ti]
+            let ta = tk.at.to_u64()
+            let tb = tk.end.to_u64()
+            if ta > prev_end && ta <= cbytes.len() {
+                next_s.push(std.text.from_utf8_lossy(cbytes[prev_end..ta]))
+            }
+            let replaced = false
+            if tk.kind == T_IDENT {
+                let tname = std.text.from_utf8_lossy(cbytes[ta..tb])
+                q.depth += 1
+                let hit = q.cf_name(cx.file, cx.owner, tk.h)
+                q.depth -= 1
+                if hit.def == DEF_SYM {
+                    let sym = q.w.x.sym(hit.r)
+                    if sym.kind == K_MACRO && sym.ty.len > 0 && (sym.flags & S_CLSM) == 0 {
+                        let rep = q.w.x.files[hit.r.file.to_u64()].file.str_of(sym.ty).trim()
+                        if rep.len() > 0 && rep.len() <= 200 && rep != tname {
+                            next_s.push(" ")
+                            next_s.push(rep)
+                            next_s.push(" ")
+                            replaced = true
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if !replaced {
+                next_s.push(std.text.from_utf8_lossy(cbytes[ta..tb]))
+            }
+            prev_end = tb
+        }
+        if prev_end < cbytes.len() {
+            next_s.push(std.text.from_utf8_lossy(cbytes[prev_end..cbytes.len()]))
+        }
+        if !changed { break }
+        cur = next_s
+    }
+    if cf_eval_const_int(cur) is .Some(val) {
+        if val >= 0 { return "$val" }
+    }
+    trimmed
+}
+
+priv fn cf_trim_param_name(cx: Cx, pa: u64, pb: u64) -> u64 {
+    if pb < pa + 2 { return pb }
+    let last = cx.toks[pb - 1]
+    if last.kind != T_IDENT { return pb }
+    let lh = last.h
+    if cf_is_prim(lh) || cf_is_spec(lh) || lh == CF_STRUCT || lh == CF_UNION || lh == CX_ENUM || lh == CF_CLASS || lh == CF_TYPENAME {
+        return pb
+    }
+    let lw = std.text.from_utf8_lossy(cx.src[last.at.to_u64()..last.end.to_u64()])
+    if cf_is_builtin_ty(lw) { return pb }
+    let prev = cx.toks[pb - 2]
+    if prev.kind == T_PUNCT && prev.h == PATHSEP { return pb }
+    if prev.kind == T_IDENT && (prev.h == CF_STRUCT || prev.h == CF_UNION || prev.h == CX_ENUM || prev.h == CF_CLASS || prev.h == CF_TYPENAME) {
+        return pb
+    }
+    let has_type_tok = false
+    for k in pa..pb - 1 {
+        let kt = cx.toks[k]
+        if kt.kind == T_IDENT && !cf_is_spec(kt.h) { has_type_tok = true; break }
+        if kt.kind == T_PUNCT && kt.h == GT { has_type_tok = true; break }
+    }
+    if has_type_tok { pb - 1 } else { pb }
+}
+
 /// Parses a C/C++ type at token range `[a, b)` into a `Ty`, preserving pointer depth and unwrapping typedefs.
 pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
     if a >= b || q.depth > 24 || q.burn() { return Ty {} }
     let ptr: u8 = 0
-    let is_arr = false
+    let dims: Vec<str> = []
+    let ptr_to_arr = false
     let i = a
     let prim_words: Vec<str> = []
     let base_ty = Ty {}
@@ -724,7 +992,21 @@ pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
         if t.kind == T_PUNCT {
             if t.h == STAR { if ptr < 16 { ptr += 1 }; i += 1; continue }
             if t.h == AMP || t.h == pk("&&") { i += 1; continue }
-            if t.h == LB { is_arr = true; i = past_group(cx.toks, i); continue }
+            if t.h == LB {
+                let ae = past_group(cx.toks, i)
+                let dim = ""
+                if ae > i + 2 && ae <= b && is_punct(cx.toks[ae - 1], RB) {
+                    let ra = cx.toks[i + 1].at.to_u64()
+                    let rb = cx.toks[ae - 2].end.to_u64()
+                    if ra <= rb && rb <= cx.src.len {
+                        let raw = std.text.from_utf8_lossy(cx.src[ra..rb]).trim()
+                        if raw.len() > 0 { dim = q.cf_eval_dim(cx, raw) }
+                    }
+                }
+                dims.push(dim)
+                i = ae
+                continue
+            }
             if t.h == LC { i = past_group(cx.toks, i); continue }
             if t.h == LP {
                 let e = past_group(cx.toks, i)
@@ -742,10 +1024,63 @@ pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
                             k += 1
                         }
                         if stars > 0 {
+                            let ret_ty = if base_ty.known() { base_ty.clone() }
+                                else if prim_words.len() > 0 {
+                                    let n = cf_normalize_prim(prim_words.clone())
+                                    if n != "" { Ty.builtin(n) } else { Ty {} }
+                                } else { Ty {} }
+                            if ret_ty.known() {
+                                let total_ptr = ret_ty.ptr.to_u64() + ptr.to_u64()
+                                ret_ty.ptr = if total_ptr > 16 { 16 } else { total_ptr.to_u8() }
+                            }
+                            let param_end_outer = past_group(cx.toks, param_lp)
+                            if ret_ty.known() && q.depth <= 16 && param_end_outer > param_lp + 1 && param_end_outer <= b && is_punct(cx.toks[param_end_outer - 1], RP) {
+                                let pa_all = param_lp + 1
+                                let pb_all = param_end_outer - 1
+                                if param_lp > e && pa_all < pb_all && is_punct(cx.toks[pa_all], LP) {
+                                    let inner_end = past_group(cx.toks, pa_all)
+                                    if inner_end <= pb_all && inner_end >= pa_all + 2 && is_punct(cx.toks[inner_end - 1], RP) {
+                                        pa_all += 1
+                                        pb_all = inner_end - 1
+                                    }
+                                }
+                                let fp_args: Vec<Ty> = [ret_ty]
+                                if !(pa_all + 1 == pb_all && cx.toks[pa_all].kind == T_IDENT && cx.toks[pa_all].h == CF_VOID) && pa_all < pb_all {
+                                    let parts = split_commas(cx.toks, pa_all, pb_all)
+                                    for pi in 0..parts.len() - 1 {
+                                        let pa = parts[pi]
+                                        let pb = parts[pi + 1] - 1
+                                        if pa >= pb { continue }
+                                        let eq_k = pa
+                                        while eq_k < pb {
+                                            if is_punct(cx.toks[eq_k], EQ) { pb = eq_k; break }
+                                            if is_open(cx.toks[eq_k]) { eq_k = past_group(cx.toks, eq_k) } else { eq_k += 1 }
+                                        }
+                                        if pa >= pb { continue }
+                                        if pa + 1 == pb && is_punct(cx.toks[pa], ELLIPSIS) {
+                                            fp_args.push(Ty.builtin("..."))
+                                            continue
+                                        }
+                                        let param_ty_end = cf_trim_param_name(cx, pa, pb)
+                                        q.depth += 1
+                                        fp_args.push(q.cf_type_at(cx, pa, param_ty_end))
+                                        q.depth -= 1
+                                    }
+                                }
+                                return Ty.of("fnptr", move fp_args)
+                            }
                             let np = ptr.to_u64() + stars.to_u64()
                             ptr = if np > 16 { 16 } else { np.to_u8() }
-                            i = past_group(cx.toks, param_lp)
+                            i = param_end_outer
                             break
+                        }
+                    } else if e < b && is_punct(cx.toks[e], LB) {
+                        let k = i + 1
+                        while k < e - 1 {
+                            let kt = cx.toks[k]
+                            if is_open(kt) { k = past_group(cx.toks, k); continue }
+                            if is_punct(kt, STAR) { ptr_to_arr = true; break }
+                            k += 1
                         }
                     }
                 }
@@ -806,7 +1141,7 @@ pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
                 continue
             }
             if h == CF_AUTO { return Ty {} }
-            if !base_ty.known() {
+            if !base_ty.known() && prim_words.len() == 0 {
                 if cx.env.get(h) is .Some(tv) {
                     base_ty = tv
                     i += 1
@@ -875,7 +1210,15 @@ pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
     if out.known() {
         let total_ptr = out.ptr.to_u64() + ptr.to_u64()
         out.ptr = if total_ptr > 16 { 16 } else { total_ptr.to_u8() }
-        if is_arr && out.ptr == 0 { out = Ty.of("array", [out]) }
+        if !ptr_to_arr {
+            for d in dims {
+                if d != "" {
+                    out = Ty.of("array_n", [out, Ty.builtin(d)])
+                } else {
+                    out = Ty.of("array", [out])
+                }
+            }
+        }
     }
     out
 }
