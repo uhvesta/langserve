@@ -145,6 +145,24 @@ priv fn Ck.tour(mut c: Ck, x: PAt, body: Vec<u32>, i: u64) needs { std.sys.Fs } 
     c.dead = true
 }
 
+/// Narrows each conjunct of a dead `and` condition so unreachable code toured for notes sees it.
+priv fn Ck.note_narrow(mut c: Ck, x: PAt, n: u32) needs { std.sys.Fs } {
+    let d = c.nd(x.m, n)
+    if d.k == E_BOOL && d.op == 0 {
+        c.note_narrow(x, d.a)
+        c.note_narrow(x, d.b)
+        return
+    }
+    if c.static_cond(x.m, n) == 2 { return }
+    let gone = c.gone
+    c.dead = false
+    c.quiet += 1
+    c.narrow(x, n, true)
+    c.quiet -= 1
+    c.gone = gone
+    c.dead = true
+}
+
 priv fn Ck.stmt(mut c: Ck, x: PAt, n: u32) needs { std.sys.Fs } {
     let d = c.nd(x.m, n)
     match d.k {
@@ -154,7 +172,8 @@ priv fn Ck.stmt(mut c: Ck, x: PAt, n: u32) needs { std.sys.Fs } {
             for t in ts { c.check_target(x.m, t, false) }
             let want: u32 = 0
             for t in ts { let w = c.target_want(x, t); if w != 0 { want = w } }
-            let v = c.expr(x, d.b, want)
+            let rhs = if c.scopes[x.s.to_u64()].kind == SC_CLASS && ts.len() == 1 && c.nd(x.m, ts[0]).k == E_NAME && c.nd(x.m, d.b).k == E_NAME && c.nd(x.m, ts[0]).a == c.nd(x.m, d.b).a { PAt { m: x.m, s: c.scopes[x.s.to_u64()].parent } } else { x }
+            let v = c.expr(rhs, d.b, want)
             for t in ts { c.assign(x, t, v, d.b) }
         }
         ST_ANN => c.ann_stmt(x, n, d)
@@ -191,7 +210,18 @@ priv fn Ck.stmt(mut c: Ck, x: PAt, n: u32) needs { std.sys.Fs } {
                 let ad = c.nd(x.m, a)
                 let y = c.lookup(x.s, ad.b)
                 if y == 0 { continue }
-                for q in c.decls_of(y) { if q.node == a { let t = c.decl_type(y, q); let k = c.key_sym(y); c.setk(k, if t == 0 { UNK } else { t }) } }
+                let ds = c.decls_of(y)
+                for q in ds { if q.node == a {
+                    let t = c.decl_type(y, q)
+                    if (t == 0 || t == UNK) && ds.all({ e => e.k == DK_IMPORT || e.k == DK_FROM || e.k == DK_DEL }) {
+                        c.quiet += 1
+                        let st = c.sym_type(y)
+                        c.quiet -= 1
+                        if st != 0 && st != UNK { t = st }
+                    }
+                    let k = c.key_sym(y)
+                    c.setk(k, if t == 0 { UNK } else { t })
+                } }
             }
         }
         PY_ST_IF => {
@@ -199,6 +229,7 @@ priv fn Ck.stmt(mut c: Ck, x: PAt, n: u32) needs { std.sys.Fs } {
             let _ = c.expr(x, d.a, 0)
             let m = c.mark()
             if r == 2 { c.dead = true } else { c.narrow(x, d.a, true) }
+            if c.dead && r != 2 && c.note_on && x.m == c.cur && c.touring == 0 && c.nd(x.m, d.a).k == E_BOOL && c.nd(x.m, d.a).op == 0 { c.note_narrow(x, d.a) }
             c.block(x, d.b)
             let a = c.state(m)
             c.undo(m)
@@ -217,7 +248,7 @@ priv fn Ck.stmt(mut c: Ck, x: PAt, n: u32) needs { std.sys.Fs } {
             if e == 0 { if d.op == 1 { let s = c.show(it); c.err(x.m, d.b, "not-iterable", "'$s' cannot be iterated with 'async for'") } else { c.not_iterable(x, d.b, it) }; e = UNK }
             c.loop_stmt(x, 0, d.a, e, d.c, d.d, false)
         }
-        ST_GLOBAL => c.check_global(x, n, d)
+        ST_GLOBAL => { c.check_global(x, n, d); c.note_global(x, d) }
         ST_TRY => c.try_stmt(x, d)
         ST_WITH => c.with_stmt(x, d)
         ST_MATCH => c.match_stmt(x, d)
@@ -225,6 +256,46 @@ priv fn Ck.stmt(mut c: Ck, x: PAt, n: u32) needs { std.sys.Fs } {
         ST_CLASS => c.class_stmt(x, n)
         ST_TYPE => { let y = c.lookup(x.s, d.a); if y != 0 { let a = c.alias_of(y); let t = if a.0 == 0 { UNK } else { c.p.mk(V_FORM, a.0, 0, 0) }; let k = c.key_sym(y); c.setk(k, t) }; let hs2 = c.outer_scope(x.m, n, x.s); let _ = c.ann(PAt { m: x.m, s: hs2 }, d.c, 0, AF_ALIAS) }
         _ => {}
+    }
+}
+
+/// Remembers what each name in a `global` or `nonlocal` statement refers to.
+priv fn Ck.note_global(mut c: Ck, x: PAt, d: PyNd) needs { std.sys.Fs } {
+    if !c.note_on || x.m != c.cur { return }
+    let names = c.kids(x.m, d.a)
+    if names.len() == 0 { return }
+    let found: Vec<(u32, u32)> = []
+    {
+        let src = c.mods[x.m.to_u64()].tree.src.view_of()
+        let i = d.at.to_u64()
+        while i < src.len() && (src[i] == '_' || src[i] >= '0' && src[i] <= '9' || src[i] | 32 >= 'a' && src[i] | 32 <= 'z' || src[i] >= 128) { i += 1 }
+        while i < src.len() {
+            let b = src[i]
+            if b == '\\' {
+                if i + 1 < src.len() && src[i + 1] == '\r' { i += if i + 2 < src.len() && src[i + 2] == '\n' { 3 } else { 2 }; continue }
+                if i + 1 < src.len() && src[i + 1] == '\n' { i += 2; continue }
+                i += 1
+                continue
+            }
+            if b == '\n' || b == ';' || b == '#' { break }
+            if b == '_' || b | 32 >= 'a' && b | 32 <= 'z' || b >= 128 {
+                let start = i
+                while i < src.len() && (src[i] == '_' || src[i] >= '0' && src[i] <= '9' || src[i] | 32 >= 'a' && src[i] | 32 <= 'z' || src[i] >= 128) { i += 1 }
+                let h = hash(src[start..i])
+                if names.contains(h) { found.push((start.to_u32(), h)) }
+                continue
+            }
+            i += 1
+        }
+    }
+    for e in found {
+        let y = c.lookup(x.s, e.1)
+        if y != 0 {
+            c.quiet += 1
+            let ty = c.sym_type(y)
+            c.quiet -= 1
+            c.note(x.m, e.0, if ty == 0 { UNK } else { ty }, y)
+        }
     }
 }
 
@@ -386,8 +457,9 @@ pub fn Ck.assign(mut c: Ck, x: PAt, n: u32, t0: u32, v: u32) needs { std.sys.Fs 
                 z = st
             }
             c.drop_parts(k)
-            c.setk(k, if z == 0 { UNK } else { z })
-            if c.note_on { let z2 = c.auto_value(z); c.note_expr(x, d, if z2 == 0 { UNK } else { z2 }) }
+            let z2 = if c.guess && c.scopes[x.s.to_u64()].kind == SC_CLASS { c.auto_value(z) } else { z }
+            c.setk(k, if z2 == 0 { UNK } else { z2 })
+            if c.note_on { let z3 = c.auto_value(z2); c.note_expr(x, d, if z3 == 0 { UNK } else { z3 }) }
         }
         E_ATTR => { c.set_attr(x, n, d, t, at); if c.note_on { let z = c.expr_quiet_flow(x, n); c.note_expr(x, d, if z == UNK { t } else { z }) } }
         E_SUB => {
@@ -1176,7 +1248,24 @@ priv fn Ck.def_stmt(mut c: Ck, x: PAt, n: u32) needs { std.sys.Fs } {
     if y != 0 && c.lazy && c.depth == c.flat && c.syms[y.to_u64()].n == 1 { c.undef.insert(y, n) }
     else if y != 0 { let t = c.def_upto(y, n); let k = c.key_sym(y); c.setk(k, if t == 0 { UNK } else { t }) }
     if c.fds[f.to_u64()].fl & FF_NOTYPE != 0 { return }
-    if c.live_scope != 0 && c.scopes[c.live_scope.to_u64()].kind == SC_FUNC { c.check_fn(f, x.s) } else { c.later.push((f, x.s)) }
+    if c.live_scope != 0 && c.scopes[c.live_scope.to_u64()].kind == SC_FUNC {
+        c.check_fn(f, x.s)
+        let bs = c.body_scope(x.m, n, x.s)
+        let nls: Vec<u32> = []
+        for o in c.scopes[bs.to_u64()].outer { if o.1 == 1 { nls.push(o.0) } }
+        for h in nls {
+            let gy = c.lookup(x.s, h)
+            if gy != 0 && c.scopes[c.syms[gy.to_u64()].scope.to_u64()].kind == SC_FUNC && c.decls_of(gy).any({ e => e.fn_ != 0 }) {
+                let gk = c.key_sym(gy)
+                if c.env.contains(gk) {
+                    c.quiet += 1
+                    let st = c.sym_type(gy)
+                    c.quiet -= 1
+                    if st != 0 && st != UNK && st != NONE_T { c.setk(gk, st) }
+                }
+            }
+        }
+    } else { c.later.push((f, x.s)) }
 }
 
 priv fn Ck.class_stmt(mut c: Ck, x: PAt, n: u32) needs { std.sys.Fs } {
@@ -1249,6 +1338,14 @@ pub fn Ck.check_fn(mut c: Ck, f: u32, up: u32) needs { std.sys.Fs } {
             let k = c.key_sym(y)
             c.setk(k, if pt == 0 { UNK } else { pt })
             if c.note_on { c.note(m, pd.at, if pt == 0 { UNK } else { pt }, y) }
+        }
+    }
+    if c.scopes[s.to_u64()].outer.len() > 0 {
+        let gs: Vec<u32> = []
+        for o in c.scopes[s.to_u64()].outer { if o.1 == 0 { gs.push(o.0) } }
+        for h in gs {
+            let gy = c.lookup(s, h)
+            if gy != 0 { let gk = c.key_sym(gy); if c.env.contains(gk) { c.setk(gk, 0) } }
         }
     }
     let body = c.rec(m, fd.node, D_BODY)
