@@ -582,7 +582,72 @@ def record_names(lang, repo, opt):
     print("%s: %d names in %d files, %d with a definition, %d with a type, %d bytes" % (name, len(rows), len(out), sum(r[2] != "?" for r in rows), sum(r[4] != types.get("") for r in rows), os.path.getsize(path)))
 
 
-def plain(lang, t):
+def _rust_strip_for(s):
+    out, i = [], 0
+    while i < len(s):
+        if s.startswith("for<", i) and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")):
+            j, d = i + 4, 1
+            while j < len(s) and d > 0:
+                if s[j] == "<": d += 1
+                elif s[j] == ">": d -= 1
+                j += 1
+            if j < len(s) and s[j] == " ": j += 1
+            i = j
+        else:
+            out.append(s[i]); i += 1
+    return "".join(out)
+
+
+def _rust_strip_closures(s):
+    out, i = [], 0
+    while i < len(s):
+        if s.startswith("closure fn(", i) and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")):
+            j, d = i + 11, 1
+            while j < len(s) and d > 0:
+                if s[j] == "(": d += 1
+                elif s[j] == ")": d -= 1
+                j += 1
+            k = j
+            while k < len(s) and s[k].isspace(): k += 1
+            if s.startswith("->", k):
+                j, d = k + 2, 0
+                while j < len(s):
+                    if s.startswith("->", j): j += 2; continue
+                    ch = s[j]
+                    if ch in "([{<": d += 1
+                    elif ch in ")]}>":
+                        if d == 0: break
+                        d -= 1
+                    elif ch in ",;" and d == 0: break
+                    j += 1
+            out.append("closure"); i = j
+        else:
+            out.append(s[i]); i += 1
+    return "".join(out)
+
+
+def _rust_strip_futures(s, anywhere=False):
+    out, i, fn_stack, d = [], 0, [], 0
+    while i < len(s):
+        if s.startswith("fn(", i) and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")):
+            fn_stack.append(d); out.append("fn("); d += 1; i += 3; continue
+        if (anywhere or fn_stack) and s.startswith("impl Future<", i) and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")):
+            j, fd = i + 12, 1
+            while j < len(s) and fd > 0:
+                if s[j] == "<": fd += 1
+                elif s[j] == ">": fd -= 1
+                j += 1
+            out.append("async"); i = j; continue
+        ch = s[i]
+        if ch == "(": d += 1
+        elif ch == ")":
+            d = max(0, d - 1)
+            if fn_stack and d == fn_stack[-1]: fn_stack.pop()
+        out.append(ch); i += 1
+    return "".join(out)
+
+
+def plain(lang, t, collapse_async=False):
     """A type as both sides write it: no package paths, no spaces, one spelling for each thing."""
     if lang == "python": return plain_python(t)
     if lang == "java":
@@ -590,10 +655,12 @@ def plain(lang, t):
         t = re.sub(r"capture#\d+ of ", "capture of ", t)
     t = re.sub(r"\b(?:\w+(?:\.|::))+(?=\w)", "", t)
     if lang == "rust":
-        t = re.sub(r"^closure fn\(.*", "closure", t)
-        t = re.sub(r"'(?:\w+|\{[^}]*\})\s*", "", re.sub(r"\{closure@[^}]*\}", "closure", t))
-        t = re.sub(r"\bfor<[^<>]*> ?", "", t)
-        t = re.sub(r"\s*\{[^{}]*\}$", "", re.sub(r"<[\s,]+", "<", t)).replace("<>", "")
+        t = _rust_strip_for(t)
+        t = re.sub(r"\{closure@[^}]*\}", "closure", re.sub(r"\{async block@[^}]*\}", "async", t))
+        t = _rust_strip_futures(_rust_strip_closures(t), collapse_async)
+        t = re.sub(r"'(?:\w+|\{[^}]*\})\s*", "", t)
+        t = re.sub(r"\s*\{[^{}]*\}$", "", t)
+        t = re.sub(r",\s*(?=[,>])", "", re.sub(r"<[\s,]+", "<", t)).replace("<>", "")
     if lang == "go": t = re.sub(r"\binterface ?\{\}", "any", re.sub(r"^untyped ", "", t))
     return re.sub(r"\s+", "", t)
 
@@ -680,7 +747,7 @@ def compare_names(tool, name, snap, oss, loud, everything):
     for l in stdout.splitlines():
         c = l.split("\t")
         if len(c) == 6: ours[place(c[0] if c[0][0] == "/" else repo + "/" + c[0], repo), int(c[1])] = c
-    defs, tys, show, left = collections.Counter(), collections.Counter(), collections.defaultdict(list), 0
+    defs, tys, show, left, bare_or_fn = collections.Counter(), collections.Counter(), collections.defaultdict(list), 0, 0
     for f, rows in snap["names"].items():
         for at, word, d, n, t, *of in rows:
             want, c = snap["types"][t], ours.get((f, at))
@@ -707,13 +774,19 @@ def compare_names(tool, name, snap, oss, loud, everything):
             if k not in ("", "same"): show["definition " + k].append("%s  want %s:%d  got %s" % (at_, d, n, path and "%s:%d" % (path.replace(repo + "/", ""), line(path if path[0] == "/" else os.path.join(repo, path), int(c[4])))))
             if want in ("", "invalid type"): continue
             have = c[5] if c else ""
-            k = "unknown" if have in ("", "?", "_") else "same" if snap["lang"] == "starlark" and set(want.split("|")) <= set(heads(have)) or plain(snap["lang"], have) == plain(snap["lang"], want) else "different"
+            same = snap["lang"] == "starlark" and set(want.split("|")) <= set(heads(have)) or plain(snap["lang"], have) == plain(snap["lang"], want)
+            if not same and snap["lang"] == "rust" and "{async block@" in want:
+                same = plain("rust", have, True) == plain("rust", want, True)
+            k = "unknown" if have in ("", "?", "_") else "same" if same else "different"
             # Where pyright itself does not know a part, a difference tells nothing.
             if k != "same" and snap["lang"] == "python" and "Unknown" in plain("python", want): left += 1; continue
+            if k == "different" and snap["lang"] == "rust":
+                ph, pw = plain("rust", have), plain("rust", want)
+                if ph.isidentifier() and pw.startswith(ph + "<") or re.sub(r"\{[^{}]*\}", "", pw) == re.sub(r"\{[^{}]*\}", "", ph): bare_or_fn += 1
             tys[k] += 1
             if k != "same": show["type " + k].append("%s  want %s  got %s" % (at_, want[:110], have[:110]))
     share = lambda c: "same %6.2f%%  unknown %6.2f%%  different %6.2f%%" % tuple(100 * c[k] / max(1, sum(c.values())) for k in ("same", "unknown", "different"))
-    print("%s: %d names  (%.2fs, %.1f MB RSS)\n    definitions  %s\n    types        %s" % (name.replace(".json.gz", ""), sum(defs.values()), elapsed, rss_mb, share(defs), share(tys)) + ("  (%d left out: partly unknown to pyright)" % left if left else ""))
+    print("%s: %d names  (%.2fs, %.1f MB RSS)\n    definitions  %s\n    types        %s" % (name.replace(".json.gz", ""), sum(defs.values()), elapsed, rss_mb, share(defs), share(tys)) + ("  (%d left out: partly unknown to pyright)" % left if left else "") + ("  (%d bare generic / fn item)" % bare_or_fn if bare_or_fn else ""))
     rnd = random.Random(1)
     if loud:
         for k, v in sorted(show.items()):
