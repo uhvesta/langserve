@@ -24,6 +24,11 @@ Fully working means, for every language and on real projects:
 - the first right hover near instant in a project never opened before, and no answer taken back;
 - no false error on good code.
 
+## Checking your own work
+`python3 tests/validate.py build/dev --quick` after every edit, `python3 tests/validate.py build/dev --against OLD --oss ~/oss` before a
+branch is handed over, OLD being the same kind of build of origin/main. It runs everything below, compares names, types, CPU and
+memory with OLD, and exits 1 when anything got worse. `blood check` and `blood test` come before it.
+
 ## How it is measured
 - `python3 tests/errors/score.py build/langserve tests/spec/<lang>`: small cases; `verify.py` there checks the cases themselves against
   the compiler.
