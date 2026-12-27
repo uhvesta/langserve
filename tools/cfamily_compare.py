@@ -74,6 +74,7 @@ def norm_ty(s: str) -> str:
     s = re.sub(r"\bshort int\b", "short", s)
     s = re.sub(r"\bunsigned\b(?!\s+(?:long|short|int|char)\b)", "unsigned int", s)
     s = re.sub(r"\b_Bool\b", "bool", s)
+    s = re.sub(r"\b(\d+)([uUlL]+)\b", lambda m: m.group(1) + m.group(2).lower(), s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -141,6 +142,7 @@ def norm_swift_ty(s: str) -> str:
     if s == "()":
         return "Void"
     s = re.sub(r"->\s*\(\)\s*$", "-> Void", s)
+    s = re.sub(r"([A-Za-z0-9_>\]\)])!(?=$|[\s,\)\]>])", r"\1?", s)
     return s
 
 
@@ -596,6 +598,19 @@ def clang_extract(
             return
         qt = node.get("type", {}).get("qualType", "")
         ret = qt.split("(", 1)[0].strip() if "(" in qt else qt
+        if ret == "auto" and "->" in qt:
+            pd = 0
+            for idx_c, ch_c in enumerate(qt):
+                if ch_c == "(":
+                    pd += 1
+                elif ch_c == ")":
+                    pd -= 1
+                    if pd == 0:
+                        tail = qt[idx_c + 1 :]
+                        tm = re.search(r"->\s*(.+?)(?:\s+(?:noexcept\b|throw\b|override\b|final\b).*)?$", tail)
+                        if tm:
+                            ret = tm.group(1).strip()
+                        break
         parms: List[Tuple[str, str]] = []
         has_body = False
         for ch in node.get("inner", []):
@@ -1084,17 +1099,24 @@ def _parse_describe_output(stdout: str, lang: str) -> Tuple[List[DescribeBlock],
     blocks: List[DescribeBlock] = []
     cur: Optional[DescribeBlock] = None
     in_sig = False
+    in_ty = False
     sig_lines: List[str] = []
+    ty_lines: List[str] = []
     truncated = False
 
     def finish():
-        nonlocal cur, in_sig, sig_lines
+        nonlocal cur, in_sig, in_ty, sig_lines, ty_lines
         if cur is not None:
             cur.sig = re.sub(r"\s+", " ", " ".join(sig_lines)).strip()
+            if ty_lines:
+                raw_t = re.sub(r"\s+", " ", " ".join(ty_lines)).strip()
+                cur.ty = norm_swift_ty(raw_t) if lang == "swift" else norm_ty(raw_t)
             blocks.append(cur)
         cur = None
         in_sig = False
+        in_ty = False
         sig_lines = []
+        ty_lines = []
 
     for line in stdout.splitlines():
         hm = DESCRIBE_HDR_RE.match(line.strip())
@@ -1109,21 +1131,28 @@ def _parse_describe_output(stdout: str, lang: str) -> Tuple[List[DescribeBlock],
                 ty="",
             )
             in_sig = True
+            in_ty = False
             sig_lines = []
+            ty_lines = []
             continue
         if cur is None:
             continue
         if line.startswith("type: "):
-            raw_t = line[6:].strip()
-            cur.ty = norm_swift_ty(raw_t) if lang == "swift" else norm_ty(raw_t)
+            ty_lines = [line[6:].strip()]
             in_sig = False
+            in_ty = True
         elif line.startswith(("doc:", "noexcept", "throws:")):
             in_sig = False
+            in_ty = False
         elif re.match(r"^\(\d+ more declarations share the name", line.strip()):
             truncated = True
             in_sig = False
+            in_ty = False
         elif not line.strip():
             in_sig = False
+            in_ty = False
+        elif in_ty:
+            ty_lines.append(line.strip())
         elif in_sig:
             sig_lines.append(line.strip())
     finish()
