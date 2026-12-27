@@ -1,0 +1,1394 @@
+/// Precise Java failure analysis: checked/unchecked throws, try/catch/finally,
+/// rethrows, wrapped causes, guard intrinsics, and CompletableFuture chains.
+namespace langserve
+
+pub const JFX_CANNOT_FAIL: u8 = 0
+pub const JFX_EXACT: u8 = 1
+pub const JFX_MAYBE_MORE: u8 = 2
+
+pub struct JavaFail {
+    pub ty: Ty = Ty {}
+    pub name: str
+    pub checked: bool = false
+    pub declared: bool = false
+    pub file: u32 = NONE
+    pub at: u32 = 0
+    pub origin: str = ""
+    pub handled: bool = false
+    pub wrapped_cause: str = ""
+    pub async_future: bool = false
+}
+
+pub struct JavaFailures {
+    pub state: u8 = JFX_CANNOT_FAIL
+    pub fails: Vec<JavaFail> = []
+    pub unknown_calls: u32 = 0
+}
+
+pub fn JavaFailures.none() -> JavaFailures {
+    JavaFailures {}
+}
+
+pub fn JavaFailures.maybe_more(n: u32) -> JavaFailures {
+    JavaFailures {
+        state: if n > 0 { JFX_MAYBE_MORE } else { JFX_CANNOT_FAIL },
+        fails: [],
+        unknown_calls: n,
+    }
+}
+
+pub fn JavaFailures.has_error(fs: JavaFailures, name: str) -> bool {
+    for f in fs.fails {
+        if f.name == name && !f.handled { return true }
+    }
+    false
+}
+
+pub fn JavaFailures.finalize(mut fs: JavaFailures) {
+    if fs.unknown_calls > 0 {
+        fs.state = JFX_MAYBE_MORE
+        return
+    }
+    for f in fs.fails {
+        if !f.handled {
+            fs.state = JFX_EXACT
+            return
+        }
+    }
+    fs.state = JFX_CANNOT_FAIL
+}
+
+pub fn JavaFail.show(f: JavaFail) -> str {
+    let o = f.name.clone()
+    if f.declared { o.push(" (declared)") }
+    if f.async_future { o.push(" [async]") }
+    if f.handled { o.push(" [handled]") }
+    if f.origin != "" { o.push(" (${f.origin})") }
+    if f.wrapped_cause != "" { o.push(" [cause: ${f.wrapped_cause}]") }
+    o
+}
+
+pub fn JavaFailures.show(fs: JavaFailures) -> str {
+    if fs.state == JFX_CANNOT_FAIL { return "cannot fail" }
+    let o = if fs.state == JFX_EXACT {
+        "throws:"
+    } else if fs.fails.len() > 0 {
+        "throws (and maybe more, ${fs.unknown_calls} unknown):"
+    } else {
+        return "may fail (${fs.unknown_calls} unknown call(s))"
+    }
+    for f in fs.fails {
+        o.push("\n  ${f.show()}")
+    }
+    o
+}
+
+priv struct JFxQSave {
+    at_file: u32
+    at_sym: u32
+    fuel: u32
+    depth: u32
+    doubt: bool
+    nesting: u32
+}
+
+priv fn jfx_save_q(q: Q) -> JFxQSave {
+    JFxQSave {
+        at_file: q.at_file,
+        at_sym: q.at_sym,
+        fuel: q.fuel,
+        depth: q.depth,
+        doubt: q.doubt,
+        nesting: q.nesting,
+    }
+}
+
+priv fn jfx_restore_q(mut q: Q, s: JFxQSave) {
+    q.at_file = s.at_file
+    q.at_sym = s.at_sym
+    q.fuel = s.fuel
+    q.depth = s.depth
+    q.doubt = s.doubt
+    q.nesting = s.nesting
+}
+
+priv struct JFxAgain {
+    h: u32
+    fails: Vec<JavaFail>
+    catch_types: Vec<(Ty, str)>
+    unknown: u32
+    cause_name: str
+}
+
+priv struct JFxState {
+    active: Vec<u64> = []
+    memo: Map<u64, (JavaFailures, u32)>
+    agains: Vec<JFxAgain> = []
+    future_fails: Vec<(u32, Vec<JavaFail>)> = []
+    budget: u32 = 120
+    cycle_hits: u32 = 0
+    deep: u32 = 0
+}
+
+priv fn JFxState.new() -> JFxState {
+    JFxState { memo: Map.new() }
+}
+
+priv fn jfx_ref_key(r: Ref) -> u64 {
+    (r.file.to_u64() << 32) | r.sym.to_u64()
+}
+
+priv fn jfx_is_active(st: JFxState, key: u64) -> bool {
+    for k in st.active {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn jfx_add(mut fs: JavaFailures, move f: JavaFail) {
+    for o in fs.fails {
+        if o.name == f.name && o.handled == f.handled && o.async_future == f.async_future && o.wrapped_cause == f.wrapped_cause && (o.origin == f.origin || (o.declared && f.origin == "throws")) {
+            return
+        }
+    }
+    if fs.fails.len() < 64 { fs.fails.push(f) }
+}
+
+priv fn jfx_merge(mut dst: JavaFailures, src: JavaFailures) {
+    dst.unknown_calls += src.unknown_calls
+    for f in src.fails {
+        jfx_add(mut dst, f.clone())
+    }
+}
+
+priv fn jfx_simple_name(name: str) -> str {
+    let i = name.len()
+    while i > 0 && name.byte(i - 1) != '.' { i -= 1 }
+    if i == 0 { name.clone() } else { name[i..].clone() }
+}
+
+priv fn jfx_ty_name(q: Q, t: Ty) -> str {
+    if t.k == TY_INST || t.k == TY_TYPE { return q.w.x.name(t.r) }
+    if t.k == TY_VAR { return t.name.clone() }
+    if t.name != "" { return t.name.clone() }
+    q.jshow(t)
+}
+
+priv fn jfx_is_known_unchecked(name: str) -> bool {
+    match jfx_simple_name(name) {
+        "RuntimeException"
+        | "NullPointerException"
+        | "IllegalArgumentException"
+        | "IllegalStateException"
+        | "UnsupportedOperationException"
+        | "IndexOutOfBoundsException"
+        | "ArrayIndexOutOfBoundsException"
+        | "StringIndexOutOfBoundsException"
+        | "ClassCastException"
+        | "ArithmeticException"
+        | "NumberFormatException"
+        | "SecurityException"
+        | "ConcurrentModificationException"
+        | "NoSuchElementException"
+        | "CompletionException"
+        | "UncheckedIOException"
+        | "Error"
+        | "AssertionError"
+        | "OutOfMemoryError"
+        | "StackOverflowError"
+        | "NoClassDefFoundError"
+        | "LinkageError"
+        | "VirtualMachineError" => true,
+        _ => false,
+    }
+}
+
+priv fn Q.jfx_is_checked(mut q: Q, t: Ty, name: str) -> bool {
+    if t.k == TY_VAR {
+        if q.nesting > 12 { return true }
+        q.nesting += 1
+        let bs = q.java_bounds(t)
+        let res = true
+        for b in bs {
+            let bn = jfx_ty_name(q, b)
+            if !q.jfx_is_checked(b, bn) {
+                res = false
+                break
+            }
+        }
+        q.nesting -= 1
+        return res
+    }
+    if t.k == TY_INST {
+        let rte = q.java_lang("RuntimeException")
+        let err = q.java_lang("Error")
+        if rte.k == TY_INST && err.k == TY_INST {
+            if q.java_is_sub(t.r, rte.r) || q.java_is_sub(t.r, err.r) { return false }
+            let thr = q.java_lang("Throwable")
+            if thr.k == TY_INST && q.java_is_sub(t.r, thr.r) { return true }
+            let lid = q.java_line(t.r)
+            if q.line(lid).sure { return true }
+        }
+        if jfx_is_known_unchecked(name) { return false }
+        let y = q.w.x.sym(t.r)
+        let raw = q.w.x.str_of(t.r.file, y.ty)
+        if raw.contains("RuntimeException") || raw.contains("Error") { return false }
+        return true
+    }
+    !jfx_is_known_unchecked(name)
+}
+
+priv fn Q.jfx_matches(mut q: Q, err_ty: Ty, err_name: str, catch_ty: Ty, catch_name: str) -> bool {
+    if err_ty.k == TY_INST && catch_ty.k == TY_INST {
+        return q.java_is_sub(err_ty.r, catch_ty.r)
+    }
+    if err_ty.k == TY_VAR && catch_ty.k == TY_INST {
+        if q.nesting > 12 { return false }
+        q.nesting += 1
+        let bs = q.java_bounds(err_ty)
+        let hit = false
+        for b in bs {
+            let bn = jfx_ty_name(q, b)
+            if q.jfx_matches(b, bn, catch_ty, catch_name) {
+                hit = true
+                break
+            }
+        }
+        q.nesting -= 1
+        if bs.len() > 0 { return hit }
+    }
+    if err_ty.k == TY_VAR && catch_ty.k == TY_VAR {
+        if err_ty.r == catch_ty.r && err_ty.name == catch_ty.name { return true }
+    }
+    let en = jfx_simple_name(err_name)
+    let cn = jfx_simple_name(catch_name)
+    if en != "" && en == cn { return true }
+    if cn == "Throwable" { return true }
+    if cn == "Exception" { return !en.ends_with("Error") && en != "Error" }
+    if cn == "RuntimeException" { return jfx_is_known_unchecked(en) && !en.ends_with("Error") && en != "Error" }
+    false
+}
+
+priv fn jfx_valid_ref(q: Q, r: Ref) -> bool {
+    r.file != NONE && r.sym != NONE && r.file.to_u64() < q.w.x.files.len() && r.sym.to_u64() < q.w.x.files[r.file.to_u64()].file.syms.len()
+}
+
+priv fn Q.jfx_declared_raw(mut q: Q, r: Ref) -> JavaFailures {
+    if !jfx_valid_ref(q, r) { return JavaFailures.none() }
+    let y = q.w.x.sym(r)
+    if !is_callable(y.kind) { return JavaFailures.none() }
+    let out = JavaFailures.none()
+    q.jc_fresh()
+    let (ts, sure) = q.java_throws(r)
+    for t in ts {
+        if !t.known() {
+            out.unknown_calls += 1
+            continue
+        }
+        let name = jfx_ty_name(q, t)
+        let checked = q.jfx_is_checked(t, name)
+        jfx_add(mut out, JavaFail {
+            ty: java_plain(t),
+            name,
+            checked,
+            declared: true,
+            file: r.file,
+            at: y.at,
+            origin: "throws",
+            handled: false,
+        })
+    }
+    if !sure { out.unknown_calls += 1 }
+    out.finalize()
+    out
+}
+
+/// Only the exceptions declared in the `throws` clause of method/constructor `r`.
+pub fn Q.java_declared_throws(mut q: Q, r: Ref) -> JavaFailures {
+    let saved = jfx_save_q(q)
+    let out = q.jfx_declared_raw(r)
+    jfx_restore_q(mut q, saved)
+    out
+}
+
+/// Failures that may escape method/constructor `r`, following callees up to `depth` hops.
+pub fn Q.java_method_failures(mut q: Q, r: Ref, depth: u32) -> JavaFailures {
+    let saved = jfx_save_q(q)
+    let st = JFxState.new()
+    let out = q.jfx_method(r, depth, mut st)
+    jfx_restore_q(mut q, saved)
+    out
+}
+
+/// Failures that may escape the call/constructor at token `call_tok` in `d`.
+pub fn Q.java_call_failures(mut q: Q, d: Doc, call_tok: u64, depth: u32) -> JavaFailures {
+    let saved = jfx_save_q(q)
+    if call_tok >= d.toks.len() || d.toks[call_tok].kind != T_IDENT {
+        jfx_restore_q(mut q, saved)
+        return JavaFailures.none()
+    }
+    let c = JCheck.new(d)
+    let st = JFxState.new()
+    let out = JavaFailures.none()
+    let found_id = NONE
+    let tok32 = call_tok.to_u32()
+    for i in 0..c.tree.nodes.len() {
+        let n = c.tree.nodes[i]
+        if n.k == J_CALL && n.t == tok32 {
+            found_id = i.to_u32()
+            break
+        }
+        if n.k == J_NEW && n.n > 0 {
+            let k0 = c.tree.node(c.tree.kid(n, 0))
+            if n.t == tok32 || jt_last_name(d.toks, k0.a.to_u64(), k0.b.to_u64()) == call_tok {
+                found_id = i.to_u32()
+                break
+            }
+        }
+    }
+    let cx = d.cx()
+    if found_id != NONE && c.tree.bad.len() == 0 {
+        let n = c.tree.node(found_id)
+        if n.k == J_CALL {
+            q.jfx_call_node(cx, c, found_id, n, d, depth, false, mut st, mut out)
+        } else {
+            let k0 = c.tree.node(c.tree.kid(n, 0))
+            let ctok = jt_last_name(cx.toks, k0.a.to_u64(), k0.b.to_u64())
+            q.jc_fresh()
+            q.shared = 0
+            let h = q.java_ref(cx, ctok)
+            let doubt = q.doubt || q.shared > 0
+            q.doubt = false
+            if h.def == DEF_SYM && !h.weak && !h.vague && !doubt && is_callable(q.w.x.sym(h.r).kind) {
+                q.jfx_callee(h.r, h.ty.args.clone(), d.tok_text(ctok), cx.file, cx.toks[ctok].at, depth, false, d, c, mut st, mut out)
+            } else {
+                out.unknown_calls += 1
+            }
+        }
+    } else {
+        q.jc_fresh()
+        q.shared = 0
+        let h = q.java_ref(cx, call_tok)
+        let doubt = q.doubt || q.shared > 0
+        q.doubt = false
+        if h.def == DEF_SYM && !h.weak && !h.vague && !doubt && is_callable(q.w.x.sym(h.r).kind) {
+            q.jfx_callee(h.r, h.ty.args.clone(), d.tok_text(call_tok), cx.file, cx.toks[call_tok].at, depth, false, d, c, mut st, mut out)
+        } else {
+            out = JavaFailures.maybe_more(1)
+        }
+    }
+    out.finalize()
+    jfx_restore_q(mut q, saved)
+    out
+}
+
+priv fn Q.jfx_method_pre(mut q: Q, r: Ref, depth: u32, mut st: JFxState) -> (bool, JavaFailures) {
+    if !jfx_valid_ref(q, r) { return (true, JavaFailures.none()) }
+    let y = q.w.x.sym(r)
+    if !is_callable(y.kind) { return (true, JavaFailures.none()) }
+    let key = jfx_ref_key(r)
+    if jfx_is_active(st, key) {
+        st.cycle_hits += 1
+        let out = q.jfx_declared_raw(r)
+        out.unknown_calls += 1
+        out.finalize()
+        return (true, out)
+    }
+    if st.memo.lookup(key) is .Some((cached, cdepth)) {
+        if cdepth >= depth { return (true, cached.clone()) }
+    }
+    if st.budget == 0 {
+        let out = q.jfx_declared_raw(r)
+        out.unknown_calls += 1
+        out.finalize()
+        return (true, out)
+    }
+    st.budget -= 1
+    let out = q.jfx_declared_raw(r)
+    let is_stub = q.w.x.files[r.file.to_u64()].path.starts_with("langserve:/jar/")
+    let no_body = is_stub || q.java_abstract(r) || (y.flags & S_BODY == 0 && y.kind != K_CTOR)
+    if no_body {
+        out.unknown_calls += 1
+        out.finalize()
+        st.memo.insert(key, (out.clone(), depth))
+        return (true, out)
+    }
+    (false, out)
+}
+
+priv fn Q.jfx_method_scan(mut q: Q, r: Ref, depth: u32, mut st: JFxState, d: Doc, c: JCheck, mut out: JavaFailures) {
+    let key = jfx_ref_key(r)
+    let y = q.w.x.sym(r)
+    let m_id = NONE
+    for i in 0..c.tree.nodes.len() {
+        let m = c.tree.nodes[i]
+        if m.k == J_METHOD && m.t != NONE && m.t.to_u64() < d.toks.len() && d.toks[m.t.to_u64()].at == y.at {
+            m_id = i.to_u32()
+            break
+        }
+    }
+    if m_id == NONE || c.tree.node(m_id).f & JF_BODY == 0 {
+        let is_rec = y.parent != NONE && (q.w.x.sym(Ref { file: r.file, sym: y.parent }).flags & S_RECORD != 0)
+        if !(y.flags & S_BODY != 0 || is_rec) { out.unknown_calls += 1 }
+        out.finalize()
+        st.memo.insert(key, (out.clone(), depth))
+        return
+    }
+    let m = c.tree.node(m_id)
+    st.active.push(key)
+    let cb = st.cycle_hits
+    q.jfx_in(d.cx(), c, c.tree.kid(m, m.n.to_u64() - 1), d, depth, mut st, mut out)
+    { let _ = try st.active.pop() }
+    out.finalize()
+    if st.cycle_hits == cb { st.memo.insert(key, (out.clone(), depth)) }
+}
+
+priv fn Q.jfx_method(mut q: Q, r: Ref, depth: u32, mut st: JFxState) -> JavaFailures {
+    let (done, out) = q.jfx_method_pre(r, depth, mut st)
+    if done { return out }
+    let open = q.take_doc(r.file)
+    if move open is .Some(d) {
+        let c = JCheck.new(d)
+        q.jfx_method_scan(r, depth, mut st, d, c, mut out)
+        q.docs.insert(r.file, move d)
+    } else {
+        out.unknown_calls += 1
+        out.finalize()
+    }
+    out
+}
+
+priv fn Q.jfx_method_in(mut q: Q, r: Ref, depth: u32, mut st: JFxState, d: Doc, c: JCheck) -> JavaFailures {
+    let (done, out) = q.jfx_method_pre(r, depth, mut st)
+    if done { return out }
+    q.jfx_method_scan(r, depth, mut st, d, c, mut out)
+    out
+}
+
+priv fn Q.jfx_callee(
+    mut q: Q,
+    to: Ref,
+    call_args: Vec<Ty>,
+    callee_name: str,
+    call_file: u32,
+    call_at: u32,
+    depth: u32,
+    is_close: bool,
+    cur_d: Doc,
+    cur_c: JCheck,
+    mut st: JFxState,
+    mut out: JavaFailures,
+) {
+    if !jfx_valid_ref(q, to) {
+        out.unknown_calls += 1
+        return
+    }
+    let y = q.w.x.sym(to)
+    if !is_callable(y.kind) { return }
+    let own = Ref { file: to.file, sym: y.parent }
+    let origin = if is_close { "close()" } else { "via ${callee_name}()" }
+    if depth == 0 {
+        q.jc_fresh()
+        let (ts, sure) = q.java_throws(to)
+        for x in ts {
+            let u = java_plain(java_subst(x, own, call_args))
+            let open = !u.known() || (u.k == TY_VAR && !q.java_inside(u.r))
+            if open {
+                out.unknown_calls += 1
+                continue
+            }
+            let name = jfx_ty_name(q, u)
+            let checked = q.jfx_is_checked(u, name)
+            jfx_add(mut out, JavaFail {
+                ty: u,
+                name,
+                checked,
+                declared: false,
+                file: call_file,
+                at: call_at,
+                origin: origin.clone(),
+                handled: false,
+            })
+        }
+        let is_rec = y.parent != NONE && (q.w.x.sym(own).flags & S_RECORD != 0)
+        if !sure || !(is_rec && y.flags & S_BODY != 0) {
+            out.unknown_calls += 1
+        }
+        return
+    }
+    let inner = if to.file == cur_d.file {
+        q.jfx_method_in(to, depth - 1, mut st, cur_d, cur_c)
+    } else {
+        q.jfx_method(to, depth - 1, mut st)
+    }
+    out.unknown_calls += inner.unknown_calls
+    for f in inner.fails {
+        if f.handled { continue }
+        let nf = f.clone()
+        if f.declared && f.ty.known() && call_args.len() > 0 {
+            let sub = java_plain(java_subst(f.ty, own, call_args))
+            if !sub.known() {
+                out.unknown_calls += 1
+                continue
+            }
+            nf.ty = sub
+            nf.name = jfx_ty_name(q, nf.ty)
+            nf.checked = q.jfx_is_checked(nf.ty, nf.name)
+        }
+        nf.declared = false
+        nf.file = call_file
+        nf.at = call_at
+        nf.origin = if is_close {
+            "close()"
+        } else if f.async_future {
+            "async"
+        } else if f.origin.starts_with("via ") {
+            f.origin.clone()
+        } else {
+            origin.clone()
+        }
+        jfx_add(mut out, move nf)
+    }
+}
+
+priv fn jfx_put_future(mut st: JFxState, h: u32, move fails: Vec<JavaFail>) {
+    for i in 0..st.future_fails.len() {
+        if st.future_fails[i].0 == h {
+            st.future_fails[i].1 = fails
+            return
+        }
+    }
+    st.future_fails.push((h, fails))
+}
+
+priv fn jfx_get_future(st: JFxState, h: u32) -> Option<Vec<JavaFail>> {
+    for entry in st.future_fails {
+        if entry.0 == h { return .Some(entry.1.clone()) }
+    }
+    .None
+}
+
+priv fn jfx_has_future(st: JFxState, h: u32) -> bool {
+    for entry in st.future_fails {
+        if entry.0 == h { return true }
+    }
+    false
+}
+
+priv fn jfx_collect_async(fs: JavaFailures) -> Vec<JavaFail> {
+    let out: Vec<JavaFail> = []
+    for f in fs.fails {
+        if f.async_future && !f.handled { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn jfx_mark_async_handled(mut out: JavaFailures, mut st: JFxState, recv_h: u32, recv_fails: Vec<JavaFail>) {
+    for rf in recv_fails {
+        if !rf.async_future { continue }
+        for i in 0..out.fails.len() {
+            if out.fails[i].async_future && !out.fails[i].handled && out.fails[i].name == rf.name && out.fails[i].at == rf.at {
+                out.fails[i].handled = true
+            }
+        }
+    }
+    if recv_h != 0 {
+        for i in 0..st.future_fails.len() {
+            if st.future_fails[i].0 == recv_h {
+                st.future_fails[i].1.clear()
+                break
+            }
+        }
+    }
+}
+
+priv fn jfx_is_cf_create(name: str) -> bool {
+    name == "supplyAsync" || name == "runAsync"
+}
+
+priv fn jfx_is_cf_combine(name: str) -> bool {
+    name == "thenCombine" || name == "thenCombineAsync" || name == "acceptEither" || name == "acceptEitherAsync" || name == "applyToEither" || name == "applyToEitherAsync"
+}
+
+priv fn jfx_is_cf_chain(name: str) -> bool {
+    name == "thenApply" || name == "thenApplyAsync"
+        || name == "thenAccept" || name == "thenAcceptAsync"
+        || name == "thenRun" || name == "thenRunAsync"
+        || name == "thenCompose" || name == "thenComposeAsync"
+        || name == "whenComplete" || name == "whenCompleteAsync"
+        || jfx_is_cf_combine(name)
+}
+
+priv fn jfx_is_cf_handle(name: str) -> bool {
+    name == "handle" || name == "handleAsync"
+        || name == "exceptionally" || name == "exceptionallyAsync"
+        || name == "exceptionallyCompose"
+}
+
+priv fn jfx_is_cf_method_name(name: str) -> bool {
+    jfx_is_cf_create(name) || jfx_is_cf_chain(name) || jfx_is_cf_handle(name) || name == "get" || name == "join"
+}
+
+priv fn Q.jfx_is_cf_call(mut q: Q, cx: Cx, c: JCheck, n: JNode, h: Hit, d: Doc, st: JFxState, deep: u32) -> bool {
+    if deep > 12 { return false }
+    if h.def == DEF_SYM && jfx_valid_ref(q, h.r) {
+        let y = q.w.x.sym(h.r)
+        if y.parent != NONE {
+            let own = Ref { file: h.r.file, sym: y.parent }
+            let oname = q.w.x.name(own)
+            if oname == "CompletableFuture" || oname == "CompletionStage" { return true }
+            let cs = q.java_class("java.util.concurrent.CompletionStage", d.file)
+            if cs.file != NONE && q.java_is_sub(own, cs) { return true }
+        }
+    }
+    if n.f & JF_RECV == 0 || n.n == 0 { return false }
+    let rkid = c.bare(c.tree.kid(n, 0))
+    let rn = c.tree.node(rkid)
+    if rn.k == J_NAME && rn.t != NONE {
+        let rname = d.tok_text(rn.t.to_u64())
+        if rname == "CompletableFuture" || rname == "CompletionStage" { return true }
+        if jfx_has_future(st, cx.toks[rn.t.to_u64()].h) { return true }
+        q.jc_fresh()
+        let rh = q.java_ref(cx, rn.t.to_u64())
+        if rh.def == DEF_LOCAL && rh.local.to_u64() < cx.locals.len {
+            let loc = cx.locals[rh.local.to_u64()]
+            if loc.ty_b > loc.ty_a && loc.ty_b.to_u64() <= cx.src.len {
+                let ts = std.text.from_utf8_lossy(cx.src[loc.ty_a.to_u64()..loc.ty_b.to_u64()])
+                if ts.contains("CompletableFuture") || ts.contains("CompletionStage") { return true }
+            }
+        }
+    }
+    q.jc_fresh()
+    let rt = q.jc_ty(cx, c, rkid)
+    if rt.k == TY_INST {
+        let rtn = q.w.x.name(rt.r)
+        if rtn == "CompletableFuture" || rtn == "CompletionStage" { return true }
+        let cs = q.java_class("java.util.concurrent.CompletionStage", d.file)
+        if cs.file != NONE && q.java_is_sub(rt.r, cs) { return true }
+    }
+    if rn.k == J_CALL && rn.t != NONE {
+        let cname = d.tok_text(rn.t.to_u64())
+        if jfx_is_cf_create(cname) || jfx_is_cf_chain(cname) || jfx_is_cf_handle(cname) {
+            q.jc_fresh()
+            let ch = q.java_ref(cx, rn.t.to_u64())
+            return q.jfx_is_cf_call(cx, c, rn, ch, d, st, deep + 1)
+        }
+    }
+    false
+}
+
+priv fn Q.jfx_check_guard(mut q: Q, cx: Cx, c: JCheck, n: JNode, h: Hit, d: Doc, callee_name: str, call_at: u32, depth: u32, eval_args: bool, mut st: JFxState, mut out: JavaFailures) -> bool {
+    let kind: u8 = 0 // 1 = Objects, 2 = Preconditions
+    if h.def == DEF_SYM && jfx_valid_ref(q, h.r) {
+        let y = q.w.x.sym(h.r)
+        if y.parent != NONE {
+            let own = Ref { file: h.r.file, sym: y.parent }
+            let oname = q.w.x.name(own)
+            let pkg_h = q.w.x.files[h.r.file.to_u64()].pkg_h
+            if oname == "Objects" && (pkg_h == hash(b"java.util") || pkg_h == 0) { kind = 1 }
+            else if oname == "Preconditions" && (pkg_h == hash(b"com.google.common.base") || pkg_h == 0 || !q.w.x.files[h.r.file.to_u64()].external) { kind = 2 }
+        }
+    }
+    if kind == 0 && (n.f & JF_RECV != 0) && n.n > 0 {
+        let rn = c.tree.node(c.bare(c.tree.kid(n, 0)))
+        if (rn.k == J_NAME || rn.k == J_FIELD) && rn.t != NONE {
+            let rname = d.tok_text(rn.t.to_u64())
+            if rname == "Objects" { kind = 1 }
+            else if rname == "Preconditions" { kind = 2 }
+        }
+    }
+    if kind == 0 { return false }
+    let ex_name = ""
+    let origin = ""
+    if kind == 1 {
+        if callee_name == "requireNonNull" || callee_name == "requireNonNullElseGet" {
+            ex_name = "NullPointerException"
+            origin = "requireNonNull"
+        } else { return false }
+    } else {
+        if callee_name == "checkNotNull" { ex_name = "NullPointerException" }
+        else if callee_name == "checkArgument" { ex_name = "IllegalArgumentException" }
+        else if callee_name == "checkState" { ex_name = "IllegalStateException" }
+        else if callee_name == "checkElementIndex" || callee_name == "checkPositionIndex" || callee_name == "checkPositionIndexes" {
+            ex_name = "IndexOutOfBoundsException"
+        } else { return false }
+        origin = "Preconditions.${callee_name}"
+    }
+    if eval_args {
+        for i in 0..n.n.to_u64() {
+            q.jfx_in(cx, c, c.tree.kid(n, i), d, depth, mut st, mut out)
+        }
+    }
+    let ty = q.java_lang(ex_name)
+    jfx_add(mut out, JavaFail {
+        ty: java_plain(ty),
+        name: ex_name,
+        checked: false,
+        declared: false,
+        file: cx.file,
+        at: call_at,
+        origin,
+        handled: false,
+    })
+    true
+}
+
+priv fn Q.jfx_inspect_fn_arg(mut q: Q, cx: Cx, c: JCheck, arg_id: u32, d: Doc, depth: u32, mut st: JFxState, mut out: JavaFailures) {
+    let ab = c.tree.node(c.bare(arg_id))
+    if ab.k == J_LAMBDA {
+        q.jfx_in(cx, c, c.tree.kid(ab, ab.n.to_u64() - 1), d, depth, mut st, mut out)
+        return
+    }
+    if ab.k == J_MREF {
+        if cx.toks[ab.t.to_u64()].h == KW_NEW {
+            if ab.n > 0 {
+                q.jc_fresh()
+                let rt = q.jc_ty(cx, c, c.tree.kid(ab, 0))
+                if rt.is_b("array") { return }
+                if (rt.k == TY_INST || rt.k == TY_TYPE) && jfx_valid_ref(q, rt.r) {
+                    let cls = rt.r
+                    let cy0 = q.w.x.sym(cls)
+                    let cfn = q.w.x.files[cls.file.to_u64()].file.syms.len()
+                    let found = NOWHERE
+                    let count: u32 = 0
+                    for j in cls.sym.to_u64() + 1..cfn {
+                        let cy = q.w.x.files[cls.file.to_u64()].file.syms[j]
+                        if cy.start >= cy0.end { break }
+                        if cy.parent != cls.sym || cy.kind != K_CTOR { continue }
+                        if !q.java_open(cx.file, cls, cy, false) { continue }
+                        found = Ref { file: cls.file, sym: j.to_u32() }
+                        count += 1
+                    }
+                    if count == 1 && found.file != NONE {
+                        q.jfx_callee(found, rt.args.clone(), d.tok_text(ab.t.to_u64()), cx.file, cx.toks[ab.t.to_u64()].at, depth, false, d, c, mut st, mut out)
+                        return
+                    }
+                }
+            }
+            out.unknown_calls += 1
+            return
+        }
+        q.jc_fresh()
+        q.shared = 0
+        let k = q.java_ref(cx, ab.t.to_u64())
+        let doubt = q.doubt || q.shared > 0
+        q.doubt = false
+        if k.def == DEF_SYM && !k.weak && !k.vague && k.more.len() == 0 && !doubt && is_callable(q.w.x.sym(k.r).kind) {
+            q.jfx_callee(k.r, k.ty.args.clone(), d.tok_text(ab.t.to_u64()), cx.file, cx.toks[ab.t.to_u64()].at, depth, false, d, c, mut st, mut out)
+        } else {
+            out.unknown_calls += 1
+        }
+        return
+    }
+    out.unknown_calls += 1
+}
+
+priv fn jfx_tag_async(mut fs: JavaFailures, call_file: u32, call_at: u32) {
+    for i in 0..fs.fails.len() {
+        if !fs.fails[i].handled {
+            fs.fails[i].async_future = true
+            fs.fails[i].origin = "async"
+            if fs.fails[i].file == NONE { fs.fails[i].file = call_file }
+            if fs.fails[i].at == 0 { fs.fails[i].at = call_at }
+        }
+    }
+}
+
+priv fn Q.jfx_check_cf(mut q: Q, cx: Cx, c: JCheck, n: JNode, h: Hit, d: Doc, callee_name: str, call_at: u32, depth: u32, eval_args: bool, mut st: JFxState, mut out: JavaFailures) -> bool {
+    if !jfx_is_cf_method_name(callee_name) { return false }
+    if !q.jfx_is_cf_call(cx, c, n, h, d, st, 0) { return false }
+    let has_recv = n.f & JF_RECV != 0
+    let arg_from: u64 = if has_recv { 1 } else { 0 }
+    if jfx_is_cf_create(callee_name) {
+        if arg_from < n.n.to_u64() {
+            let lam_fx = JavaFailures.none()
+            q.jfx_inspect_fn_arg(cx, c, c.tree.kid(n, arg_from), d, depth, mut st, mut lam_fx)
+            jfx_tag_async(mut lam_fx, cx.file, call_at)
+            jfx_merge(mut out, lam_fx)
+        } else {
+            out.unknown_calls += 1
+        }
+        if eval_args {
+            for i in arg_from + 1..n.n.to_u64() {
+                q.jfx_in(cx, c, c.tree.kid(n, i), d, depth, mut st, mut out)
+            }
+        }
+        return true
+    }
+    if jfx_is_cf_chain(callee_name) || jfx_is_cf_handle(callee_name) {
+        let recv_fx = JavaFailures.none()
+        let recv_h: u32 = 0
+        if has_recv && n.n > 0 {
+            let rkid = c.tree.kid(n, 0)
+            let rn = c.tree.node(c.bare(rkid))
+            if rn.k == J_NAME && rn.t != NONE {
+                recv_h = cx.toks[rn.t.to_u64()].h
+                if jfx_get_future(st, recv_h) is .Some(ff) {
+                    for f in ff { jfx_add(mut recv_fx, f.clone()) }
+                }
+            }
+            if eval_args {
+                q.jfx_in(cx, c, rkid, d, depth, mut st, mut recv_fx)
+            }
+        }
+        let fn_idx = if has_recv && jfx_is_cf_combine(callee_name) { 2u64 } else { arg_from }
+        if eval_args && has_recv && jfx_is_cf_combine(callee_name) && n.n > 1 {
+            let okid = c.tree.kid(n, 1)
+            let on = c.tree.node(c.bare(okid))
+            if on.k == J_NAME && on.t != NONE {
+                if jfx_get_future(st, cx.toks[on.t.to_u64()].h) is .Some(ff) {
+                    for f in ff { jfx_add(mut recv_fx, f.clone()) }
+                }
+            }
+            q.jfx_in(cx, c, okid, d, depth, mut st, mut recv_fx)
+        }
+        if jfx_is_cf_handle(callee_name) {
+            for i in 0..recv_fx.fails.len() {
+                if recv_fx.fails[i].async_future { recv_fx.fails[i].handled = true }
+            }
+            jfx_mark_async_handled(mut out, mut st, recv_h, recv_fx.fails)
+        }
+        let lam_fx = JavaFailures.none()
+        if fn_idx < n.n.to_u64() {
+            q.jfx_inspect_fn_arg(cx, c, c.tree.kid(n, fn_idx), d, depth, mut st, mut lam_fx)
+            jfx_tag_async(mut lam_fx, cx.file, call_at)
+        } else {
+            lam_fx.unknown_calls += 1
+        }
+        if eval_args {
+            for i in fn_idx + 1..n.n.to_u64() {
+                q.jfx_in(cx, c, c.tree.kid(n, i), d, depth, mut st, mut out)
+            }
+        }
+        jfx_merge(mut out, recv_fx)
+        jfx_merge(mut out, lam_fx)
+        return true
+    }
+    if callee_name == "get" {
+        if eval_args {
+            for i in 0..n.n.to_u64() {
+                q.jfx_in(cx, c, c.tree.kid(n, i), d, depth, mut st, mut out)
+            }
+        }
+        let ie = q.java_lang("InterruptedException")
+        let ee = q.java_lang("ExecutionException")
+        jfx_add(mut out, JavaFail {
+            ty: java_plain(ie),
+            name: "InterruptedException",
+            checked: true,
+            declared: false,
+            file: cx.file,
+            at: call_at,
+            origin: "via get()",
+            handled: false,
+        })
+        jfx_add(mut out, JavaFail {
+            ty: java_plain(ee),
+            name: "ExecutionException",
+            checked: true,
+            declared: false,
+            file: cx.file,
+            at: call_at,
+            origin: "via get()",
+            handled: false,
+        })
+        return true
+    }
+    if callee_name == "join" {
+        if eval_args {
+            for i in 0..n.n.to_u64() {
+                q.jfx_in(cx, c, c.tree.kid(n, i), d, depth, mut st, mut out)
+            }
+        }
+        let ce = q.java_lang("CompletionException")
+        jfx_add(mut out, JavaFail {
+            ty: java_plain(ce),
+            name: "CompletionException",
+            checked: false,
+            declared: false,
+            file: cx.file,
+            at: call_at,
+            origin: "via join()",
+            handled: false,
+        })
+        return true
+    }
+    false
+}
+
+priv fn Q.jfx_sam_forward(mut q: Q, cx: Cx, c: JCheck, n: JNode, h: Hit, d: Doc, callee_name: str, call_at: u32, depth: u32, mut st: JFxState, mut out: JavaFailures) -> bool {
+    let y = q.w.x.sym(h.r)
+    if y.tparams.len == 0 { return false }
+    let (ts, sure) = q.java_throws(h.r)
+    if ts.len() == 0 { return false }
+    let lp = n.t.to_u64() + 1
+    if lp >= cx.toks.len || !is_punct(cx.toks[lp], LP) { return false }
+    let own = Ref { file: h.r.file, sym: y.parent }
+    let has_tp = false
+    for x in ts {
+        let u0 = java_plain(java_subst(x, own, h.ty.args))
+        if u0.k == TY_VAR && u0.r == h.r { has_tp = true; break }
+    }
+    if !has_tp { return false }
+    let ps = q.java_params_of(h.r)
+    let from: u64 = if n.f & JF_RECV != 0 { 1 } else { 0 }
+    let any_forwarded = false
+    let tmp = JavaFailures.none()
+    let origin = "via ${callee_name}()"
+    if !sure { tmp.unknown_calls += 1 }
+    for x in ts {
+        let u0 = java_plain(java_subst(x, own, h.ty.args))
+        if u0.k == TY_VAR && u0.r == h.r {
+            let from_arg = false
+            for ai in from..n.n.to_u64() {
+                let pi = ai - from
+                if pi >= ps.len() { continue }
+                let pk = java_subst(ps[pi], own, h.ty.args)
+                if q.java_sam(pk) is .Some(sam) {
+                    let (sts, _ssure) = q.java_throws(sam.r)
+                    let sam_own = Ref { file: sam.r.file, sym: q.w.x.sym(sam.r).parent }
+                    let throws_u0 = false
+                    for st_ty in sts {
+                        let st2 = java_plain(java_subst(st_ty, sam_own, sam.args))
+                        if st2.k == TY_VAR && st2.r == u0.r && st2.name == u0.name { throws_u0 = true; break }
+                    }
+                    if !throws_u0 { continue }
+                    let ak = c.tree.kid(n, ai)
+                    let ab = c.tree.node(c.bare(ak))
+                    if ab.k == J_LAMBDA || ab.k == J_MREF {
+                        from_arg = true
+                        any_forwarded = true
+                        let lam_fx = JavaFailures.none()
+                        q.jfx_inspect_fn_arg(cx, c, ak, d, depth, mut st, mut lam_fx)
+                        tmp.unknown_calls += lam_fx.unknown_calls
+                        for lf in lam_fx.fails {
+                            if lf.handled { continue }
+                            let nf = lf.clone()
+                            nf.declared = false
+                            nf.file = cx.file
+                            nf.at = call_at
+                            if !nf.origin.starts_with("via ") && !nf.async_future { nf.origin = origin.clone() }
+                            jfx_add(mut tmp, move nf)
+                        }
+                    }
+                }
+            }
+            if !from_arg {
+                let binds = q.java_binds(cx, Ty { k: TY_FUNC, r: h.r, args: h.ty.args.clone() }, lp, true)
+                let sub = java_plain(java_subst(u0, h.r, binds))
+                if sub.known() && !(sub.k == TY_VAR && sub.r == h.r) && (sub.k == TY_INST || (sub.k == TY_VAR && q.java_inside(sub.r))) {
+                    let name = jfx_ty_name(q, sub)
+                    jfx_add(mut tmp, JavaFail {
+                        ty: sub.clone(),
+                        name: name.clone(),
+                        checked: q.jfx_is_checked(sub, name),
+                        declared: false,
+                        file: cx.file,
+                        at: call_at,
+                        origin: origin.clone(),
+                        handled: false,
+                    })
+                } else {
+                    tmp.unknown_calls += 1
+                }
+            }
+        } else {
+            let open = u0.k == TY_VAR && !q.java_inside(u0.r) || !u0.known()
+            if open {
+                tmp.unknown_calls += 1
+            } else {
+                let name = jfx_ty_name(q, u0)
+                jfx_add(mut tmp, JavaFail {
+                    ty: u0.clone(),
+                    name: name.clone(),
+                    checked: q.jfx_is_checked(u0, name),
+                    declared: false,
+                    file: cx.file,
+                    at: call_at,
+                    origin: origin.clone(),
+                    handled: false,
+                })
+            }
+        }
+    }
+    if any_forwarded { jfx_merge(mut out, tmp) }
+    any_forwarded
+}
+
+priv fn Q.jfx_call_node(mut q: Q, cx: Cx, c: JCheck, _id: u32, n: JNode, d: Doc, depth: u32, eval_args: bool, mut st: JFxState, mut out: JavaFailures) {
+    let tok = n.t.to_u64()
+    if tok >= cx.toks.len { out.unknown_calls += 1; return }
+    let callee_name = d.tok_text(tok)
+    let call_at = cx.toks[tok].at
+    if n.f & JF_RECV != 0 && cx.toks[tok].h == JV_CLONE && n.n == 1 {
+        q.jc_fresh()
+        if q.jc_ty(cx, c, c.tree.kid(n, 0)).is_b("array") {
+            if eval_args { q.jfx_in(cx, c, c.tree.kid(n, 0), d, depth, mut st, mut out) }
+            return
+        }
+    }
+    q.jc_fresh()
+    q.shared = 0
+    let h = q.java_ref(cx, tok)
+    let doubt = q.doubt || q.shared > 0
+    q.doubt = false
+    if q.jfx_check_guard(cx, c, n, h, d, callee_name, call_at, depth, eval_args, mut st, mut out) { return }
+    if q.jfx_check_cf(cx, c, n, h, d, callee_name, call_at, depth, eval_args, mut st, mut out) { return }
+    if eval_args {
+        for i in 0..n.n.to_u64() {
+            q.jfx_in(cx, c, c.tree.kid(n, i), d, depth, mut st, mut out)
+        }
+    }
+    if h.def == DEF_BUILTIN { return }
+    if h.def != DEF_SYM || h.weak || h.vague || doubt {
+        out.unknown_calls += 1
+        return
+    }
+    let y = q.w.x.sym(h.r)
+    if !is_callable(y.kind) { return }
+    if q.jfx_sam_forward(cx, c, n, h, d, callee_name, call_at, depth, mut st, mut out) { return }
+    q.jfx_callee(h.r, h.ty.args.clone(), callee_name, cx.file, call_at, depth, false, d, c, mut st, mut out)
+}
+
+priv fn jfx_writes(cx: Cx, c: JCheck, id: u32, h: u32) -> bool {
+    let a = c.tree.node(id).a
+    let i = id
+    while i > 0 {
+        i -= 1
+        let n = c.tree.node(i)
+        if n.a < a { break }
+        if n.k == J_ASSIGN || (n.k == J_UN || n.k == J_POST) && n.f & JF_BODY != 0 {
+            let k = c.tree.node(c.bare(c.tree.kid(n, 0)))
+            if k.k == J_NAME && k.t != NONE && cx.toks[k.t.to_u64()].h == h { return true }
+        }
+    }
+    false
+}
+
+priv fn jfx_always_exits(t: JTree, id: u32, d: u32) -> bool {
+    if d > 64 { return false }
+    let n = t.node(id)
+    match n.k {
+        J_RETURN | J_THROW | J_BREAK | J_CONTINUE => true,
+        J_BLOCK => {
+            for i in 0..n.n.to_u64() {
+                if jfx_always_exits(t, t.kid(n, i), d + 1) { return true }
+            }
+            false
+        }
+        J_IF => n.n > 2 && jfx_always_exits(t, t.kid(n, 1), d + 1) && jfx_always_exits(t, t.kid(n, 2), d + 1),
+        J_SYNC => n.n >= 2 && jfx_always_exits(t, t.kid(n, 1), d + 1),
+        J_LABEL => n.n >= 1 && jfx_always_exits(t, t.kid(n, 0), d + 1),
+        J_TRY => {
+            if n.f & JF_BODY != 0 && jfx_always_exits(t, t.kid(n, n.n.to_u64() - 1), d + 1) { return true }
+            let rs = (n.x >> 16).to_u64()
+            let cs = (n.x & 0xFFFF).to_u64()
+            if !jfx_always_exits(t, t.kid(n, rs), d + 1) { return false }
+            for i in rs + 1..rs + 1 + cs {
+                let ch = t.node(t.kid(n, i))
+                if !jfx_always_exits(t, t.kid(ch, ch.n.to_u64() - 1), d + 1) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn Q.jfx_try(mut q: Q, cx: Cx, c: JCheck, _id: u32, n: JNode, d: Doc, depth: u32, mut st: JFxState, mut out: JavaFailures) {
+    let rs = (n.x >> 16).to_u64()
+    let cs = (n.x & 0xFFFF).to_u64()
+    let base = out.fails.len()
+    let base_unknown = out.unknown_calls
+    let inner = JavaFailures.none()
+    for i in 0..rs {
+        let k = c.tree.kid(n, i)
+        let r = c.tree.node(k)
+        q.jfx_in(cx, c, k, d, depth, mut st, mut inner)
+        q.jc_fresh()
+        let t = Ty {}
+        if r.k == J_LOCAL && r.n >= 2 {
+            let w = c.tree.node(c.tree.kid(r, 0))
+            let v = c.tree.node(c.tree.kid(r, 1))
+            if cx.toks[w.a.to_u64()].h != JV_VAR { t = q.jc_ty(cx, c, c.tree.kid(r, 0)) }
+            else if v.n > 0 { t = q.jc_ty(cx, c, c.tree.kid(v, 0)) }
+        } else {
+            t = q.jc_ty(cx, c, k)
+        }
+        if t.k != TY_INST {
+            inner.unknown_calls += 1
+            continue
+        }
+        let h = q.java_method(t, JX_CLOSE, 0, JArgs { on: true })
+        if h.def == DEF_SYM && !h.weak && !h.vague {
+            q.jfx_callee(h.r, h.ty.args.clone(), "close", cx.file, cx.toks[r.a.to_u64()].at, depth, true, d, c, mut st, mut inner)
+        } else {
+            inner.unknown_calls += 1
+        }
+    }
+    q.jfx_in(cx, c, c.tree.kid(n, rs), d, depth, mut st, mut inner)
+    let exc_ty = q.java_lang("Exception")
+    let thr_ty = q.java_lang("Throwable")
+    for i in rs + 1..rs + 1 + cs {
+        let h = c.tree.node(c.tree.kid(n, i))
+        let blk = c.tree.kid(h, h.n.to_u64() - 1)
+        let cts: Vec<(Ty, str)> = []
+        let cause_name = ""
+        let catches_all = false
+        for j in 0..h.n.to_u64() - 1 {
+            let tk = c.tree.kid(h, j)
+            let tn = c.tree.node(tk)
+            q.jc_fresh()
+            let ct = q.jc_ty(cx, c, tk)
+            let cn = if ct.k == TY_INST {
+                q.w.x.name(ct.r)
+            } else {
+                d.tok_text(jt_last_name(cx.toks, tn.a.to_u64(), tn.b.to_u64()))
+            }
+            if cause_name.len() > 0 { cause_name.push(" | ") }
+            cause_name.push(cn)
+            if cn == "Throwable" || cn == "Exception" {
+                catches_all = true
+            } else if ct.k == TY_INST {
+                if (exc_ty.k == TY_INST && q.java_is_sub(exc_ty.r, ct.r)) || (thr_ty.k == TY_INST && q.java_is_sub(thr_ty.r, ct.r)) {
+                    catches_all = true
+                }
+            }
+            cts.push((ct, cn))
+        }
+        let again_fails: Vec<JavaFail> = []
+        for fi in 0..inner.fails.len() {
+            if inner.fails[fi].handled { continue }
+            let matched = false
+            for cp in cts {
+                if q.jfx_matches(inner.fails[fi].ty, inner.fails[fi].name, cp.0, cp.1) {
+                    matched = true
+                    break
+                }
+            }
+            if matched {
+                again_fails.push(inner.fails[fi].clone())
+                inner.fails[fi].handled = true
+            }
+        }
+        let unknown_for_again = inner.unknown_calls
+        if catches_all { inner.unknown_calls = 0 }
+        let ph = cx.toks[h.t.to_u64()].h
+        let kept = st.agains.len()
+        if !jfx_writes(cx, c, blk, ph) {
+            st.agains.push(JFxAgain { h: ph, fails: again_fails, catch_types: cts, unknown: unknown_for_again, cause_name })
+        } else {
+            st.agains.push(JFxAgain { h: ph, fails: [], catch_types: cts, unknown: if h.n > 2 { 1 } else { 0 }, cause_name })
+        }
+        q.jfx_in(cx, c, blk, d, depth, mut st, mut out)
+        st.agains.truncate(kept)
+    }
+    jfx_merge(mut out, inner)
+    if n.f & JF_BODY != 0 {
+        let fin = c.tree.kid(n, n.n.to_u64() - 1)
+        if jfx_always_exits(c.tree, fin, 0) {
+            for fi in base..out.fails.len() { out.fails[fi].handled = true }
+            out.unknown_calls = base_unknown
+        }
+        q.jfx_in(cx, c, fin, d, depth, mut st, mut out)
+    }
+}
+
+priv fn Q.jfx_throw(mut q: Q, cx: Cx, c: JCheck, n: JNode, d: Doc, depth: u32, mut st: JFxState, mut out: JavaFailures) {
+    let k = c.tree.kid(n, 0)
+    let b = c.tree.node(c.bare(k))
+    let at = cx.toks[n.t.to_u64()].at
+    if b.k == J_NAME && b.t != NONE {
+        let ah = cx.toks[b.t.to_u64()].h
+        let idx = st.agains.len()
+        while idx > 0 {
+            idx -= 1
+            if st.agains[idx].h != ah { continue }
+            let ag = st.agains[idx].clone()
+            for f in ag.fails {
+                let rf = f.clone()
+                rf.handled = false
+                rf.origin = "rethrow"
+                rf.file = cx.file
+                rf.at = at
+                jfx_add(mut out, move rf)
+            }
+            if ag.fails.len() == 0 && ag.unknown == 0 {
+                for ct in ag.catch_types {
+                    let cn = ct.1.clone()
+                    jfx_add(mut out, JavaFail {
+                        ty: java_plain(ct.0),
+                        name: cn.clone(),
+                        checked: q.jfx_is_checked(ct.0, cn),
+                        declared: false,
+                        file: cx.file,
+                        at,
+                        origin: "rethrow",
+                        handled: false,
+                    })
+                }
+            }
+            out.unknown_calls += ag.unknown
+            return
+        }
+    }
+    if b.k == J_NEW {
+        let body = b.f & JF_BODY != 0
+        let end = b.n.to_u64() - (if body { 1 } else { 0 })
+        for ai in 1..end {
+            q.jfx_in(cx, c, c.tree.kid(b, ai), d, depth, mut st, mut out)
+        }
+        let wrapped_cause = ""
+        for ai in 1..end {
+            let ak = c.tree.node(c.bare(c.tree.kid(b, ai)))
+            if ak.k == J_NAME && ak.t != NONE {
+                let ah = cx.toks[ak.t.to_u64()].h
+                let idx = st.agains.len()
+                while idx > 0 {
+                    idx -= 1
+                    if st.agains[idx].h == ah {
+                        wrapped_cause = st.agains[idx].cause_name.clone()
+                        break
+                    }
+                }
+                if wrapped_cause != "" { break }
+            }
+        }
+        q.jc_fresh()
+        let t = q.jc_ty(cx, c, k)
+        let name = if t.known() {
+            jfx_ty_name(q, t)
+        } else if b.n > 0 {
+            let tk = c.tree.node(c.tree.kid(b, 0))
+            d.tok_text(jt_last_name(cx.toks, tk.a.to_u64(), tk.b.to_u64()))
+        } else {
+            ""
+        }
+        if name == "" {
+            out.unknown_calls += 1
+        } else {
+            let checked = q.jfx_is_checked(t, name)
+            jfx_add(mut out, JavaFail {
+                ty: java_plain(t),
+                name,
+                checked,
+                declared: false,
+                file: cx.file,
+                at,
+                origin: "throw",
+                handled: false,
+                wrapped_cause,
+                async_future: false,
+            })
+        }
+        return
+    }
+    q.jfx_in(cx, c, k, d, depth, mut st, mut out)
+    q.jc_fresh()
+    let t = q.jc_ty(cx, c, k)
+    if t.is_b("null") {
+        let npe = q.java_lang("NullPointerException")
+        jfx_add(mut out, JavaFail {
+            ty: java_plain(npe),
+            name: "NullPointerException",
+            checked: false,
+            declared: false,
+            file: cx.file,
+            at,
+            origin: "throw",
+            handled: false,
+        })
+    } else if t.k == TY_INST || (t.k == TY_VAR && q.java_inside(t.r)) {
+        let name = jfx_ty_name(q, t)
+        jfx_add(mut out, JavaFail {
+            ty: java_plain(t),
+            name: name.clone(),
+            checked: q.jfx_is_checked(t, name),
+            declared: false,
+            file: cx.file,
+            at,
+            origin: "throw",
+            handled: false,
+        })
+    } else {
+        out.unknown_calls += 1
+    }
+}
+
+priv fn Q.jfx_in(mut q: Q, cx: Cx, c: JCheck, id: u32, d: Doc, depth: u32, mut st: JFxState, mut out: JavaFailures) {
+    if st.deep > 180 {
+        out.unknown_calls += 1
+        return
+    }
+    st.deep += 1
+    q.jfx_in_node(cx, c, id, d, depth, mut st, mut out)
+    st.deep -= 1
+}
+
+priv fn Q.jfx_in_node(mut q: Q, cx: Cx, c: JCheck, id: u32, d: Doc, depth: u32, mut st: JFxState, mut out: JavaFailures) {
+    let n = c.tree.node(id)
+    let m = n.n.to_u64()
+    match n.k {
+        J_LAMBDA | J_MREF | J_CLASS => {}
+        J_NEW => {
+            let body = n.f & JF_BODY != 0
+            let end = m - (if body { 1 } else { 0 })
+            for i in 1..end {
+                q.jfx_in(cx, c, c.tree.kid(n, i), d, depth, mut st, mut out)
+            }
+            if m > 0 {
+                let k0 = c.tree.node(c.tree.kid(n, 0))
+                let ctok = jt_last_name(cx.toks, k0.a.to_u64(), k0.b.to_u64())
+                q.jc_fresh()
+                q.shared = 0
+                let h = q.java_ref(cx, ctok)
+                let doubt = q.doubt || q.shared > 0
+                q.doubt = false
+                if h.def == DEF_SYM && !h.weak && !h.vague && !doubt {
+                    let y = q.w.x.sym(h.r)
+                    if is_callable(y.kind) {
+                        q.jfx_callee(h.r, h.ty.args.clone(), d.tok_text(ctok), cx.file, cx.toks[ctok].at, depth, false, d, c, mut st, mut out)
+                    }
+                } else {
+                    out.unknown_calls += 1
+                }
+            }
+        }
+        J_CALL => q.jfx_call_node(cx, c, id, n, d, depth, true, mut st, mut out),
+        J_LOCAL => {
+            for i in 1..m {
+                let v = c.tree.node(c.tree.kid(n, i))
+                if v.n > 0 {
+                    let init_fx = JavaFailures.none()
+                    q.jfx_in(cx, c, c.tree.kid(v, 0), d, depth, mut st, mut init_fx)
+                    let async_fails = jfx_collect_async(init_fx)
+                    if async_fails.len() > 0 && v.t != NONE {
+                        jfx_put_future(mut st, cx.toks[v.t.to_u64()].h, move async_fails)
+                    }
+                    jfx_merge(mut out, init_fx)
+                }
+            }
+        }
+        J_ASSIGN => {
+            if m >= 2 {
+                q.jfx_in(cx, c, c.tree.kid(n, 0), d, depth, mut st, mut out)
+                let rhs_fx = JavaFailures.none()
+                q.jfx_in(cx, c, c.tree.kid(n, 1), d, depth, mut st, mut rhs_fx)
+                let lhs = c.tree.node(c.bare(c.tree.kid(n, 0)))
+                if lhs.k == J_NAME && lhs.t != NONE && n.x == 0 {
+                    let async_fails = jfx_collect_async(rhs_fx)
+                    if async_fails.len() > 0 || jfx_has_future(st, cx.toks[lhs.t.to_u64()].h) {
+                        jfx_put_future(mut st, cx.toks[lhs.t.to_u64()].h, move async_fails)
+                    }
+                }
+                jfx_merge(mut out, rhs_fx)
+            }
+        }
+        J_THROW => q.jfx_throw(cx, c, n, d, depth, mut st, mut out),
+        J_TRY => q.jfx_try(cx, c, id, n, d, depth, mut st, mut out),
+        _ => {
+            for i in 0..m {
+                q.jfx_in(cx, c, c.tree.kid(n, i), d, depth, mut st, mut out)
+            }
+        }
+    }
+}
