@@ -35,7 +35,7 @@ TYPE_KEYWORDS = {
 
 DESCRIBE_HDR_RE = re.compile(
     r"^(function|method|constructor|destructor|struct|class|union|enum|"
-    r"interface|trait|impl|variant|field|variable|constant|const|type|macro|namespace)\s+(\S+)\s+(\S+):(\d+):(\d+)\s*$"
+    r"interface|trait|impl|variant|field|variable|constant|const|type|macro|namespace|module)\s+(\S+)\s+(.+?):(\d+):(\d+)\s*$"
 )
 
 
@@ -57,6 +57,7 @@ def norm_ty(s: str) -> str:
         s = s.replace("* *", "**")
     s = re.sub(r"\(\s*(\*+)\s*\)", r"(\1)", s)
     s = re.sub(r"\(\s*(\*+)", r"(\1", s)
+    s = re.sub(r"\(\s+", "(", s)
     s = re.sub(r"\*\s+\(\*", "*(", s)
     s = re.sub(r"(\w)\(\*", r"\1 (*", s)
     s = re.sub(r"(\(\*+\))\s+\(", r"\1(", s)
@@ -143,6 +144,157 @@ def norm_swift_ty(s: str) -> str:
     return s
 
 
+_CPP_TY_TOK_RE = re.compile(
+    r"::|&&|\.\.\.|->|[A-Za-z_]\w*|\d+(?:[uUlLfF]+)?|'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S"
+)
+_CPP_IDENT_RE = re.compile(r"^[A-Za-z_]\w*$")
+_CPP_VER_NS_RE = re.compile(r"^v\d+$")
+
+
+def _parse_cpp_type(s: str) -> Optional[list]:
+    toks = _CPP_TY_TOK_RE.findall(s)
+    if not toks:
+        return None
+    n = len(toks)
+
+    def parse_seq(pos: int, stops: Set[str]) -> Tuple[Optional[list], int]:
+        items: list = []
+        while pos < n and toks[pos] not in stops:
+            tk = toks[pos]
+            if tk == "::" and pos + 1 < n and _CPP_IDENT_RE.match(toks[pos + 1]):
+                pos += 1
+                tk = toks[pos]
+            if _CPP_IDENT_RE.match(tk):
+                segs = []
+                while True:
+                    ident = toks[pos]
+                    pos += 1
+                    targs = None
+                    if pos < n and toks[pos] == "<":
+                        saved = pos
+                        parsed_args, after_ang = parse_angle(pos + 1)
+                        if parsed_args is not None:
+                            targs = parsed_args
+                            pos = after_ang
+                        else:
+                            pos = saved
+                    segs.append((ident, targs))
+                    if pos + 1 < n and toks[pos] == "::" and _CPP_IDENT_RE.match(toks[pos + 1]):
+                        pos += 1
+                    else:
+                        break
+                items.append(("QNAME", segs))
+            elif tk in ("(", "["):
+                close = ")" if tk == "(" else "]"
+                grp_args, pos = parse_delim(pos + 1, close)
+                if grp_args is None:
+                    return None, pos
+                items.append(("GROUP", tk, grp_args))
+            elif tk in (")", "]", ">"):
+                return None, pos
+            elif tk in ("*", "&", "&&", "...", "->", "::"):
+                items.append(("OP", tk))
+                pos += 1
+            else:
+                items.append(("ATOM", tk))
+                pos += 1
+        return items, pos
+
+    def parse_angle(pos: int) -> Tuple[Optional[list], int]:
+        args: list = []
+        while True:
+            arg, pos = parse_seq(pos, {",", ">"})
+            if arg is None or pos >= n:
+                return None, pos
+            args.append(arg)
+            if toks[pos] == ">":
+                return args, pos + 1
+            if toks[pos] == ",":
+                pos += 1
+            else:
+                return None, pos
+
+    def parse_delim(pos: int, close: str) -> Tuple[Optional[list], int]:
+        args: list = []
+        while True:
+            arg, pos = parse_seq(pos, {",", close})
+            if arg is None or pos >= n:
+                return None, pos
+            if arg or args or toks[pos] == ",":
+                args.append(arg)
+            if toks[pos] == close:
+                return args, pos + 1
+            pos += 1
+
+    res, end_pos = parse_seq(0, set())
+    if res is None or end_pos != n:
+        return None
+    return res
+
+
+def _qname_segs_equiv(segs_a: list, segs_b: list) -> bool:
+    def strip_ver(segs: list) -> list:
+        if len(segs) <= 1:
+            return segs
+        out = [sg for sg in segs[:-1] if not (sg[1] is None and _CPP_VER_NS_RE.match(sg[0]))]
+        out.append(segs[-1])
+        return out
+
+    sa = strip_ver(segs_a)
+    sb = strip_ver(segs_b)
+    if not sa or not sb:
+        return False
+    if sa[-1][0] in ("auto", "?") or sb[-1][0] in ("auto", "?"):
+        return False
+    if len(sa) < len(sb):
+        sa, sb = sb, sa
+    tail = sa[-len(sb) :]
+    for (id_a, ta_a), (id_b, ta_b) in zip(tail, sb):
+        if id_a != id_b:
+            return False
+        if (ta_a is None) != (ta_b is None):
+            return False
+        if ta_a is not None:
+            if len(ta_a) != len(ta_b):
+                return False
+            for arg_a, arg_b in zip(ta_a, ta_b):
+                if not _cpp_items_equiv(arg_a, arg_b):
+                    return False
+    return True
+
+
+def _cpp_items_equiv(a_items: list, b_items: list) -> bool:
+    if len(a_items) != len(b_items):
+        return False
+    for it_a, it_b in zip(a_items, b_items):
+        if it_a[0] != it_b[0]:
+            return False
+        kind = it_a[0]
+        if kind == "QNAME":
+            if not _qname_segs_equiv(it_a[1], it_b[1]):
+                return False
+        elif kind == "GROUP":
+            if it_a[1] != it_b[1] or len(it_a[2]) != len(it_b[2]):
+                return False
+            for ga, gb in zip(it_a[2], it_b[2]):
+                if not _cpp_items_equiv(ga, gb):
+                    return False
+        else:
+            if it_a != it_b:
+                return False
+    return True
+
+
+def _cpp_types_ns_equiv(want_n: str, got_n: str) -> bool:
+    if "::" not in want_n and "::" not in got_n:
+        return False
+    pa = _parse_cpp_type(want_n)
+    pb = _parse_cpp_type(got_n)
+    if pa is None or pb is None:
+        return False
+    return _cpp_items_equiv(pa, pb)
+
+
 def types_equal(want: str, got: str, typedef_map: Dict[str, str], lang: str = "c") -> bool:
     if lang == "swift":
         want_n = norm_swift_ty(want)
@@ -153,6 +305,8 @@ def types_equal(want: str, got: str, typedef_map: Dict[str, str], lang: str = "c
     got_n = norm_ty(got)
     if got_n == want_n:
         return True
+    if not want_n or not got_n or want_n in ("auto", "?") or got_n in ("auto", "?"):
+        return False
     if typedef_map and (re.search(r"\(\*+\)", want_n) or re.search(r"\(\*+\)", got_n)):
         w_exp = expand_typedefs(want_n, typedef_map)
         g_exp = expand_typedefs(got_n, typedef_map)
@@ -162,11 +316,16 @@ def types_equal(want: str, got: str, typedef_map: Dict[str, str], lang: str = "c
         w_exp = want_n
         g_exp = got_n
 
+    if _cpp_types_ns_equiv(w_exp, g_exp):
+        return True
+
     if _STDINT_RE.search(w_exp) or _STDINT_RE.search(g_exp):
         for m in _STDINT_MAPS:
             w2 = norm_ty(_STDINT_RE.sub(lambda mo: m[mo.group(1)], w_exp))
             g2 = norm_ty(_STDINT_RE.sub(lambda mo: m[mo.group(1)], g_exp))
             if w2 == g2:
+                return True
+            if _cpp_types_ns_equiv(w2, g2):
                 return True
     return False
 
@@ -231,24 +390,52 @@ def split_top_level_args(param_str: str) -> List[str]:
     depth_paren = 0
     depth_angle = 0
     depth_bracket = 0
+    depth_brace = 0
+    in_str = False
+    escaped = False
+    prev = ""
     for ch in param_str:
-        if ch == "(":
+        if in_str:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            prev = ch
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
             depth_paren += 1
         elif ch == ")":
             depth_paren = max(0, depth_paren - 1)
         elif ch == "<":
             depth_angle += 1
-        elif ch == ">":
+        elif ch == ">" and prev != "-":
             depth_angle = max(0, depth_angle - 1)
         elif ch == "[":
             depth_bracket += 1
         elif ch == "]":
             depth_bracket = max(0, depth_bracket - 1)
-        elif ch == "," and depth_paren == 0 and depth_angle == 0 and depth_bracket == 0:
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif (
+            ch == ","
+            and depth_paren == 0
+            and depth_angle == 0
+            and depth_bracket == 0
+            and depth_brace == 0
+        ):
             parts.append("".join(cur).strip())
             cur = []
+            prev = ch
             continue
         cur.append(ch)
+        prev = ch
     tail = "".join(cur).strip()
     if tail:
         parts.append(tail)
@@ -266,6 +453,13 @@ def parse_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
         bare = func_name.split("::")[-1].split(".")[-1]
         # Match bare identifier (or operator...) followed by '('
         m = re.search(rf"\b{re.escape(bare)}\s*\(", s)
+        if not m and bare.startswith("operator"):
+            if bare == "operator()":
+                m = re.search(r"\boperator\s*\(\s*\)\s*\(", s)
+            elif bare.startswith('operator""'):
+                m = re.search(rf'\boperator\s*""\s*{re.escape(bare[10:])}\s*\(', s)
+            else:
+                m = re.search(rf"\boperator\s*{re.escape(bare[8:].strip())}\s*\(", s)
         if m:
             idx = m.end() - 1
     if idx < 0:
@@ -587,12 +781,80 @@ _SWIFT_DECL_PREFIX_RE = re.compile(
     r"^(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s*|"
     r"(?:public|private|internal|fileprivate|open|package|static|class|final|override|"
     r"mutating|nonmutating|weak|unowned(?:\([^)]*\))?|lazy|required|convenience|"
-    r"indirect|nonisolated|isolated|distributed|consuming|borrowing|async|reasync)\s+)*"
+    r"indirect|nonisolated|isolated|distributed|consuming|borrowing|async|reasync|"
+    r"prefix|postfix|infix|optional|dynamic)\s+)*"
 )
 
 
 def _strip_swift_prefixes(decl: str) -> str:
     return _SWIFT_DECL_PREFIX_RE.sub("", decl.strip(), count=1).strip()
+
+
+_CPP_OPERATOR_RE = re.compile(
+    r'\boperator\s*(?:'
+    r'""\s*([A-Za-z_]\w*)'
+    r'|(new\s*\[\s*\]|delete\s*\[\s*\]|(?:new|delete|co_await)\b)'
+    r'|(<<=|>>=|<=>|->\*|<<|>>|==|!=|<=|>=|&&|\|\||\+\+|--|->|\+=|-=|\*=|/=|%=|&=|\|=|\^=|\(\s*\)|\[\s*\]|[+\-*/%^&|~!=<>,])'
+    r')'
+)
+
+
+def _extract_cpp_operator(decl: str) -> Optional[str]:
+    m = _CPP_OPERATOR_RE.search(decl)
+    if not m:
+        return None
+    dp = db = dc = da = 0
+    in_str = False
+    in_chr = False
+    esc = False
+    for ch in decl[: m.start()]:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if in_chr:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == "'":
+                in_chr = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "'":
+            in_chr = True
+        elif ch == "(":
+            dp += 1
+        elif ch == ")":
+            dp = max(0, dp - 1)
+        elif ch == "[":
+            db += 1
+        elif ch == "]":
+            db = max(0, db - 1)
+        elif ch == "{":
+            dc += 1
+        elif ch == "}":
+            dc = max(0, dc - 1)
+        elif ch == "<" and dp == 0 and db == 0 and dc == 0:
+            da += 1
+        elif ch == ">" and dp == 0 and db == 0 and dc == 0 and da > 0:
+            da -= 1
+        elif ch in ("=", ";") and dp == 0 and db == 0 and dc == 0 and da == 0:
+            return None
+    if dp != 0 or db != 0 or dc != 0:
+        return None
+    if m.group(1):
+        return f'operator""{m.group(1)}'
+    if m.group(2):
+        kw = re.sub(r"\s+", "", m.group(2))
+        return f"operator {kw}"
+    sym = re.sub(r"\s+", "", m.group(3))
+    return f"operator{sym}"
 
 
 def _extract_decl_ident(decl: str, is_field: bool = False, is_swift: bool = False) -> Optional[str]:
@@ -604,9 +866,15 @@ def _extract_decl_ident(decl: str, is_field: bool = False, is_swift: bool = Fals
         m_init = re.match(r"^(init|deinit|subscript)\b", s)
         if m_init:
             return m_init.group(1)
-        m_kw = re.match(r"^(?:func|let|var|typealias|associatedtype|case)\s+([A-Za-z_]\w*)", s)
+        m_kw = re.match(r"^(?:func|let|var|typealias|associatedtype|case)\s+`?([A-Za-z_]\w*)`?", s)
         if m_kw:
             return m_kw.group(1)
+        m_op = re.match(r"^func\s+([/=+\-!*\%<>&|^~?.]+)(?=\s*[(<])", s)
+        if m_op:
+            return m_op.group(1)
+        m_op2 = re.match(r"^func\s+([^\s(`\"]+?)(?=\s*[(<])", s)
+        if m_op2:
+            return m_op2.group(1)
     decl = re.sub(r"\bOF\s*\(\(", "(", decl)
     fp_pat = r"^[^(]*\(\s*(?:[A-Za-z_]\w*\s+)?\*+\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\)\s*\("
     fp = re.match(fp_pat, decl)
@@ -616,6 +884,10 @@ def _extract_decl_ident(decl: str, is_field: bool = False, is_swift: bool = Fals
     fp = re.match(fp_pat, decl)
     if fp:
         return fp.group(1)
+    if not is_field and not is_swift:
+        op_name = _extract_cpp_operator(decl)
+        if op_name:
+            return op_name
     if is_field or is_swift:
         # Bitfields / Swift annotations use single `:`; avoid splitting `::`
         head = re.split(r"[\(\[=;\{<]|(?<!:):(?!:)", decl, maxsplit=1)[0].strip()
@@ -679,19 +951,22 @@ def ls_outline(bin_path: str, root: str, rel_file: str, is_swift: bool = False) 
 
         # Check if this line opens a record/class/union/enum/namespace/protocol/actor/extension scope
         rec_pat = (
-            r"\b(struct|class|union|protocol|actor|extension)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)\b"
+            r"\b(struct|class|union|protocol|actor|extension)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\b"
             if is_swift
             else r"\b(struct|class|union)\s+([A-Za-z_]\w*)\b"
         )
         rec_m = re.search(rec_pat, decl)
         enum_m = re.search(r"\benum(?:\s+class)?\s+([A-Za-z_]\w*)\b", decl)
         ns_m = re.match(r"^namespace\s+([A-Za-z_]\w*)\b", decl)
+        swift_non_type_decl = False
         if is_swift:
             s_clean = _strip_swift_prefixes(decl)
             if re.match(r"^(?:let|var|typealias|associatedtype|case)\b", s_clean):
                 is_func_sig = False
+                swift_non_type_decl = True
             elif re.match(r"^(?:func|init|deinit|subscript)\b", s_clean):
                 is_func_sig = True
+                swift_non_type_decl = True
             else:
                 is_func_sig = _has_top_level_paren_before_eq(decl)
         else:
@@ -702,7 +977,7 @@ def ls_outline(bin_path: str, root: str, rel_file: str, is_swift: bool = False) 
             syms[ns_m.group(1)] = "sym"
             continue
 
-        if rec_m and not is_func_sig and "*" not in decl.split(rec_m.group(2), 1)[0]:
+        if rec_m and not is_func_sig and not swift_non_type_decl and "*" not in decl.split(rec_m.group(2), 1)[0]:
             # Careful: `struct cJSON *next` inside a struct is a field, not a new record!
             # Only treat as record header if `struct X` is not followed by `*` or a field name
             after = decl[rec_m.end() :].strip()
@@ -716,7 +991,7 @@ def ls_outline(bin_path: str, root: str, rel_file: str, is_swift: bool = False) 
                 stack.append((indent, "record", rname))
                 continue
 
-        if enum_m and not is_func_sig:
+        if enum_m and not is_func_sig and not swift_non_type_decl:
             after = decl[enum_m.end() :].strip()
             valid_enum_after = (":", "<", "{", "where") if is_swift else (":", "{")
             if not after or after.startswith(valid_enum_after):
@@ -773,6 +1048,10 @@ def ls_outline(bin_path: str, root: str, rel_file: str, is_swift: bool = False) 
             qm = re.search(r"\b([A-Za-z_]\w*::[A-Za-z_]\w*)\s*\(", decl)
             if qm:
                 syms[qm.group(1)] = "sym"
+            elif not is_swift and ident.startswith("operator"):
+                qm_op = re.search(r"\b([A-Za-z_]\w*)::\s*operator\b", decl)
+                if qm_op:
+                    syms[f"{qm_op.group(1)}::{ident}"] = "sym"
 
     return syms, record_fields
 
@@ -801,20 +1080,12 @@ class DescribeBlock:
     ty: str
 
 
-def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str, lang: str = "c") -> List[DescribeBlock]:
-    env = dict(os.environ, LANGSERVE_NO_CACHE="1")
-    p = subprocess.run(
-        [bin_path, "--root", root, "ask", "describe", f"symbol={symbol}", f"file={rel_file}"],
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    if p.returncode != 0 or not p.stdout.strip():
-        return []
+def _parse_describe_output(stdout: str, lang: str) -> Tuple[List[DescribeBlock], bool]:
     blocks: List[DescribeBlock] = []
     cur: Optional[DescribeBlock] = None
     in_sig = False
     sig_lines: List[str] = []
+    truncated = False
 
     def finish():
         nonlocal cur, in_sig, sig_lines
@@ -825,7 +1096,7 @@ def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str, lang: str 
         in_sig = False
         sig_lines = []
 
-    for line in p.stdout.splitlines():
+    for line in stdout.splitlines():
         hm = DESCRIBE_HDR_RE.match(line.strip())
         if hm:
             finish()
@@ -848,11 +1119,65 @@ def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str, lang: str 
             in_sig = False
         elif line.startswith(("doc:", "noexcept", "throws:")):
             in_sig = False
+        elif re.match(r"^\(\d+ more declarations share the name", line.strip()):
+            truncated = True
+            in_sig = False
         elif not line.strip():
             in_sig = False
         elif in_sig:
             sig_lines.append(line.strip())
     finish()
+    return blocks, truncated
+
+
+def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str, lang: str = "c") -> List[DescribeBlock]:
+    env = dict(os.environ, LANGSERVE_NO_CACHE="1")
+    p = subprocess.run(
+        [bin_path, "--root", root, "ask", "describe", f"symbol={symbol}", f"file={rel_file}"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if p.returncode != 0 or not p.stdout.strip():
+        return []
+    blocks, truncated = _parse_describe_output(p.stdout, lang)
+    if truncated:
+        sp = subprocess.run(
+            [bin_path, "--root", root, "ask", "search_symbols", f"query={symbol}", f"path={rel_file}", "limit=200"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if sp.returncode == 0 and sp.stdout.strip():
+            seen_lines = {b.line for b in blocks}
+            norm_rel = os.path.normpath(rel_file)
+            is_qual = ("." in symbol) or ("::" in symbol)
+            for sline in sp.stdout.splitlines():
+                sm = re.match(r"^\S+\s+(\S+)\s+(.+?):(\d+):(\d+):", sline.strip())
+                if not sm:
+                    continue
+                sym_name, mfile, ln_s, col_s = sm.group(1), sm.group(2), sm.group(3), sm.group(4)
+                if os.path.normpath(mfile) != norm_rel:
+                    continue
+                if is_qual:
+                    if sym_name != symbol:
+                        continue
+                else:
+                    if sym_name.split(".")[-1].split("::")[-1] != symbol:
+                        continue
+                ln = int(ln_s)
+                if ln in seen_lines:
+                    continue
+                seen_lines.add(ln)
+                lp = subprocess.run(
+                    [bin_path, "--root", root, "ask", "describe", f"file={rel_file}", f"line={ln}", f"column={col_s}"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                if lp.returncode == 0 and lp.stdout.strip():
+                    extra, _ = _parse_describe_output(lp.stdout, lang)
+                    blocks.extend(extra)
     return blocks
 
 
@@ -985,6 +1310,40 @@ def pick_cold_symbol_fast(first_path: str, first_file: str) -> str:
     return os.path.splitext(os.path.basename(first_file))[0]
 
 
+def _strip_swift_param_attrs(head: str) -> str:
+    s = head.strip()
+    while s.startswith("@"):
+        m = re.match(r"^@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*", s)
+        if not m:
+            break
+        pos = m.end()
+        if pos < len(s) and s[pos] == "(":
+            dp = 0
+            in_str = False
+            escaped = False
+            while pos < len(s):
+                ch = s[pos]
+                if in_str:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_str = False
+                elif ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    dp += 1
+                elif ch == ")":
+                    dp -= 1
+                    if dp == 0:
+                        pos += 1
+                        break
+                pos += 1
+        s = s[pos:].strip()
+    return s
+
+
 def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
     """Extract Swift parameter label/name strings from a langserve describe signature."""
     s = re.sub(r"\s+", " ", sig).strip()
@@ -992,10 +1351,14 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
         return None
     idx = -1
     bare = func_name.split(".")[-1] if func_name else ""
+    is_operator = bool(bare and bare != "init" and not re.match(r"^[A-Za-z_]\w*$", bare))
     if bare == "init":
-        m = re.search(r"\binit[?!]?\s*", s)
+        m = re.search(r"\binit[?!]?\s*(?=[<(])", s)
     elif bare:
-        m = re.search(rf"\bfunc\s+{re.escape(bare)}\b\s*", s)
+        if is_operator:
+            m = re.search(rf"\bfunc\s+{re.escape(bare)}(?=\s*[(<])\s*", s)
+        else:
+            m = re.search(rf"\bfunc\s+{re.escape(bare)}\b\s*", s)
     else:
         m = None
     if m:
@@ -1005,7 +1368,7 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
             while pos < len(s):
                 if s[pos] == "<":
                     da += 1
-                elif s[pos] == ">":
+                elif s[pos] == ">" and (pos == 0 or s[pos - 1] != "-"):
                     da -= 1
                     if da == 0:
                         pos += 1
@@ -1021,10 +1384,23 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
         return None
     depth = 0
     end_idx = -1
+    in_str = False
+    escaped = False
     for i in range(idx, len(s)):
-        if s[i] == "(":
+        ch = s[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
             depth += 1
-        elif s[i] == ")":
+        elif ch == ")":
             depth -= 1
             if depth == 0:
                 end_idx = i
@@ -1042,14 +1418,26 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
         # Strip top-level `= default`
         dp = da = db = dc = 0
         eq_pos = -1
+        in_str = False
+        escaped = False
         for i, ch in enumerate(p):
-            if ch == "(":
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
                 dp += 1
             elif ch == ")":
                 dp = max(0, dp - 1)
             elif ch == "<":
                 da += 1
-            elif ch == ">":
+            elif ch == ">" and (i == 0 or p[i - 1] != "-"):
                 da = max(0, da - 1)
             elif ch == "[":
                 db += 1
@@ -1067,14 +1455,26 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
         # Find top-level `:` separating label(s) from parameter type
         dp = da = db = dc = 0
         colon_pos = -1
+        in_str = False
+        escaped = False
         for i, ch in enumerate(p):
-            if ch == "(":
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
                 dp += 1
             elif ch == ")":
                 dp = max(0, dp - 1)
             elif ch == "<":
                 da += 1
-            elif ch == ">":
+            elif ch == ">" and (i == 0 or p[i - 1] != "-"):
                 da = max(0, da - 1)
             elif ch == "[":
                 db += 1
@@ -1087,13 +1487,16 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
             elif ch == ":" and dp == 0 and da == 0 and db == 0 and dc == 0:
                 colon_pos = i
                 break
-        head = p[:colon_pos].strip() if colon_pos >= 0 else p
+        head = _strip_swift_param_attrs(p[:colon_pos].strip() if colon_pos >= 0 else p)
         toks = re.findall(r"[A-Za-z_]\w*", head)
         if len(toks) >= 2:
             ext, internal = toks[-2], toks[-1]
             params.append(internal if ext == internal else f"{ext} {internal}")
         elif len(toks) == 1:
-            params.append(toks[0])
+            if is_operator and toks[0] != "_":
+                params.append(f"_ {toks[0]}")
+            else:
+                params.append(toks[0])
         else:
             params.append("")
     return params

@@ -10,6 +10,13 @@ func (c *cache) lookup() struct{ value, pointer int } {
 	return struct{ value, pointer int }{}
 }
 
+func namedLookup() (out struct {
+	step  int
+	value int
+}) {
+	return out
+}
+
 func use(c *cache) {
 	v := lookup().value
 	//            ^ def: 3
@@ -25,5 +32,13 @@ func use(c *cache) {
 	//               ^ type: int
 	cp2 := c.lookup().pointer
 	//                ^ def: 9
-	_, _, _, _, _, _ = p, p2, cv, cp, cp2, v
+	ns := namedLookup().step
+	//                  ^ def: 14
+	ns2 := namedLookup().step
+	//                   ^ type: int
+	nv := namedLookup().value
+	//                  ^ def: 15
+	nv2 := namedLookup().value
+	//                   ^ type: int
+	_, _, _, _, _, _, _, _, _, _ = p, p2, cv, cp, cp2, v, ns, ns2, nv, nv2
 }
