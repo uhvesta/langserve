@@ -32,8 +32,22 @@ def config(d):
     return workspace, m.group(1) if m else '2021'
 
 
+def externs(d):
+    """Builds the crates that Cargo.toml names by path, and gives the options that make them known."""
+    out = []
+    for name, path in re.findall(r'^(\w+) = \{ path = "([^"]+)"', open(os.path.join(d, 'Cargo.toml')).read(), re.M):
+        lib = 'lib%s.rlib' % name
+        if not os.path.exists(os.path.join(d, lib)):
+            p = run(['rustc', '--edition', config(os.path.join(d, path))[1], '--crate-type', 'lib', '--crate-name', name,
+                     '-o', lib, os.path.join(path, 'src/lib.rs')], d)
+            if p.returncode:
+                raise SystemExit('%s: %s' % (path, p.stderr[-1000:]))
+        out += ['--extern', '%s=%s' % (name, lib)]
+    return out
+
+
 def rustc(d, edition, extra):
-    return run(['rustc', '--edition', edition, '--crate-type', 'lib', '--crate-name', 'case'] + extra +
+    return run(['rustc', '--edition', edition, '--crate-type', 'lib', '--crate-name', 'case'] + externs(d) + extra +
                ['src/lib.rs'], d)
 
 
@@ -136,7 +150,7 @@ def strip_errors(d, errors):
 
 
 def check_types(d, edition, types):
-    p = run(['rustc', '--edition', edition, '--crate-type', 'lib', '--crate-name', 'case',
+    p = run(['rustc', '--edition', edition, '--crate-type', 'lib', '--crate-name', 'case'] + externs(d) + [
              '-Zunpretty=mir', '-Zmir-include-spans=on', '-Zmir-opt-level=0', 'src/lib.rs'], d,
             {'RUSTC_BOOTSTRAP': '1'})
     if p.returncode:
@@ -178,7 +192,7 @@ def check_types(d, edition, types):
 
 def hir_locals(d, edition):
     """(use file, line, col) -> (binding file, line)."""
-    p = run(['rustc', '--edition', edition, '--crate-type', 'lib', '--crate-name', 'case',
+    p = run(['rustc', '--edition', edition, '--crate-type', 'lib', '--crate-name', 'case'] + externs(d) + [
              '-Zunpretty=hir-tree', 'src/lib.rs'], d, {'RUSTC_BOOTSTRAP': '1'})
     text = p.stdout
     binds, uses = {}, {}
@@ -199,7 +213,12 @@ def check_defs(d, edition, defs):
         wf = os.path.normpath(os.path.join(os.path.dirname(f), wf)) if wf else f
         wl = int(wl)
         if (f, line, col) in local:
-            if local[(f, line, col)] != (wf, wl):
+            at = local[(f, line, col)]
+            # `let mut $x` in a macro: the name itself was written in the call.
+            text = lambda g, n: open(os.path.join(d, g)).read().split('\n')[n - 1]
+            if at and re.search(r'\$\w', text(*at)) and re.search(r'\w+!.*\b%s\b' % name, text(wf, wl)):
+                continue
+            if at != (wf, wl):
                 bad.append('%s:%d: `%s` is bound at %s, marker says %s' % (f, line, name, local[(f, line, col)], want))
             continue
         with tempfile.TemporaryDirectory() as t:
