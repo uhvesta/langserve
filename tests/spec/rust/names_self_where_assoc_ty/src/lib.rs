@@ -5,7 +5,7 @@ pub trait WritePragma {
 
 pub trait ConnectionPragma {
     fn set<'a>(argument: impl Into<Self::Argument<'a>>)
-//             ^ type: impl Into<Self::Argument>
+//             ^ type: impl Into<Self::Argument<'a>>
     where
         Self: WritePragma,
     {
