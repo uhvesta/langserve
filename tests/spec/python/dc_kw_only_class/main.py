@@ -14,4 +14,4 @@ class Child(Base):
 
 Child("n")
 Child("n", flag=True).flag.bit_length()
-Child("n", True)  # ERROR flag is keyword only
+Child("n", True)  # ERROR! flag is keyword only

@@ -3,5 +3,5 @@ import cfg
 
 cfg.debug
 cfg.Settings.level.bit_length()
-cfg.Settings.missing  # ERROR no such class attribute
-cfg.absent  # ERROR no such module attribute
+cfg.Settings.missing  # ERROR! no such class attribute
+cfg.absent  # ERROR! no such module attribute

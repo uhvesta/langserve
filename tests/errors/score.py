@@ -4,6 +4,8 @@
 
 A DIR is one project or a tree of them (default: every one next to this file and in ../spec).
 - `// ERROR reason` at the end of a line: it must be reported, and lines without it must not be.
+- Python: what only a type checker finds fault with is asked for with `--checks all`. By default only
+  what cannot work is reported: the lines marked `# ERROR!`, and no line without a mark.
 - `//^ type: T` below a line: the type shown for what the caret points at.
 In Markdown the comments are `<!-- ERROR reason -->` and `<!-- ^ type: T -->`.
 - `expected_graph.json`: the Bazel module graph, counted as a definition.
@@ -98,29 +100,42 @@ def squash(t): return re.sub(r"\s+", "", t)
 
 
 def judge(d):
-    want, asks = {}, []
+    want, asks, sure = {}, [], set()
+    python = False
     for base, _, files in os.walk(d):
         for f in files:
             if not f.endswith(ENDS) or f == "verify.py": continue
             p = os.path.join(base, f)
+            python = python or f.endswith((".py", ".pyi"))
             lines = open(p, encoding="utf-8", errors="replace").read().split("\n")
             code = 0
             for i, l in enumerate(lines):
-                if m := re.search(r"(?://|#|<!--) ERROR\b *(.*)", l): want[(os.path.relpath(p, d), i + 1)] = m[1]
+                if m := re.search(r"(?://|#|<!--) ERROR\b(!?) *(.*)", l):
+                    want[(os.path.relpath(p, d), i + 1)] = m[2]
+                    if m[1]: sure.add((os.path.relpath(p, d), i + 1))
                 m = re.match(r"\s*(?://|#|<!--)\s*\^+ *(type|def): *(.+?)\s*(?:-->)?$", l)
                 if m: asks.append((p, code, l.index("^"), m[1], m[2]))
                 else: code = i
     env = {**os.environ, "LANGSERVE_NO_CACHE": "1", "LANGSERVE_CACHE": CACHE}
     r = collections.Counter(projects=1, want=len(want))
     notes = []
+    def check(*more): return subprocess.run([tool, "check", "--root", d, *more], capture_output=True, text=True, env=env, timeout=60)
+    def lines_of(run): return {(m[1], int(m[2])): m[3] for m in re.finditer(r"^(\S+?):(\d+):\d+: (?:error|warning): (.*)", run.stdout, re.M)}
     try:
-        run = subprocess.run([tool, "check", "--root", d], capture_output=True, text=True, env=env, timeout=60)
+        run = check("--checks", "all") if python else check()
+        if python:
+            plain = lines_of(check())
+            r["sure"], r["sure_ok"] = len(sure), len(sure & plain.keys())
+            r["false"] += len(plain.keys() - want.keys())
+            for k in sorted(plain.keys() - want.keys()): notes.append("false   %s:%d %s (by default)" % (*k, plain[k]))
+            for k in sorted((plain.keys() & want.keys()) - sure): notes.append("unmarked %s:%d %s" % (*k, plain[k]))
+            for k in sorted(sure - plain.keys()): notes.append("missed  %s:%d %s (by default)" % (*k, want[k]))
     except subprocess.TimeoutExpired:
         return d, collections.Counter(projects=1, want=len(want), crashed=1), ["timed out"]
     if run.returncode not in (0, 1): r["crashed"] += 1; notes.append("exit %d: %s" % (run.returncode, run.stderr[-200:]))
-    got = {(m[1], int(m[2])): m[3] for m in re.finditer(r"^(\S+?):(\d+):\d+: (?:error|warning): (.*)", run.stdout, re.M)}
+    got = lines_of(run)
     r["caught"] = len(want.keys() & got.keys())
-    r["false"] = len(got.keys() - want.keys())
+    r["false"] += len(got.keys() - want.keys())
     for k in sorted(got.keys() - want.keys()): notes.append("false   %s:%d %s" % (*k, got[k]))
     for k in sorted(want.keys() - got.keys()): notes.append("missed  %s:%d %s" % (*k, want[k]))
     graph = os.path.join(d, "expected_graph.json")
@@ -165,6 +180,7 @@ def main():
                 notes += ["  %s: %s" % (os.path.relpath(d, top), x) for x in n]
             name = "/".join(top.split("/")[-2:])
             print("%-18s %8d %6d of %4d %6d %5d of %3d %5d of %3d %7d" % (name, total["projects"], total["caught"], total["want"], total["false"], total["type_ok"], total["type"], total["def_ok"], total["def"], total["crashed"]))
+            if total["sure"]: print("%-18s %8s %6d of %4d" % ("  by default", "", total["sure_ok"], total["sure"]))
             if loud: print("\n".join(notes))
             bad += total["false"] + total["crashed"]
     sys.exit(bad > 0)

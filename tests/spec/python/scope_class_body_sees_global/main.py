@@ -10,5 +10,5 @@ class Box:
 
 Box.before + 1
 Box.after.lower()
-Box.size.bit_length()  # ERROR str has no bit_length
+Box.size.bit_length()  # ERROR! str has no bit_length
 size.bit_length()

@@ -8,4 +8,4 @@ async def ok():
 
 
 def bad():
-    return [x async for x in agen()]  # ERROR async comprehension outside async function
+    return [x async for x in agen()]  # ERROR! async comprehension outside async function

@@ -3,5 +3,5 @@ try:
     pass
 except* ValueError:
     pass
-except TypeError:  # ERROR cannot mix except and except*
+except TypeError:  # ERROR! cannot mix except and except*
     pass

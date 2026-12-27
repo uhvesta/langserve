@@ -124,9 +124,10 @@ python = ["black", "-q", "-"]   # reads standard input; {path} is the file
 [schemas]                       # JSON Schemas for YAML, JSON and TOML files, by glob from the root
 "deploy/**/*.yaml" = "schemas/deploy.json"
 
-# "certain" (default) keeps to what is surely wrong. "all" also reports what type checkers do about
-# code that may well run: members that a metaclass, a mixin's other half or an assignment from
-# outside provides, attributes that start as None, names bound on some paths only.
+# "certain" (default) reports only what cannot work: code that does not compile, names that nothing
+# binds, imports that are not there, calls with the wrong arguments and members that a value
+# surely lacks. Python does not enforce annotations, so disagreements with written types (an argument,
+# a result, an override, a value that may be None) are reported by "all" only, as type checkers do.
 # Also `--checks` on the command line and the LSP option `python.checks`.
 [python]
 checks = "certain"
@@ -136,6 +137,11 @@ checks = "certain"
 # Default "off". An editor can set it itself: the LSP option `hints.errors`, or a change of settings.
 [hints]
 errors = "calls"
+
+# "certain" (default) reports what the Rust type checker finds; "off" leaves that out, for a check
+# that costs less. Hover and definitions are the same. Also the LSP option `rust.checks`.
+[rust]
+checks = "certain"
 
 # What `langserve dead` must take for used, besides what it knows itself.
 [dead_code]
@@ -185,4 +191,4 @@ per checkout. Files are matched by content, so a second checkout of the same rep
 the first one's snapshot. `LANGSERVE_NO_CACHE=1` turns it off. It is always safe to delete.
 
 `LANGSERVE_RUST_TYPES=0` turns the Rust type checker off, for its reports and for hover and
-definitions; a check then costs less.
+definitions, and the cache with it.

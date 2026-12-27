@@ -5,4 +5,4 @@ print(x.upper(), x)
      #^ type: str
 
 pairs = {k: v for k, v in zip("ab", [1, 2])}
-print(k)  # ERROR undefined name
+print(k)  # ERROR! undefined name

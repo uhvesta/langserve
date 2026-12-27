@@ -2,4 +2,4 @@
 def f(**kw): pass
 
 
-f(a=1, a=2)  # ERROR keyword repeated
+f(a=1, a=2)  # ERROR! keyword repeated

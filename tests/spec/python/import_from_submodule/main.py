@@ -4,4 +4,4 @@ from pkg.sub import value as v
 
 sub.value + v
 marker.upper()
-from pkg import missing  # ERROR no such name or submodule
+from pkg import missing  # ERROR! no such name or submodule

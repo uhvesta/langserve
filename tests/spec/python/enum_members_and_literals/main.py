@@ -19,4 +19,4 @@ only_red(Color.GREEN)  # ERROR wrong literal
 Color["RED"].mix().upper()
 Color(2).value.bit_length()
 Color.RED.name.upper()
-Color.BLUE  # ERROR no such member
+Color.BLUE  # ERROR! no such member

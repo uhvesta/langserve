@@ -3,4 +3,4 @@ value = 1
 
 
 def f(value: int) -> None:
-    global value  # ERROR name is parameter and global
+    global value  # ERROR! name is parameter and global
