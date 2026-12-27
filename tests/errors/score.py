@@ -19,7 +19,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 args = [a for a in sys.argv[1:] if a != "-v"]
 loud = "-v" in sys.argv
 tool = os.path.abspath(args[0])
-ENDS = (".go", ".py", ".pyi", ".rs", ".java", ".bzl", ".scl", ".bazel", ".tf", ".tofu", ".tfvars", ".hcl", ".md", ".yaml", ".yml", ".tpl", ".json", ".jsonc", ".toml", ".sh", ".bash", ".bats", "BUILD", "WORKSPACE")
+ENDS = (".go", ".py", ".pyi", ".rs", ".java", ".c", ".h", ".cpp", ".hpp", ".m", ".mm", ".swift", ".bzl", ".scl", ".bazel", ".tf", ".tofu", ".tfvars", ".hcl", ".md", ".yaml", ".yml", ".tpl", ".json", ".jsonc", ".toml", ".sh", ".bash", ".bats", "BUILD", "WORKSPACE")
 
 CACHE = tempfile.mkdtemp(prefix="langserve-score-")
 atexit.register(shutil.rmtree, CACHE, True)

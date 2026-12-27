@@ -144,6 +144,157 @@ def norm_swift_ty(s: str) -> str:
     return s
 
 
+_CPP_TY_TOK_RE = re.compile(
+    r"::|&&|\.\.\.|->|[A-Za-z_]\w*|\d+(?:[uUlLfF]+)?|'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S"
+)
+_CPP_IDENT_RE = re.compile(r"^[A-Za-z_]\w*$")
+_CPP_VER_NS_RE = re.compile(r"^v\d+$")
+
+
+def _parse_cpp_type(s: str) -> Optional[list]:
+    toks = _CPP_TY_TOK_RE.findall(s)
+    if not toks:
+        return None
+    n = len(toks)
+
+    def parse_seq(pos: int, stops: Set[str]) -> Tuple[Optional[list], int]:
+        items: list = []
+        while pos < n and toks[pos] not in stops:
+            tk = toks[pos]
+            if tk == "::" and pos + 1 < n and _CPP_IDENT_RE.match(toks[pos + 1]):
+                pos += 1
+                tk = toks[pos]
+            if _CPP_IDENT_RE.match(tk):
+                segs = []
+                while True:
+                    ident = toks[pos]
+                    pos += 1
+                    targs = None
+                    if pos < n and toks[pos] == "<":
+                        saved = pos
+                        parsed_args, after_ang = parse_angle(pos + 1)
+                        if parsed_args is not None:
+                            targs = parsed_args
+                            pos = after_ang
+                        else:
+                            pos = saved
+                    segs.append((ident, targs))
+                    if pos + 1 < n and toks[pos] == "::" and _CPP_IDENT_RE.match(toks[pos + 1]):
+                        pos += 1
+                    else:
+                        break
+                items.append(("QNAME", segs))
+            elif tk in ("(", "["):
+                close = ")" if tk == "(" else "]"
+                grp_args, pos = parse_delim(pos + 1, close)
+                if grp_args is None:
+                    return None, pos
+                items.append(("GROUP", tk, grp_args))
+            elif tk in (")", "]", ">"):
+                return None, pos
+            elif tk in ("*", "&", "&&", "...", "->", "::"):
+                items.append(("OP", tk))
+                pos += 1
+            else:
+                items.append(("ATOM", tk))
+                pos += 1
+        return items, pos
+
+    def parse_angle(pos: int) -> Tuple[Optional[list], int]:
+        args: list = []
+        while True:
+            arg, pos = parse_seq(pos, {",", ">"})
+            if arg is None or pos >= n:
+                return None, pos
+            args.append(arg)
+            if toks[pos] == ">":
+                return args, pos + 1
+            if toks[pos] == ",":
+                pos += 1
+            else:
+                return None, pos
+
+    def parse_delim(pos: int, close: str) -> Tuple[Optional[list], int]:
+        args: list = []
+        while True:
+            arg, pos = parse_seq(pos, {",", close})
+            if arg is None or pos >= n:
+                return None, pos
+            if arg or args or toks[pos] == ",":
+                args.append(arg)
+            if toks[pos] == close:
+                return args, pos + 1
+            pos += 1
+
+    res, end_pos = parse_seq(0, set())
+    if res is None or end_pos != n:
+        return None
+    return res
+
+
+def _qname_segs_equiv(segs_a: list, segs_b: list) -> bool:
+    def strip_ver(segs: list) -> list:
+        if len(segs) <= 1:
+            return segs
+        out = [sg for sg in segs[:-1] if not (sg[1] is None and _CPP_VER_NS_RE.match(sg[0]))]
+        out.append(segs[-1])
+        return out
+
+    sa = strip_ver(segs_a)
+    sb = strip_ver(segs_b)
+    if not sa or not sb:
+        return False
+    if sa[-1][0] in ("auto", "?") or sb[-1][0] in ("auto", "?"):
+        return False
+    if len(sa) < len(sb):
+        sa, sb = sb, sa
+    tail = sa[-len(sb) :]
+    for (id_a, ta_a), (id_b, ta_b) in zip(tail, sb):
+        if id_a != id_b:
+            return False
+        if (ta_a is None) != (ta_b is None):
+            return False
+        if ta_a is not None:
+            if len(ta_a) != len(ta_b):
+                return False
+            for arg_a, arg_b in zip(ta_a, ta_b):
+                if not _cpp_items_equiv(arg_a, arg_b):
+                    return False
+    return True
+
+
+def _cpp_items_equiv(a_items: list, b_items: list) -> bool:
+    if len(a_items) != len(b_items):
+        return False
+    for it_a, it_b in zip(a_items, b_items):
+        if it_a[0] != it_b[0]:
+            return False
+        kind = it_a[0]
+        if kind == "QNAME":
+            if not _qname_segs_equiv(it_a[1], it_b[1]):
+                return False
+        elif kind == "GROUP":
+            if it_a[1] != it_b[1] or len(it_a[2]) != len(it_b[2]):
+                return False
+            for ga, gb in zip(it_a[2], it_b[2]):
+                if not _cpp_items_equiv(ga, gb):
+                    return False
+        else:
+            if it_a != it_b:
+                return False
+    return True
+
+
+def _cpp_types_ns_equiv(want_n: str, got_n: str) -> bool:
+    if "::" not in want_n and "::" not in got_n:
+        return False
+    pa = _parse_cpp_type(want_n)
+    pb = _parse_cpp_type(got_n)
+    if pa is None or pb is None:
+        return False
+    return _cpp_items_equiv(pa, pb)
+
+
 def types_equal(want: str, got: str, typedef_map: Dict[str, str], lang: str = "c") -> bool:
     if lang == "swift":
         want_n = norm_swift_ty(want)
@@ -154,6 +305,8 @@ def types_equal(want: str, got: str, typedef_map: Dict[str, str], lang: str = "c
     got_n = norm_ty(got)
     if got_n == want_n:
         return True
+    if not want_n or not got_n or want_n in ("auto", "?") or got_n in ("auto", "?"):
+        return False
     if typedef_map and (re.search(r"\(\*+\)", want_n) or re.search(r"\(\*+\)", got_n)):
         w_exp = expand_typedefs(want_n, typedef_map)
         g_exp = expand_typedefs(got_n, typedef_map)
@@ -163,11 +316,16 @@ def types_equal(want: str, got: str, typedef_map: Dict[str, str], lang: str = "c
         w_exp = want_n
         g_exp = got_n
 
+    if _cpp_types_ns_equiv(w_exp, g_exp):
+        return True
+
     if _STDINT_RE.search(w_exp) or _STDINT_RE.search(g_exp):
         for m in _STDINT_MAPS:
             w2 = norm_ty(_STDINT_RE.sub(lambda mo: m[mo.group(1)], w_exp))
             g2 = norm_ty(_STDINT_RE.sub(lambda mo: m[mo.group(1)], g_exp))
             if w2 == g2:
+                return True
+            if _cpp_types_ns_equiv(w2, g2):
                 return True
     return False
 
@@ -295,6 +453,13 @@ def parse_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
         bare = func_name.split("::")[-1].split(".")[-1]
         # Match bare identifier (or operator...) followed by '('
         m = re.search(rf"\b{re.escape(bare)}\s*\(", s)
+        if not m and bare.startswith("operator"):
+            if bare == "operator()":
+                m = re.search(r"\boperator\s*\(\s*\)\s*\(", s)
+            elif bare.startswith('operator""'):
+                m = re.search(rf'\boperator\s*""\s*{re.escape(bare[10:])}\s*\(', s)
+            else:
+                m = re.search(rf"\boperator\s*{re.escape(bare[8:].strip())}\s*\(", s)
         if m:
             idx = m.end() - 1
     if idx < 0:
@@ -625,6 +790,73 @@ def _strip_swift_prefixes(decl: str) -> str:
     return _SWIFT_DECL_PREFIX_RE.sub("", decl.strip(), count=1).strip()
 
 
+_CPP_OPERATOR_RE = re.compile(
+    r'\boperator\s*(?:'
+    r'""\s*([A-Za-z_]\w*)'
+    r'|(new\s*\[\s*\]|delete\s*\[\s*\]|(?:new|delete|co_await)\b)'
+    r'|(<<=|>>=|<=>|->\*|<<|>>|==|!=|<=|>=|&&|\|\||\+\+|--|->|\+=|-=|\*=|/=|%=|&=|\|=|\^=|\(\s*\)|\[\s*\]|[+\-*/%^&|~!=<>,])'
+    r')'
+)
+
+
+def _extract_cpp_operator(decl: str) -> Optional[str]:
+    m = _CPP_OPERATOR_RE.search(decl)
+    if not m:
+        return None
+    dp = db = dc = da = 0
+    in_str = False
+    in_chr = False
+    esc = False
+    for ch in decl[: m.start()]:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if in_chr:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == "'":
+                in_chr = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "'":
+            in_chr = True
+        elif ch == "(":
+            dp += 1
+        elif ch == ")":
+            dp = max(0, dp - 1)
+        elif ch == "[":
+            db += 1
+        elif ch == "]":
+            db = max(0, db - 1)
+        elif ch == "{":
+            dc += 1
+        elif ch == "}":
+            dc = max(0, dc - 1)
+        elif ch == "<" and dp == 0 and db == 0 and dc == 0:
+            da += 1
+        elif ch == ">" and dp == 0 and db == 0 and dc == 0 and da > 0:
+            da -= 1
+        elif ch in ("=", ";") and dp == 0 and db == 0 and dc == 0 and da == 0:
+            return None
+    if dp != 0 or db != 0 or dc != 0:
+        return None
+    if m.group(1):
+        return f'operator""{m.group(1)}'
+    if m.group(2):
+        kw = re.sub(r"\s+", "", m.group(2))
+        return f"operator {kw}"
+    sym = re.sub(r"\s+", "", m.group(3))
+    return f"operator{sym}"
+
+
 def _extract_decl_ident(decl: str, is_field: bool = False, is_swift: bool = False) -> Optional[str]:
     if decl.startswith("#define "):
         m = re.match(r"#define\s+([A-Za-z_]\w*)", decl)
@@ -652,6 +884,10 @@ def _extract_decl_ident(decl: str, is_field: bool = False, is_swift: bool = Fals
     fp = re.match(fp_pat, decl)
     if fp:
         return fp.group(1)
+    if not is_field and not is_swift:
+        op_name = _extract_cpp_operator(decl)
+        if op_name:
+            return op_name
     if is_field or is_swift:
         # Bitfields / Swift annotations use single `:`; avoid splitting `::`
         head = re.split(r"[\(\[=;\{<]|(?<!:):(?!:)", decl, maxsplit=1)[0].strip()
@@ -812,6 +1048,10 @@ def ls_outline(bin_path: str, root: str, rel_file: str, is_swift: bool = False) 
             qm = re.search(r"\b([A-Za-z_]\w*::[A-Za-z_]\w*)\s*\(", decl)
             if qm:
                 syms[qm.group(1)] = "sym"
+            elif not is_swift and ident.startswith("operator"):
+                qm_op = re.search(r"\b([A-Za-z_]\w*)::\s*operator\b", decl)
+                if qm_op:
+                    syms[f"{qm_op.group(1)}::{ident}"] = "sym"
 
     return syms, record_fields
 
