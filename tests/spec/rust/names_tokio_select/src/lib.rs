@@ -21,4 +21,9 @@ pub async fn serve() {
             let _ = ok;
         }
     }
+    let val: u32 = tokio::select! {
+        _ = accept() => 1,
+        _ = shutdown() => 2,
+    };
+    let _ = val;
 }
