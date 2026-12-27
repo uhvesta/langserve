@@ -1,0 +1,164 @@
+/// Automatically enriches Java debug launch requests with resolved classpaths and source roots
+/// from an existing workspace index, Bazel (aspect + BEP), Gradle (Tooling API RPC), or Maven.
+namespace app
+
+fn has_manifest(manifests: [str], names: [str]) -> bool {
+    for m in manifests {
+        let b = langserve.base_of(m)
+        for n in names { if b == n { return true } }
+    }
+    false
+}
+
+fn find_build_manifests(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let queue: Vec<(str, u32)> = [(root.clone(), 0)]
+    let head: u64 = 0
+    while head < queue.len() && queue.len() < 400 {
+        let dir = queue[head].0.clone()
+        let depth = queue[head].1
+        head += 1
+        for e in std.sys.Fs.list(dir) ?? [] {
+            let name = e.name.clone()
+            let path = "$dir/$name"
+            if name == "pom.xml" || name == "build.gradle" || name == "build.gradle.kts" || name == "settings.gradle" || name == "settings.gradle.kts" || name == "MODULE.bazel" || name == "WORKSPACE" || name == "WORKSPACE.bazel" {
+                out.push(path)
+            } else if depth < 3 && e.kind is .Dir && !name.starts_with(".") && name != "build" && name != "target" && name != "node_modules" && !name.starts_with("bazel-") {
+                queue.push((path, depth + 1))
+            }
+        }
+    }
+    out
+}
+
+fn is_java_launch(a: std.json.Value, manifests: [str]) -> bool {
+    let lang = jstr(a, "language")
+    if lang != "" { return lang == "java" }
+    let prog = jstr(a, "program")
+    if prog.ends_with(".java") || prog.ends_with(".jar") || prog.ends_with(".class") { return true }
+    let only = jstr(a, "test")
+    if only == "" { only = jstr(a, "only") }
+    if only != "" && (has_manifest(manifests, ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel"])) {
+        if !prog.ends_with(".go") && !prog.ends_with(".rs") && !prog.ends_with(".py") {
+            return true
+        }
+    }
+    false
+}
+
+fn has_nonempty_classpath(a: std.json.Value) -> bool {
+    if a.get_view("classpath") is .Some(v) && v is .List(items) { return items.len() > 0 }
+    false
+}
+
+fn collect_existing_java(root: str, proj_cp: [str], proj_mods: [langserve.Module]) -> adapters.JavaDebugInfo needs { std.sys.Fs } {
+    let info = adapters.JavaDebugInfo {}
+    let dirs: Vec<str> = [root.clone()]
+    for m in proj_mods {
+        if !(m.lang is .Java) || m.external { continue }
+        if !info.source_paths.contains(m.dir) { info.source_paths.push(m.dir.clone()) }
+        for mark in ["/src/main/java", "/src/test/java", "/src"] {
+            if m.dir.ends_with(mark) {
+                let pd = m.dir[0..m.dir.len() - mark.len()].clone()
+                if !dirs.contains(pd) { dirs.push(pd) }
+                break
+            }
+        }
+    }
+    for d in dirs {
+        for sub in ["build/classes/java/main", "build/classes/java/test", "build/resources/main", "build/resources/test", "target/classes", "target/test-classes"] {
+            let p = "$d/$sub"
+            if (std.sys.Fs.exists(p) ?? false) && !info.classpath.contains(p) { info.classpath.push(p) }
+        }
+    }
+    for c in proj_cp {
+        if (std.sys.Fs.exists(c) ?? false) && !info.classpath.contains(c) { info.classpath.push(c.clone()) }
+    }
+    info
+}
+
+fn json_str_arr(xs: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for x in xs { out.push(std.json.Value.Str { value: x.clone() }) }
+    let Vec { items } = move out
+    std.json.Value.List { items }
+}
+
+fn obj_set(mut keys: Vec<str>, mut values: Vec<std.json.Value>, k: str, move v: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == k { values[i] = v; return }
+    }
+    keys.push(k.clone())
+    values.push(v)
+}
+
+fn obj_done(move keys: Vec<str>, move values: Vec<std.json.Value>) -> std.json.Value {
+    let Vec { items: ks } = move keys
+    let Vec { items: vs } = move values
+    std.json.Value.Object { keys: ks, values: vs }
+}
+
+fn inject_debug_info(a: std.json.Value, info: adapters.JavaDebugInfo) -> std.json.Value {
+    if info.classpath.len() == 0 && info.source_paths.len() == 0 { return a.clone() }
+    if a is .Object { keys, values } {
+        let ok: Vec<str> = []
+        let ov: Vec<std.json.Value> = []
+        for i in 0..keys.len() {
+            ok.push(keys.get(i).clone())
+            ov.push(values.get(i).clone())
+        }
+        if info.classpath.len() > 0 {
+            obj_set(mut ok, mut ov, "classpath", json_str_arr(info.classpath.view_of()))
+        }
+        if info.source_paths.len() > 0 {
+            let pk: Vec<str> = []
+            let pv: Vec<std.json.Value> = []
+            for i in 0..ok.len() {
+                if ok[i] == "options" && ov[i] is .Object { keys: ek, values: ev } {
+                    for j in 0..ek.len() {
+                        pk.push(ek.get(j).clone())
+                        pv.push(ev.get(j).clone())
+                    }
+                }
+            }
+            if !pk.contains("sourcePaths") {
+                obj_set(mut pk, mut pv, "sourcePaths", json_str_arr(info.source_paths.view_of()))
+            }
+            obj_set(mut ok, mut ov, "options", obj_done(move pk, move pv))
+        }
+        return obj_done(move ok, move ov)
+    }
+    a.clone()
+}
+
+fn enrich_java_launch(root: str, conf: adapters.Config, proj_cp: [str], proj_mods: [langserve.Module], manifests: [str], raw_args: str) -> str needs { std.sys.Host } {
+    let a = std.json.Value.parse(raw_args) ?? return raw_args.clone()
+    if has_nonempty_classpath(a) { return raw_args.clone() }
+    let ms: Vec<str> = []
+    if manifests.len > 0 { for m in manifests { ms.push(m.clone()) } } else { ms = find_build_manifests(root) }
+    if !is_java_launch(a, ms.view_of()) { return raw_args.clone() }
+    let proj_info = collect_existing_java(root, proj_cp, proj_mods)
+    if proj_info.classpath.len() > 0 && proj_cp.len > 0 {
+        return inject_debug_info(a, proj_info).encode()
+    }
+    let prog = jstr(a, "program")
+    let only = jstr(a, "test")
+    if only == "" { only = jstr(a, "only") }
+    let resolved = adapters.JavaDebugInfo {}
+    if has_manifest(ms.view_of(), ["MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel"]) {
+        let ws_dirs = adapters.outer_workspaces(ms.clone())
+        let bdir = if ws_dirs.len() > 0 { ws_dirs[0].clone() } else { root.clone() }
+        if adapters.bazel_java_debug_info(bdir, prog, only, conf.offline, conf.timeout_ns) is .Some(bi) {
+            resolved = bi
+        }
+    } else if has_manifest(ms.view_of(), ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]) {
+        resolved = adapters.gradle_java_debug_info(root, ms, conf.offline, conf.timeout_ns)
+    } else if has_manifest(ms.view_of(), ["pom.xml"]) {
+        resolved = adapters.maven_java_debug_info(root, ms, conf.offline, conf.timeout_ns)
+    }
+    if resolved.classpath.len() == 0 && resolved.source_paths.len() == 0 {
+        resolved = proj_info
+    }
+    if resolved.classpath.len() == 0 && resolved.source_paths.len() == 0 { return raw_args.clone() }
+    inject_debug_info(a, resolved).encode()
+}
