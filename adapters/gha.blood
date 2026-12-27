@@ -1,0 +1,325 @@
+/// Remote GitHub Actions and reusable workflow fetching and caching.
+namespace adapters
+
+const GHA_TIMEOUT_NS: u64 = 8000000000
+const GHA_MISS_TTL_S: i64 = 300
+
+priv fn now_s(cache_root: str) -> i64 needs { std.sys.Fs, std.sys.Process } {
+    if cache_root != "" && (try std.sys.Fs.make_dir_all(cache_root)).is_ok() {
+        let probe = "$cache_root/.now.${std.sys.Process.pid()}.${std.sync.next_unique_id()}"
+        if (try std.sys.Fs.write(probe, std.bytes.of_str(""))).is_ok() {
+            let st: Option<std.sys.Stat> = try std.sys.Fs.stat(probe)
+            let _ = try std.sys.Fs.remove(probe)
+            if st is .Some(s) {
+                let ns = s.modified.ns
+                if ns > 0 { return ns / 1000000000 }
+            }
+        }
+    }
+    0
+}
+
+priv fn has_ctrl(s: str) -> bool {
+    for c in std.bytes.of_str(s) {
+        if c < 32 || c == 127 { return true }
+    }
+    false
+}
+
+priv fn gha_env() -> Vec<str> needs { std.sys.Env } {
+    let more: Vec<str> = [
+        "GIT_TERMINAL_PROMPT=0",
+        "GH_PROMPT_DISABLED=1",
+        "GCM_INTERACTIVE=never",
+    ]
+    let vars: Vec<str> = []
+    for v in std.sys.Env.vars() {
+        if !more.any({ m => m.starts_with("${v.0}=") }) { vars.push("${v.0}=${v.1}") }
+    }
+    for m in more { vars.push(m.clone()) }
+    vars
+}
+
+priv fn run_cmd(prog: str, args: Vec<str>, env: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let c = std.sys.command(prog)
+    for a in args { c.args.push(a.clone()) }
+    c.stdout = .Capture
+    c.stderr = .Capture
+    c.timeout_ns = GHA_TIMEOUT_NS
+    c.env = .Some(env.clone())
+    let r: Option<Vec<std.sys.Output>> = try std.sys.run_batch([c], 1)
+    let outs = move r ?? return .None
+    if outs.try_pop() is .Some(o) {
+        if (o.status is std.sys.Exit.Code { code: 0 }) && !o.timed_out {
+            return .Some(o.stdout)
+        }
+    }
+    .None
+}
+
+priv fn write_atomic_str(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = langserve.dir_of(path)
+    if dir != "" && (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    let tmp = "$path.tmp.${std.sys.Process.pid()}.${std.sync.next_unique_id()}"
+    if (try std.sys.Fs.write(tmp, std.bytes.of_str(text))).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        return false
+    }
+    if (try std.sys.Fs.rename(tmp, path)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        return false
+    }
+    true
+}
+
+/// Whether `root` has any GitHub Actions workflow or action manifest.
+pub fn has_gha(root: str) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("$root/action.yml") ?? false) || (std.sys.Fs.exists("$root/action.yaml") ?? false) { return true }
+    for e in std.sys.Fs.list("$root/.github/workflows") ?? [] {
+        if (e.kind is .File || e.kind is .Symlink) && (e.name.ends_with(".yml") || e.name.ends_with(".yaml")) { return true }
+    }
+    false
+}
+
+priv fn collect_gha_actions(dir: str, depth: u32, mut files: Vec<str>) needs { std.sys.Fs } {
+    if depth > 4 { return }
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let p = "$dir/${e.name}"
+        if (e.kind is .File || e.kind is .Symlink) && (e.name == "action.yml" || e.name == "action.yaml") {
+            files.push(p)
+        } else if e.kind is .Dir && !e.name.starts_with(".") {
+            collect_gha_actions(p, depth + 1, mut files)
+        }
+    }
+}
+
+/// Scans `root` for GitHub Actions `uses:` references, deduplicated by `(owner, repo, subpath, ref_name)`.
+pub fn scan_gha_uses(root: str) -> Vec<langserve.GhaUses> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for e in std.sys.Fs.list("$root/.github/workflows") ?? [] {
+        if (e.kind is .File || e.kind is .Symlink) && (e.name.ends_with(".yml") || e.name.ends_with(".yaml")) {
+            files.push("$root/.github/workflows/${e.name}")
+        }
+    }
+    for n in ["action.yml", "action.yaml"] {
+        let p = "$root/$n"
+        if std.sys.Fs.exists(p) ?? false { files.push(p) }
+    }
+    if std.sys.Fs.exists("$root/.github/actions") ?? false {
+        collect_gha_actions("$root/.github/actions", 0, mut files)
+    }
+    let out: Vec<langserve.GhaUses> = []
+    let seen: Set<str> = Set.new()
+    for p in files {
+        let r: Option<Vec<u8>> = try std.sys.Fs.read(p)
+        let Some(bytes) = move r else { continue }
+        for u in langserve.gha_uses_in(p, bytes) {
+            let k = "${u.owner}\t${u.repo}\t${u.subpath}\t${u.ref_name}"
+            if seen.insert(k) { out.push(u.clone()) }
+        }
+    }
+    out
+}
+
+/// Parses `git ls-remote` output for `ref_name`, returning `(sha, tag_sha, kind)`.
+pub fn parse_ls_remote(out: str, ref_name: str) -> Option<(str, str, str)> {
+    if ref_name == "" { return .None }
+    let want_tag = "refs/tags/$ref_name"
+    let want_peeled = "refs/tags/${ref_name}^{}"
+    let want_head = "refs/heads/$ref_name"
+    let peeled_sha = ""
+    let tag_sha = ""
+    let head_sha = ""
+    for raw in std.text.split(out, "\n") {
+        let l = raw.trim()
+        if l == "" { continue }
+        let parts = std.text.split(l, "\t")
+        if parts.len() != 2 { continue }
+        let sha = parts[0].trim()
+        let rname = parts[1].trim()
+        if !langserve.is_gha_hex40(sha) { continue }
+        if rname == want_peeled { peeled_sha = sha }
+        else if rname == want_tag { tag_sha = sha }
+        else if rname == want_head { head_sha = sha }
+    }
+    if peeled_sha != "" { return .Some((peeled_sha, tag_sha, "tag")) }
+    if tag_sha != "" { return .Some((tag_sha, "", "tag")) }
+    if head_sha != "" { return .Some((head_sha, "", "branch")) }
+    .None
+}
+
+/// Resolves a GitHub Action/workflow ref via `git ls-remote` (and optional `gh api` fallback) using `env`.
+/// Returns `(sha, tag_sha, kind)` where `kind` is `"sha"`, `"tag"`, or `"branch"`.
+pub fn gha_resolve_ref_remote_env(repo_url: str, ref_name: str, owner: str, repo: str, allow_gh: bool, env: Vec<str>) -> Option<(str, str, str)> needs { std.sys.Process } {
+    if langserve.is_gha_hex40(ref_name) { return .Some((ref_name.clone(), "", "sha")) }
+    if repo_url == "" || repo_url.starts_with("-") || has_ctrl(repo_url) || !langserve.gha_valid_ref(ref_name) { return .None }
+    if !(repo_url.starts_with("https://") || repo_url.starts_with("file://")) { return .None }
+    let args: Vec<str> = [
+        "ls-remote",
+        "--tags",
+        "--heads",
+        "--",
+        repo_url.clone(),
+        "refs/tags/$ref_name",
+        "refs/tags/${ref_name}^{}",
+        "refs/heads/$ref_name",
+    ]
+    if run_cmd("git", args, env.clone()) is .Some(out) {
+        if parse_ls_remote(out, ref_name) is .Some(hit) { return .Some(hit) }
+    }
+    if allow_gh && repo_url.starts_with("https://github.com/") && langserve.gha_valid_seg(owner) && langserve.gha_valid_seg(repo) {
+        if run_cmd("gh", ["api", "repos/$owner/$repo/commits/$ref_name", "--jq", ".sha"], env.clone()) is .Some(raw_sha) {
+            let sha = raw_sha.trim()
+            if langserve.is_gha_hex40(sha) {
+                if run_cmd("gh", ["api", "repos/$owner/$repo/git/ref/tags/$ref_name", "--jq", ".object.sha"], env.clone()) is .Some(raw_tag) {
+                    let tsha = raw_tag.trim()
+                    if langserve.is_gha_hex40(tsha) {
+                        return .Some((sha.clone(), if tsha != sha { tsha } else { "" }, "tag"))
+                    }
+                }
+                return .Some((sha, "", "branch"))
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves a GitHub Action/workflow ref via `git ls-remote` (and optional `gh api` fallback).
+/// Returns `(sha, tag_sha, kind)` where `kind` is `"sha"`, `"tag"`, or `"branch"`.
+pub fn gha_resolve_ref_remote(repo_url: str, ref_name: str, owner: str, repo: str, allow_gh: bool) -> Option<(str, str, str)> needs { std.sys.Process, std.sys.Env } {
+    gha_resolve_ref_remote_env(repo_url, ref_name, owner, repo, allow_gh, gha_env())
+}
+
+priv fn gha_miss_path(dir: str, subpath: str) -> str {
+    if subpath == "" { "$dir/.miss" } else { "$dir/.miss-${std.hash.wyhash(std.bytes.of_str(subpath), 1)}" }
+}
+
+/// Fetches and caches a single `GhaUses` from `repo_url` / `raw_base` using `env`. Never fails noisily.
+pub fn gha_fetch_from_base_env(u: langserve.GhaUses, cache_root: str, repo_url: str, raw_base: str, allow_gh: bool, now_s: i64, env: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !langserve.gha_valid_uses(u) || cache_root == "" { return false }
+    if !(u.kind is .Action || u.kind is .Workflow) { return false }
+    let dir = langserve.gha_cache_dir(cache_root, u)
+    let ref_file = langserve.gha_ref_file(cache_root, u)
+    let cands = langserve.gha_manifest_candidates(cache_root, u)
+    if (std.sys.Fs.exists(ref_file) ?? false) && cands.any({ p => std.sys.Fs.exists(p) ?? false }) {
+        return true
+    }
+    let miss_path = gha_miss_path(dir, u.subpath)
+    if std.sys.Fs.exists(miss_path) ?? false {
+        let m_opt: Option<str> = try std.sys.Fs.read_text(miss_path)
+        if m_opt is .Some(m_txt) {
+            let ts_opt: Option<i64> = try std.text.parse_i64(m_txt.trim())
+            if ts_opt is .Some(ts) && now_s > 0 && now_s - ts >= 0 && now_s - ts < GHA_MISS_TTL_S {
+                return false
+            }
+        }
+    }
+    let res = gha_resolve_ref_remote_env(repo_url, u.ref_name, u.owner, u.repo, allow_gh, env.clone())
+    let Some(resolved) = res else {
+        let _ = write_atomic_str(miss_path, "$now_s\n")
+        return false
+    }
+    let (sha, tag_sha, kind) = resolved
+    if !langserve.is_gha_hex40(sha) {
+        let _ = write_atomic_str(miss_path, "$now_s\n")
+        return false
+    }
+    let is_file = repo_url.starts_with("file://")
+    let local_repo = if is_file { repo_url[7..].clone() } else { "" }
+    if is_file && (local_repo == "" || local_repo.starts_with("-") || has_ctrl(local_repo)) {
+        let _ = write_atomic_str(miss_path, "$now_s\n")
+        return false
+    }
+    if !is_file && (!raw_base.starts_with("https://") || has_ctrl(raw_base)) {
+        let _ = write_atomic_str(miss_path, "$now_s\n")
+        return false
+    }
+    let rel_paths: Vec<str> = []
+    if u.kind is .Workflow {
+        rel_paths.push(u.subpath.clone())
+    } else {
+        let prefix = if u.subpath == "" { "" } else { "${u.subpath}/" }
+        rel_paths.push("${prefix}action.yml")
+        rel_paths.push("${prefix}action.yaml")
+        rel_paths.push("${prefix}Dockerfile")
+    }
+    for i in 0..rel_paths.len() {
+        let rel = rel_paths[i].clone()
+        let dest = if i < cands.len() { cands[i].clone() } else { "$dir/$rel" }
+        let body: Option<str> = if is_file {
+            run_cmd("git", ["-C", local_repo.clone(), "show", "$sha:$rel"], env.clone())
+        } else {
+            let got = run_cmd("curl", ["-fsSL", "--max-time", "8", "--proto", "=https", "--tlsv1.2", "$raw_base/$sha/$rel"], env.clone())
+            if got is .Some(s) && s != "" {
+                .Some(s.clone())
+            } else if allow_gh {
+                run_cmd("gh", ["api", "-H", "Accept:application/vnd.github.raw", "repos/${u.owner}/${u.repo}/contents/$rel?ref=$sha"], env.clone())
+            } else {
+                .None
+            }
+        }
+        if body is .Some(text) && text != "" {
+            if !write_atomic_str(dest, text) { return false }
+            let meta = "ref=${u.ref_name}\nsha=$sha\ntag_sha=$tag_sha\nkind=$kind\nurl=${langserve.gha_uses_url(u)}\n"
+            if !write_atomic_str(ref_file, meta) { return false }
+            if std.sys.Fs.exists(miss_path) ?? false { let _ = try std.sys.Fs.remove(miss_path) }
+            return true
+        }
+    }
+    let _ = write_atomic_str(miss_path, "$now_s\n")
+    false
+}
+
+/// Fetches and caches a single `GhaUses` from `repo_url` / `raw_base`. Never fails noisily.
+pub fn gha_fetch_from_base(u: langserve.GhaUses, cache_root: str, repo_url: str, raw_base: str, allow_gh: bool, now_s: i64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    gha_fetch_from_base_env(u, cache_root, repo_url, raw_base, allow_gh, now_s, gha_env())
+}
+
+/// Fetches and caches a single GitHub Action/workflow from GitHub.
+pub fn gha_fetch_one(u: langserve.GhaUses, cache_root: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    gha_fetch_from_base(u, cache_root, "https://github.com/${u.owner}/${u.repo}.git", "https://raw.githubusercontent.com/${u.owner}/${u.repo}", true, now_s(cache_root))
+}
+
+/// Fetches and caches `uses` in parallel. Returns `(ok_count, total_count)`.
+pub fn gha_fetch_many(uses: Vec<langserve.GhaUses>, cache_root: str) -> (u64, u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let total = uses.len()
+    if total == 0 || cache_root == "" { return (0, total) }
+    let env = gha_env()
+    let ts = now_s(cache_root)
+    let results = std.tasks.par_map_dynamic(uses.view_of(), 1, { u =>
+        gha_fetch_from_base_env(u, cache_root, "https://github.com/${u.owner}/${u.repo}.git", "https://raw.githubusercontent.com/${u.owner}/${u.repo}", true, ts, env.clone())
+    })
+    let ok_n: u64 = 0
+    for ok in results { if ok { ok_n += 1 } }
+    (ok_n, total)
+}
+
+/// Ensures the GitHub Action or reusable workflow referenced at `pos` in `path` is cached,
+/// forgetting its cache paths on `ws` so newly fetched files are picked up immediately.
+pub fn gha_ensure_at(mut ws: langserve.Workspace, path: str, pos: u32, conf: Config) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !conf.gha_allowed() || !langserve.is_gha_path(path) || ws.w.gha_cache == "" { return false }
+    let src = ws.text(path) ?? return false
+    let u = langserve.gha_uses_at(path, src, pos) ?? return false
+    if !langserve.gha_valid_uses(u) { return false }
+    let ref_file = langserve.gha_ref_file(ws.w.gha_cache, u)
+    let cands = langserve.gha_manifest_candidates(ws.w.gha_cache, u)
+    if (std.sys.Fs.exists(ref_file) ?? false) && cands.any({ p => std.sys.Fs.exists(p) ?? false }) {
+        return false
+    }
+    if !gha_fetch_one(u, ws.w.gha_cache) { return false }
+    for cand in cands { ws.forget_path(cand) }
+    ws.forget_path(ref_file)
+    true
+}
+
+/// Built-in `gha` adapter: fetches remote actions and reusable workflows into the cache.
+pub fn run_gha(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let o = Outcome.of("gha", ask.root)
+    if !ask.gha_allowed() { o.note("offline"); return o }
+    let cache = if ask.gha_cache != "" { ask.gha_cache.clone() } else { "${langserve.cache_root()}/gha" }
+    let uses = scan_gha_uses(ask.root)
+    if uses.len() == 0 { o.note("no remote actions"); return o }
+    let (ok_n, total) = gha_fetch_many(uses, cache)
+    o.note("cached $ok_n/$total remote actions")
+    o
+}

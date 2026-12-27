@@ -1,0 +1,369 @@
+/// C-family failure facts (C, C++, Objective-C, Swift).
+/// Reusable by `engine/sem/effects.blood` later; does NOT edit `effects.blood`.
+/// Strictly preserves 3 states:
+///   1. `CannotFail`  — proven/declared not to throw or fail (e.g. `noexcept`, `noexcept(true)`, `throw()`, non-throwing Swift fn)
+///   2. `Exact`       — exact known set of thrown types/errors (e.g. `throw(A, B)`, Swift typed `throws(E)`, fully resolved body)
+///   3. `MaybeOthers` — known errors listed, plus possible unknown errors (unresolved calls, untyped Swift `throws`, ObjC `NSError **`, bare `throw`)
+namespace langserve
+
+@derive(Copy, Eq, Show)
+pub enum CfFailState {
+    CannotFail
+    Exact
+    MaybeOthers
+}
+
+pub struct CfFailFacts {
+    pub state: CfFailState = .CannotFail
+    pub errors: Vec<Thrown> = []
+    pub unknown_calls: u32 = 0
+    pub is_noexcept: bool = false
+    pub has_nserror_out: bool = false
+    pub swift_throws: bool = false
+}
+
+pub fn CfFailFacts.cannot_fail() -> CfFailFacts { CfFailFacts { state: .CannotFail } }
+
+/// Converts these facts into the shared `Effects` representation for `effects.blood`.
+pub fn CfFailFacts.to_effects(f: CfFailFacts) -> Effects {
+    let unknown: u32 = match f.state {
+        .CannotFail => 0
+        .Exact => 0
+        .MaybeOthers => if f.unknown_calls > 0 { f.unknown_calls } else { 1 }
+    }
+    Effects { throws: f.errors.clone(), panics: [], unknown }
+}
+
+/// Human-readable summary for hover and CLI tools.
+pub fn CfFailFacts.show(f: CfFailFacts, lang: Lang) -> str {
+    if f.state is .CannotFail {
+        return if f.is_noexcept { "noexcept (cannot throw)" } else { "" }
+    }
+    let word = match lang {
+        .Swift => "throws"
+        .ObjC => "errors"
+        _ => "throws"
+    }
+    let out = ""
+    if f.errors.len() > 0 {
+        out.push("$word:")
+        for t in f.errors {
+            out.push("\n  ${t.name}")
+            if t.declared { out.push(" (declared)") }
+            if t.note != "" { out.push(if t.note.starts_with("via") { " ${t.note}" } else { ": ${t.note}" }) }
+        }
+    }
+    if f.state is .MaybeOthers {
+        if out.len() > 0 { out.push("\n") }
+        let why = if f.has_nserror_out { "NSError ** out-parameter" }
+            else if f.swift_throws { "untyped Swift throws" }
+            else if f.unknown_calls > 0 { "${f.unknown_calls} unresolved call(s)" }
+            else { "may throw other types" }
+        out.push(if f.errors.len() > 0 { "  ... and maybe others ($why)" } else { "$word: unknown ($why)" })
+    }
+    out
+}
+
+const CFX_THROW: u32 = hash(b"throw")
+const CFX_THROWS: u32 = hash(b"throws")
+const CFX_NOEXCEPT: u32 = hash(b"noexcept")
+const CFX_TRY: u32 = hash(b"try")
+const CFX_CATCH: u32 = hash(b"catch")
+const CFX_TRUE: u32 = hash(b"true")
+const CFX_FALSE: u32 = hash(b"false")
+const CFX_NSERROR: u32 = hash(b"NSError")
+const CFX_LONGJMP: u32 = hash(b"longjmp")
+
+priv fn cfx_add(mut v: Vec<Thrown>, move t: Thrown) {
+    for o in v { if o.name == t.name && (o.note == t.note || t.note == "" || o.declared) { return } }
+    if v.len() < 40 { v.push(t) }
+}
+
+/// Computes 3-state failure facts for a C/C++/ObjC/Swift callable symbol `r`.
+pub fn Q.cfamily_fx(mut q: Q, r: Ref, depth: u32) -> CfFailFacts {
+    let f = q.w.x.files[r.file.to_u64()].file
+    let lang = f.lang
+    if !lang.cfamily() { return CfFailFacts.cannot_fail() }
+    let y = f.syms[r.sym.to_u64()]
+    if !is_callable(y.kind) { return CfFailFacts.cannot_fail() }
+    let params = f.str_of(y.params)
+    let facts = CfFailFacts { state: .CannotFail }
+
+    // 1. Swift signature: `throws` vs typed `throws(MyError)` vs non-throwing.
+    if lang is .Swift {
+        return cfx_swift_sig(params, r.file, y.at)
+    }
+
+    // 2. Objective-C signature: `NSError **` out-parameter.
+    if lang is .ObjC {
+        if cfx_has_nserror_out(params) {
+            facts.has_nserror_out = true
+            facts.state = .MaybeOthers
+            cfx_add(mut facts.errors, Thrown { name: "NSError", note: "via NSError** parameter", file: r.file, at: y.at, declared: true })
+            return facts
+        }
+        if y.flags & S_BODY != 0 && depth > 0 {
+            if q.take_doc(r.file) is .Some(d) {
+                q.cfx_scan_objc_body(d, y, mut facts)
+                q.docs.insert(r.file, move d)
+            }
+        }
+        return facts
+    }
+
+    // 3. C++ signature: `noexcept`, `noexcept(true)`, `noexcept(false)`, `throw()`, `throw(T1, T2)`.
+    if lang is .Cpp {
+        let spec = cfx_parse_cpp_spec(params, r.file, y.at)
+        if spec.0 == 1 {
+            // `noexcept` / `noexcept(true)` / `throw()` — guaranteed not to throw to callers.
+            facts.is_noexcept = true
+            facts.state = .CannotFail
+            return facts
+        }
+        if spec.0 == 2 {
+            // Dynamic exception specification `throw(T1, T2)`.
+            facts.errors = spec.1
+            facts.state = .Exact
+            return facts
+        }
+        if spec.0 == 3 {
+            // Explicit `noexcept(false)` — may throw arbitrary exceptions.
+            facts.state = .MaybeOthers
+        }
+    }
+
+    // 4. Body scan (C++ `throw` / `try` / `catch` / calls, C `longjmp`).
+    if y.flags & S_BODY != 0 && depth > 0 && q.budget > 0 {
+        q.budget -= 1
+        if q.take_doc(r.file) is .Some(d) {
+            let visited: Set<Ref> = Set.new()
+            visited.insert(r)
+            q.cfx_scan_body(d, y, depth, mut visited, mut facts)
+            q.docs.insert(r.file, move d)
+        }
+    }
+
+    if facts.state is .CannotFail && facts.errors.len() > 0 {
+        facts.state = .Exact
+    }
+    facts
+}
+
+/// Parses C++ exception specification from `params` text.
+/// Returns `(mode, declared_types)`:
+///   0 = unspecified, 1 = noexcept/throw(), 2 = throw(T1, T2), 3 = noexcept(false)
+priv fn cfx_parse_cpp_spec(params: str, file: u32, at: u32) -> (u8, Vec<Thrown>) {
+    let decls: Vec<Thrown> = []
+    let src = std.bytes.of_str(params)
+    let toks: Vec<Tok> = []
+    lex(.Cpp, src, mut toks)
+    let i: u64 = 0
+    while i < toks.len() && toks[i].kind != T_EOF {
+        let t = toks[i]
+        if t.kind == T_IDENT && t.h == CFX_NOEXCEPT {
+            if i + 1 < toks.len() && is_punct(toks[i + 1], LP) {
+                let rp = past_group(toks, i + 1)
+                if i + 4 == rp && toks[i + 2].kind == T_IDENT && toks[i + 2].h == CFX_FALSE {
+                    return (3, decls)
+                }
+                if i + 4 == rp && toks[i + 2].kind == T_IDENT && toks[i + 2].h == CFX_TRUE {
+                    return (1, decls)
+                }
+                // Dependent `noexcept(expr)` — conservatively unspecified.
+                i = rp
+                continue
+            }
+            return (1, decls)
+        }
+        if t.kind == T_IDENT && t.h == CFX_THROW {
+            if i + 1 < toks.len() && is_punct(toks[i + 1], LP) {
+                let rp = past_group(toks, i + 1)
+                if rp <= i + 3 {
+                    // `throw()` empty spec = cannot throw.
+                    return (1, decls)
+                }
+                let parts = split_commas(toks, i + 2, rp - 1)
+                for k in 0..parts.len() - 1 {
+                    let pa = parts[k]
+                    let pb = parts[k + 1] - 1
+                    if pb > pa {
+                        let name = std.text.from_utf8_lossy(src[toks[pa].at.to_u64()..toks[pb - 1].end.to_u64()]).trim()
+                        if name.len() > 0 {
+                            cfx_add(mut decls, Thrown { name, file, at, declared: true })
+                        }
+                    }
+                }
+                return (2, decls)
+            }
+        }
+        i += 1
+    }
+    (0, decls)
+}
+
+priv fn cfx_swift_sig(params: str, file: u32, at: u32) -> CfFailFacts {
+    let f = CfFailFacts { state: .CannotFail }
+    let src = std.bytes.of_str(params)
+    let toks: Vec<Tok> = []
+    lex(.Swift, src, mut toks)
+    let i: u64 = 0
+    while i < toks.len() && toks[i].kind != T_EOF {
+        let t = toks[i]
+        if t.kind == T_IDENT && t.h == CFX_THROWS {
+            f.swift_throws = true
+            // Swift 6 typed throws: `throws(MyError)`
+            if i + 1 < toks.len() && is_punct(toks[i + 1], LP) {
+                let rp = past_group(toks, i + 1)
+                if rp > i + 2 {
+                    let err_name = std.text.from_utf8_lossy(src[toks[i + 2].at.to_u64()..toks[rp - 2].end.to_u64()]).trim()
+                    if err_name == "Never" {
+                        f.swift_throws = false
+                        f.state = .CannotFail
+                        return f
+                    }
+                    if err_name.len() > 0 {
+                        cfx_add(mut f.errors, Thrown { name: err_name, file, at, declared: true })
+                        f.state = .Exact
+                        return f
+                    }
+                }
+            }
+            // Untyped `throws` -> may throw any Error.
+            cfx_add(mut f.errors, Thrown { name: "Error", file, at, declared: true })
+            f.state = .MaybeOthers
+            return f
+        }
+        i += 1
+    }
+    f
+}
+
+priv fn cfx_has_nserror_out(params: str) -> bool {
+    let src = std.bytes.of_str(params)
+    let toks: Vec<Tok> = []
+    lex(.ObjC, src, mut toks)
+    let i: u64 = 0
+    while i < toks.len() && toks[i].kind != T_EOF {
+        if toks[i].kind == T_IDENT && toks[i].h == CFX_NSERROR {
+            let stars: u32 = 0
+            let k = i + 1
+            while k < toks.len() && k < i + 6 {
+                if is_punct(toks[k], STAR) { stars += 1 }
+                else if toks[k].kind == T_PUNCT && (toks[k].h == COMMA || toks[k].h == RP) { break }
+                k += 1
+            }
+            if stars >= 2 { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn Q.cfx_scan_objc_body(mut q: Q, d: Doc, y: Sym, mut facts: CfFailFacts) {
+    let a = d.tok_at(y.head)
+    let b = d.tok_at(y.end)
+    let i = a
+    while i < b && i < d.toks.len() {
+        let t = d.toks[i]
+        if is_punct(t, AT) && i + 1 < b && d.toks[i + 1].kind == T_IDENT && d.toks[i + 1].h == CFX_THROW {
+            cfx_add(mut facts.errors, Thrown { name: "NSException", file: d.file, at: t.at })
+            facts.state = .MaybeOthers
+        }
+        i += 1
+    }
+}
+
+priv fn Q.cfx_scan_body(mut q: Q, d: Doc, y: Sym, depth: u32, mut visited: Set<Ref>, mut facts: CfFailFacts) {
+    let a = d.tok_at(y.head)
+    let b = d.tok_at(y.end)
+    if b > d.toks.len() { b = d.toks.len() }
+    // Track catch-all `try { ... } catch (...) { ... }` byte spans.
+    let catch_all_spans: Vec<(u32, u32)> = []
+    let k = a
+    while k < b {
+        if d.toks[k].kind == T_IDENT && d.toks[k].h == CFX_TRY && k + 1 < b && is_punct(d.toks[k + 1], LC) {
+            let te = past_group(d.toks, k + 1)
+            let c = te
+            while c < b && d.toks[c].kind == T_IDENT && d.toks[c].h == CFX_CATCH {
+                c += 1
+                let is_all = false
+                if c < b && is_punct(d.toks[c], LP) {
+                    let rp = past_group(d.toks, c)
+                    if c + 1 < rp && is_punct(d.toks[c + 1], ELLIPSIS) { is_all = true }
+                    c = rp
+                }
+                if c < b && is_punct(d.toks[c], LC) {
+                    c = past_group(d.toks, c)
+                }
+                if is_all {
+                    catch_all_spans.push((d.toks[k + 1].at, d.toks[if te > 0 { te - 1 } else { te }].end))
+                }
+            }
+        }
+        k += 1
+    }
+
+    let i = a
+    while i < b && i < d.toks.len() {
+        let t = d.toks[i]
+        let guarded = false
+        for sp in catch_all_spans {
+            if t.at >= sp.0 && t.at <= sp.1 { guarded = true; break }
+        }
+        if t.kind == T_IDENT && t.h == CFX_LONGJMP && !guarded {
+            cfx_add(mut facts.errors, Thrown { name: "longjmp", file: d.file, at: t.at })
+            facts.state = .MaybeOthers
+        } else if d.lang is .Cpp && t.kind == T_IDENT && t.h == CFX_THROW && !guarded {
+            if i + 1 < b && is_punct(d.toks[i + 1], SEMI) {
+                // Bare rethrow `throw;` — exact type depends on caller catch context.
+                cfx_add(mut facts.errors, Thrown { name: "rethrow", note: "re-thrown exception", file: d.file, at: t.at })
+                facts.state = .MaybeOthers
+            } else if i + 1 < b {
+                let tn = cfx_thrown_type(d, i + 1, b)
+                if tn != "" {
+                    cfx_add(mut facts.errors, Thrown { name: tn, file: d.file, at: t.at })
+                    if facts.state is .CannotFail { facts.state = .Exact }
+                } else {
+                    facts.state = .MaybeOthers
+                }
+            }
+        } else if d.lang is .Cpp && t.kind == T_IDENT && i + 1 < b && is_punct(d.toks[i + 1], LP) && !is_keyword(.Cpp, t.h) && !guarded {
+            // Follow resolved C++ calls up to `depth`.
+            if depth > 1 && q.budget > 0 {
+                let hit = q.cf_name(d.file, y.parent, t.h)
+                if hit.def == DEF_SYM && !visited.contains(hit.r) {
+                    let callee = q.w.x.sym(hit.r)
+                    if is_callable(callee.kind) {
+                        visited.insert(hit.r)
+                        let sub = q.cfamily_fx(hit.r, depth - 1)
+                        if sub.state is .MaybeOthers {
+                            facts.state = .MaybeOthers
+                            facts.unknown_calls += if sub.unknown_calls > 0 { sub.unknown_calls } else { 1 }
+                        }
+                        for e in sub.errors {
+                            cfx_add(mut facts.errors, Thrown { name: e.name.clone(), note: "via ${d.tok_text(i)}()", file: d.file, at: t.at })
+                            if facts.state is .CannotFail { facts.state = .Exact }
+                        }
+                    }
+                } else if hit.def == DEF_NONE {
+                    facts.unknown_calls += 1
+                    facts.state = .MaybeOthers
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn cfx_thrown_type(d: Doc, a: u64, b: u64) -> str {
+    if a >= b || a >= d.toks.len() { return "" }
+    let t = d.toks[a]
+    if t.kind == T_IDENT {
+        let e = a + 1
+        while e + 1 < b && is_punct(d.toks[e], PATHSEP) && d.toks[e + 1].kind == T_IDENT { e += 2 }
+        return std.text.from_utf8_lossy(d.src[t.at.to_u64()..d.toks[e - 1].end.to_u64()])
+    }
+    if t.kind == T_STR { return "const char *" }
+    if t.kind == T_NUM { return "int" }
+    ""
+}
