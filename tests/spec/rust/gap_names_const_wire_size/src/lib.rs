@@ -1,11 +1,17 @@
-// gap: associated const `PatternID::SIZE` used as array length (`regex-automata/src/util/wire.rs:574,631`).
-pub struct PatternID(u32);
+// gap: associated const `PatternID::SIZE` via `size_of::<SmallIndex>()` used as array length (`regex-automata/src/util/wire.rs:574,631`).
+pub struct SmallIndex(u32);
+
+impl SmallIndex {
+    pub const SIZE: usize = core::mem::size_of::<SmallIndex>();
+}
+
+pub struct PatternID(SmallIndex);
 
 impl PatternID {
-    pub const SIZE: usize = core::mem::size_of::<u32>();
+    pub const SIZE: usize = SmallIndex::SIZE;
 
     pub fn from_ne_bytes(bytes: [u8; Self::SIZE]) -> Self {
-        PatternID(u32::from_ne_bytes(bytes))
+        PatternID(SmallIndex(u32::from_ne_bytes(bytes)))
     }
 }
 

@@ -7,7 +7,11 @@ pub(crate) struct Inner {
 }
 
 pub struct NFA(
-    // Multi-line comment between open paren and field type (matches regex-automata nfa.rs:190-202).
+    // Multi-line comment exceeding 400 bytes between open paren and field type (matches regex-automata nfa.rs:190-202).
+    // We make NFAs reference counted primarily for two reasons. First is that the NFA type itself is quite large
+    // (at least 0.5KB), and so it makes sense to put it on the heap by default anyway. Second is that, for Arc
+    // specifically, this enables cheap clones. This tends to be useful because several structures all want to
+    // hang on to an NFA for use during search time without deep cloning.
     Arc<Inner>,
 );
 
