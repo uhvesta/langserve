@@ -17,6 +17,7 @@ macro_rules! wrap_item {
 
 wrap_item!(m::make_val!(forty_two, 42););
 wrap_item!(::self_alias::make_val!(seven, 7););
+::self_alias::make_val!(nine, 9);
 
 macro_rules! add_one {
     ($e:expr) => { $e + 1 };
@@ -30,5 +31,7 @@ pub fn get() -> i32 {
     //  ^ type: i32
     let c = ::self_alias::add_one!(seven());
     //  ^ type: i32
-    b + c
+    let d = nine();
+    //  ^ type: i32
+    b + c + d
 }
