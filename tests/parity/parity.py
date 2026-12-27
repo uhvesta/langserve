@@ -657,9 +657,12 @@ def plain(lang, t, collapse_async=False):
     t = re.sub(r"\b(?:\w+(?:\.|::))+(?=\w)", "", t)
     if lang == "rust":
         t = _rust_strip_for(t)
+        t = re.sub(r"\{closure#\d+\}::", "", t)
         t = re.sub(r"\{closure@[^}]*\}", "closure", re.sub(r"\{async block@[^}]*\}", "async", t))
         t = _rust_strip_futures(_rust_strip_closures(t), collapse_async)
+        t = re.sub(r"\+\s*'(?:\w+|\{[^}]*\})\s*", "", t)
         t = re.sub(r"'(?:\w+|\{[^}]*\})\s*", "", t)
+        t = re.sub(r"\(dyn ([^()+]+)\)", r"dyn \1", t)
         t = re.sub(r"\s*\{[^{}]*\}$", "", t)
         t = re.sub(r",\s*(?=[,>])", "", re.sub(r"<[\s,]+", "<", t)).replace("<>", "")
     if lang == "go": t = re.sub(r"\binterface ?\{\}", "any", re.sub(r"^untyped ", "", t))
