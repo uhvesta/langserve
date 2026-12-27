@@ -15,7 +15,7 @@ class Main {
 
     static Item makeItem(int n) {
         IntFunction<Item> mk = Item::new;
-        // no def marker on `new`: verify.py:85-86 uses len("<init>") == 6 instead of len("new") == 3
+                                   //^ def: 13
         return mk.apply(n);
     }
 
