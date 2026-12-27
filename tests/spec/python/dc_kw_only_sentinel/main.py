@@ -13,5 +13,5 @@ class Item:
 
 Item("a", 2.0, sku="s")
 Item("a", sku="s", qty=2)
-Item("a", 2.0, "s")  # ERROR sku is keyword only
-Item("a")  # ERROR missing sku
+Item("a", 2.0, "s")  # ERROR! sku is keyword only
+Item("a")  # ERROR! missing sku

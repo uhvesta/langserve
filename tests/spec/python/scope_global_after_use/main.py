@@ -4,4 +4,4 @@ count = 1
 
 def late() -> None:
     print(count)
-    global count  # ERROR name used before global declaration
+    global count  # ERROR! name used before global declaration

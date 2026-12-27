@@ -2,4 +2,4 @@
 def ok(a=1, *, b): pass
 
 
-def bad(a=1, b): pass  # ERROR non-default after default
+def bad(a=1, b): pass  # ERROR! non-default after default

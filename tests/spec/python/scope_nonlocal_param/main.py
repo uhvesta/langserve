@@ -3,4 +3,4 @@ def outer() -> None:
     a = 1
 
     def inner(a: int) -> None:
-        nonlocal a  # ERROR parameter and nonlocal
+        nonlocal a  # ERROR! parameter and nonlocal

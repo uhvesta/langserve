@@ -25,15 +25,18 @@ struct GoPkg {
 /// Where to run, what to list and how.
 struct GoRun { dir: str, pattern: str, vars: Vec<str>, more: Vec<str> = [] }
 
-struct GoSeen { mods: Set<str>, said: Set<str>, missing: Set<str>, gone: Vec<(str, str, str)> = [], mains: Vec<str> = [], packages: u64 = 0, broken: u64 = 0 }
+struct GoSeen { mods: Set<str>, said: Set<str>, missing: Set<str>, gone: Vec<(str, str, str)> = [], kin: Vec<str> = [], mains: Vec<str> = [], packages: u64 = 0, broken: u64 = 0 }
 
 pub fn run_go(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let o = Outcome.of("go", ask.root)
     // No newer toolchain is fetched for a `go` line unless downloads are allowed.
     let vars: Vec<str> = if ask.offline { ["GOPROXY=off", "GOTOOLCHAIN=local"] } else { [] }
-    let e = tool_env(["go", "env", "GOFLAGS"], ask.root, 60000000000, vars)
+    let e = tool_env(["go", "env", "GOFLAGS"], ask.root, ask.brief(), vars)
     if e.missing { o.fault("go is not on PATH"); return o }
+    if e.timed_out { o.fault("go does not answer: ${why(e, ask.brief(), 1)}"); return o }
     let flags = if e.ok { e.out.trim() } else { getenv("GOFLAGS") }
+    // One line of flags, whatever else a stand-in for go may print.
+    if flags != "" && (!flags.starts_with("-") || std.bytes.of_str(flags).view_of().to_vec().any({ c => c < ' ' })) { o.fault("what `go env GOFLAGS` prints are not flags"); flags = "" }
     for f in std.text.split(flags, " ") { for p in ["-tags=", "--tags="] { if f.starts_with(p) { let list = f[p.len()..].clone(); for t in std.text.split(list, ",") { if t != "" { o.go_tags.push(t.clone()) } } } } }
     let seen = GoSeen { mods: Set.new(), said: Set.new(), missing: Set.new() }
     for r in go_runs(ask, flags, vars) { go_list(r, ask, mut o, mut seen) }
@@ -94,6 +97,90 @@ pub fn go_uses(src: str) -> Vec<str> {
     out
 }
 
+/// A `go.work` in `dir` as one that may lie elsewhere, without the 1-based lines `drop` and without the
+/// members `bad` or gone.
+pub fn go_work_without(src: str, dir: str, drop: Set<u64>, bad: Vec<str>) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let block = ""
+    let n: u64 = 0
+    for raw in std.text.split(src, "\n") {
+        n += 1
+        let l = raw[0..std.text.find(raw, "//") ?? raw.len()].trim()
+        if drop.contains(n) || l == "" { continue }
+        if l == ")" { block = ""; out.push(l); continue }
+        if l.ends_with("(") { block = l[0..l.len() - 1].trim(); out.push("$block ("); continue }
+        let word = if block != "" { block.clone() } else { std.text.split(l.replace("\t", " "), " ")[0].clone() }
+        let rest = if block != "" { l.clone() } else { l[word.len()..].trim() }
+        if word == "use" {
+            let d = join(dir, rest.replace("\"", ""))
+            if bad.contains(d) || !(std.sys.Fs.exists("$d/go.mod") ?? false) { continue }
+            rest = std.json.encode(d)
+        } else if word == "replace" {
+            let k = std.text.find(rest, "=>") ?? continue
+            let to = rest[k + 2..].trim().replace("\"", "")
+            if to.starts_with(".") { rest = "${rest[0..k]}=> ${std.json.encode(join(dir, to))}" }
+        }
+        out.push(if block != "" { "\t$rest" } else { "$word $rest" })
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
+/// Asks once more about a workspace, without the members that go cannot read; those are listed by
+/// themselves. True when that worked.
+priv fn go_rest_of_work(r0: GoRun, err: str, ask: Ask, mut o: Outcome, mut seen: GoSeen) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("${r0.dir}/go.work") ?? [])
+    let uses: Vec<str> = []
+    for u in go_uses(text) { uses.push(join(r0.dir, u)) }
+    let drop: Set<u64> = Set.new()
+    let bad: Vec<str> = []
+    let shadow = run_dir()
+    let _ = put_file("$shadow/go.work.sum", std.text.from_utf8_lossy(std.sys.Fs.read("${r0.dir}/go.work.sum") ?? []))
+    let r = GoRun { dir: r0.dir.clone(), pattern: "work", vars: r0.vars.clone() }
+    r.vars.push("GOWORK=$shadow/go.work")
+    let said = err.clone()
+    let done = false
+    for i in 0..8 {
+        let more = i == 0 && uses.any({ d => !(std.sys.Fs.exists("$d/go.mod") ?? false) })
+        for l in go_lines(said) {
+            let at = join(r.dir, l.path)
+            if at.ends_with("/go.work") && !at.starts_with(shadow) { if drop.insert(l.line) { more = true } }
+            let d = langserve.dir_of(at)
+            if at.ends_with("/go.mod") && uses.contains(d) && !bad.contains(d) { bad.push(d); more = true }
+        }
+        if !more || bad.len() >= uses.len() { break }
+        let _ = put_file("$shadow/go.work", go_work_without(text, r.dir, drop, bad))
+        let got = go_ask(r, ask)
+        if got.ok { go_take(r, ask, got, mut o, mut seen); done = true; break }
+        if got.timed_out || got.missing { break }
+        said = got.err
+    }
+    for n in ["go.work", "go.work.sum"] { let _ = try std.sys.Fs.remove("$shadow/$n") }
+    let _ = try std.sys.Fs.remove(shadow)
+    if done { for d in bad { go_alone(d, r0, ask, mut o, mut seen) } }
+    done
+}
+
+/// The modules that the workspace in `dir` uses or replaces by a directory.
+priv fn go_work_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let w = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/go.work") ?? [])
+    for u in go_uses(w) { let n = langserve.read_go_mod(std.text.from_utf8_lossy(std.sys.Fs.read("${join(dir, u)}/go.mod") ?? [])).module; if n != "" { out.push(n) } }
+    for x in langserve.read_go_mod(w).replaces { if x.1.starts_with(".") || x.1.starts_with("/") { out.push(x.0.clone()) } }
+    out
+}
+
+/// The module in `dir`, out of its workspace.
+priv fn go_alone(dir: str, r: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !(std.sys.Fs.exists("$dir/go.mod") ?? false) { return }
+    let vars: Vec<str> = []
+    for v in r.vars { vars.push(v.replace("-mod=vendor", "-mod=readonly")) }
+    vars.push("GOWORK=off")
+    // What it lacks only because it is asked about alone is no news.
+    seen.kin = go_work_names(r.dir)
+    go_list(GoRun { dir: dir.clone(), pattern: "./...", vars }, ask, mut o, mut seen)
+    seen.kin = []
+}
+
 /// Lists one module or workspace.
 priv fn go_list(r0: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let r = GoRun { dir: r0.dir.clone(), pattern: r0.pattern.clone(), vars: r0.vars.clone() }
@@ -104,19 +191,13 @@ priv fn go_list(r0: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) needs { s
         if got.ok || got.missing || got.timed_out { break }
         let bad = go_said(got.err, r.dir)
         if i == 0 {
-            for b in bad { o.problems.push(b.clone()) }
+            for b in bad { if seen.fresh(b) { o.problems.push(b.clone()) } }
             o.fault("${shorter(r.dir, ask.root)}: ${if bad.len() > 0 { bad[0].msg.clone() } else { first_line(got.err) }}")
         }
         if r.pattern == "work" {
+            if go_rest_of_work(r, got.err, ask, mut o, mut seen) { return }
             // Without the workspace, its modules one by one.
-            for u in go_uses(std.text.from_utf8_lossy(std.sys.Fs.read("${r.dir}/go.work") ?? [])) {
-                let dir = join(r.dir, u)
-                if !(std.sys.Fs.exists("$dir/go.mod") ?? false) { continue }
-                let vars: Vec<str> = []
-                for v in r.vars { vars.push(v.replace("-mod=vendor", "-mod=readonly")) }
-                vars.push("GOWORK=off")
-                go_list(GoRun { dir, pattern: "./...", vars }, ask, mut o, mut seen)
-            }
+            for u in go_uses(std.text.from_utf8_lossy(std.sys.Fs.read("${r.dir}/go.work") ?? [])) { go_alone(join(r.dir, u), r, ask, mut o, mut seen) }
             return
         }
         if shadow == "" {
@@ -135,10 +216,21 @@ priv fn go_list(r0: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) needs { s
         let _ = put_file("$shadow/go.mod", std.text.join(keep, "\n"))
         got = go_ask(r, ask)
     }
+    go_take(r, ask, got, mut o, mut seen)
+    if shadow != "" { for n in ["go.mod", "go.sum"] { let _ = try std.sys.Fs.remove("$shadow/$n") }; let _ = try std.sys.Fs.remove(shadow) }
+}
+
+/// Reads what was listed, and compiles it when asked to.
+priv fn go_take(r: GoRun, ask: Ask, got: Ran, mut o: Outcome, mut seen: GoSeen) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let good: Vec<str> = []
-    let _ = go_read(got.out, r, mut o, mut seen, mut good)
+    let whole = go_read(got.out, r, mut o, mut seen, mut good)
+    if got.missing { o.fault("${shorter(r.dir, ask.root)}: go could not be started") }
+    else if !got.timed_out && (!whole || got.ok && got.out.trim() == "") { o.fault("${shorter(r.dir, ask.root)}: what `go list` printed ${if whole { "is nothing" } else { "cannot be read to its end" }}") }
     // A package of our own modules is not waiting to be downloaded.
+    // With one module missing go cannot look up the others of a workspace either, though they are here.
+    let kin = if r.pattern == "work" { go_work_names(r.dir) } else { seen.kin.clone() }
     for x in std.mem.replace<Vec<(str, str, str)>>(mut seen.gone, []) {
+        if kin.any({ n => x.0 == n || x.0.starts_with("$n/") }) && !seen.mains.any({ m => x.0 == m || x.0.starts_with("$m/") }) { continue }
         if !seen.mains.any({ m => x.0 == m || x.0.starts_with("$m/") }) { seen.missing.insert(x.0.clone()); continue }
         seen.broken += 1
         for p in go_said("${x.1}: cannot find package \"${x.0}\"", x.2) { o.problems.push(p.clone()) }
@@ -171,7 +263,6 @@ priv fn go_list(r0: GoRun, ask: Ask, mut o: Outcome, mut seen: GoSeen) needs { s
             }
         }
     }
-    if shadow != "" { for n in ["go.mod", "go.sum"] { let _ = try std.sys.Fs.remove("$shadow/$n") }; let _ = try std.sys.Fs.remove(shadow) }
 }
 
 priv fn go_ask(r: GoRun, ask: Ask) -> Ran needs { std.sys.Process, std.sys.Env } {
@@ -257,6 +348,6 @@ priv fn go_lines(text: str) -> Vec<GoLine> {
 
 priv fn go_said(text: str, dir: str) -> Vec<langserve.Problem> {
     let out: Vec<langserve.Problem> = []
-    for l in go_lines(text) { if l.msg != "too many errors" { out.push(langserve.Problem { path: join(dir, l.path), at: l.line.to_u32(), end: l.col.to_u32(), sev: langserve.D_ERROR | UNPLACED, msg: l.msg.clone() }) } }
+    for l in go_lines(text) { if l.msg != "too many errors" && !l.path.contains("vendor/") { out.push(langserve.Problem { path: join(dir, l.path), at: l.line.to_u32(), end: l.col.to_u32(), sev: langserve.D_ERROR | UNPLACED, msg: (if l.msg.ends_with("; to add:") { l.msg[0..l.msg.len() - 9].clone() } else { l.msg.clone() }) }) } }
     out
 }

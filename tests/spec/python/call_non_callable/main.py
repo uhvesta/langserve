@@ -10,6 +10,6 @@ class Silent:
 
 Adder()(1).bit_length()
 Adder()("a")  # ERROR str for int
-Silent()()  # ERROR not callable
+Silent()()  # ERROR! not callable
 n = 3
 n()  # ERROR int not callable

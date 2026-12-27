@@ -3,5 +3,5 @@ level = 0
 
 
 def f() -> None:
-    nonlocal level  # ERROR no binding for nonlocal
+    nonlocal level  # ERROR! no binding for nonlocal
     level = 1

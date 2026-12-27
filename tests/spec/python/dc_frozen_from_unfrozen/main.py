@@ -8,5 +8,5 @@ class Base:
 
 
 @dataclass(frozen=True)
-class Child(Base):  # ERROR frozen inherits non-frozen
+class Child(Base):  # ERROR! frozen inherits non-frozen
     y: int

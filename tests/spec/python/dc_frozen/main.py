@@ -19,5 +19,5 @@ q.x = 2
 
 
 @dataclass
-class Thawed(P):  # ERROR non-frozen inherits frozen
+class Thawed(P):  # ERROR! non-frozen inherits frozen
     y: int = 0

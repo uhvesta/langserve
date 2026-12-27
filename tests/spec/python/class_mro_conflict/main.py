@@ -7,5 +7,5 @@ class B(A):
     pass
 
 
-class C(A, B):  # ERROR cannot create consistent MRO
+class C(A, B):  # ERROR! cannot create consistent MRO
     pass

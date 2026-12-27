@@ -3,5 +3,5 @@ def f(v: object) -> None:
     match v:
         case (1, x) | (x, 2):
             pass
-        case [y] | 3:  # ERROR alternatives bind different names
+        case [y] | 3:  # ERROR! alternatives bind different names
             pass
