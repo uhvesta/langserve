@@ -104,6 +104,44 @@ fn scan_toolchain(mut p: Project) needs { std.sys.Fs } {
     }
 }
 
+/// What `name` is set to for go, in the environment or by `go env -w`.
+fn go_setting(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let v = env(name)
+    if v != "" { return v }
+    let f = env("GOENV")
+    if f == "off" { return "" }
+    if f == "" { f = "${if env("XDG_CONFIG_HOME") != "" { env("XDG_CONFIG_HOME") } else { "${env("HOME")}/.config" }}/go/env" }
+    for l in std.text.split(slurp(f) ?? "", "\n") { if l.starts_with("$name=") { return l[name.len() + 1..].trim() } }
+    ""
+}
+
+/// Of the workspace that uses the module in `dir`: its modules by name, and its own replacements.
+fn go_kin(dir: str, root: str, manifests: Vec<str>) -> (Map<str, str>, Vec<(str, str, str)>) needs { std.sys.Fs, std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    if env("GOWORK") == "off" { return (out, []) }
+    let work = ""
+    for f in manifests { if base_of(f) == "go.work" && under(dir, dir_of(f)) && f.len() > work.len() { work = f.clone() } }
+    if work == "" || !under(work, root) { return (out, []) }
+    let top = dir_of(work)
+    let uses: Vec<str> = []
+    let moved: Vec<(str, str, str)> = []
+    let block = ""
+    for raw in std.text.split(slurp(work) ?? "", "\n") {
+        let w: Vec<str> = []
+        let l = raw[0..std.text.find(raw, "//") ?? raw.len()].clone().replace("\t", " ")
+        for t in std.text.split(l, " ") { if t.trim() != "" { w.push(t.trim().replace("\"", "")) } }
+        if w.len() == 0 { continue }
+        if w[0] == ")" { block = ""; continue }
+        if w.len() == 2 && w[1] == "(" { block = w[0].clone(); continue }
+        if block != "" { w = prepend(block, w) }
+        if w[0] == "use" && w.len() > 1 { uses.push(if w[1].starts_with("/") { normal(w[1]) } else { normal("$top/${w[1]}") }) }
+        if w[0] == "replace" { for i in 1..w.len() { if w[i] == "=>" && i + 1 < w.len() { moved.push((w[1].clone(), if w[i + 1].starts_with(".") { normal("$top/${w[i + 1]}") } else { w[i + 1].clone() }, if i + 2 < w.len() { w[i + 2].clone() } else { "" })) } } }
+    }
+    if !uses.contains(dir) { return (out, []) }
+    for u in uses { let n = read_go_mod(slurp("$u/go.mod") ?? continue).module; if n != "" { out.insert(n, u.clone()) } }
+    (out, moved)
+}
+
 fn scan_go(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
     p.goroot = env("GOROOT")
     if p.goroot == "" {
@@ -113,9 +151,11 @@ fn scan_go(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs, s
     }
     if !is_there("${p.goroot}/src/fmt") { p.goroot = "" }
     if p.goroot != "" { scan_toolchain(mut p) }
-    let cache = env("GOMODCACHE")
+    for f in manifests { if base_of(f) == "go.work" && is_there("${dir_of(f)}/vendor/modules.txt") { py_add_dir(mut p.copies, "${dir_of(f)}/vendor/") } }
+    for f in std.text.split(go_setting("GOFLAGS"), " ") { for k in ["-tags=", "--tags="] { if f.starts_with(k) { for t in std.text.split(f[k.len()..].clone(), ",") { if t != "" { p.go_tags.push(t.clone()) } } } } }
+    let cache = go_setting("GOMODCACHE")
     if cache == "" {
-        let gp = env("GOPATH")
+        let gp = go_setting("GOPATH")
         cache = if gp != "" { "$gp/pkg/mod" } else { "${env("HOME")}/go/pkg/mod" }
     }
     let all = true
@@ -128,12 +168,17 @@ fn scan_go(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs, s
         // Without a `go` line it is 1.16; an empty file only marks where a module ends.
         p.mods.push(Module { lang: .Go, name: m.module.clone(), dir: dir.clone(), edition: if m.minor > 0 || m.module == "" { m.minor } else { 16 } })
         let vendored = is_there("$dir/vendor/modules.txt")
+        if vendored { p.copies.push("$dir/vendor/") }
+        // Its siblings in a workspace are there as they are.
+        let (kin, moved) = go_kin(dir, root, manifests)
         let miss: u64 = 0
         for r in m.needed {
             let path = r.0.clone()
             let ver = r.1.clone()
-            let at = ""
-            for s in m.replaces { if s.0 == r.0 {
+            let at = kin.lookup_str(r.0) ?? ""
+            let subs = m.replaces.clone()
+            for s in moved { subs.push(s.clone()) }
+            for s in subs { if s.0 == r.0 {
                 if s.1.starts_with(".") || s.1.starts_with("/") { at = if s.1.starts_with("/") { s.1.clone() } else { normal("$dir/${s.1}") } }
                 else { path = s.1.clone(); ver = s.2.clone() }
             } }
@@ -224,6 +269,38 @@ pub fn crate_allows(req: str, ver: str) -> bool {
     early
 }
 
+/// The workspace a package in `dir` belongs to: the nearest above it.
+fn near(spaces: Vec<(str, toml.Value)>, dir: str) -> Option<toml.Value> {
+    let best: Option<toml.Value> = .None
+    let long: u64 = 0
+    for s in spaces { if under(dir, s.0) && s.0.len() >= long { long = s.0.len(); best = .Some(s.1.clone()) } }
+    best
+}
+
+/// Where cargo has checked out the crate `name` of the repository `url`, and that checkout's root. Without
+/// a commit in the lock file only the one there is can be meant.
+fn git_crate(home: str, url: str, name: str, commits: Vec<(str, str)>) -> (str, str) needs { std.sys.Fs } {
+    let repo = base_of(if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() })
+    if repo.ends_with(".git") { repo = repo[0..repo.len() - 4].clone() }
+    let trees: Vec<str> = []
+    for n in names_in("$home/git/checkouts") {
+        // The rest is a hash of the address.
+        if !n.starts_with("$repo-") || n[repo.len() + 1..].contains("-") { continue }
+        for c in names_in("$home/git/checkouts/$n") { if commits.len() == 0 || commits.any({ x => x.1.starts_with(c) }) { trees.push("$home/git/checkouts/$n/$c") } }
+    }
+    if trees.len() != 1 { return ("", "") }
+    let todo: Vec<(str, u64)> = [(trees[0].clone(), 0)]
+    let i: u64 = 0
+    while i < todo.len() && i < 400 {
+        let (d, deep) = todo[i].clone()
+        i += 1
+        let t: Option<toml.Value> = try toml.parse(slurp("$d/Cargo.toml") ?? "")
+        if t is .Some(v) { if v.get("package") is .Some(k) && ts(k, "name") == name { return (d, trees[0].clone()) } }
+        if deep < 4 { for n in names_in(d) { if !n.contains(".") && n != "src" && n != "target" { todo.push(("$d/$n", deep + 1)) } } }
+    }
+    ("", "")
+}
+
 /// `name-1.2.3` in two.
 fn crate_dir(d: str) -> Option<(str, str)> {
     let s = std.bytes.of_str(d)
@@ -239,17 +316,26 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
     // Name to locked versions, from the nearest lock file.
     let lock: Map<str, Vec<str>> = Map.new()
     let docs: Vec<(str, toml.Value)> = []
-    let ws: Option<toml.Value> = .None
+    // Workspaces by directory: a member inherits from the nearest one above it.
+    let spaces: Vec<(str, toml.Value)> = []
+    // Directories of vendored crates.
+    let shelves: Vec<str> = []
+    // Name and commit of what comes from git.
+    let commits: Map<str, Vec<(str, str)>> = Map.new()
+    let settings = ["$root/.cargo/config.toml", "$root/.cargo/config"]
+    for c in settings { let v = toml.parse(slurp(c) ?? continue) ?? continue; if v.get("source") is .Some(s) { for e in table_entries(s) { let d = ts(e.value, "directory"); if d != "" { py_add_dir(mut shelves, if d.starts_with("/") { d } else { normal("$root/$d") }) } } } }
     for f in manifests {
         if base_of(f) != "Cargo.toml" { continue }
+        if is_there("${dir_of(f)}/.cargo-checksum.json") { py_add_dir(mut shelves, dir_of(dir_of(f))); continue }
         let v = toml.parse(slurp(f) ?? continue) ?? continue
-        if v.get("workspace") is .Some(w) && ws is .None { ws = .Some(w.clone()) }
+        if v.get("workspace") is .Some(w) { spaces.push((dir_of(f), w.clone())) }
         docs.push((dir_of(f), v))
         if move slurp("${dir_of(f)}/Cargo.lock") is .Some(t) {
             let name = ""
             for l in std.text.split(t, "\n") {
                 if l.starts_with("name = ") { name = in_quotes(l) }
-                if l.starts_with("version = ") && name != "" { lock.push_entry(name.clone(), in_quotes(l)); name = "" }
+                if l.starts_with("version = ") && name != "" { lock.push_entry(name.clone(), in_quotes(l)) }
+                if l.starts_with("source = \"git+") { let w = std.text.split(in_quotes(l), "#"); if w.len() == 2 { commits.push_entry(name.clone(), (w[0].clone(), w[1].clone())) } }
             }
         }
     }
@@ -259,6 +345,10 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
     // The versions of each crate that are unpacked here, and where.
     let here: Map<str, Vec<(str, str)>> = Map.new()
     for n in names_in("$home/registry/src") { for c in names_in("$home/registry/src/$n") { if crate_dir(c) is .Some(k) { here.push_entry(k.0.clone(), (k.1.clone(), "$home/registry/src/$n/$c")) } } }
+    for s in shelves { for c in names_in(s) {
+        let t = toml.parse(slurp("$s/$c/Cargo.toml") ?? continue) ?? continue
+        if t.get("package") is .Some(k) { here.push_entry(ts(k, "name"), (ts(k, "version"), "$s/$c")) }
+    } }
     let local: Map<str, str> = Map.new()
     for d in docs { if d.1.get("package") is .Some(k) { local.insert(ts(k, "name"), d.0.clone()) } }
     let miss: Set<str> = Set.new()
@@ -267,7 +357,7 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
     let done: Set<str> = Set.new()
     let mods: Map<str, str> = Map.new()
     let versions: Map<str, str> = Map.new()
-    for d in docs { if d.1.get("package") is .Some(k) { versions.insert(ts(k, "name"), inherited(k, ws, "version")) } }
+    for d in docs { if d.1.get("package") is .Some(k) { versions.insert(ts(k, "name"), inherited(k, near(spaces, d.0), "version")) } }
     // What `[patch]` puts in the place of a crate from somewhere we do not look.
     let patched: Set<str> = Set.new()
     for d in docs { if d.1.get("patch") is .Some(x) { for reg in table_entries(x) { for e in table_entries(reg.value) { if ts(e.value, "path") == "" { patched.insert(if ts(e.value, "package") != "" { ts(e.value, "package") } else { e.key.clone() }) } } } } }
@@ -277,6 +367,7 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
         let dir = docs[i].0.clone()
         let v = docs[i].1.clone()
         let outside = i >= first
+        let ws = near(spaces, dir)
         i += 1
         let pk = v.get("package") ?? continue
         let name = mods.lookup_str(dir) ?? ts(pk, "name")
@@ -320,6 +411,12 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
                         if best == "" || cmp_version(best, x.0) == .Less { best = x.0.clone(); at = x.1.clone() }
                     }
                 }
+                if at == "" && path == "" && ts(spec, "git") != "" {
+                    let (d, top) = git_crate(home, ts(spec, "git"), real, commits.lookup_str(real) ?? [])
+                    at = d
+                    best = "git"
+                    if top != "" && !spaces.any({ s => s.0 == top }) { let t: Option<toml.Value> = try toml.parse(slurp("$top/Cargo.toml") ?? ""); if t is .Some(v) { if v.get("workspace") is .Some(w) { spaces.push((top.clone(), w.clone())) } } }
+                }
                 if at == "" { deps.push(Alias { name: alias, to: "$real@$ver" }); if !outside { miss.insert(real) }; continue }
                 if mods.lookup_str(at) is .Some(m) { deps.push(Alias { name: alias, to: m }); continue }
                 let m = if done.contains(real) || local.contains_str(real) { "$real@$best" } else { real.clone() }
@@ -333,7 +430,7 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
         let lib = if v.get("lib") is .Some(l) { ts(l, "path") } else { "" }
         let rootf = ""
         for c in [if lib != "" { "$dir/$lib" } else { "$dir/src/lib.rs" }, "$dir/src/main.rs"] { if rootf == "" && is_there(c) { rootf = c.clone() } }
-        p.mods.push(Module { lang: .Rust, name, dir: dir.clone(), root: rootf, version: inherited(pk, ws, "version"), edition: std.text.parse_u64(ed) ?? 2015, external: !under(dir, root), deps })
+        p.mods.push(Module { lang: .Rust, name, dir: dir.clone(), root: rootf, version: inherited(pk, ws, "version"), edition: std.text.parse_u64(ed) ?? 2015, external: !under(dir, root) || shelves.contains(dir_of(dir)), deps })
     }
     // The standard library's sources, when the component is installed.
     let tc = "$home/../.rustup/toolchains"
