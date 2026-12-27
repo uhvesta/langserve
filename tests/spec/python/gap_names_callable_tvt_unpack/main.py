@@ -7,5 +7,6 @@ RetT = TypeVar("RetT")
 
 def run(fn: Callable[[*PosArgsT], Awaitable[RetT]], *args: *PosArgsT) -> Callable[[*PosArgsT], Awaitable[RetT]]:
     f = fn
+#   ^ type: variable f: (*PosArgsT) -> Awaitable[RetT]
     print(f)
     return f

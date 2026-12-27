@@ -755,9 +755,21 @@ priv fn Q.rs_const_atom(mut q: Q, cx: RsCx, a: u64, b: u64, depth: u32) -> (Opti
         let j = a
         if is_punct(cx.toks[j], PATHSEP) { j += 1 }
         if j >= b || cx.toks[j].kind != T_IDENT { return (.None, a) }
+        let last_h = cx.toks[j].h
         j += 1
-        while j + 1 < b && is_punct(cx.toks[j], PATHSEP) && cx.toks[j + 1].kind == T_IDENT { j += 2 }
-        return (q.rs_const_path_val(cx, a, j), j)
+        while j + 1 < b && is_punct(cx.toks[j], PATHSEP) && cx.toks[j + 1].kind == T_IDENT { last_h = cx.toks[j + 1].h; j += 2 }
+        // `size_of::<T>()` / `core::mem::size_of::<T>()` / `align_of::<T>()`
+        if (last_h == hash(b"size_of") || last_h == hash(b"align_of")) && j + 1 < b && is_punct(cx.toks[j], PATHSEP) && is_punct(cx.toks[j + 1], LT) {
+            let e = past_angles(cx.toks, j + 1)
+            if e + 1 < b && is_punct(cx.toks[e], LP) && is_punct(cx.toks[e + 1], RP) {
+                let saved_holes = q.rs.holes
+                q.rs.holes = false
+                let ty = q.rs_low(cx, j + 2, e - 1)
+                q.rs.holes = saved_holes
+                return (q.rs_size_of(ty, last_h == hash(b"align_of")), e + 2)
+            }
+        }
+        return (q.rs_const_path_val(cx, a, j, depth), j)
     }
     (.None, a)
 }
@@ -796,8 +808,8 @@ priv fn rs_const_apply(op: u8, lhs: u64, rhs: u64) -> Option<u64> {
 }
 
 /// Resolves a plain or associated `K_CONST` path `[a, z)` to its integer value.
-priv fn Q.rs_const_path_val(mut q: Q, cx: RsCx, a: u64, z: u64) -> Option<u64> {
-    if a >= z { return .None }
+priv fn Q.rs_const_path_val(mut q: Q, cx: RsCx, a: u64, z: u64, depth: u32) -> Option<u64> {
+    if a >= z || depth > 12 { return .None }
     let t = cx.toks[a]
     if t.kind != T_IDENT && !is_punct(t, PATHSEP) { return .None }
     let hs: Vec<u32> = []
@@ -812,7 +824,7 @@ priv fn Q.rs_const_path_val(mut q: Q, cx: RsCx, a: u64, z: u64) -> Option<u64> {
     }
     if i != z || hs.len() == 0 { return .None }
     let h = q.rs_hit(cx.file, cx.owner, hs, NS_VAL, rooted)
-    if h.def == DEF_SYM && h.used.to_u64() == hs.len() && q.w.x.sym(h.r).kind == K_CONST { return q.rs_const_item_val(h.r) }
+    if h.def == DEF_SYM && h.used.to_u64() == hs.len() && q.w.x.sym(h.r).kind == K_CONST { return q.rs_const_item_val(h.r, depth + 1) }
     if hs.len() >= 2 && last_sep > a {
         let last_h = hs[hs.len() - 1]
         let saved_holes = q.rs.holes
@@ -823,17 +835,64 @@ priv fn Q.rs_const_path_val(mut q: Q, cx: RsCx, a: u64, z: u64) -> Option<u64> {
         me = q.rs.tab.res(me)
         if q.rs.tab.kind(me) == R_ADT {
             let f = q.rs_assoc_fn(me, last_h, cx.file)
-            if f.k == 1 && f.r.file != NONE && q.w.x.sym(f.r).kind == K_CONST { return q.rs_const_item_val(f.r) }
+            if f.k == 1 && f.r.file != NONE && q.w.x.sym(f.r).kind == K_CONST { return q.rs_const_item_val(f.r, depth + 1) }
         }
     }
     .None
 }
 
-/// The integer value of constant `r` when it is written as a number.
-priv fn Q.rs_const_item_val(mut q: Q, r: Ref) -> Option<u64> {
+/// The integer value of constant `r` when it evaluates to a known constant expression.
+priv fn Q.rs_const_item_val(mut q: Q, r: Ref, depth: u32 = 0) -> Option<u64> {
+    if depth > 12 { return .None }
     let y = q.w.x.sym(r)
     if y.params.len == 0 { return .None }
-    rs_int_value(q.w.x.files[r.file.to_u64()].file.bytes(y.params))
+    let src = q.w.x.files[r.file.to_u64()].file.bytes(y.params).to_vec()
+    if rs_int_value(src) is .Some(v) { return .Some(v) }
+    let toks: Vec<Tok> = []
+    lex(.Rust, src, mut toks)
+    let n = toks.len()
+    if n > 0 && toks[n - 1].kind == T_EOF { n -= 1 }
+    if n == 0 { return .None }
+    let cx = RsCx { toks, src, file: r.file, owner: y.parent }
+    let (v, next) = q.rs_const_climb(cx, 0, n, 1, depth + 1)
+    if v is .Some(x) && next == n { .Some(x) } else { .None }
+}
+
+/// Fixed target-independent `size_of::<T>()` (or `align_of::<T>()` when `align` is true).
+priv fn Q.rs_size_of(mut q: Q, t0: u32, align: bool) -> Option<u64> {
+    let t = q.rs.tab.res(t0)
+    let y = q.rs.tab.at(t)
+    match y.k {
+        R_BOOL => .Some(1)
+        R_CHAR => .Some(4)
+        R_INT => match y.m {
+            0 | 6 => .Some(1)
+            1 | 7 => .Some(2)
+            2 | 8 => .Some(4)
+            3 | 9 => .Some(8)
+            4 | 10 => .Some(16)
+            _ => .None
+        }
+        R_FLOAT => match y.m {
+            0 => .Some(4)
+            1 => .Some(8)
+            2 => .Some(2)
+            3 => .Some(16)
+            _ => .None
+        }
+        R_TUPLE => if y.n == 0 { .Some(if align { 1 } else { 0 }) } else if y.n == 1 { q.rs_size_of(q.rs.tab.arg(t, 0), align) } else { .None }
+        R_ARRAY => {
+            let elem = q.rs_size_of(q.rs.tab.arg(t, 0), align) ?? return .None
+            if align { return .Some(elem) }
+            let lv = q.rs.tab.at(q.rs.tab.res(q.rs.tab.arg(t, 1)))
+            if lv.k != R_CONST { return .None }
+            let nm = q.rs.words.lookup(lv.h) ?? return .None
+            let n = rs_int_value(std.bytes.of_str(nm)) ?? return .None
+            let max_u64: u64 = 18446744073709551615
+            if n != 0 && elem > max_u64 / n { .None } else { .Some(elem * n) }
+        }
+        _ => .None
+    }
 }
 
 /// The type a path names, and the token after it.

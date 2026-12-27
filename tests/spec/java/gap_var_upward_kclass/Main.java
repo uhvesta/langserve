@@ -11,6 +11,7 @@ class Main {
 
     static void f(Object value) {
         var kc = getKClass(value.getClass());
+//          ^ type: KClass<?>
         if (kc.isValue()) {}
     }
 }

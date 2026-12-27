@@ -4,4 +4,5 @@ from typing import Any
 
 def merge(preopts: dict[Any, Any | None], **options: Any) -> dict[Any, Any]:
     merged = dict(preopts, **options)
+#   ^ type: variable merged: dict[str, ? | None]
     return merged
