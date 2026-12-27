@@ -15,8 +15,14 @@ means to that, not the aim. When choosing work, ask whether it makes an answer a
    are three different answers, and the reader must see which one it is.
 3. **At once.** First answers before the project is read, better ones as it goes on, never one that is taken back.
 4. **Three modes**: efficient (least memory), balanced, instant (fastest at any cost).
-5. **Errors of the compiler.** Never say that good code is broken. Finding more mistakes comes last, except where it costs nothing
-   because the types are there already.
+5. **Full type checking**, only once 1 to 4 are fully working. Until then nobody works on finding more mistakes (borrow checker, item
+   rules, constants, exhaustiveness, planted mistakes). What there is stays: inference needs it. It never says that good code is broken.
+
+Fully working means, for every language and on real projects:
+- definitions, types, uses, implementations and call hierarchy measured against the compiler, and the same;
+- how code fails measured, with nothing wrong and what is unknown marked as such;
+- the first right hover near instant in a project never opened before, and no answer taken back;
+- no false error on good code.
 
 ## How it is measured
 - `python3 tests/errors/score.py build/langserve tests/spec/<lang>`: small cases; `verify.py` there checks the cases themselves against
