@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Compare langserve C/C++ definitions, fields, parameters & types against clang/clang++ -ast-dump=json.
+"""Compare langserve C/C++/Swift definitions, fields/properties, parameters & types against clang/clang++/swiftc AST.
 
 Usage:
-    python3 tools/cfamily_compare.py <langserve-bin> <repo-root> [max-files] [--lang auto|c|cpp] [--std c++17|c++20] [--files f1,f2,...] [--define NAME[=VAL]]
+    python3 tools/cfamily_compare.py <langserve-bin> <repo-root> [max-files] [--lang auto|c|cpp|swift] [--std c++17|c++20] [--files f1,f2,...] [--define NAME[=VAL]]
 """
 import argparse
 import json
 import os
 import re
 import resource
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
@@ -20,6 +22,8 @@ C_SRC_EXTS = (".c",)
 C_HDR_EXTS = (".h",)
 CPP_SRC_EXTS = (".cc", ".cpp", ".cxx")
 CPP_HDR_EXTS = (".hh", ".hpp", ".hxx", ".h")
+
+SWIFT_EXTS = (".swift",)
 
 TYPE_KEYWORDS = {
     "void", "char", "short", "int", "long", "float", "double",
@@ -31,7 +35,7 @@ TYPE_KEYWORDS = {
 
 DESCRIBE_HDR_RE = re.compile(
     r"^(function|method|constructor|destructor|struct|class|union|enum|"
-    r"interface|trait|field|variable|const|type|macro|namespace)\s+(\S+)\s+(\S+):(\d+):(\d+)\s*$"
+    r"interface|trait|impl|variant|field|variable|constant|const|type|macro|namespace|module)\s+(\S+)\s+(.+?):(\d+):(\d+)\s*$"
 )
 
 
@@ -53,6 +57,7 @@ def norm_ty(s: str) -> str:
         s = s.replace("* *", "**")
     s = re.sub(r"\(\s*(\*+)\s*\)", r"(\1)", s)
     s = re.sub(r"\(\s*(\*+)", r"(\1", s)
+    s = re.sub(r"\(\s+", "(", s)
     s = re.sub(r"\*\s+\(\*", "*(", s)
     s = re.sub(r"(\w)\(\*", r"\1 (*", s)
     s = re.sub(r"(\(\*+\))\s+\(", r"\1(", s)
@@ -95,13 +100,75 @@ def expand_typedefs(t: str, typedef_map: Dict[str, str], max_iters: int = 4) -> 
     return t
 
 
-def types_equal(want: str, got: str, typedef_map: Dict[str, str]) -> bool:
+_STDINT_BASE = {
+    "uint8_t": "unsigned char",
+    "int8_t": "signed char",
+    "uint16_t": "unsigned short",
+    "int16_t": "short",
+    "uint32_t": "unsigned int",
+    "int32_t": "int",
+    "size_t": "unsigned long",
+}
+
+_STDINT_MAPS = (
+    {**_STDINT_BASE, "uint64_t": "unsigned long", "int64_t": "long"},
+    {**_STDINT_BASE, "uint64_t": "unsigned long long", "int64_t": "long long"},
+)
+
+_STDINT_RE = re.compile(r"\b(" + "|".join(sorted({k for m in _STDINT_MAPS for k in m})) + r")\b")
+
+
+def norm_swift_ty(s: str) -> str:
+    if not s:
+        return ""
+    s = re.sub(r"\s+", " ", s.strip())
+    s = re.sub(r"\bSwift\.", "", s)
+    s = re.sub(r"\s+([?!])", r"\1", s)
+    s = re.sub(r"\s*<\s*", "<", s)
+    s = re.sub(r"(?<!-)\s*>", ">", s)
+    s = re.sub(r"\s*->\s*", " -> ", s)
+    s = re.sub(r"\[\s+", "[", s)
+    s = re.sub(r"\s+\]", "]", s)
+    s = re.sub(r"\(\s+", "(", s)
+    s = re.sub(r"\s+\)", ")", s)
+    s = re.sub(r"\s*,\s*", ", ", s)
+    s = re.sub(r"\s*:\s*", ": ", s)
+    s = re.sub(r"\s*\.\s*", ".", s)
+    s = re.sub(r"\b(some|any)\s+", r"\1 ", s)
+    s = re.sub(r"\)\s*throws\s*\(\s*", ") throws(", s)
+    s = re.sub(r"\)\s*throws\s*->", ") throws ->", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if s == "()":
+        return "Void"
+    s = re.sub(r"->\s*\(\)\s*$", "-> Void", s)
+    return s
+
+
+def types_equal(want: str, got: str, typedef_map: Dict[str, str], lang: str = "c") -> bool:
+    if lang == "swift":
+        want_n = norm_swift_ty(want)
+        got_n = norm_swift_ty(got)
+        return want_n == got_n
+
     want_n = norm_ty(want)
     got_n = norm_ty(got)
     if got_n == want_n:
         return True
     if typedef_map and (re.search(r"\(\*+\)", want_n) or re.search(r"\(\*+\)", got_n)):
-        return expand_typedefs(want_n, typedef_map) == expand_typedefs(got_n, typedef_map)
+        w_exp = expand_typedefs(want_n, typedef_map)
+        g_exp = expand_typedefs(got_n, typedef_map)
+        if w_exp == g_exp:
+            return True
+    else:
+        w_exp = want_n
+        g_exp = got_n
+
+    if _STDINT_RE.search(w_exp) or _STDINT_RE.search(g_exp):
+        for m in _STDINT_MAPS:
+            w2 = norm_ty(_STDINT_RE.sub(lambda mo: m[mo.group(1)], w_exp))
+            g2 = norm_ty(_STDINT_RE.sub(lambda mo: m[mo.group(1)], g_exp))
+            if w2 == g2:
+                return True
     return False
 
 
@@ -165,24 +232,52 @@ def split_top_level_args(param_str: str) -> List[str]:
     depth_paren = 0
     depth_angle = 0
     depth_bracket = 0
+    depth_brace = 0
+    in_str = False
+    escaped = False
+    prev = ""
     for ch in param_str:
-        if ch == "(":
+        if in_str:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            prev = ch
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
             depth_paren += 1
         elif ch == ")":
             depth_paren = max(0, depth_paren - 1)
         elif ch == "<":
             depth_angle += 1
-        elif ch == ">":
+        elif ch == ">" and prev != "-":
             depth_angle = max(0, depth_angle - 1)
         elif ch == "[":
             depth_bracket += 1
         elif ch == "]":
             depth_bracket = max(0, depth_bracket - 1)
-        elif ch == "," and depth_paren == 0 and depth_angle == 0 and depth_bracket == 0:
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif (
+            ch == ","
+            and depth_paren == 0
+            and depth_angle == 0
+            and depth_bracket == 0
+            and depth_brace == 0
+        ):
             parts.append("".join(cur).strip())
             cur = []
+            prev = ch
             continue
         cur.append(ch)
+        prev = ch
     tail = "".join(cur).strip()
     if tail:
         parts.append(tail)
@@ -517,10 +612,37 @@ def _strip_wrapper_macros(decl: str) -> str:
     return s
 
 
-def _extract_decl_ident(decl: str, is_field: bool = False) -> Optional[str]:
+_SWIFT_DECL_PREFIX_RE = re.compile(
+    r"^(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s*|"
+    r"(?:public|private|internal|fileprivate|open|package|static|class|final|override|"
+    r"mutating|nonmutating|weak|unowned(?:\([^)]*\))?|lazy|required|convenience|"
+    r"indirect|nonisolated|isolated|distributed|consuming|borrowing|async|reasync|"
+    r"prefix|postfix|infix|optional|dynamic)\s+)*"
+)
+
+
+def _strip_swift_prefixes(decl: str) -> str:
+    return _SWIFT_DECL_PREFIX_RE.sub("", decl.strip(), count=1).strip()
+
+
+def _extract_decl_ident(decl: str, is_field: bool = False, is_swift: bool = False) -> Optional[str]:
     if decl.startswith("#define "):
         m = re.match(r"#define\s+([A-Za-z_]\w*)", decl)
         return m.group(1) if m else None
+    if is_swift:
+        s = _strip_swift_prefixes(decl)
+        m_init = re.match(r"^(init|deinit|subscript)\b", s)
+        if m_init:
+            return m_init.group(1)
+        m_kw = re.match(r"^(?:func|let|var|typealias|associatedtype|case)\s+`?([A-Za-z_]\w*)`?", s)
+        if m_kw:
+            return m_kw.group(1)
+        m_op = re.match(r"^func\s+([/=+\-!*\%<>&|^~?.]+)(?=\s*[(<])", s)
+        if m_op:
+            return m_op.group(1)
+        m_op2 = re.match(r"^func\s+([^\s(`\"]+?)(?=\s*[(<])", s)
+        if m_op2:
+            return m_op2.group(1)
     decl = re.sub(r"\bOF\s*\(\(", "(", decl)
     fp_pat = r"^[^(]*\(\s*(?:[A-Za-z_]\w*\s+)?\*+\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\)\s*\("
     fp = re.match(fp_pat, decl)
@@ -530,16 +652,36 @@ def _extract_decl_ident(decl: str, is_field: bool = False) -> Optional[str]:
     fp = re.match(fp_pat, decl)
     if fp:
         return fp.group(1)
-    if is_field:
-        # Bitfields use single `:`; avoid splitting `::`
-        head = re.split(r"[\(\[=;\{]|(?<!:):(?!:)", decl, maxsplit=1)[0].strip()
+    if is_field or is_swift:
+        # Bitfields / Swift annotations use single `:`; avoid splitting `::`
+        head = re.split(r"[\(\[=;\{<]|(?<!:):(?!:)", decl, maxsplit=1)[0].strip()
     else:
         head = re.split(r"[\(\[=;\{]", decl, maxsplit=1)[0].strip()
     ids = re.findall(r"[A-Za-z_]\w*", head)
     return ids[-1] if ids else None
 
 
-def ls_outline(bin_path: str, root: str, rel_file: str) -> Tuple[Dict[str, str], Dict[str, Set[str]]]:
+def _has_top_level_paren_before_eq(decl: str) -> bool:
+    dp = da = db = 0
+    for ch in decl:
+        if ch == "<":
+            da += 1
+        elif ch == ">" and da > 0:
+            da -= 1
+        elif ch == "[":
+            db += 1
+        elif ch == "]" and db > 0:
+            db -= 1
+        elif ch == "=" and dp == 0 and da == 0 and db == 0:
+            return False
+        elif ch == ":" and dp == 0 and da == 0 and db == 0:
+            return False
+        elif ch == "(":
+            return True
+    return False
+
+
+def ls_outline(bin_path: str, root: str, rel_file: str, is_swift: bool = False) -> Tuple[Dict[str, str], Dict[str, Set[str]]]:
     env = dict(os.environ, LANGSERVE_NO_CACHE="1")
     p = subprocess.run(
         [bin_path, "--root", root, "ask", "outline", f"file={rel_file}"],
@@ -571,33 +713,57 @@ def ls_outline(bin_path: str, root: str, rel_file: str) -> Tuple[Dict[str, str],
                 syms[m.group(1)] = "macro"
             continue
 
-        # Check if this line opens a record/class/union/enum/namespace scope
-        rec_m = re.search(r"\b(struct|class|union)\s+([A-Za-z_]\w*)\b", decl)
+        # Check if this line opens a record/class/union/enum/namespace/protocol/actor/extension scope
+        rec_pat = (
+            r"\b(struct|class|union|protocol|actor|extension)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\b"
+            if is_swift
+            else r"\b(struct|class|union)\s+([A-Za-z_]\w*)\b"
+        )
+        rec_m = re.search(rec_pat, decl)
         enum_m = re.search(r"\benum(?:\s+class)?\s+([A-Za-z_]\w*)\b", decl)
         ns_m = re.match(r"^namespace\s+([A-Za-z_]\w*)\b", decl)
-        is_func_sig = "(" in decl and not re.match(r"^[^(]*\(\s*(?:[A-Za-z_]\w*\s+)?\*+[^)]*\)\s*\(", decl)
+        swift_non_type_decl = False
+        if is_swift:
+            s_clean = _strip_swift_prefixes(decl)
+            if re.match(r"^(?:let|var|typealias|associatedtype|case)\b", s_clean):
+                is_func_sig = False
+                swift_non_type_decl = True
+            elif re.match(r"^(?:func|init|deinit|subscript)\b", s_clean):
+                is_func_sig = True
+                swift_non_type_decl = True
+            else:
+                is_func_sig = _has_top_level_paren_before_eq(decl)
+        else:
+            is_func_sig = "(" in decl and not re.match(r"^[^(]*\(\s*(?:[A-Za-z_]\w*\s+)?\*+[^)]*\)\s*\(", decl)
 
         if ns_m:
             stack.append((indent, "namespace", ns_m.group(1)))
             syms[ns_m.group(1)] = "sym"
             continue
 
-        if rec_m and not is_func_sig and "*" not in decl.split(rec_m.group(2), 1)[0]:
+        if rec_m and not is_func_sig and not swift_non_type_decl and "*" not in decl.split(rec_m.group(2), 1)[0]:
             # Careful: `struct cJSON *next` inside a struct is a field, not a new record!
             # Only treat as record header if `struct X` is not followed by `*` or a field name
             after = decl[rec_m.end() :].strip()
-            if not after or after.startswith((":", "final", "{")):
+            valid_after = (":", "<", "{", "final", "where") if is_swift else (":", "final", "{")
+            if not after or after.startswith(valid_after):
                 rname = rec_m.group(2)
                 syms[rname] = "sym"
+                if stack and stack[-1][1] == "record":
+                    syms[f"{stack[-1][2]}.{rname}"] = "sym"
                 record_fields.setdefault(rname, set())
                 stack.append((indent, "record", rname))
                 continue
 
-        if enum_m and not is_func_sig:
+        if enum_m and not is_func_sig and not swift_non_type_decl:
             after = decl[enum_m.end() :].strip()
-            if not after or after.startswith((":", "{")):
+            valid_enum_after = (":", "<", "{", "where") if is_swift else (":", "{")
+            if not after or after.startswith(valid_enum_after):
                 ename = enum_m.group(1)
                 syms[ename] = "sym"
+                if stack and stack[-1][1] in ("record", "enum"):
+                    syms[f"{stack[-1][2]}.{ename}"] = "sym"
+                record_fields.setdefault(ename, set())
                 stack.append((indent, "enum", ename))
                 continue
 
@@ -606,24 +772,40 @@ def ls_outline(bin_path: str, root: str, rel_file: str) -> Tuple[Dict[str, str],
 
         if in_record:
             if not is_func_sig:
-                fname = _extract_decl_ident(decl, is_field=True)
+                fname = _extract_decl_ident(decl, is_field=True, is_swift=is_swift)
                 if fname:
                     record_fields[stack[-1][2]].add(fname)
                     syms[f"{stack[-1][2]}.{fname}"] = "field"
+                    if is_swift:
+                        syms[fname] = syms.get(fname, "field")
             else:
-                mname = _extract_decl_ident(decl, is_field=False)
+                mname = _extract_decl_ident(decl, is_field=False, is_swift=is_swift)
                 if mname:
                     syms[mname] = "sym"
                     syms[f"{stack[-1][2]}.{mname}"] = "sym"
             continue
 
         if in_enum:
-            ename = _extract_decl_ident(decl, is_field=True)
-            if ename:
-                syms[ename] = "enum_val"
+            if is_swift and is_func_sig:
+                mname = _extract_decl_ident(decl, is_field=False, is_swift=True)
+                if mname:
+                    syms[mname] = "sym"
+                    syms[f"{stack[-1][2]}.{mname}"] = "sym"
+            elif is_swift and re.match(r"^(?:let|var|typealias)\b", _strip_swift_prefixes(decl)):
+                fname = _extract_decl_ident(decl, is_field=True, is_swift=True)
+                if fname:
+                    record_fields[stack[-1][2]].add(fname)
+                    syms[f"{stack[-1][2]}.{fname}"] = "field"
+                    syms[fname] = syms.get(fname, "field")
+            else:
+                ename = _extract_decl_ident(decl, is_field=True, is_swift=is_swift)
+                if ename:
+                    syms[ename] = "enum_val"
+                    if is_swift:
+                        syms[f"{stack[-1][2]}.{ename}"] = "enum_val"
             continue
 
-        ident = _extract_decl_ident(decl, is_field=False)
+        ident = _extract_decl_ident(decl, is_field=False, is_swift=is_swift)
         if ident:
             syms[ident] = "sym"
             # Also record Class::method if present
@@ -658,20 +840,12 @@ class DescribeBlock:
     ty: str
 
 
-def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str) -> List[DescribeBlock]:
-    env = dict(os.environ, LANGSERVE_NO_CACHE="1")
-    p = subprocess.run(
-        [bin_path, "--root", root, "ask", "describe", f"symbol={symbol}", f"file={rel_file}"],
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    if p.returncode != 0 or not p.stdout.strip():
-        return []
+def _parse_describe_output(stdout: str, lang: str) -> Tuple[List[DescribeBlock], bool]:
     blocks: List[DescribeBlock] = []
     cur: Optional[DescribeBlock] = None
     in_sig = False
     sig_lines: List[str] = []
+    truncated = False
 
     def finish():
         nonlocal cur, in_sig, sig_lines
@@ -682,7 +856,7 @@ def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str) -> List[De
         in_sig = False
         sig_lines = []
 
-    for line in p.stdout.splitlines():
+    for line in stdout.splitlines():
         hm = DESCRIBE_HDR_RE.match(line.strip())
         if hm:
             finish()
@@ -700,15 +874,70 @@ def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str) -> List[De
         if cur is None:
             continue
         if line.startswith("type: "):
-            cur.ty = norm_ty(line[6:].strip())
+            raw_t = line[6:].strip()
+            cur.ty = norm_swift_ty(raw_t) if lang == "swift" else norm_ty(raw_t)
             in_sig = False
         elif line.startswith(("doc:", "noexcept", "throws:")):
+            in_sig = False
+        elif re.match(r"^\(\d+ more declarations share the name", line.strip()):
+            truncated = True
             in_sig = False
         elif not line.strip():
             in_sig = False
         elif in_sig:
             sig_lines.append(line.strip())
     finish()
+    return blocks, truncated
+
+
+def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str, lang: str = "c") -> List[DescribeBlock]:
+    env = dict(os.environ, LANGSERVE_NO_CACHE="1")
+    p = subprocess.run(
+        [bin_path, "--root", root, "ask", "describe", f"symbol={symbol}", f"file={rel_file}"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if p.returncode != 0 or not p.stdout.strip():
+        return []
+    blocks, truncated = _parse_describe_output(p.stdout, lang)
+    if truncated:
+        sp = subprocess.run(
+            [bin_path, "--root", root, "ask", "search_symbols", f"query={symbol}", f"path={rel_file}", "limit=200"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if sp.returncode == 0 and sp.stdout.strip():
+            seen_lines = {b.line for b in blocks}
+            norm_rel = os.path.normpath(rel_file)
+            is_qual = ("." in symbol) or ("::" in symbol)
+            for sline in sp.stdout.splitlines():
+                sm = re.match(r"^\S+\s+(\S+)\s+(.+?):(\d+):(\d+):", sline.strip())
+                if not sm:
+                    continue
+                sym_name, mfile, ln_s, col_s = sm.group(1), sm.group(2), sm.group(3), sm.group(4)
+                if os.path.normpath(mfile) != norm_rel:
+                    continue
+                if is_qual:
+                    if sym_name != symbol:
+                        continue
+                else:
+                    if sym_name.split(".")[-1].split("::")[-1] != symbol:
+                        continue
+                ln = int(ln_s)
+                if ln in seen_lines:
+                    continue
+                seen_lines.add(ln)
+                lp = subprocess.run(
+                    [bin_path, "--root", root, "ask", "describe", f"file={rel_file}", f"line={ln}", f"column={col_s}"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                if lp.returncode == 0 and lp.stdout.strip():
+                    extra, _ = _parse_describe_output(lp.stdout, lang)
+                    blocks.extend(extra)
     return blocks
 
 
@@ -716,20 +945,37 @@ def detect_lang(root: str, explicit_files: List[str], requested: str) -> str:
     if requested != "auto":
         return requested
     if explicit_files:
+        if all(f.strip().endswith(".swift") for f in explicit_files if f.strip()):
+            return "swift"
         for f in explicit_files:
             if f.endswith((".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx")):
                 return "cpp"
         return "c"
+    has_c = False
+    has_swift = False
     for d in (root, os.path.join(root, "src"), os.path.join(root, "include")):
         if not os.path.isdir(d):
             continue
         for fn in os.listdir(d):
             if fn.endswith((".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx")):
                 return "cpp"
+            if fn.endswith((".c", ".h")):
+                has_c = True
+            if fn.endswith(".swift"):
+                has_swift = True
+    if has_c:
+        return "c"
+    if has_swift:
+        return "swift"
+    # Check recursively for .swift files (e.g. Sources/ArgumentParser subdirectories)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in (".build", ".git", "DerivedData", "Pods")]
+        if any(fn.endswith(".swift") for fn in filenames):
+            return "swift"
     return "c"
 
 
-def discover_files(root: str, is_cpp: bool, explicit_files: List[str], limit: Optional[int]) -> List[str]:
+def discover_files(root: str, lang: str, explicit_files: List[str], limit: Optional[int]) -> List[str]:
     if explicit_files:
         out: List[str] = []
         abs_root = os.path.realpath(root)
@@ -743,7 +989,25 @@ def discover_files(root: str, is_cpp: bool, explicit_files: List[str], limit: Op
                 out.append(f)
         return out
 
-    exts = CPP_SRC_EXTS if is_cpp else C_SRC_EXTS
+    if lang == "swift":
+        in_tests = os.path.basename(os.path.realpath(root)) == "Tests" or "/Tests/" in os.path.realpath(root)
+        found_sw: List[str] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in (".build", ".git", "DerivedData", "Pods")
+                and (in_tests or d != "Tests")
+            )
+            for f in sorted(filenames):
+                if f.endswith(".swift") and f != "Package.swift":
+                    rel = os.path.relpath(os.path.join(dirpath, f), root)
+                    found_sw.append(rel)
+        found_sw.sort()
+        if limit is not None and limit > 0:
+            found_sw = found_sw[:limit]
+        return found_sw
+
+    exts = CPP_SRC_EXTS if lang == "cpp" else C_SRC_EXTS
     found = sorted(
         f for f in os.listdir(root)
         if os.path.isfile(os.path.join(root, f)) and f.endswith(exts) and not f.startswith("test")
@@ -783,6 +1047,17 @@ def pick_cold_symbol_fast(first_path: str, first_file: str) -> str:
         return os.path.splitext(os.path.basename(first_file))[0]
     src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
     src = re.sub(r"//[^\n]*", " ", src)
+    if first_file.endswith(".swift"):
+        for pat in (
+            r"\b(?:protocol|struct|class|enum|actor)\s+([A-Za-z_]\w*)",
+            r"\bfunc\s+([A-Za-z_]\w*)",
+            r"\bextension\s+([A-Za-z_]\w*)",
+            r"\b(?:let|var|typealias)\s+([A-Za-z_]\w*)",
+        ):
+            m = re.search(pat, src)
+            if m:
+                return m.group(1)
+        return os.path.splitext(os.path.basename(first_file))[0]
     lines = [ln for ln in src.splitlines() if not ln.lstrip().startswith("#")]
     cleaned = "\n".join(lines)
     skip = {"if", "for", "while", "switch", "return", "sizeof", "catch", "CJSON_PUBLIC", "ZEXTERN", "defined"}
@@ -793,6 +1068,654 @@ def pick_cold_symbol_fast(first_path: str, first_file: str) -> str:
     for m in re.finditer(r"\b(?:struct|class|enum)\s+([A-Za-z_]\w*)\s*\{", cleaned):
         return m.group(1)
     return os.path.splitext(os.path.basename(first_file))[0]
+
+
+def _strip_swift_param_attrs(head: str) -> str:
+    s = head.strip()
+    while s.startswith("@"):
+        m = re.match(r"^@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*", s)
+        if not m:
+            break
+        pos = m.end()
+        if pos < len(s) and s[pos] == "(":
+            dp = 0
+            in_str = False
+            escaped = False
+            while pos < len(s):
+                ch = s[pos]
+                if in_str:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_str = False
+                elif ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    dp += 1
+                elif ch == ")":
+                    dp -= 1
+                    if dp == 0:
+                        pos += 1
+                        break
+                pos += 1
+        s = s[pos:].strip()
+    return s
+
+
+def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
+    """Extract Swift parameter label/name strings from a langserve describe signature."""
+    s = re.sub(r"\s+", " ", sig).strip()
+    if not s or "(" not in s:
+        return None
+    idx = -1
+    bare = func_name.split(".")[-1] if func_name else ""
+    is_operator = bool(bare and bare != "init" and not re.match(r"^[A-Za-z_]\w*$", bare))
+    if bare == "init":
+        m = re.search(r"\binit[?!]?\s*(?=[<(])", s)
+    elif bare:
+        if is_operator:
+            m = re.search(rf"\bfunc\s+{re.escape(bare)}(?=\s*[(<])\s*", s)
+        else:
+            m = re.search(rf"\bfunc\s+{re.escape(bare)}\b\s*", s)
+    else:
+        m = None
+    if m:
+        pos = m.end()
+        if pos < len(s) and s[pos] == "<":
+            da = 0
+            while pos < len(s):
+                if s[pos] == "<":
+                    da += 1
+                elif s[pos] == ">" and (pos == 0 or s[pos - 1] != "-"):
+                    da -= 1
+                    if da == 0:
+                        pos += 1
+                        break
+                pos += 1
+            while pos < len(s) and s[pos] == " ":
+                pos += 1
+        if pos < len(s) and s[pos] == "(":
+            idx = pos
+    if idx < 0:
+        idx = s.find("(")
+    if idx < 0:
+        return None
+    depth = 0
+    end_idx = -1
+    in_str = False
+    escaped = False
+    for i in range(idx, len(s)):
+        ch = s[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                end_idx = i
+                break
+    if end_idx < 0:
+        return None
+    inner = s[idx + 1 : end_idx].strip()
+    if not inner:
+        return []
+    params: List[str] = []
+    for raw_p in split_top_level_args(inner):
+        p = raw_p.strip()
+        if not p:
+            continue
+        # Strip top-level `= default`
+        dp = da = db = dc = 0
+        eq_pos = -1
+        in_str = False
+        escaped = False
+        for i, ch in enumerate(p):
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                dp += 1
+            elif ch == ")":
+                dp = max(0, dp - 1)
+            elif ch == "<":
+                da += 1
+            elif ch == ">" and (i == 0 or p[i - 1] != "-"):
+                da = max(0, da - 1)
+            elif ch == "[":
+                db += 1
+            elif ch == "]":
+                db = max(0, db - 1)
+            elif ch == "{":
+                dc += 1
+            elif ch == "}":
+                dc = max(0, dc - 1)
+            elif ch == "=" and dp == 0 and da == 0 and db == 0 and dc == 0:
+                eq_pos = i
+                break
+        if eq_pos >= 0:
+            p = p[:eq_pos].strip()
+        # Find top-level `:` separating label(s) from parameter type
+        dp = da = db = dc = 0
+        colon_pos = -1
+        in_str = False
+        escaped = False
+        for i, ch in enumerate(p):
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                dp += 1
+            elif ch == ")":
+                dp = max(0, dp - 1)
+            elif ch == "<":
+                da += 1
+            elif ch == ">" and (i == 0 or p[i - 1] != "-"):
+                da = max(0, da - 1)
+            elif ch == "[":
+                db += 1
+            elif ch == "]":
+                db = max(0, db - 1)
+            elif ch == "{":
+                dc += 1
+            elif ch == "}":
+                dc = max(0, dc - 1)
+            elif ch == ":" and dp == 0 and da == 0 and db == 0 and dc == 0:
+                colon_pos = i
+                break
+        head = _strip_swift_param_attrs(p[:colon_pos].strip() if colon_pos >= 0 else p)
+        toks = re.findall(r"[A-Za-z_]\w*", head)
+        if len(toks) >= 2:
+            ext, internal = toks[-2], toks[-1]
+            params.append(internal if ext == internal else f"{ext} {internal}")
+        elif len(toks) == 1:
+            if is_operator and toks[0] != "_":
+                params.append(f"_ {toks[0]}")
+            else:
+                params.append(toks[0])
+        else:
+            params.append("")
+    return params
+
+
+_SWIFT_SEXPR_TOK_RE = re.compile(
+    r"\(|\)"
+    r"|([A-Za-z_][A-Za-z0-9_]*)=(\"(?:[^\"\\]*(?:\\.[^\"\\]*)*)\"|\[[^\]\n]*\]|\(|[^\s()\"\[\]]*)"
+    r"|\"([^\"\\]*(?:\\.[^\"\\]*)*)\""
+    r"|\[[^\]\n]*\]"
+    r"|[^\s()\"\[\]]+"
+)
+
+
+def parse_swift_ast_sexprs(text: str, target_paths: Optional[Set[str]] = None) -> List[list]:
+    """Balanced-parenthesis S-expression parser for `swiftc -dump-ast` output."""
+    chunks = re.split(r"(?=^\(source_file\s)", text, flags=re.M)
+    roots: List[list] = []
+    for chunk in chunks:
+        if not chunk.startswith("(source_file"):
+            continue
+        if target_paths is not None:
+            m_sf = re.match(r'^\(source_file\s+"([^"]+)"', chunk)
+            if m_sf and os.path.realpath(m_sf.group(1)) not in target_paths:
+                continue
+        stack: List[list] = []
+        chunk_roots: List[list] = []
+        for m in _SWIFT_SEXPR_TOK_RE.finditer(chunk):
+            s = m.group(0)
+            if s == "(":
+                node: list = []
+                if stack:
+                    stack[-1].append(node)
+                else:
+                    chunk_roots.append(node)
+                stack.append(node)
+            elif s == ")":
+                if stack:
+                    stack.pop()
+            elif not stack:
+                continue
+            elif m.group(1) is not None:
+                k = m.group(1)
+                v = m.group(2)
+                if v == "(":
+                    stack[-1].append(("K_OPEN", k))
+                    node = []
+                    stack[-1].append(node)
+                    stack.append(node)
+                else:
+                    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                        v = v[1:-1]
+                    stack[-1].append(("KV", k, v))
+            elif m.group(3) is not None:
+                stack[-1].append(("STR", m.group(3)))
+            else:
+                stack[-1].append(("ATOM", s))
+        roots.extend(chunk_roots)
+    return roots
+
+
+def _sw_tag(node: list) -> str:
+    if node and isinstance(node[0], tuple) and node[0][0] == "ATOM":
+        return node[0][1]
+    return ""
+
+
+def _sw_has_atom(node: list, atom: str) -> bool:
+    return any(isinstance(x, tuple) and x[0] == "ATOM" and x[1] == atom for x in node[1:])
+
+
+def _sw_strs(node: list) -> List[str]:
+    return [x[1] for x in node[1:] if isinstance(x, tuple) and x[0] == "STR"]
+
+
+def _sw_kv(node: list, key: str) -> Optional[str]:
+    for x in node[1:]:
+        if isinstance(x, tuple) and x[0] == "KV" and x[1] == key:
+            return x[2]
+    return None
+
+
+def _sw_children(node: list) -> List[list]:
+    return [x for x in node[1:] if isinstance(x, list)]
+
+
+def _sw_line(node: list) -> int:
+    rng = _sw_kv(node, "range")
+    if rng:
+        m = re.search(r":(\d+):(\d+)\s*-", rng)
+        if m:
+            return int(m.group(1))
+    loc = _sw_kv(node, "location")
+    if loc:
+        m = re.search(r":(\d+):(\d+)$", loc)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def _sw_strip_fn_layer(s: str) -> Optional[str]:
+    s = s.strip()
+    if not s.startswith("("):
+        return None
+    depth = 0
+    end = -1
+    for i, ch in enumerate(s):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    if end < 0:
+        return None
+    rest = s[end + 1 :].strip()
+    # Skip effects (`async`, `throws`, `throws(...)`, `rethrows`) at top level before `->`
+    dp = da = 0
+    for i in range(len(rest) - 1):
+        ch = rest[i]
+        if ch == "(":
+            dp += 1
+        elif ch == ")":
+            dp = max(0, dp - 1)
+        elif ch == "<":
+            da += 1
+        elif ch == ">" and not (i > 0 and rest[i - 1] == "-"):
+            da = max(0, da - 1)
+        if ch == "-" and rest[i + 1] == ">" and dp == 0 and da == 0:
+            return rest[i + 2 :].strip()
+    return None
+
+
+def _sw_ret_from_interface_type(ity: str, has_self: bool) -> str:
+    s = ity.strip()
+    if not s:
+        return ""
+    # Strip generic `<...>` prefix
+    if s.startswith("<"):
+        da = 0
+        for i, ch in enumerate(s):
+            if ch == "<":
+                da += 1
+            elif ch == ">" and not (i > 0 and s[i - 1] == "-"):
+                da -= 1
+                if da == 0:
+                    s = s[i + 1 :].strip()
+                    break
+    if has_self:
+        s1 = _sw_strip_fn_layer(s)
+        if s1 is None:
+            return ""
+        s = s1
+    s2 = _sw_strip_fn_layer(s)
+    return norm_swift_ty(s2) if s2 is not None else ""
+
+
+def _find_swiftc() -> Optional[str]:
+    sc = shutil.which("swiftc")
+    if sc:
+        return sc
+    for cand in (
+        os.path.expanduser("~/.toolchains/swift/usr/bin/swiftc"),
+        "/home/antigravity/.toolchains/swift/usr/bin/swiftc",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _collect_swift_dir_files(d: str) -> List[str]:
+    in_tests = os.path.basename(os.path.realpath(d)) == "Tests" or "/Tests/" in os.path.realpath(d)
+    out: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(d):
+        dirnames[:] = sorted(
+            sub for sub in dirnames
+            if sub not in (".build", ".git", "DerivedData", "Pods")
+            and (in_tests or sub != "Tests")
+        )
+        for fn in sorted(filenames):
+            if fn.endswith(".swift") and fn != "Package.swift":
+                out.append(os.path.join(dirpath, fn))
+    out.sort()
+    return out
+
+
+def _extract_swift_ast_tree(sf_node: list) -> ClangFileData:
+    data = ClangFileData()
+    func_seen: Set[Tuple[str, int, Tuple[str, ...]]] = set()
+
+    def count_locals(node: list):
+        tag = _sw_tag(node)
+        if tag == "var_decl" and not _sw_has_atom(node, "implicit"):
+            strs = _sw_strs(node)
+            vname = strs[0] if strs else ""
+            if vname and not vname.startswith("$") and vname != "_":
+                data.local_vars += 1
+        for ch in _sw_children(node):
+            count_locals(ch)
+
+    def walk_decl(node: list, type_stack: List[str], cur_rec: Optional[ClangRecord]):
+        tag = _sw_tag(node)
+        if not tag:
+            return
+        if tag in ("brace_stmt", "accessor_decl", "pattern_binding_decl"):
+            if tag == "brace_stmt":
+                count_locals(node)
+                return
+            for ch in _sw_children(node):
+                if tag == "accessor_decl" and _sw_tag(ch) == "brace_stmt":
+                    count_locals(ch)
+                elif tag == "pattern_binding_decl":
+                    walk_decl(ch, type_stack, cur_rec)
+            return
+
+        if _sw_has_atom(node, "implicit"):
+            return
+
+        strs = _sw_strs(node)
+        line = _sw_line(node)
+
+        if tag in ("protocol", "struct_decl", "class_decl", "enum_decl", "actor_decl", "extension_decl"):
+            tname = strs[0] if strs else ""
+            if not tname or tname == "_":
+                return
+            kind_map = {
+                "protocol": "protocol",
+                "struct_decl": "struct",
+                "class_decl": "class",
+                "enum_decl": "enum",
+                "actor_decl": "actor",
+                "extension_decl": "extension",
+            }
+            tkind = kind_map[tag]
+            qual_tname = ".".join([*type_stack, tname]) if (type_stack and tag != "extension_decl") else tname
+            data.top_defs.append((tkind, tname, "", "", line))
+            rec = ClangRecord(name=qual_tname, kind=tkind, line=line, fields=[])
+            data.records.append(rec)
+            for ch in _sw_children(node):
+                walk_decl(ch, [*type_stack, tname] if tag != "extension_decl" else [tname], rec)
+            return
+
+        if tag in ("typealias", "associated_type_decl"):
+            aname = strs[0] if strs else ""
+            if not aname:
+                return
+            raw_t = _sw_kv(node, "type") or _sw_kv(node, "default") or ""
+            if raw_t == "<null>":
+                raw_t = ""
+            nty = norm_swift_ty(raw_t)
+            dkind = "associatedtype" if tag == "associated_type_decl" else "typedef"
+            if not type_stack and nty and nty != aname:
+                data.typedefs[aname] = nty
+            data.top_defs.append((dkind, aname, nty, raw_t, line))
+            return
+
+        if tag == "var_decl":
+            vname = strs[0] if strs else ""
+            if not vname or vname.startswith("$") or vname == "_":
+                return
+            # Skip `_`-prefixed synthesized storage if marked with property wrapper / lazy storage attrs
+            if vname.startswith("_") and any(_sw_tag(ch) == "lazy_storage_property" for ch in _sw_children(node)):
+                return
+            ity = _sw_kv(node, "interface_type") or ""
+            nty = norm_swift_ty(ity)
+            if cur_rec is not None:
+                cur_rec.fields.append(ClangField(vname, nty, ity, line))
+            else:
+                data.top_defs.append(("var", vname, nty, ity, line))
+            for ch in _sw_children(node):
+                if _sw_tag(ch) == "accessor_decl":
+                    for sub in _sw_children(ch):
+                        if _sw_tag(sub) == "brace_stmt":
+                            count_locals(sub)
+            return
+
+        if tag in ("func_decl", "constructor_decl"):
+            raw_name = strs[0] if strs else ""
+            if not raw_name:
+                return
+            bare_name = "init" if tag == "constructor_decl" else raw_name.split("(", 1)[0]
+            if not bare_name:
+                return
+            children = _sw_children(node)
+            has_self = any(
+                _sw_tag(ch) == "parameter" and _sw_strs(ch) == ["self"]
+                for ch in children
+            )
+            params: List[Tuple[str, str]] = []
+            for ch in children:
+                if _sw_tag(ch) == "parameter_list":
+                    for pnode in _sw_children(ch):
+                        if _sw_tag(pnode) != "parameter":
+                            continue
+                        pstrs = _sw_strs(pnode)
+                        internal_name = pstrs[0] if pstrs else ""
+                        if internal_name == "self":
+                            continue
+                        api_name = _sw_kv(pnode, "apiName")
+                        if api_name and internal_name:
+                            pname = internal_name if api_name == internal_name else f"{api_name} {internal_name}"
+                        elif api_name:
+                            pname = f"{api_name} _"
+                        elif internal_name:
+                            pname = f"_ {internal_name}"
+                        else:
+                            pname = "_"
+                        pty = norm_swift_ty(_sw_kv(pnode, "interface_type") or "")
+                        params.append((pname, pty))
+                    break
+            res_attr = _sw_kv(node, "result")
+            ity = _sw_kv(node, "interface_type") or ""
+            if res_attr is not None and res_attr != "<null>":
+                raw_ret = res_attr
+                ret_ty = norm_swift_ty(res_attr)
+            else:
+                ret_ty = _sw_ret_from_interface_type(ity, has_self=has_self)
+                raw_ret = ret_ty
+            qual_name = ".".join([*type_stack, bare_name]) if type_stack else bare_name
+            has_body = any(_sw_tag(ch) == "brace_stmt" for ch in children)
+            sig_key = (qual_name, line, tuple(pt for _, pt in params))
+            if sig_key not in func_seen:
+                func_seen.add(sig_key)
+                fn_obj = ClangFunc(
+                    name=bare_name,
+                    qual_name=qual_name,
+                    ret_ty=ret_ty,
+                    raw_ret=raw_ret,
+                    params=params,
+                    line=line,
+                    has_body=has_body,
+                )
+                data.funcs.append(fn_obj)
+                data.top_defs.append(("func", bare_name, ret_ty, raw_ret, line))
+            for ch in children:
+                if _sw_tag(ch) == "brace_stmt":
+                    count_locals(ch)
+            return
+
+        for ch in _sw_children(node):
+            walk_decl(ch, type_stack, cur_rec)
+
+    for top_ch in _sw_children(sf_node):
+        walk_decl(top_ch, [], None)
+    return data
+
+
+def _run_swiftc_dump_ast(swiftc: str, target_dir: str, rel_files: List[str], root: str) -> Dict[str, ClangFileData]:
+    abs_root = os.path.realpath(root)
+    abs_dir = os.path.realpath(target_dir)
+    all_files = _collect_swift_dir_files(abs_dir)
+    target_map = {os.path.realpath(os.path.join(abs_root, rf)): rf for rf in rel_files}
+    if not all_files:
+        all_files = sorted(target_map.keys())
+
+    is_single_standalone = len(all_files) == 1 and len(rel_files) == 1 and not os.path.isfile(
+        os.path.join(os.path.dirname(abs_dir), "Package.swift")
+    )
+
+    out_asts: Dict[str, ClangFileData] = {}
+    with tempfile.TemporaryDirectory(prefix="cfamily_swift_") as tmpdir:
+        inc_args: List[str] = []
+        if not is_single_standalone and os.path.basename(os.path.dirname(abs_dir)) == "Sources":
+            sources_dir = os.path.dirname(abs_dir)
+            mod_name = os.path.basename(abs_dir)
+            imported_mods: Set[str] = set()
+            imp_re = re.compile(
+                r"^\s*(?:(?:public|internal|private|fileprivate|package)\s+)?import\s+([A-Za-z_]\w*)",
+                re.M,
+            )
+            for af in all_files:
+                try:
+                    with open(af, "r", encoding="utf-8", errors="replace") as fobj:
+                        for m in imp_re.finditer(fobj.read()):
+                            imported_mods.add(m.group(1))
+                except OSError:
+                    pass
+            for imod in sorted(imported_mods):
+                if imod == mod_name:
+                    continue
+                sib_dir = os.path.join(sources_dir, imod)
+                if os.path.isdir(sib_dir):
+                    sib_files = _collect_swift_dir_files(sib_dir)
+                    if sib_files:
+                        mod_out = os.path.join(tmpdir, f"{imod}.swiftmodule")
+                        try:
+                            mp = subprocess.run(
+                                [swiftc, "-emit-module", "-module-name", imod, "-parse-as-library", *sib_files, "-o", mod_out],
+                                capture_output=True,
+                                text=True,
+                                timeout=60,
+                            )
+                            if mp.returncode == 0 and os.path.isfile(mod_out):
+                                if "-I" not in inc_args:
+                                    inc_args.extend(["-I", tmpdir])
+                        except subprocess.TimeoutExpired:
+                            print(f"swiftc -emit-module timed out for sibling module {imod}", file=sys.stderr)
+
+        if is_single_standalone:
+            cmd = [swiftc, "-dump-ast", all_files[0]]
+        else:
+            mod_name = os.path.basename(abs_dir) or "Target"
+            cmd = [swiftc, "-dump-ast", "-module-name", mod_name, "-parse-as-library", *inc_args, *all_files]
+
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        except subprocess.TimeoutExpired:
+            print(f"swiftc -dump-ast timed out after 240s on {target_dir}", file=sys.stderr)
+            return {}
+
+    diag_errs: List[str] = []
+    diag_warns: List[str] = []
+    for ln in (p.stderr or "").splitlines():
+        if re.match(r"^(?:.*:\d+:\d+:\s+)?error:", ln):
+            diag_errs.append(ln)
+        elif re.match(r"^(?:.*:\d+:\d+:\s+)?warning:", ln):
+            diag_warns.append(ln)
+
+    if p.returncode != 0:
+        msg = "; ".join(diag_errs[:3]) if diag_errs else f"exit code {p.returncode}"
+        print(f"swiftc -dump-ast failed ({msg})", file=sys.stderr)
+    elif diag_warns:
+        print(f"swiftc -dump-ast emitted {len(diag_warns)} warning(s) (first: {diag_warns[0]})", file=sys.stderr)
+
+    combined = (p.stdout or "") + "\n" + (p.stderr or "")
+    sf_nodes = parse_swift_ast_sexprs(combined, target_paths=set(target_map.keys()))
+    for sf in sf_nodes:
+        strs = _sw_strs(sf)
+        if not strs:
+            continue
+        sf_real = os.path.realpath(strs[0])
+        rf = target_map.get(sf_real)
+        if rf is not None:
+            out_asts[rf] = _extract_swift_ast_tree(sf)
+    return out_asts
+
+
+def swift_extract_all(root: str, rel_files: List[str]) -> Dict[str, ClangFileData]:
+    swiftc = _find_swiftc()
+    if not swiftc:
+        print("swiftc not found on PATH or ~/.toolchains/swift/usr/bin/swiftc", file=sys.stderr)
+        return {}
+    abs_root = os.path.realpath(root)
+    # If root is a SwiftPM package root with Sources/<Mod>/..., group files by target directory
+    if os.path.isdir(os.path.join(abs_root, "Sources")):
+        groups: Dict[str, List[str]] = {}
+        for rf in rel_files:
+            parts = rf.split(os.sep)
+            if len(parts) >= 2 and parts[0] == "Sources":
+                tdir = os.path.join(abs_root, "Sources", parts[1])
+            else:
+                tdir = abs_root
+            groups.setdefault(tdir, []).append(rf)
+        out: Dict[str, ClangFileData] = {}
+        for tdir, rfs in groups.items():
+            out.update(_run_swiftc_dump_ast(swiftc, tdir, rfs, root))
+        return out
+    return _run_swiftc_dump_ast(swiftc, abs_root, rel_files, root)
 
 
 def match_func_block(blocks: List[DescribeBlock], fn: ClangFunc) -> Optional[DescribeBlock]:
@@ -810,12 +1733,12 @@ def match_func_block(blocks: List[DescribeBlock], fn: ClangFunc) -> Optional[Des
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare langserve C/C++ analysis against clang/clang++ AST.")
+    parser = argparse.ArgumentParser(description="Compare langserve C/C++/Swift analysis against clang/clang++/swiftc AST.")
     parser.add_argument("bin_path", help="Path to langserve binary")
     parser.add_argument("repo_root", help="Path to repository root")
     parser.add_argument("max_files", nargs="?", type=int, default=None, help="Max source files to scan")
     parser.add_argument("--limit", type=int, default=None, help="Max source files to scan (alias)")
-    parser.add_argument("--lang", choices=["auto", "c", "cpp"], default="auto", help="Language mode")
+    parser.add_argument("--lang", choices=["auto", "c", "cpp", "swift"], default="auto", help="Language mode")
     parser.add_argument("--std", choices=["c++17", "c++20"], default="c++17", help="C++ standard for clang++")
     parser.add_argument("--files", default="", help="Comma-separated list of files relative to repo root")
     parser.add_argument(
@@ -836,8 +1759,9 @@ def main():
 
     lang = detect_lang(root, explicit_files, args.lang)
     is_cpp = lang == "cpp"
-    files = discover_files(root, is_cpp, explicit_files, limit)
-    inc_args = build_inc_args(root)
+    is_swift = lang == "swift"
+    files = discover_files(root, lang, explicit_files, limit)
+    inc_args = build_inc_args(root) if not is_swift else []
     def_args = [d if d.startswith("-D") else f"-D{d}" for d in args.defines]
 
     if not files:
@@ -873,27 +1797,34 @@ def main():
     if r0.stdout.strip():
         print(r0.stdout.strip()[:400])
 
-    # Extract clang AST for all target files
+    # Extract AST for all target files
     file_asts: Dict[str, ClangFileData] = {}
-    for fn in files:
-        fp = os.path.join(root, fn)
-        file_asts[fn] = clang_extract(fp, root, inc_args, is_cpp=is_cpp, cpp_std=args.std, def_args=def_args)
+    if is_swift:
+        file_asts = swift_extract_all(root, files)
+        for fn in files:
+            file_asts.setdefault(fn, ClangFileData())
+    else:
+        for fn in files:
+            fp = os.path.join(root, fn)
+            file_asts[fn] = clang_extract(fp, root, inc_args, is_cpp=is_cpp, cpp_std=args.std, def_args=def_args)
 
     # Collect typedef map from headers & TUs for canonical type equivalence
     global_td: Dict[str, str] = {}
-    hdr_exts = CPP_HDR_EXTS if is_cpp else C_HDR_EXTS
-    for h in sorted(os.listdir(root)):
-        hp = os.path.join(root, h)
-        if os.path.isfile(hp) and h.endswith(hdr_exts):
-            hd = clang_extract(hp, root, inc_args, is_cpp=is_cpp, cpp_std=args.std, def_args=def_args)
-            global_td.update(hd.typedefs)
+    if not is_swift:
+        hdr_exts = CPP_HDR_EXTS if is_cpp else C_HDR_EXTS
+        for h in sorted(os.listdir(root)):
+            hp = os.path.join(root, h)
+            if os.path.isfile(hp) and h.endswith(hdr_exts):
+                hd = clang_extract(hp, root, inc_args, is_cpp=is_cpp, cpp_std=args.std, def_args=def_args)
+                global_td.update(hd.typedefs)
     for d in file_asts.values():
         global_td.update(d.included_typedefs)
         global_td.update(d.typedefs)
 
     def canon(t: str, extra_td: Optional[Dict[str, str]] = None) -> str:
         td = global_td if not extra_td else {**global_td, **extra_td}
-        t = norm_ty(t)
+        norm_fn = norm_swift_ty if is_swift else norm_ty
+        t = norm_fn(t)
         for _ in range(4):
             toks = t.split()
             changed = False
@@ -904,7 +1835,7 @@ def main():
                     if base in td and td[base] != base:
                         toks[i] = td[base] + suf
                         changed = True
-            t = norm_ty(" ".join(toks))
+            t = norm_fn(" ".join(toks))
             if not changed:
                 break
         return t
@@ -915,8 +1846,13 @@ def main():
     def_by_kind: Dict[str, List[int]] = {
         "func": [0, 0],
         "struct": [0, 0],
+        "class": [0, 0],
+        "protocol": [0, 0],
+        "actor": [0, 0],
+        "extension": [0, 0],
         "enum": [0, 0],
         "typedef": [0, 0],
+        "associatedtype": [0, 0],
         "var": [0, 0],
     }
     miss_def_samples: List[str] = []
@@ -949,7 +1885,7 @@ def main():
 
     def get_outline(rel_f: str) -> Tuple[Dict[str, str], Dict[str, Set[str]]]:
         if rel_f not in outline_cache:
-            outline_cache[rel_f] = ls_outline(bin_path, root, rel_f)
+            outline_cache[rel_f] = ls_outline(bin_path, root, rel_f, is_swift=is_swift)
         return outline_cache[rel_f]
 
     # Track records checked across target files + included project headers (deduplicated)
@@ -966,21 +1902,29 @@ def main():
         # 1. Top-level definitions
         for kind, name, nty, raw, line in ref.top_defs:
             ok = name in got_syms
-            if not ok and kind in ("typedef", "struct", "enum", "var"):
+            if not ok and kind in ("typedef", "struct", "class", "protocol", "actor", "extension", "enum", "associatedtype", "var"):
                 ok = ls_has_symbol(bin_path, root, fn, name)
             if ok:
                 def_right += 1
-                def_by_kind[kind][0] += 1
+                def_by_kind.setdefault(kind, [0, 0])[0] += 1
             else:
                 def_miss += 1
-                def_by_kind[kind][1] += 1
+                def_by_kind.setdefault(kind, [0, 0])[1] += 1
                 if len(miss_def_samples) < 12:
                     miss_def_samples.append(f"{fn}:{kind} {name}")
 
         # Register records from target file & included project headers
         for rec in ref.records:
             if rec.fields:
-                checked_records.setdefault((fn, rec.name or f"<anon>@{rec.line}"), rec)
+                key = (fn, rec.name or f"<anon>@{rec.line}")
+                if key in checked_records:
+                    existing_names = {f.name for f in checked_records[key].fields}
+                    for fld in rec.fields:
+                        if fld.name not in existing_names:
+                            checked_records[key].fields.append(fld)
+                            existing_names.add(fld.name)
+                else:
+                    checked_records[key] = rec
         for (hrel, hname), rec in ref.included_records.items():
             if rec.fields:
                 checked_records.setdefault((hrel, hname), rec)
@@ -992,17 +1936,28 @@ def main():
             if cf.name not in got_syms and cf.qual_name not in got_syms:
                 continue
             lookup_sym = cf.name
-            if "::" in cf.qual_name:
+            if is_swift and "." in cf.qual_name:
+                parts = cf.qual_name.split(".")
+                cands = [cf.qual_name]
+                if len(parts) >= 2:
+                    cands.append(f"{parts[-2]}.{parts[-1]}")
+                for cand in cands:
+                    if cand not in describe_cache:
+                        describe_cache[cand] = ls_describe(bin_path, root, fn, cand, lang=lang)
+                    if describe_cache[cand]:
+                        lookup_sym = cand
+                        break
+            elif "::" in cf.qual_name:
                 # Try Class.method for C++ methods if present
                 parts = cf.qual_name.split("::")
                 if len(parts) >= 2:
                     cand = f"{parts[-2]}.{parts[-1]}"
                     if cand not in describe_cache:
-                        describe_cache[cand] = ls_describe(bin_path, root, fn, cand)
+                        describe_cache[cand] = ls_describe(bin_path, root, fn, cand, lang=lang)
                     if describe_cache[cand]:
                         lookup_sym = cand
             if lookup_sym not in describe_cache:
-                describe_cache[lookup_sym] = ls_describe(bin_path, root, fn, lookup_sym)
+                describe_cache[lookup_sym] = ls_describe(bin_path, root, fn, lookup_sym, lang=lang)
             blocks = describe_cache[lookup_sym]
             blk = match_func_block(blocks, cf)
             if blk is None:
@@ -1016,7 +1971,7 @@ def main():
             ret_td = {**global_td, **ref.typedefs} if ref.typedefs else global_td
             if not got_ret or got_ret == "?":
                 ret_unknown += 1
-            elif types_equal(want_ret, got_ret, ret_td):
+            elif types_equal(want_ret, got_ret, ret_td, lang=lang):
                 ret_right += 1
             else:
                 ret_wrong += 1
@@ -1025,7 +1980,11 @@ def main():
 
             # Parameter count & name check
             want_pnames = [pname for pname, _ in cf.params]
-            got_pnames = parse_sig_params(blk.sig, cf.name)
+            got_pnames = (
+                parse_swift_sig_params(blk.sig, cf.name)
+                if is_swift
+                else parse_sig_params(blk.sig, cf.name)
+            )
             if got_pnames is None:
                 param_cnt_unknown += 1
             else:
@@ -1047,16 +2006,19 @@ def main():
                     if len(param_mismatches) < 12:
                         param_mismatches.append((fn, cf.qual_name, want_pnames, got_pnames))
 
-    # 2. Struct/class fields across target files + included project headers
+    # 2. Struct/class fields & Swift properties across target files + included project headers
     hdr_sources = {f for f, _ in checked_records.keys() if f not in files}
     for (rec_file, rec_name), rec in sorted(checked_records.items()):
         got_syms, got_rec_fields = get_outline(rec_file)
-        outline_fset = got_rec_fields.get(rec_name, set())
+        short_rec = rec_name.split(".")[-1] if is_swift else rec_name
+        outline_fset = got_rec_fields.get(rec_name, set()) | got_rec_fields.get(short_rec, set())
         for fld in rec.fields:
             in_outline = fld.name in outline_fset
             f_blocks: List[DescribeBlock] = []
             if not rec_name.startswith("<anon>"):
-                f_blocks = ls_describe(bin_path, root, rec_file, f"{rec_name}.{fld.name}")
+                f_blocks = ls_describe(bin_path, root, rec_file, f"{rec_name}.{fld.name}", lang=lang)
+                if not f_blocks and short_rec != rec_name:
+                    f_blocks = ls_describe(bin_path, root, rec_file, f"{short_rec}.{fld.name}", lang=lang)
             field_blocks = [b for b in f_blocks if b.kind == "field"]
             if in_outline or field_blocks:
                 field_found += 1
@@ -1065,7 +2027,7 @@ def main():
                 else:
                     want_fty = canon(fld.ty)
                     got_fty = canon(field_blocks[0].ty)
-                    if types_equal(want_fty, got_fty, global_td):
+                    if types_equal(want_fty, got_fty, global_td, lang=lang):
                         field_ty_right += 1
                     else:
                         field_ty_wrong += 1
@@ -1076,9 +2038,15 @@ def main():
                 if len(miss_field_samples) < 12:
                     miss_field_samples.append(f"{rec_file}:{rec_name}.{fld.name}")
 
-    clang_tool = f"clang++ -std={args.std}" if is_cpp else "clang"
+    if is_swift:
+        oracle_tool = "swiftc -dump-ast"
+        oracle_tag = "swiftc"
+    else:
+        clang_tool = f"clang++ -std={args.std}" if is_cpp else "clang"
+        oracle_tool = f"{clang_tool} -ast-dump=json"
+        oracle_tag = "clang"
     hdr_note = f" + {len(hdr_sources)} included headers" if hdr_sources else ""
-    print(f"\n=== {clang_tool} -ast-dump=json comparison ({len(files)} {lang.upper()} files{hdr_note}) ===")
+    print(f"\n=== {oracle_tool} comparison ({len(files)} {lang.upper()} files{hdr_note}) ===")
     print(f"Definitions: {def_right} found, {def_miss} missing (total {def_right + def_miss})")
     bk = ", ".join(
         f"{k}={v[0]}/{v[0]+v[1]}"
@@ -1090,8 +2058,9 @@ def main():
     if miss_def_samples:
         print(f"  Sample missing defs: {', '.join(miss_def_samples)}")
 
+    field_label = "Properties/members" if is_swift else "Struct/class fields"
     print(
-        f"Struct/class fields: {field_found} found, {field_miss} missing "
+        f"{field_label}: {field_found} found, {field_miss} missing "
         f"(total {field_found + field_miss}; {len(checked_records)} records)"
     )
     print(
@@ -1103,7 +2072,7 @@ def main():
     if field_ty_mismatches:
         print("  Sample field type mismatches:")
         for rf, fk, want, got in field_ty_mismatches:
-            print(f"    {rf}:{fk}: clang={want!r}  langserve={got!r}")
+            print(f"    {rf}:{fk}: {oracle_tag}={want!r}  langserve={got!r}")
 
     fn_checked = param_cnt_right + param_cnt_wrong + param_cnt_unknown
     print(
@@ -1117,7 +2086,7 @@ def main():
     if param_mismatches:
         print("  Sample param mismatches:")
         for pf, pk, wp, gp in param_mismatches:
-            print(f"    {pf}:{pk}: clang={wp!r}  langserve={gp!r}")
+            print(f"    {pf}:{pk}: {oracle_tag}={wp!r}  langserve={gp!r}")
 
     print(
         f"Function return types: {ret_right} right, {ret_wrong} wrong, "
@@ -1126,9 +2095,10 @@ def main():
     if ret_mismatches:
         print("  Sample return type mismatches:")
         for rf, rk, want, got in ret_mismatches:
-            print(f"    {rf}:{rk}: clang={want!r}  langserve={got!r}")
+            print(f"    {rf}:{rk}: {oracle_tag}={want!r}  langserve={got!r}")
 
-    print(f"Local variables (VarDecl in CompoundStmt): {total_local_vars} in clang AST | status: not_exposed_in_cli")
+    loc_note = "var_decl in brace_stmt" if is_swift else "VarDecl in CompoundStmt"
+    print(f"Local variables ({loc_note}): {total_local_vars} in {oracle_tag} AST | status: not_exposed_in_cli")
 
 
 if __name__ == "__main__":
