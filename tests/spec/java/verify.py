@@ -83,7 +83,8 @@ public class Driver {
                             else if (t instanceof MemberSelectTree m)
                                 pos = sp.getEndPosition(unit, t) - m.getIdentifier().length();
                             else if (t instanceof MemberReferenceTree m)
-                                pos = sp.getEndPosition(unit, t) - m.getName().length();
+                                pos = sp.getEndPosition(unit, t)
+                                        - (m.getName().contentEquals("<init>") ? 3 : m.getName().length());
                             if (pos == at) found[0] = new TreePath(getCurrentPath(), t);
                         }
                         return super.scan(t, v);

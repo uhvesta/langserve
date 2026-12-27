@@ -653,6 +653,7 @@ def plain(lang, t, collapse_async=False):
     if lang == "java":
         t = re.sub(r"@[\w.]+(?:\([^)]*\))?\s*", "", t)
         t = re.sub(r"capture#\d+ of ", "capture of ", t)
+        t = re.sub(r"\.\s+", ".", t)
     t = re.sub(r"\b(?:\w+(?:\.|::))+(?=\w)", "", t)
     if lang == "rust":
         t = _rust_strip_for(t)
