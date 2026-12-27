@@ -1,0 +1,186 @@
+namespace adapters
+
+test "gha: config [github_actions] parsing and gha_allowed" {
+    let dflt = parse_config("")
+    assert dflt.gha_fetch is .None && dflt.gha_cache_dir == "" && !dflt.gha_allowed() && dflt.errors.is_empty()
+
+    let off_false = parse_config("offline = false\n")
+    assert off_false.gha_fetch is .None && off_false.gha_allowed() && off_false.errors.is_empty()
+
+    let on = parse_config("[github_actions]\nfetch = true\ncache_dir = '/tmp/x'\n")
+    assert on.gha_fetch == .Some(true) && on.gha_cache_dir == "/tmp/x" && on.gha_allowed() && on.errors.is_empty()
+
+    let off = parse_config("offline = false\n[github_actions]\nfetch = false\n")
+    assert off.gha_fetch == .Some(false) && !off.gha_allowed() && off.errors.is_empty()
+
+    let bad = parse_config("[github_actions]\nfetch = 'yes'\ncache_dir = 42\n")
+    assert bad.gha_fetch is .None && bad.gha_cache_dir == "" && bad.errors.len() == 2
+}
+
+test "gha: parse_ls_remote handles tags, peeled tags, branches, and invalid shas" {
+    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let sha_c = "cccccccccccccccccccccccccccccccccccccccc"
+    let sha_d = "dddddddddddddddddddddddddddddddddddddddd"
+
+    // Lightweight tag
+    let light = "$sha_a\trefs/tags/v1\n"
+    let r1 = parse_ls_remote(light, "v1")
+    assert r1 == .Some((sha_a.clone(), "", "tag"))
+
+    // Annotated tag with peeled commit SHA
+    let annot = "$sha_b\trefs/tags/v1\n$sha_c\trefs/tags/v1^{}\n"
+    let r2 = parse_ls_remote(annot, "v1")
+    assert r2 == .Some((sha_c.clone(), sha_b.clone(), "tag"))
+
+    // Branch
+    let branch = "$sha_d\trefs/heads/main\n"
+    let r3 = parse_ls_remote(branch, "main")
+    assert r3 == .Some((sha_d.clone(), "", "branch"))
+
+    // Missing ref
+    assert parse_ls_remote(annot, "v2") is .None
+
+    // Invalid non-hex SHA rejected
+    let bad = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\trefs/tags/v1\n"
+    assert parse_ls_remote(bad, "v1") is .None
+}
+
+test "gha: traversal and injection refs are rejected" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        for raw in [
+            "../etc/passwd",
+            "owner/repo@v1;rm -rf /",
+            "owner/repo@--upload-pack=x",
+            "owner/repo@a..b",
+            "owner/repo/.github/../x@v1",
+        ] {
+            if langserve.parse_gha_uses(raw, 0, raw.len().to_u32()) is .Some(u) {
+                assert !langserve.gha_valid_uses(u)
+                assert !gha_fetch_from_base(u, "/tmp/langserve-unused-cache", "https://github.com/owner/repo.git", "https://raw.githubusercontent.com/owner/repo", false, 1000)
+            }
+        }
+
+        let bad_cases: Vec<langserve.GhaUses> = [
+            langserve.GhaUses { kind: .Action, raw: "../etc/passwd", owner: "..", repo: "etc", subpath: "passwd", ref_name: "v1", ref_key: "v1", target_at: 0, target_end: 0, ref_at: 0, ref_end: 0 },
+            langserve.GhaUses { kind: .Action, raw: "owner/repo@v1;rm -rf /", owner: "owner", repo: "repo", subpath: "", ref_name: "v1;rm -rf /", ref_key: "v1_rm", target_at: 0, target_end: 0, ref_at: 0, ref_end: 0 },
+            langserve.GhaUses { kind: .Action, raw: "owner/repo@--upload-pack=x", owner: "owner", repo: "repo", subpath: "", ref_name: "--upload-pack=x", ref_key: "up", target_at: 0, target_end: 0, ref_at: 0, ref_end: 0 },
+            langserve.GhaUses { kind: .Action, raw: "owner/repo@a..b", owner: "owner", repo: "repo", subpath: "", ref_name: "a..b", ref_key: "ab", target_at: 0, target_end: 0, ref_at: 0, ref_end: 0 },
+            langserve.GhaUses { kind: .Action, raw: "owner/repo/.github/../x@v1", owner: "owner", repo: "repo", subpath: ".github/../x", ref_name: "v1", ref_key: "v1", target_at: 0, target_end: 0, ref_at: 0, ref_end: 0 },
+        ]
+        for u in bad_cases {
+            assert !langserve.gha_valid_uses(u)
+            assert !gha_fetch_from_base(u, "/tmp/langserve-unused-cache", "https://github.com/owner/repo.git", "https://raw.githubusercontent.com/owner/repo", false, 1000)
+        }
+    }
+}
+
+priv fn git_ok(dir: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let all: Vec<str> = ["-C", dir.clone()]
+    for a in args { all.push(a.clone()) }
+    run_cmd("git", all, gha_env()) ?? ""
+}
+
+test "gha: end-to-end fetch and cache from local bare git repo" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = "/tmp/langserve-gha-adapter-test-${std.sys.Process.pid()}-${std.sync.next_unique_id()}"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        let work = "$tmp/work"
+        let bare = "$tmp/remote.git"
+        let cache = "$tmp/cache"
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.make_dir_all(bare)?
+        std.sys.Fs.make_dir_all(cache)?
+
+        let _ = git_ok(work, ["init", "-q"])
+        let _ = git_ok(work, ["config", "user.email", "test@example.com"])
+        let _ = git_ok(work, ["config", "user.name", "Test"])
+
+        let action_yml = "name: My Action\ndescription: Test action\ninputs:\n  who:\n    description: Who to greet\n    required: true\noutputs:\n  greeting:\n    description: Greeting text\n"
+        let reuse_yml = "on:\n  workflow_call:\n    inputs:\n      env:\n        type: string\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n"
+        assert put_file("$work/action.yml", action_yml)
+        assert put_file("$work/.github/workflows/reuse.yml", reuse_yml)
+
+        let _ = git_ok(work, ["add", "-A"])
+        let _ = git_ok(work, ["commit", "-q", "-m", "init"])
+        let commit_sha = git_ok(work, ["rev-parse", "HEAD"]).trim()
+        assert langserve.is_gha_hex40(commit_sha)
+
+        let _ = git_ok(work, ["tag", "-a", "v1", "-m", "v1"])
+        let tag_sha = git_ok(work, ["rev-parse", "v1"]).trim()
+        assert langserve.is_gha_hex40(tag_sha) && tag_sha != commit_sha
+
+        let _ = git_ok(bare, ["init", "-q", "--bare"])
+        let _ = git_ok(work, ["push", "-q", bare.clone(), "HEAD:refs/heads/main", "v1"])
+
+        let repo_url = "file://$bare"
+
+        // 1. Fetch action by annotated tag v1
+        let Some(u_act) = langserve.parse_gha_uses("octo/act@v1", 0, 11) else { assert false; return }
+        assert gha_fetch_from_base(u_act, cache, repo_url, "", false, 1000)
+        let act_cands = langserve.gha_manifest_candidates(cache, u_act)
+        assert std.sys.Fs.exists(act_cands[0])?
+        assert std.sys.Fs.read_text(act_cands[0])?.contains("My Action")
+
+        let act_ref = langserve.gha_ref_file(cache, u_act)
+        assert std.sys.Fs.exists(act_ref)?
+        let meta1 = langserve.parse_gha_ref_meta(std.sys.Fs.read_text(act_ref)?)
+        assert meta1.kind == "tag"
+        assert meta1.sha == commit_sha
+        assert meta1.tag_sha == tag_sha && meta1.tag_sha != "" && meta1.tag_sha != meta1.sha
+        assert meta1.url == langserve.gha_uses_url(u_act)
+
+        // 2. Fetch reusable workflow by annotated tag v1
+        let wf_raw = "octo/act/.github/workflows/reuse.yml@v1"
+        let Some(u_wf) = langserve.parse_gha_uses(wf_raw, 0, wf_raw.len().to_u32()) else { assert false; return }
+        assert gha_fetch_from_base(u_wf, cache, repo_url, "", false, 1000)
+        let wf_cands = langserve.gha_manifest_candidates(cache, u_wf)
+        assert std.sys.Fs.exists(wf_cands[0])?
+        assert std.sys.Fs.read_text(wf_cands[0])?.contains("workflow_call")
+
+        // 3. Fetch action by 40-char commit SHA
+        let sha_raw = "octo/act@$commit_sha"
+        let Some(u_sha) = langserve.parse_gha_uses(sha_raw, 0, sha_raw.len().to_u32()) else { assert false; return }
+        assert gha_fetch_from_base(u_sha, cache, repo_url, "", false, 1000)
+        let sha_cands = langserve.gha_manifest_candidates(cache, u_sha)
+        assert std.sys.Fs.exists(sha_cands[0])?
+        let meta_sha = langserve.parse_gha_ref_meta(std.sys.Fs.read_text(langserve.gha_ref_file(cache, u_sha))?)
+        assert meta_sha.kind == "sha" && meta_sha.sha == commit_sha && meta_sha.tag_sha == ""
+
+        // 4. Negative cache (.miss) written for missing ref and respects TTL
+        let Some(u_miss) = langserve.parse_gha_uses("octo/act@v999", 0, 13) else { assert false; return }
+        assert !gha_fetch_from_base(u_miss, cache, repo_url, "", false, 1000)
+        let miss_file = "${langserve.gha_cache_dir(cache, u_miss)}/.miss"
+        assert std.sys.Fs.exists(miss_file)?
+        assert std.sys.Fs.read_text(miss_file)?.trim() == "1000"
+
+        // Missing subpath writes subpath-scoped .miss without blocking cached root action
+        let sub_raw = "octo/act/missing-sub@v1"
+        let Some(u_sub) = langserve.parse_gha_uses(sub_raw, 0, sub_raw.len().to_u32()) else { assert false; return }
+        assert !gha_fetch_from_base(u_sub, cache, repo_url, "", false, 1000)
+        assert gha_fetch_from_base(u_act, cache, repo_url, "", false, 1000)
+
+        // Create v999 in remote repo; within TTL (1100 < 1000 + 300) still skipped, after TTL (1400) fetched
+        let _ = git_ok(work, ["tag", "v999"])
+        let _ = git_ok(work, ["push", "-q", bare.clone(), "v999"])
+        assert !gha_fetch_from_base(u_miss, cache, repo_url, "", false, 1100)
+        assert gha_fetch_from_base(u_miss, cache, repo_url, "", false, 1400)
+        assert !(std.sys.Fs.exists(miss_file)?)
+
+        // 5. scan_gha_uses and run_gha offline check
+        let proj = "$tmp/proj"
+        assert put_file("$proj/.github/workflows/ci.yml", "on: push\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: octo/act@v1\n      - uses: octo/act@v1\n")
+        assert has_gha(proj)
+        let scanned = scan_gha_uses(proj)
+        assert scanned.len() == 1 && scanned[0].owner == "octo" && scanned[0].repo == "act"
+
+        let ask_off = Ask { root: proj.clone(), manifests: [], offline: true, gha_fetch: .Some(false), gha_cache: cache.clone() }
+        let out_off = run_gha(ask_off)
+        assert out_off.status.ok && out_off.status.detail.contains("offline")
+
+        let ask_deny = Ask { root: proj.clone(), manifests: [], offline: false, gha_fetch: .Some(false), gha_cache: cache.clone() }
+        assert !ask_deny.gha_allowed()
+
+        let _ = try std.sys.Fs.remove_tree(tmp)
+    }
+}
