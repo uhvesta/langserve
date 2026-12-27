@@ -33,6 +33,7 @@ fn Q.data_refs(mut q: Q, path: str, t: DtTree, src: [u8]) -> Vec<KRef> {
         if is_workflow(path) { q.workflow_refs(path, t, src, mut out) }
         else if is_compose(base) { q.compose_refs(path, t, src, mut out) }
         else if base == "kustomization.yaml" || base == "kustomization.yml" { q.kustomize_refs(path, t, src, mut out) }
+        if is_gha_path(path) { q.gha_refs(path, t, src, mut out) }
     }
     out
 }
@@ -154,19 +155,56 @@ fn Q.cargo_refs(mut q: Q, path: str, t: DtTree, src: [u8], mut out: Vec<KRef>) {
     }
     // Many at once: this is part of a checkout, or files to be laid over others.
     if gone > 4 { for r in mut out { if r.to is .None { r.say = "" } } }
-    // `x.workspace = true`
+    // `x.workspace = true`, `[lints].workspace = true`, `[profile.<name>].inherits`
     let top: Option<(str, Vec<u8>, DtTree)> = .None
     let looked = false
     for d in deps {
         let w = t.get(src, d.0, b"workspace") ?? continue
         if t.value(src, w) != "true" { continue }
         if !looked { looked = true; top = q.cargo_root(path, t, src) }
-        if top is .Some(r) {
+        if top is .Some(r) && r.2.docs.len() > 0 {
             let name = t.key(src, d.0)
             let to = r.2.walk(r.1, r.2.docs[0], ["workspace", "dependencies", name.clone()])
             let (a, b) = t.key_span(d.0)
             out.push(KRef { at: a, end: b, to: if to is .Some(k) { .Some(node_loc(r.0, r.2, k)) } else { .None }, say: if to is .None { "'$name' is not in [workspace.dependencies]" } else { "" } })
         }
+    }
+    for f in kids_of(t, t.get(src, root, b"package")) {
+        let w = t.get(src, f, b"workspace") ?? continue
+        if t.value(src, w) != "true" { continue }
+        if !looked { looked = true; top = q.cargo_root(path, t, src) }
+        if top is .Some(r) && r.2.docs.len() > 0 {
+            let name = t.key(src, f)
+            let to = r.2.walk(r.1, r.2.docs[0], ["workspace", "package", name.clone()])
+            let has_ws_pkg = r.2.walk(r.1, r.2.docs[0], ["workspace", "package"]) is .Some(_)
+            let (a, b) = t.key_span(f)
+            out.push(KRef { at: a, end: b, to: if to is .Some(k) { .Some(node_loc(r.0, r.2, k)) } else { .None }, say: if to is .None && has_ws_pkg && r.2.errs.len() == 0 && !r.2.cut { "'$name' is not in [workspace.package]" } else { "" } })
+        }
+    }
+    if t.get(src, root, b"lints") is .Some(lt) {
+        if t.get(src, lt, b"workspace") is .Some(w) {
+            if t.value(src, w) == "true" {
+                if !looked { looked = true; top = q.cargo_root(path, t, src) }
+                if top is .Some(r) && r.2.docs.len() > 0 {
+                    let to = r.2.walk(r.1, r.2.docs[0], ["workspace", "lints"])
+                    let (a, b) = t.key_span(w)
+                    out.push(KRef { at: a, end: b, to: if to is .Some(k) { .Some(node_loc(r.0, r.2, k)) } else { .None }, say: "" })
+                }
+            }
+        }
+    }
+    for pr in kids_of(t, t.get(src, root, b"profile")) {
+        let inh = t.get(src, pr, b"inherits") ?? continue
+        if t.n(inh).kind != N_STR { continue }
+        let base = t.value(src, inh)
+        let to: Option<Loc> = if t.walk(src, root, ["profile", base.clone()]) is .Some(k) { .Some(node_loc(path, t, k)) } else { .None }
+        if to is .None {
+            if !looked { looked = true; top = q.cargo_root(path, t, src) }
+            if top is .Some(r) && r.2.docs.len() > 0 {
+                if r.2.walk(r.1, r.2.docs[0], ["profile", base.clone()]) is .Some(k) { to = .Some(node_loc(r.0, r.2, k)) }
+            }
+        }
+        refer(mut out, t, src, inh, to, "")
     }
     // Features that name features and dependencies.
     let table = t.get(src, root, b"features")
@@ -216,10 +254,149 @@ fn Q.cargo_root(mut q: Q, path: str, t: DtTree, src: [u8]) -> Option<(str, Vec<u
 
 // ---- GitHub workflows
 
+fn gh_id_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+fn gh_word_end(src: [u8], at: u64, end: u64) -> u64 {
+    let k = at
+    while k < end && gh_id_byte(src[k]) { k += 1 }
+    k
+}
+
+fn scan_gh_expr(mut out: Vec<KRef>, path: str, t: DtTree, src: [u8], a: u64, b: u64, jobs: u32, step_ids: Map<str, u32>, step_env: u32, job_env: u32, top_env: u32, inputs_maps: [u32]) {
+    let k = a
+    while k < b {
+        if src[k] == '\'' {
+            k += 1
+            while k < b {
+                if src[k] == '\'' {
+                    if k + 1 < b && src[k + 1] == '\'' { k += 2; continue }
+                    k += 1
+                    break
+                }
+                k += 1
+            }
+            continue
+        }
+        if k == a || (!gh_id_byte(src[k - 1]) && src[k - 1] != '.') {
+            if jobs != NONE && k + 6 <= b && std.bytes.starts_with(src[k..b], b"needs.") {
+                let ja = k + 6
+                let jb = gh_word_end(src, ja, b)
+                if jb > ja {
+                    if t.get(src, jobs, src[ja..jb]) is .Some(jn) {
+                        out.push(KRef { at: ja.to_u32(), end: jb.to_u32(), to: .Some(node_loc(path, t, jn)), say: "" })
+                        if jb + 9 <= b && std.bytes.starts_with(src[jb..b], b".outputs.") {
+                            let oa = jb + 9
+                            let ob = gh_word_end(src, oa, b)
+                            if ob > oa {
+                                if t.walk(src, jn, ["outputs", std.text.from_utf8_lossy(src[oa..ob])]) is .Some(on) {
+                                    out.push(KRef { at: oa.to_u32(), end: ob.to_u32(), to: .Some(node_loc(path, t, on)), say: "" })
+                                    k = ob
+                                    continue
+                                }
+                            }
+                        }
+                        k = jb
+                        continue
+                    }
+                }
+            }
+            if k + 6 <= b && std.bytes.starts_with(src[k..b], b"steps.") {
+                let sa = k + 6
+                let sb = gh_word_end(src, sa, b)
+                if sb > sa {
+                    if step_ids.lookup_str(std.text.from_utf8_lossy(src[sa..sb])) is .Some(sn) {
+                        out.push(KRef { at: sa.to_u32(), end: sb.to_u32(), to: .Some(node_loc(path, t, sn)), say: "" })
+                        k = sb
+                        continue
+                    }
+                }
+            }
+            if k + 4 <= b && std.bytes.starts_with(src[k..b], b"env.") {
+                let ea = k + 4
+                let eb = gh_word_end(src, ea, b)
+                if eb > ea {
+                    let ename = src[ea..eb]
+                    let en: Option<u32> = .None
+                    if step_env != NONE { en = t.get(src, step_env, ename) }
+                    if en is .None && job_env != NONE { en = t.get(src, job_env, ename) }
+                    if en is .None && top_env != NONE { en = t.get(src, top_env, ename) }
+                    if en is .Some(n) {
+                        out.push(KRef { at: ea.to_u32(), end: eb.to_u32(), to: .Some(node_loc(path, t, n)), say: "" })
+                        k = eb
+                        continue
+                    }
+                }
+            }
+            if k + 7 <= b && std.bytes.starts_with(src[k..b], b"inputs.") {
+                let ia = k + 7
+                let ib = gh_word_end(src, ia, b)
+                if ib > ia {
+                    let iname = src[ia..ib]
+                    for im in inputs_maps {
+                        if t.get(src, im, iname) is .Some(in_n) {
+                            out.push(KRef { at: ia.to_u32(), end: ib.to_u32(), to: .Some(node_loc(path, t, in_n)), say: "" })
+                            break
+                        }
+                    }
+                    k = ib
+                    continue
+                }
+            }
+        }
+        k += 1
+    }
+}
+
+fn scan_gh_node(mut out: Vec<KRef>, path: str, t: DtTree, src: [u8], i: u32, depth: u32, jobs: u32, step_ids: Map<str, u32>, step_env: u32, job_env: u32, top_env: u32, inputs_maps: [u32]) {
+    if i == NONE || depth >= 32 { return }
+    let n = t.n(i)
+    if n.kind == N_STR {
+        let na = n.at.to_u64()
+        let nb = n.end.to_u64()
+        if nb > src.len() || na >= nb { return }
+        if n.flags & NF_KEY != 0 && n.kh == hash(b"if") && t.key(src, i) == "if" {
+            let q: u64 = if n.style != Y_PLAIN && n.style < Y_LITERAL && nb > na + 1 && src[nb - 1] == src[na] { 1 } else { 0 }
+            if na + q < nb - q {
+                scan_gh_expr(mut out, path, t, src, na + q, nb - q, jobs, step_ids, step_env, job_env, top_env, inputs_maps)
+            }
+            return
+        }
+        let p = na
+        while p < nb {
+            let open = std.bytes.find(src, p, nb, b"${{")
+            if open >= nb { break }
+            let close = std.bytes.find(src, open + 3, nb, b"}}")
+            if close >= nb { break }
+            scan_gh_expr(mut out, path, t, src, open + 3, close, jobs, step_ids, step_env, job_env, top_env, inputs_maps)
+            p = close + 2
+        }
+        return
+    }
+    if n.kind == DT_N_MAP || n.kind == N_SEQ {
+        let c = n.child
+        while c != NONE {
+            scan_gh_node(mut out, path, t, src, c, depth + 1, jobs, step_ids, step_env, job_env, top_env, inputs_maps)
+            c = t.n(c).next
+        }
+    }
+}
+
 fn Q.workflow_refs(mut q: Q, path: str, t: DtTree, src: [u8], mut out: Vec<KRef>) {
-    let jobs = t.get(src, t.docs[0], b"jobs") ?? return
+    let root = t.docs[0]
+    let jobs = t.get(src, root, b"jobs") ?? return
     let k = std.text.find(path, "/.git") ?? return
     let top = path[0..k].clone()
+    let top_env = t.get(src, root, b"env") ?? NONE
+    let inputs_maps: Vec<u32> = []
+    if t.walk(src, root, ["on", "workflow_call", "inputs"]) is .Some(m) { inputs_maps.push(m) }
+    if t.walk(src, root, ["on", "workflow_dispatch", "inputs"]) is .Some(m) { inputs_maps.push(m) }
+    let empty_steps: Map<str, u32> = Map.new()
+    for rc in kids_of(t, .Some(root)) {
+        if t.n(rc).kh == hash(b"jobs") && t.key(src, rc) == "jobs" { continue }
+        scan_gh_node(mut out, path, t, src, rc, 0, jobs, empty_steps, NONE, NONE, top_env, inputs_maps)
+    }
     for j in kids_of(t, .Some(jobs)) {
         for n in strings(t, src, t.get(src, j, b"needs")) {
             if n.1.contains("$") { continue }
@@ -231,12 +408,29 @@ fn Q.workflow_refs(mut q: Q, path: str, t: DtTree, src: [u8], mut out: Vec<KRef>
             if v.starts_with("./") && !v.contains("$") && !v.contains("@") {
                 let p = join_path(top, v)
                 let there = q.there(p) ?? continue
-                refer(mut out, t, src, u, if there { .Some(Loc { path: p, at: 0, end: 0 }) } else { .None }, if there { "" } else { "no such workflow: $v" })
+                refer(mut out, t, src, u, if there { .Some(Loc { path: p.clone(), at: 0, end: 0 }) } else { .None }, if there { "" } else { "no such workflow: $v" })
+                if there {
+                    if q.data_file(p.clone()) is .Some((s2, u2)) {
+                        if u2.docs.len() > 0 {
+                            for wk in kids_of(t, t.get(src, j, b"with")) {
+                                let wname = t.key(src, wk)
+                                if u2.walk(s2, u2.docs[0], ["on", "workflow_call", "inputs", wname]) is .Some(in_n) {
+                                    let sp = t.key_span(wk)
+                                    out.push(KRef { at: sp.0, end: sp.1, to: .Some(node_loc(p, u2, in_n)), say: "" })
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         // A checkout into another directory, or of another repository, makes other files.
         let other = false
+        let step_ids: Map<str, u32> = Map.new()
         for s in kids_of(t, t.get(src, j, b"steps")) {
+            if t.get(src, s, b"id") is .Some(id_n) {
+                if t.n(id_n).kind == N_STR { step_ids.insert(t.value(src, id_n), id_n) }
+            }
             if t.get(src, s, b"run") is .Some(_) { other = true }
             if t.get(src, s, b"with") is .Some(w) { if t.get(src, w, b"path") is .Some(_) || t.get(src, w, b"repository") is .Some(_) || t.get(src, w, b"ref") is .Some(_) { other = true } }
             let u = t.get(src, s, b"uses") ?? continue
@@ -248,6 +442,17 @@ fn Q.workflow_refs(mut q: Q, path: str, t: DtTree, src: [u8], mut out: Vec<KRef>
             for name in ["action.yml", "action.yaml", "Dockerfile"] { match q.there("$p/$name") { .Some(true) => if found == "" { found = "$p/$name" }, .Some(false) => {}, .None => wait = true } }
             if wait { continue }
             refer(mut out, t, src, u, if found != "" { .Some(Loc { path: found.clone(), at: 0, end: 0 }) } else { .None }, if found == "" && !other && v.starts_with("./.github/") { "no action in $v" } else { "" })
+        }
+        let job_env = t.get(src, j, b"env") ?? NONE
+        for jc in kids_of(t, .Some(j)) {
+            if t.n(jc).kh == hash(b"steps") && t.key(src, jc) == "steps" {
+                for s in kids_of(t, .Some(jc)) {
+                    let step_env = t.get(src, s, b"env") ?? NONE
+                    scan_gh_node(mut out, path, t, src, s, 0, jobs, step_ids, step_env, job_env, top_env, inputs_maps)
+                }
+            } else {
+                scan_gh_node(mut out, path, t, src, jc, 0, jobs, step_ids, NONE, job_env, top_env, inputs_maps)
+            }
         }
     }
 }
@@ -264,9 +469,9 @@ fn Q.compose_refs(mut q: Q, path: str, t: DtTree, src: [u8], mut out: Vec<KRef>)
         if t.get(src, s, b"extends") is .Some(e) { if t.get(src, e, b"file") is .Some(_) { continue } }
         let named: Vec<(u32, str, str)> = []
         let dep = t.get(src, s, b"depends_on")
-        for n in strings(t, src, dep) { named.push((n.0, n.1, "services")) }
+        for n in strings(t, src, dep) { named.push((n.0, n.1.clone(), "services")) }
         for n in strings(t, src, t.get(src, s, b"links")) { named.push((n.0, std.text.split(n.1, ":")[0].clone(), "services")) }
-        for n in strings(t, src, t.get(src, s, b"networks")) { if n.1 != "default" { named.push((n.0, n.1, "networks")) } }
+        for n in strings(t, src, t.get(src, s, b"networks")) { if n.1 != "default" { named.push((n.0, n.1.clone(), "networks")) } }
         for n in strings(t, src, t.get(src, s, b"volumes")) {
             let v = std.text.split(n.1, ":")[0].clone()
             // A path is not a name, and one path alone is in no list.

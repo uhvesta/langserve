@@ -1,0 +1,2595 @@
+/// Swift semantic analysis helpers: type representation, declaration analyzer
+/// (protocols, structs, classes, enums, extensions, associatedtype bindings),
+/// bounded unification/constraint solver, expression & closure type inference,
+/// and typed/untyped throws failure facts.
+namespace langserve
+
+// ---- Keyword & builtin hashes (prefixed SWIFT_ / swift_ / Sw to avoid namespace collisions)
+
+const SWIFT_MAX_DEPTH: u32 = 32
+const SWIFT_MAX_STEPS: u32 = 1024
+
+const SWIFT_KW_PROTOCOL: u32 = hash(b"protocol")
+const SWIFT_KW_STRUCT: u32 = hash(b"struct")
+const SWIFT_KW_CLASS: u32 = hash(b"class")
+const SWIFT_KW_ENUM: u32 = hash(b"enum")
+const SWIFT_KW_ACTOR: u32 = hash(b"actor")
+const SWIFT_KW_EXTENSION: u32 = hash(b"extension")
+const SWIFT_KW_FUNC: u32 = hash(b"func")
+const SWIFT_KW_INIT: u32 = hash(b"init")
+const SWIFT_KW_DEINIT: u32 = hash(b"deinit")
+const SWIFT_KW_LET: u32 = hash(b"let")
+const SWIFT_KW_VAR: u32 = hash(b"var")
+const SWIFT_KW_TYPEALIAS: u32 = hash(b"typealias")
+const SWIFT_KW_ASSOCTYPE: u32 = hash(b"associatedtype")
+const SWIFT_KW_CASE: u32 = hash(b"case")
+const SWIFT_KW_IMPORT: u32 = hash(b"import")
+const SWIFT_KW_WHERE: u32 = hash(b"where")
+const SWIFT_KW_THROWS: u32 = hash(b"throws")
+const SWIFT_KW_RETHROWS: u32 = hash(b"rethrows")
+const SWIFT_KW_ASYNC: u32 = hash(b"async")
+const SWIFT_KW_AWAIT: u32 = hash(b"await")
+const SWIFT_KW_TRY: u32 = hash(b"try")
+const SWIFT_KW_IN: u32 = hash(b"in")
+const SWIFT_KW_RETURN: u32 = hash(b"return")
+const SWIFT_KW_INOUT: u32 = hash(b"inout")
+const SWIFT_KW_ANY: u32 = hash(b"any")
+const SWIFT_KW_SOME: u32 = hash(b"some")
+const SWIFT_KW_TRUE: u32 = hash(b"true")
+const SWIFT_KW_FALSE: u32 = hash(b"false")
+const SWIFT_KW_NIL: u32 = hash(b"nil")
+const SWIFT_KW_AS: u32 = hash(b"as")
+const SWIFT_KW_IS: u32 = hash(b"is")
+const SWIFT_KW_STATIC: u32 = hash(b"static")
+const SWIFT_KW_MUTATING: u32 = hash(b"mutating")
+const SWIFT_KW_NONMUTATING: u32 = hash(b"nonmutating")
+const SWIFT_KW_PUBLIC: u32 = hash(b"public")
+const SWIFT_KW_PRIVATE: u32 = hash(b"private")
+const SWIFT_KW_FILEPRIVATE: u32 = hash(b"fileprivate")
+const SWIFT_KW_INTERNAL: u32 = hash(b"internal")
+const SWIFT_KW_OPEN: u32 = hash(b"open")
+const SWIFT_KW_FINAL: u32 = hash(b"final")
+const SWIFT_KW_OVERRIDE: u32 = hash(b"override")
+const SWIFT_KW_CONVENIENCE: u32 = hash(b"convenience")
+const SWIFT_KW_REQUIRED: u32 = hash(b"required")
+const SWIFT_KW_WEAK: u32 = hash(b"weak")
+const SWIFT_KW_UNOWNED: u32 = hash(b"unowned")
+const SWIFT_KW_LAZY: u32 = hash(b"lazy")
+const SWIFT_KW_INDIRECT: u32 = hash(b"indirect")
+const SWIFT_KW_SUBSCRIPT: u32 = hash(b"subscript")
+
+// ---- 1. Data Model
+
+pub enum SwTy {
+    Named(str, Vec<SwTy>)
+    Func(Vec<SwTy>, SwTy, Option<SwTy>)
+    Optional(SwTy)
+    Array(SwTy)
+    Dict(SwTy, SwTy)
+    Tuple(Vec<SwTy>)
+    TypeVar(u32)
+    Unknown
+}
+
+pub fn SwTy.same(a: SwTy, b: SwTy) -> bool {
+    swift_ty_same_rec(a, b, 0)
+}
+
+priv fn swift_ty_same_rec(a: SwTy, b: SwTy, depth: u32) -> bool {
+    if depth > SWIFT_MAX_DEPTH { return false }
+    match (a, b) {
+        (.Named(na, aa), .Named(nb, ab)) => {
+            if na != nb || aa.len() != ab.len() { return false }
+            for i in 0..aa.len() {
+                if !swift_ty_same_rec(aa[i], ab[i], depth + 1) { return false }
+            }
+            true
+        }
+        (.Func(pa, ra, ta), .Func(pb, rb, tb)) => {
+            if pa.len() != pb.len() { return false }
+            for i in 0..pa.len() {
+                if !swift_ty_same_rec(pa[i], pb[i], depth + 1) { return false }
+            }
+            if !swift_ty_same_rec(ra, rb, depth + 1) { return false }
+            match (ta, tb) {
+                (.Some(ea), .Some(eb)) => swift_ty_same_rec(ea, eb, depth + 1)
+                (.None, .None) => true
+                _ => false
+            }
+        }
+        (.Optional(ia), .Optional(ib)) => swift_ty_same_rec(ia, ib, depth + 1)
+        (.Array(ea), .Array(eb)) => swift_ty_same_rec(ea, eb, depth + 1)
+        (.Dict(ka, va), .Dict(kb, vb)) => swift_ty_same_rec(ka, kb, depth + 1) && swift_ty_same_rec(va, vb, depth + 1)
+        (.Tuple(ea), .Tuple(eb)) => {
+            if ea.len() != eb.len() { return false }
+            for i in 0..ea.len() {
+                if !swift_ty_same_rec(ea[i], eb[i], depth + 1) { return false }
+            }
+            true
+        }
+        (.TypeVar(ia), .TypeVar(ib)) => ia == ib
+        (.Unknown, .Unknown) => true
+        _ => false
+    }
+}
+
+pub fn SwTy.named(name: str) -> SwTy { .Named(name.clone(), []) }
+pub fn SwTy.generic(name: str, move args: Vec<SwTy>) -> SwTy { .Named(name.clone(), args) }
+pub fn SwTy.int_ty() -> SwTy { .Named("Int", []) }
+pub fn SwTy.double_ty() -> SwTy { .Named("Double", []) }
+pub fn SwTy.string_ty() -> SwTy { .Named("String", []) }
+pub fn SwTy.bool_ty() -> SwTy { .Named("Bool", []) }
+pub fn SwTy.void_ty() -> SwTy { .Named("Void", []) }
+pub fn SwTy.never_ty() -> SwTy { .Named("Never", []) }
+pub fn SwTy.error_ty() -> SwTy { .Named("Error", []) }
+pub fn SwTy.is_unknown(t: SwTy) -> bool { t is .Unknown }
+
+pub fn SwTy.show(t: SwTy) -> str {
+    swift_show_ty_rec(t, 0)
+}
+
+priv fn swift_show_ty_rec(t: SwTy, depth: u32) -> str {
+    if depth > SWIFT_MAX_DEPTH { return "..." }
+    match t {
+        .Named(name, args) => {
+            if args.len() == 0 { return name.clone() }
+            let out = "${name}<"
+            for i in 0..args.len() {
+                if i > 0 { out.push(", ") }
+                out.push(swift_show_ty_rec(args[i], depth + 1))
+            }
+            out.push(">")
+            out
+        }
+        .Func(params, ret, throws_ty) => {
+            let out = "("
+            for i in 0..params.len() {
+                if i > 0 { out.push(", ") }
+                out.push(swift_show_ty_rec(params[i], depth + 1))
+            }
+            out.push(")")
+            if throws_ty is .Some(et) {
+                let es = swift_show_ty_rec(et, depth + 1)
+                if es == "Error" { out.push(" throws") }
+                else { out.push(" throws($es)") }
+            }
+            out.push(" -> ")
+            out.push(swift_show_ty_rec(ret, depth + 1))
+            out
+        }
+        .Optional(inner) => {
+            let s = swift_show_ty_rec(inner, depth + 1)
+            if inner is .Func(_, _, _) { "($s)?" } else { "$s?" }
+        }
+        .Array(elem) => "[${swift_show_ty_rec(elem, depth + 1)}]"
+        .Dict(k, v) => "[${swift_show_ty_rec(k, depth + 1)}: ${swift_show_ty_rec(v, depth + 1)}]"
+        .Tuple(elems) => {
+            let out = "("
+            for i in 0..elems.len() {
+                if i > 0 { out.push(", ") }
+                out.push(swift_show_ty_rec(elems[i], depth + 1))
+            }
+            out.push(")")
+            out
+        }
+        .TypeVar(id) => "?T$id"
+        .Unknown => "?"
+    }
+}
+
+pub fn SwTy.subst(t: SwTy, env: Map<str, SwTy>) -> SwTy {
+    swift_subst_rec(t, env, 0)
+}
+
+priv fn swift_subst_rec(t: SwTy, env: Map<str, SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return t.clone() }
+    match t {
+        .Named(name, args) => {
+            if args.len() == 0 {
+                if env.lookup_str(name) is .Some(rep) { return rep }
+                return .Named(name.clone(), [])
+            }
+            let out_args: Vec<SwTy> = []
+            for i in 0..args.len() {
+                out_args.push(swift_subst_rec(args[i], env, depth + 1))
+            }
+            .Named(name.clone(), out_args)
+        }
+        .Func(params, ret, throws_ty) => {
+            let out_p: Vec<SwTy> = []
+            for i in 0..params.len() {
+                out_p.push(swift_subst_rec(params[i], env, depth + 1))
+            }
+            let out_r = swift_subst_rec(ret, env, depth + 1)
+            let out_t: Option<SwTy> = if throws_ty is .Some(et) {
+                .Some(swift_subst_rec(et, env, depth + 1))
+            } else { .None }
+            .Func(out_p, out_r, out_t)
+        }
+        .Optional(inner) => .Optional(swift_subst_rec(inner, env, depth + 1))
+        .Array(elem) => .Array(swift_subst_rec(elem, env, depth + 1))
+        .Dict(k, v) => .Dict(swift_subst_rec(k, env, depth + 1), swift_subst_rec(v, env, depth + 1))
+        .Tuple(elems) => {
+            let out_e: Vec<SwTy> = []
+            for i in 0..elems.len() {
+                out_e.push(swift_subst_rec(elems[i], env, depth + 1))
+            }
+            .Tuple(out_e)
+        }
+        .TypeVar(id) => .TypeVar(id)
+        .Unknown => .Unknown
+    }
+}
+
+pub struct SwGenericParam {
+    pub name: str
+    pub bounds: Vec<str> = []
+}
+
+pub struct SwParam {
+    pub label: str = ""
+    pub name: str = ""
+    pub ty: SwTy = .Unknown
+    pub is_inout: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum SwThrowsKind {
+    NoThrow
+    Untyped
+    Typed
+    NeverThrow
+}
+
+pub struct SwFunc {
+    pub name: str
+    pub tparams: Vec<SwGenericParam> = []
+    pub params: Vec<SwParam> = []
+    pub ret: SwTy = .Named("Void", [])
+    pub throws_kind: SwThrowsKind = .NoThrow
+    pub throws_ty: Option<SwTy> = .None
+    pub is_mutating: bool = false
+    pub is_static: bool = false
+    pub is_init: bool = false
+    pub body_src: str = ""
+    pub file: u32 = 0
+    pub at: u32 = 0
+}
+
+pub fn SwFunc.func_ty(f: SwFunc) -> SwTy {
+    let ps: Vec<SwTy> = []
+    for i in 0..f.params.len() { ps.push(f.params[i].ty.clone()) }
+    .Func(ps, f.ret.clone(), f.throws_ty.clone())
+}
+
+pub struct SwField {
+    pub name: str
+    pub ty: SwTy = .Unknown
+    pub is_let: bool = true
+    pub is_static: bool = false
+    pub init_expr: str = ""
+    pub at: u32 = 0
+}
+
+pub struct SwAssocType {
+    pub name: str
+    pub bounds: Vec<str> = []
+    pub default_ty: Option<SwTy> = .None
+}
+
+pub struct SwEnumCase {
+    pub name: str
+    pub payloads: Vec<SwTy> = []
+    pub at: u32 = 0
+}
+
+pub struct SwProtocol {
+    pub name: str
+    pub tparams: Vec<SwGenericParam> = []
+    pub inherits: Vec<str> = []
+    pub assoc_types: Vec<SwAssocType> = []
+    pub methods: Vec<SwFunc> = []
+    pub props: Vec<SwField> = []
+    pub file: u32 = 0
+    pub at: u32 = 0
+}
+
+pub const SWIFT_KIND_STRUCT: u8 = 1
+pub const SWIFT_KIND_CLASS: u8 = 2
+pub const SWIFT_KIND_ENUM: u8 = 3
+pub const SWIFT_KIND_ACTOR: u8 = 4
+
+pub struct SwTypeDecl {
+    pub kind: u8 = SWIFT_KIND_STRUCT
+    pub name: str
+    pub tparams: Vec<SwGenericParam> = []
+    pub supers: Vec<str> = []
+    pub conformances: Vec<str> = []
+    pub fields: Vec<SwField> = []
+    pub methods: Vec<SwFunc> = []
+    pub typealiases: Map<str, SwTy> = Map.new()
+    pub enum_cases: Vec<SwEnumCase> = []
+    pub file: u32 = 0
+    pub at: u32 = 0
+}
+
+pub struct SwVarDecl {
+    pub name: str
+    pub is_let: bool = true
+    pub annotated_ty: Option<SwTy> = .None
+    pub init_expr: str = ""
+    pub inferred_ty: SwTy = .Unknown
+    pub file: u32 = 0
+    pub at: u32 = 0
+}
+
+pub struct SwExtension {
+    pub target: str
+    pub conformances: Vec<str> = []
+    pub methods: Vec<SwFunc> = []
+    pub fields: Vec<SwField> = []
+    pub typealiases: Map<str, SwTy> = Map.new()
+    pub where_bounds: Vec<(str, str)> = []
+    pub file: u32 = 0
+    pub at: u32 = 0
+}
+
+pub struct SwIndex {
+    pub protocols: Map<str, SwProtocol> = Map.new()
+    pub types: Map<str, SwTypeDecl> = Map.new()
+    pub funcs: Map<str, Vec<SwFunc>> = Map.new()
+    pub vars: Map<str, SwVarDecl> = Map.new()
+    pub typealiases: Map<str, SwTy> = Map.new()
+    pub extensions: Vec<SwExtension> = []
+    pub diags: Vec<str> = []
+}
+
+pub fn SwIndex.new() -> SwIndex { SwIndex {} }
+
+// ---- 4. Failure Facts Helper
+
+/// Converts a parsed Swift function signature into 3-state `CfFailFacts`:
+///   - non-throwing or `throws(Never)` -> `.CannotFail`
+///   - typed `throws(MyErr)` -> `.Exact` with `MyErr` (`declared: true`)
+///   - untyped `throws` -> `.MaybeOthers` with `Error` (`swift_throws: true`, `declared: true`)
+pub fn swift_func_fx(f: SwFunc, file: u32) -> CfFailFacts {
+    match f.throws_kind {
+        .NoThrow | .NeverThrow => CfFailFacts { state: .CannotFail }
+        .Typed => {
+            let err_name = if f.throws_ty is .Some(et) { et.show() } else { "Error" }
+            if err_name == "Never" {
+                return CfFailFacts { state: .CannotFail }
+            }
+            let errs: Vec<Thrown> = [Thrown { name: err_name, file, at: f.at, declared: true }]
+            CfFailFacts { state: .Exact, errors: errs, swift_throws: true }
+        }
+        .Untyped => {
+            let errs: Vec<Thrown> = [Thrown { name: "Error", file, at: f.at, declared: true }]
+            CfFailFacts { state: .MaybeOthers, errors: errs, swift_throws: true }
+        }
+    }
+}
+
+// ---- Token Cursor Helpers
+
+struct SwParser {
+    src: [u8]
+    toks: [Tok]
+    i: u64 = 0
+    file: u32 = 0
+    depth: u32 = 0
+}
+
+@inline priv fn swift_p_tok(p: SwParser) -> Tok {
+    if p.i < p.toks.len() { p.toks[p.i] } else { p.toks[p.toks.len() - 1] }
+}
+@inline priv fn swift_p_peek(p: SwParser, n: u64) -> Tok {
+    let j = p.i + n
+    if j < p.toks.len() { p.toks[j] } else { p.toks[p.toks.len() - 1] }
+}
+@inline priv fn swift_p_eof(p: SwParser) -> bool { swift_p_tok(p).kind == T_EOF }
+@inline priv fn swift_p_bump(mut p: SwParser) { if p.i + 1 < p.toks.len() { p.i += 1 } }
+@inline priv fn swift_p_at_p(p: SwParser, h: u32) -> bool {
+    let t = swift_p_tok(p)
+    t.kind == T_PUNCT && t.h == h
+}
+@inline priv fn swift_p_at_kw(p: SwParser, h: u32) -> bool {
+    let t = swift_p_tok(p)
+    t.kind == T_IDENT && t.h == h
+}
+priv fn swift_p_eat_p(mut p: SwParser, h: u32) -> bool {
+    if swift_p_at_p(p, h) { swift_p_bump(mut p); true } else { false }
+}
+priv fn swift_p_eat_kw(mut p: SwParser, h: u32) -> bool {
+    if swift_p_at_kw(p, h) { swift_p_bump(mut p); true } else { false }
+}
+priv fn swift_p_txt(p: SwParser, t: Tok) -> str {
+    let a = t.at.to_u64()
+    let b = t.end.to_u64()
+    if b <= a || b > p.src.len() { return "" }
+    std.text.from_utf8_lossy(p.src[a..b])
+}
+priv fn swift_p_span_str(p: SwParser, a_tok: u64, b_tok: u64) -> str {
+    if b_tok <= a_tok || a_tok >= p.toks.len() { return "" }
+    let last = if b_tok - 1 < p.toks.len() { b_tok - 1 } else { p.toks.len() - 1 }
+    let s = p.toks[a_tok].at.to_u64()
+    let e = p.toks[last].end.to_u64()
+    if e <= s || e > p.src.len() { return "" }
+    std.text.from_utf8_lossy(p.src[s..e]).trim()
+}
+
+priv fn swift_skip_attrs_and_mods(mut p: SwParser, mut is_static: bool, mut is_mutating: bool) {
+    while !swift_p_eof(p) {
+        if swift_p_at_p(p, AT) {
+            swift_p_bump(mut p)
+            if swift_p_tok(p).kind == T_IDENT { swift_p_bump(mut p) }
+            if swift_p_at_p(p, LP) { p.i = past_group(p.toks, p.i) }
+            continue
+        }
+        let t = swift_p_tok(p)
+        if t.kind != T_IDENT { break }
+        if t.h == SWIFT_KW_STATIC { is_static = true; swift_p_bump(mut p); continue }
+        if t.h == SWIFT_KW_MUTATING { is_mutating = true; swift_p_bump(mut p); continue }
+        if t.h == SWIFT_KW_CLASS && (swift_p_peek(p, 1).kind == T_IDENT && (swift_p_peek(p, 1).h == SWIFT_KW_FUNC || swift_p_peek(p, 1).h == SWIFT_KW_VAR || swift_p_peek(p, 1).h == SWIFT_KW_LET)) {
+            is_static = true
+            swift_p_bump(mut p)
+            continue
+        }
+        if t.h == SWIFT_KW_PUBLIC || t.h == SWIFT_KW_PRIVATE || t.h == SWIFT_KW_FILEPRIVATE || t.h == SWIFT_KW_INTERNAL
+            || t.h == SWIFT_KW_OPEN || t.h == SWIFT_KW_FINAL || t.h == SWIFT_KW_OVERRIDE || t.h == SWIFT_KW_CONVENIENCE
+            || t.h == SWIFT_KW_REQUIRED || t.h == SWIFT_KW_WEAK || t.h == SWIFT_KW_UNOWNED || t.h == SWIFT_KW_LAZY
+            || t.h == SWIFT_KW_INDIRECT || t.h == SWIFT_KW_NONMUTATING {
+            if swift_p_peek(p, 1).kind == T_PUNCT && swift_p_peek(p, 1).h == LP {
+                swift_p_bump(mut p)
+                p.i = past_group(p.toks, p.i)
+            } else {
+                swift_p_bump(mut p)
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn swift_skip_balanced_or_stmt(mut p: SwParser) {
+    let start = p.i
+    while !swift_p_eof(p) && !swift_p_at_p(p, SEMI) && !swift_p_at_p(p, RC) {
+        if is_open(swift_p_tok(p)) {
+            p.i = past_group(p.toks, p.i)
+            return
+        }
+        swift_p_bump(mut p)
+        if p.i > start && swift_p_tok(p).flags & F_BOL != 0 { return }
+    }
+    let _ = swift_p_eat_p(mut p, SEMI)
+}
+
+// ---- Swift Type Parser
+
+priv fn swift_normalize_named(name: str, move args: Vec<SwTy>) -> SwTy {
+    if name == "Optional" && args.len() == 1 { return .Optional(args[0].clone()) }
+    if name == "Array" && args.len() == 1 { return .Array(args[0].clone()) }
+    if name == "Dictionary" && args.len() == 2 { return .Dict(args[0].clone(), args[1].clone()) }
+    .Named(name.clone(), args)
+}
+
+priv fn swift_parse_type(mut p: SwParser) -> SwTy {
+    swift_parse_type_rec(mut p, 0)
+}
+
+priv fn swift_parse_type_rec(mut p: SwParser, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH || swift_p_eof(p) { return .Unknown }
+    while swift_p_tok(p).kind == T_IDENT && (swift_p_tok(p).h == SWIFT_KW_INOUT || swift_p_tok(p).h == SWIFT_KW_ANY || swift_p_tok(p).h == SWIFT_KW_SOME) {
+        swift_p_bump(mut p)
+    }
+    while swift_p_at_p(p, AT) {
+        swift_p_bump(mut p)
+        if swift_p_tok(p).kind == T_IDENT { swift_p_bump(mut p) }
+        if swift_p_at_p(p, LP) { p.i = past_group(p.toks, p.i) }
+    }
+    if swift_p_eof(p) { return .Unknown }
+
+    let base: SwTy = .Unknown
+    if swift_p_at_p(p, LP) {
+        let close_i = past_group(p.toks, p.i)
+        swift_p_bump(mut p)
+        let elems: Vec<SwTy> = []
+        while !swift_p_eof(p) && !swift_p_at_p(p, RP) && p.i < close_i {
+            let before = p.i
+            if swift_p_tok(p).kind == T_IDENT && swift_p_peek(p, 1).kind == T_PUNCT && swift_p_peek(p, 1).h == COLON {
+                swift_p_bump(mut p); swift_p_bump(mut p)
+            }
+            let et = swift_parse_type_rec(mut p, depth + 1)
+            elems.push(et)
+            if !swift_p_eat_p(mut p, COMMA) {
+                if p.i == before { swift_p_bump(mut p) }
+                break
+            }
+        }
+        if swift_p_at_p(p, RP) { swift_p_bump(mut p) } else if p.i < close_i { p.i = close_i }
+
+        let save = p.i
+        let _ = swift_p_eat_kw(mut p, SWIFT_KW_ASYNC)
+        let throws_ty: Option<SwTy> = .None
+        let has_throws = false
+        if swift_p_eat_kw(mut p, SWIFT_KW_THROWS) || swift_p_eat_kw(mut p, SWIFT_KW_RETHROWS) {
+            has_throws = true
+            if swift_p_at_p(p, LP) {
+                let g_end = past_group(p.toks, p.i)
+                swift_p_bump(mut p)
+                let et = swift_parse_type_rec(mut p, depth + 1)
+                if !(et is .Named(en, _) && en == "Never") {
+                    throws_ty = .Some(et)
+                }
+                if swift_p_at_p(p, RP) { swift_p_bump(mut p) } else { p.i = g_end }
+            } else {
+                throws_ty = .Some(.Named("Error", []))
+            }
+        }
+        if swift_p_eat_p(mut p, ARROW) {
+            let ret = swift_parse_type_rec(mut p, depth + 1)
+            base = .Func(elems, ret, throws_ty)
+        } else {
+            if has_throws { p.i = save }
+            if elems.len() == 0 { base = .Tuple([]) }
+            else if elems.len() == 1 { base = elems[0].clone() }
+            else { base = .Tuple(elems) }
+        }
+    } else if swift_p_at_p(p, LB) {
+        let close_i = past_group(p.toks, p.i)
+        swift_p_bump(mut p)
+        let first = swift_parse_type_rec(mut p, depth + 1)
+        if swift_p_eat_p(mut p, COLON) {
+            let val = swift_parse_type_rec(mut p, depth + 1)
+            base = .Dict(first, val)
+        } else {
+            base = .Array(first)
+        }
+        if swift_p_at_p(p, RB) { swift_p_bump(mut p) } else if p.i < close_i { p.i = close_i }
+    } else if swift_p_tok(p).kind == T_IDENT {
+        let name = swift_p_txt(p, swift_p_tok(p))
+        swift_p_bump(mut p)
+        let args: Vec<SwTy> = []
+        if swift_p_at_p(p, LT) {
+            let close_a = past_angles(p.toks, p.i)
+            swift_p_bump(mut p)
+            while !swift_p_eof(p) && !swift_p_at_p(p, GT) && p.i < close_a {
+                let before = p.i
+                args.push(swift_parse_type_rec(mut p, depth + 1))
+                if !swift_p_eat_p(mut p, COMMA) {
+                    if p.i == before { swift_p_bump(mut p) }
+                    break
+                }
+            }
+            if swift_p_at_p(p, GT) { swift_p_bump(mut p) } else if p.i < close_a { p.i = close_a }
+        }
+        base = swift_normalize_named(name, move args)
+    } else {
+        return .Unknown
+    }
+
+    loop {
+        if swift_p_at_p(p, QUES) || swift_p_at_p(p, BANG) {
+            swift_p_bump(mut p)
+            base = .Optional(base)
+            continue
+        }
+        if swift_p_at_p(p, DOT) && swift_p_peek(p, 1).kind == T_IDENT {
+            swift_p_bump(mut p)
+            let mem = swift_p_txt(p, swift_p_tok(p))
+            swift_p_bump(mut p)
+            let args: Vec<SwTy> = []
+            if swift_p_at_p(p, LT) {
+                let close_a = past_angles(p.toks, p.i)
+                swift_p_bump(mut p)
+                while !swift_p_eof(p) && !swift_p_at_p(p, GT) && p.i < close_a {
+                    let before = p.i
+                    args.push(swift_parse_type_rec(mut p, depth + 1))
+                    if !swift_p_eat_p(mut p, COMMA) {
+                        if p.i == before { swift_p_bump(mut p) }
+                        break
+                    }
+                }
+                if swift_p_at_p(p, GT) { swift_p_bump(mut p) } else if p.i < close_a { p.i = close_a }
+            }
+            let bshow = base.show()
+            base = swift_normalize_named("${bshow}.${mem}", move args)
+            continue
+        }
+        break
+    }
+    base
+}
+
+/// Evaluates a type expression string in the context of `idx` and `env`
+/// (resolving `associatedtype` projections such as `Box<String>.Item` -> `String`).
+pub fn swift_eval_type(idx: SwIndex, text: str, env: Map<str, SwTy>) -> SwTy {
+    let b = std.bytes.of_str(text)
+    let toks: Vec<Tok> = []
+    lex(.Swift, b, mut toks)
+    let p = SwParser { src: b, toks: toks.view_of(), i: 0 }
+    let t = swift_parse_type(mut p)
+    let sub = t.subst(env)
+    swift_resolve_type_projections(idx, sub, 0)
+}
+
+priv fn swift_last_top_dot(s: str) -> Option<u64> {
+    let ang: i64 = 0
+    let par: i64 = 0
+    let brk: i64 = 0
+    let last: Option<u64> = .None
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '<' { ang += 1 }
+        else if ch == '>' && ang > 0 { ang -= 1 }
+        else if ch == '(' { par += 1 }
+        else if ch == ')' && par > 0 { par -= 1 }
+        else if ch == '[' { brk += 1 }
+        else if ch == ']' && brk > 0 { brk -= 1 }
+        else if ch == '.' && ang == 0 && par == 0 && brk == 0 { last = .Some(i) }
+    }
+    last
+}
+
+priv fn swift_resolve_type_projections(idx: SwIndex, t: SwTy, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return t.clone() }
+    match t {
+        .Named(name, args) => {
+            let rargs: Vec<SwTy> = []
+            for i in 0..args.len() { rargs.push(swift_resolve_type_projections(idx, args[i], depth + 1)) }
+            if swift_last_top_dot(name) is .Some(dot_pos) {
+                let lhs_str = name[0..dot_pos]
+                let rhs_str = name[dot_pos + 1..]
+                if rargs.len() == 0 {
+                    let lhs_ty = swift_eval_type(idx, lhs_str, Map.new())
+                    if swift_resolve_assoc(idx, lhs_ty, rhs_str) is .Some(resolved) {
+                        return resolved
+                    }
+                }
+            }
+            .Named(name.clone(), rargs)
+        }
+        .Optional(inner) => .Optional(swift_resolve_type_projections(idx, inner, depth + 1))
+        .Array(elem) => .Array(swift_resolve_type_projections(idx, elem, depth + 1))
+        .Dict(k, v) => .Dict(swift_resolve_type_projections(idx, k, depth + 1), swift_resolve_type_projections(idx, v, depth + 1))
+        .Tuple(elems) => {
+            let out: Vec<SwTy> = []
+            for i in 0..elems.len() { out.push(swift_resolve_type_projections(idx, elems[i], depth + 1)) }
+            .Tuple(out)
+        }
+        .Func(ps, ret, thr) => {
+            let rps: Vec<SwTy> = []
+            for i in 0..ps.len() { rps.push(swift_resolve_type_projections(idx, ps[i], depth + 1)) }
+            let rret = swift_resolve_type_projections(idx, ret, depth + 1)
+            let rthr: Option<SwTy> = if thr is .Some(et) { .Some(swift_resolve_type_projections(idx, et, depth + 1)) } else { .None }
+            .Func(rps, rret, rthr)
+        }
+        _ => t.clone()
+    }
+}
+
+// ---- Generic parameter & where-clause parsing
+
+priv fn swift_parse_tparams(mut p: SwParser) -> Vec<SwGenericParam> {
+    let out: Vec<SwGenericParam> = []
+    if !swift_p_at_p(p, LT) { return out }
+    let close_a = past_angles(p.toks, p.i)
+    swift_p_bump(mut p)
+    while !swift_p_eof(p) && !swift_p_at_p(p, GT) && p.i < close_a {
+        let before = p.i
+        if swift_p_tok(p).kind != T_IDENT {
+            swift_p_bump(mut p)
+            if !swift_p_eat_p(mut p, COMMA) && p.i == before { break }
+            continue
+        }
+        let pname = swift_p_txt(p, swift_p_tok(p))
+        swift_p_bump(mut p)
+        let bounds: Vec<str> = []
+        if swift_p_eat_p(mut p, COLON) {
+            loop {
+                while swift_p_tok(p).kind == T_IDENT && (swift_p_tok(p).h == SWIFT_KW_ANY || swift_p_tok(p).h == SWIFT_KW_SOME) { swift_p_bump(mut p) }
+                if swift_p_tok(p).kind == T_IDENT {
+                    let bty = swift_parse_type(mut p)
+                    bounds.push(bty.show())
+                }
+                if !swift_p_eat_p(mut p, AMP) { break }
+            }
+        }
+        out.push(SwGenericParam { name: pname, bounds })
+        if !swift_p_eat_p(mut p, COMMA) { break }
+    }
+    if swift_p_at_p(p, GT) { swift_p_bump(mut p) } else if p.i < close_a { p.i = close_a }
+    out
+}
+
+priv fn swift_parse_where_bounds(mut p: SwParser) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !swift_p_eat_kw(mut p, SWIFT_KW_WHERE) { return out }
+    while !swift_p_eof(p) && !swift_p_at_p(p, LC) && !swift_p_at_p(p, SEMI) {
+        let before = p.i
+        if swift_p_tok(p).kind == T_IDENT {
+            let lhs = swift_p_txt(p, swift_p_tok(p))
+            swift_p_bump(mut p)
+            while swift_p_eat_p(mut p, DOT) && swift_p_tok(p).kind == T_IDENT {
+                lhs.push(".")
+                lhs.push(swift_p_txt(p, swift_p_tok(p)))
+                swift_p_bump(mut p)
+            }
+            if swift_p_eat_p(mut p, COLON) {
+                loop {
+                    let bt = swift_parse_type(mut p)
+                    if !(bt is .Unknown) { out.push((lhs.clone(), bt.show())) }
+                    if !swift_p_eat_p(mut p, AMP) { break }
+                }
+            } else if swift_p_eat_p(mut p, pk("==")) {
+                let rt = swift_parse_type(mut p)
+                if !(rt is .Unknown) { out.push(("==${lhs}", rt.show())) }
+            }
+        }
+        if !swift_p_eat_p(mut p, COMMA) {
+            if p.i == before { break }
+            if !swift_p_at_p(p, LC) && !swift_p_at_p(p, SEMI) { break }
+        }
+    }
+    out
+}
+
+priv fn swift_apply_where_to_tparams(mut tparams: Vec<SwGenericParam>, bounds: Vec<(str, str)>) {
+    for bi in 0..bounds.len() {
+        let b = bounds[bi]
+        if b.0.starts_with("==") { continue }
+        for ti in 0..tparams.len() {
+            if tparams[ti].name == b.0 && !tparams[ti].bounds.contains(b.1) {
+                tparams[ti].bounds.push(b.1.clone())
+            }
+        }
+    }
+}
+
+priv fn swift_parse_inherit_list(mut p: SwParser) -> Vec<str> {
+    let out: Vec<str> = []
+    if !swift_p_eat_p(mut p, COLON) { return out }
+    while !swift_p_eof(p) && !swift_p_at_p(p, LC) && !swift_p_at_kw(p, SWIFT_KW_WHERE) && !swift_p_at_p(p, SEMI) {
+        let before = p.i
+        let bt = swift_parse_type(mut p)
+        if !(bt is .Unknown) { out.push(bt.show()) }
+        if !swift_p_eat_p(mut p, COMMA) {
+            if p.i == before { break }
+            break
+        }
+    }
+    out
+}
+
+priv fn swift_parse_func_decl(mut p: SwParser, is_static: bool, is_mutating: bool, allow_no_body: bool) -> Option<SwFunc> {
+    let at = swift_p_tok(p).at
+    let is_init = swift_p_at_kw(p, SWIFT_KW_INIT)
+    if !swift_p_eat_kw(mut p, SWIFT_KW_FUNC) && !swift_p_eat_kw(mut p, SWIFT_KW_INIT) { return .None }
+    if is_init && swift_p_at_p(p, QUES) { swift_p_bump(mut p) }
+    let name = if is_init { "init" } else if swift_p_tok(p).kind == T_IDENT {
+        let n = swift_p_txt(p, swift_p_tok(p))
+        swift_p_bump(mut p)
+        n
+    } else { return .None }
+
+    let tparams = swift_parse_tparams(mut p)
+    let params: Vec<SwParam> = []
+    if swift_p_at_p(p, LP) {
+        let close_p = past_group(p.toks, p.i)
+        swift_p_bump(mut p)
+        while !swift_p_eof(p) && !swift_p_at_p(p, RP) && p.i < close_p {
+            let before = p.i
+            if swift_p_tok(p).kind != T_IDENT {
+                swift_p_bump(mut p)
+                if p.i == before { break }
+                continue
+            }
+            let w1 = swift_p_txt(p, swift_p_tok(p))
+            swift_p_bump(mut p)
+            let label = w1.clone()
+            let pname = w1
+            if swift_p_tok(p).kind == T_IDENT && !swift_p_at_p(p, COLON) {
+                pname = swift_p_txt(p, swift_p_tok(p))
+                swift_p_bump(mut p)
+            }
+            let pty: SwTy = .Unknown
+            let is_inout = false
+            if swift_p_eat_p(mut p, COLON) {
+                if swift_p_at_kw(p, SWIFT_KW_INOUT) { is_inout = true }
+                pty = swift_parse_type(mut p)
+            }
+            let _ = swift_p_eat_p(mut p, ELLIPSIS)
+            if swift_p_eat_p(mut p, EQ) {
+                while !swift_p_eof(p) && !swift_p_at_p(p, COMMA) && !swift_p_at_p(p, RP) && p.i < close_p {
+                    if is_open(swift_p_tok(p)) { p.i = past_group(p.toks, p.i) } else { swift_p_bump(mut p) }
+                }
+            }
+            params.push(SwParam { label, name: pname, ty: pty, is_inout })
+            if !swift_p_eat_p(mut p, COMMA) { break }
+        }
+        if swift_p_at_p(p, RP) { swift_p_bump(mut p) } else if p.i < close_p { p.i = close_p }
+    }
+
+    let _ = swift_p_eat_kw(mut p, SWIFT_KW_ASYNC)
+    let throws_kind: SwThrowsKind = .NoThrow
+    let throws_ty: Option<SwTy> = .None
+    if swift_p_eat_kw(mut p, SWIFT_KW_THROWS) || swift_p_eat_kw(mut p, SWIFT_KW_RETHROWS) {
+        if swift_p_at_p(p, LP) {
+            let close_t = past_group(p.toks, p.i)
+            swift_p_bump(mut p)
+            let et = swift_parse_type(mut p)
+            if swift_p_at_p(p, RP) { swift_p_bump(mut p) } else if p.i < close_t { p.i = close_t }
+            if et is .Named(en, _) && en == "Never" {
+                throws_kind = .NeverThrow
+                throws_ty = .None
+            } else {
+                throws_kind = .Typed
+                throws_ty = .Some(et)
+            }
+        } else {
+            throws_kind = .Untyped
+            throws_ty = .Some(.Named("Error", []))
+        }
+    }
+
+    let ret: SwTy = if is_init { .Named("Self", []) } else { .Named("Void", []) }
+    if swift_p_eat_p(mut p, ARROW) {
+        ret = swift_parse_type(mut p)
+    }
+    let wb = swift_parse_where_bounds(mut p)
+    swift_apply_where_to_tparams(mut tparams, wb)
+
+    let body_src = ""
+    if swift_p_at_p(p, LC) {
+        let ba = p.i + 1
+        let be = past_group(p.toks, p.i)
+        if be > ba + 1 { body_src = swift_p_span_str(p, ba, be - 1) }
+        p.i = be
+    } else if !allow_no_body {
+        let _ = swift_p_eat_p(mut p, SEMI)
+    } else {
+        let _ = swift_p_eat_p(mut p, SEMI)
+    }
+
+    .Some(SwFunc {
+        name, tparams, params, ret, throws_kind, throws_ty,
+        is_mutating, is_static, is_init, body_src, file: p.file, at
+    })
+}
+
+priv fn swift_parse_var_or_field(mut p: SwParser, is_static: bool) -> Option<(SwField, Option<SwTy>)> {
+    let at = swift_p_tok(p).at
+    let is_let = swift_p_at_kw(p, SWIFT_KW_LET)
+    if !swift_p_eat_kw(mut p, SWIFT_KW_LET) && !swift_p_eat_kw(mut p, SWIFT_KW_VAR) { return .None }
+    if swift_p_tok(p).kind != T_IDENT { return .None }
+    let name = swift_p_txt(p, swift_p_tok(p))
+    swift_p_bump(mut p)
+    let ann: Option<SwTy> = .None
+    if swift_p_eat_p(mut p, COLON) {
+        ann = .Some(swift_parse_type(mut p))
+    }
+    let init_expr = ""
+    if swift_p_eat_p(mut p, EQ) {
+        let ea = p.i
+        while !swift_p_eof(p) && !swift_p_at_p(p, SEMI) && !swift_p_at_p(p, RC) {
+            if swift_p_tok(p).flags & F_BOL != 0 && p.i > ea { break }
+            if swift_p_at_p(p, LC) {
+                p.i = past_group(p.toks, p.i)
+                continue
+            }
+            if is_open(swift_p_tok(p)) { p.i = past_group(p.toks, p.i) }
+            else { swift_p_bump(mut p) }
+        }
+        init_expr = swift_p_span_str(p, ea, p.i)
+    }
+    if swift_p_at_p(p, LC) {
+        p.i = past_group(p.toks, p.i)
+    }
+    let _ = swift_p_eat_p(mut p, SEMI)
+    let ty = if ann is .Some(at_ty) { at_ty.clone() } else { SwTy.Unknown }
+    .Some((SwField { name, ty, is_let, is_static, init_expr, at }, ann))
+}
+
+priv fn swift_parse_typealias(mut p: SwParser) -> Option<(str, SwTy)> {
+    if !swift_p_eat_kw(mut p, SWIFT_KW_TYPEALIAS) { return .None }
+    if swift_p_tok(p).kind != T_IDENT { return .None }
+    let name = swift_p_txt(p, swift_p_tok(p))
+    swift_p_bump(mut p)
+    let _ = swift_parse_tparams(mut p)
+    if !swift_p_eat_p(mut p, EQ) { return .None }
+    let ty = swift_parse_type(mut p)
+    let _ = swift_p_eat_p(mut p, SEMI)
+    .Some((name, ty))
+}
+
+priv fn swift_parse_assoctype(mut p: SwParser) -> Option<SwAssocType> {
+    if !swift_p_eat_kw(mut p, SWIFT_KW_ASSOCTYPE) { return .None }
+    if swift_p_tok(p).kind != T_IDENT { return .None }
+    let name = swift_p_txt(p, swift_p_tok(p))
+    swift_p_bump(mut p)
+    let bounds: Vec<str> = []
+    if swift_p_eat_p(mut p, COLON) {
+        loop {
+            let bt = swift_parse_type(mut p)
+            if !(bt is .Unknown) { bounds.push(bt.show()) }
+            if !swift_p_eat_p(mut p, AMP) { break }
+        }
+    }
+    let default_ty: Option<SwTy> = .None
+    if swift_p_eat_p(mut p, EQ) {
+        default_ty = .Some(swift_parse_type(mut p))
+    }
+    let _ = swift_parse_where_bounds(mut p)
+    let _ = swift_p_eat_p(mut p, SEMI)
+    .Some(SwAssocType { name, bounds, default_ty })
+}
+
+priv fn swift_parse_protocol(mut p: SwParser) -> Option<SwProtocol> {
+    let at = swift_p_tok(p).at
+    if !swift_p_eat_kw(mut p, SWIFT_KW_PROTOCOL) { return .None }
+    if swift_p_tok(p).kind != T_IDENT { return .None }
+    let name = swift_p_txt(p, swift_p_tok(p))
+    swift_p_bump(mut p)
+    let tparams = swift_parse_tparams(mut p)
+    let inherits = swift_parse_inherit_list(mut p)
+    let wb = swift_parse_where_bounds(mut p)
+    swift_apply_where_to_tparams(mut tparams, wb)
+
+    let assoc_types: Vec<SwAssocType> = []
+    let methods: Vec<SwFunc> = []
+    let props: Vec<SwField> = []
+
+    if swift_p_eat_p(mut p, LC) {
+        while !swift_p_eof(p) && !swift_p_at_p(p, RC) {
+            let before = p.i
+            if swift_p_eat_p(mut p, SEMI) { continue }
+            let is_st = false
+            let is_mu = false
+            swift_skip_attrs_and_mods(mut p, mut is_st, mut is_mu)
+            if swift_p_at_p(p, RC) { break }
+            if swift_p_at_kw(p, SWIFT_KW_ASSOCTYPE) {
+                if swift_parse_assoctype(mut p) is .Some(at_decl) { assoc_types.push(at_decl) }
+                continue
+            }
+            if swift_p_at_kw(p, SWIFT_KW_FUNC) || swift_p_at_kw(p, SWIFT_KW_INIT) {
+                if swift_parse_func_decl(mut p, is_st, is_mu, true) is .Some(fn_decl) { methods.push(fn_decl) }
+                continue
+            }
+            if swift_p_at_kw(p, SWIFT_KW_LET) || swift_p_at_kw(p, SWIFT_KW_VAR) {
+                if swift_parse_var_or_field(mut p, is_st) is .Some(vf) { props.push(vf.0) }
+                continue
+            }
+            if p.i == before { swift_skip_balanced_or_stmt(mut p) }
+            if p.i == before { swift_p_bump(mut p) }
+        }
+        let _ = swift_p_eat_p(mut p, RC)
+    }
+    .Some(SwProtocol { name, tparams, inherits, assoc_types, methods, props, file: p.file, at })
+}
+
+priv fn swift_parse_enum_cases(mut p: SwParser, mut cases: Vec<SwEnumCase>) {
+    if !swift_p_eat_kw(mut p, SWIFT_KW_CASE) { return }
+    while !swift_p_eof(p) && !swift_p_at_p(p, SEMI) && !swift_p_at_p(p, RC) {
+        let before = p.i
+        if swift_p_tok(p).kind != T_IDENT { break }
+        let cat = swift_p_tok(p).at
+        let cname = swift_p_txt(p, swift_p_tok(p))
+        swift_p_bump(mut p)
+        let payloads: Vec<SwTy> = []
+        if swift_p_at_p(p, LP) {
+            let close_c = past_group(p.toks, p.i)
+            swift_p_bump(mut p)
+            while !swift_p_eof(p) && !swift_p_at_p(p, RP) && p.i < close_c {
+                let b2 = p.i
+                if swift_p_tok(p).kind == T_IDENT && swift_p_peek(p, 1).kind == T_PUNCT && swift_p_peek(p, 1).h == COLON {
+                    swift_p_bump(mut p); swift_p_bump(mut p)
+                }
+                payloads.push(swift_parse_type(mut p))
+                if !swift_p_eat_p(mut p, COMMA) {
+                    if p.i == b2 { swift_p_bump(mut p) }
+                    break
+                }
+            }
+            if swift_p_at_p(p, RP) { swift_p_bump(mut p) } else if p.i < close_c { p.i = close_c }
+        }
+        if swift_p_eat_p(mut p, EQ) {
+            if !swift_p_eof(p) { swift_p_bump(mut p) }
+        }
+        cases.push(SwEnumCase { name: cname, payloads, at: cat })
+        if !swift_p_eat_p(mut p, COMMA) { break }
+        if p.i == before { break }
+    }
+    let _ = swift_p_eat_p(mut p, SEMI)
+}
+
+priv fn swift_parse_type_decl(mut p: SwParser, kind: u8) -> Option<SwTypeDecl> {
+    let at = swift_p_tok(p).at
+    swift_p_bump(mut p)
+    if swift_p_tok(p).kind != T_IDENT { return .None }
+    let name = swift_p_txt(p, swift_p_tok(p))
+    swift_p_bump(mut p)
+    let tparams = swift_parse_tparams(mut p)
+    let supers = swift_parse_inherit_list(mut p)
+    let wb = swift_parse_where_bounds(mut p)
+    swift_apply_where_to_tparams(mut tparams, wb)
+
+    let conformances: Vec<str> = []
+    for i in 0..supers.len() { conformances.push(supers[i].clone()) }
+    let fields: Vec<SwField> = []
+    let methods: Vec<SwFunc> = []
+    let typealiases: Map<str, SwTy> = Map.new()
+    let enum_cases: Vec<SwEnumCase> = []
+
+    if swift_p_eat_p(mut p, LC) {
+        while !swift_p_eof(p) && !swift_p_at_p(p, RC) {
+            let before = p.i
+            if swift_p_eat_p(mut p, SEMI) { continue }
+            let is_st = false
+            let is_mu = false
+            swift_skip_attrs_and_mods(mut p, mut is_st, mut is_mu)
+            if swift_p_at_p(p, RC) { break }
+            if swift_p_at_kw(p, SWIFT_KW_TYPEALIAS) {
+                if swift_parse_typealias(mut p) is .Some(ta) { typealiases.insert(ta.0, ta.1) }
+                continue
+            }
+            if swift_p_at_kw(p, SWIFT_KW_FUNC) || swift_p_at_kw(p, SWIFT_KW_INIT) {
+                if swift_parse_func_decl(mut p, is_st, is_mu, false) is .Some(fn_decl) { methods.push(fn_decl) }
+                continue
+            }
+            if swift_p_at_kw(p, SWIFT_KW_LET) || swift_p_at_kw(p, SWIFT_KW_VAR) {
+                if swift_parse_var_or_field(mut p, is_st) is .Some(vf) { fields.push(vf.0) }
+                continue
+            }
+            if kind == SWIFT_KIND_ENUM && swift_p_at_kw(p, SWIFT_KW_CASE) {
+                swift_parse_enum_cases(mut p, mut enum_cases)
+                continue
+            }
+            if swift_p_at_kw(p, SWIFT_KW_DEINIT) || swift_p_at_kw(p, SWIFT_KW_SUBSCRIPT) {
+                while !swift_p_eof(p) && !swift_p_at_p(p, LC) && !swift_p_at_p(p, SEMI) { swift_p_bump(mut p) }
+                if swift_p_at_p(p, LC) { p.i = past_group(p.toks, p.i) }
+                let _ = swift_p_eat_p(mut p, SEMI)
+                continue
+            }
+            if p.i == before { swift_skip_balanced_or_stmt(mut p) }
+            if p.i == before { swift_p_bump(mut p) }
+        }
+        let _ = swift_p_eat_p(mut p, RC)
+    }
+
+    .Some(SwTypeDecl {
+        kind, name, tparams, supers, conformances, fields, methods,
+        typealiases, enum_cases, file: p.file, at
+    })
+}
+
+priv fn swift_parse_extension(mut p: SwParser) -> Option<SwExtension> {
+    let at = swift_p_tok(p).at
+    if !swift_p_eat_kw(mut p, SWIFT_KW_EXTENSION) { return .None }
+    let t = swift_parse_type(mut p)
+    let target = match t {
+        .Named(n, _) => n.clone()
+        _ => t.show()
+    }
+    if target == "" || target == "?" { return .None }
+    let conformances = swift_parse_inherit_list(mut p)
+    let where_bounds = swift_parse_where_bounds(mut p)
+    let methods: Vec<SwFunc> = []
+    let fields: Vec<SwField> = []
+    let typealiases: Map<str, SwTy> = Map.new()
+
+    if swift_p_eat_p(mut p, LC) {
+        while !swift_p_eof(p) && !swift_p_at_p(p, RC) {
+            let before = p.i
+            if swift_p_eat_p(mut p, SEMI) { continue }
+            let is_st = false
+            let is_mu = false
+            swift_skip_attrs_and_mods(mut p, mut is_st, mut is_mu)
+            if swift_p_at_p(p, RC) { break }
+            if swift_p_at_kw(p, SWIFT_KW_TYPEALIAS) {
+                if swift_parse_typealias(mut p) is .Some(ta) { typealiases.insert(ta.0, ta.1) }
+                continue
+            }
+            if swift_p_at_kw(p, SWIFT_KW_FUNC) || swift_p_at_kw(p, SWIFT_KW_INIT) {
+                if swift_parse_func_decl(mut p, is_st, is_mu, false) is .Some(fn_decl) { methods.push(fn_decl) }
+                continue
+            }
+            if swift_p_at_kw(p, SWIFT_KW_LET) || swift_p_at_kw(p, SWIFT_KW_VAR) {
+                if swift_parse_var_or_field(mut p, is_st) is .Some(vf) { fields.push(vf.0) }
+                continue
+            }
+            if p.i == before { swift_skip_balanced_or_stmt(mut p) }
+            if p.i == before { swift_p_bump(mut p) }
+        }
+        let _ = swift_p_eat_p(mut p, RC)
+    }
+
+    .Some(SwExtension { target, conformances, methods, fields, typealiases, where_bounds, file: p.file, at })
+}
+
+// ---- 2. Declaration Analyzer Entry Point
+
+/// Analyzes Swift source declarations: protocols, structs, classes, enums, extensions
+/// (merged onto target types), top-level functions & variables, `associatedtype` bindings
+/// via `typealias`, and inferred field/variable initializer types.
+pub fn swift_analyze(src: [u8], file_id: u32) -> SwIndex {
+    let idx = SwIndex.new()
+    let toks: Vec<Tok> = []
+    lex(.Swift, src, mut toks)
+    if toks.len() == 0 { return idx }
+
+    let p = SwParser { src, toks: toks.view_of(), i: 0, file: file_id }
+    while !swift_p_eof(p) {
+        let before = p.i
+        if swift_p_eat_p(mut p, SEMI) { continue }
+        if swift_p_at_kw(p, SWIFT_KW_IMPORT) {
+            swift_p_bump(mut p)
+            while !swift_p_eof(p) && !swift_p_at_p(p, SEMI) && swift_p_tok(p).flags & F_BOL == 0 { swift_p_bump(mut p) }
+            let _ = swift_p_eat_p(mut p, SEMI)
+            continue
+        }
+        let is_st = false
+        let is_mu = false
+        swift_skip_attrs_and_mods(mut p, mut is_st, mut is_mu)
+        if swift_p_eof(p) { break }
+
+        if swift_p_at_kw(p, SWIFT_KW_PROTOCOL) {
+            if swift_parse_protocol(mut p) is .Some(pr) {
+                let pname = pr.name.clone()
+                idx.protocols.insert(pname, pr)
+            }
+            continue
+        }
+        if swift_p_at_kw(p, SWIFT_KW_STRUCT) || swift_p_at_kw(p, SWIFT_KW_CLASS) || swift_p_at_kw(p, SWIFT_KW_ENUM) || swift_p_at_kw(p, SWIFT_KW_ACTOR) {
+            let k = if swift_p_at_kw(p, SWIFT_KW_STRUCT) { SWIFT_KIND_STRUCT }
+                else if swift_p_at_kw(p, SWIFT_KW_CLASS) { SWIFT_KIND_CLASS }
+                else if swift_p_at_kw(p, SWIFT_KW_ENUM) { SWIFT_KIND_ENUM }
+                else { SWIFT_KIND_ACTOR }
+            if swift_parse_type_decl(mut p, k) is .Some(td) {
+                let tname = td.name.clone()
+                idx.types.insert(tname, td)
+            }
+            continue
+        }
+        if swift_p_at_kw(p, SWIFT_KW_EXTENSION) {
+            if swift_parse_extension(mut p) is .Some(ext) {
+                idx.extensions.push(ext)
+            }
+            continue
+        }
+        if swift_p_at_kw(p, SWIFT_KW_FUNC) {
+            if swift_parse_func_decl(mut p, is_st, is_mu, false) is .Some(fn_decl) {
+                let fname = fn_decl.name.clone()
+                let list = idx.funcs.lookup_str(fname) ?? []
+                list.push(fn_decl)
+                idx.funcs.insert(fname, list)
+            }
+            continue
+        }
+        if swift_p_at_kw(p, SWIFT_KW_LET) || swift_p_at_kw(p, SWIFT_KW_VAR) {
+            if swift_parse_var_or_field(mut p, is_st) is .Some(vf) {
+                let f0 = vf.0
+                let v = SwVarDecl {
+                    name: f0.name.clone(),
+                    is_let: f0.is_let,
+                    annotated_ty: vf.1,
+                    init_expr: f0.init_expr,
+                    inferred_ty: f0.ty,
+                    file: file_id,
+                    at: f0.at,
+                }
+                idx.vars.insert(f0.name, v)
+            }
+            continue
+        }
+        if swift_p_at_kw(p, SWIFT_KW_TYPEALIAS) {
+            if swift_parse_typealias(mut p) is .Some(ta) {
+                idx.typealiases.insert(ta.0, ta.1)
+            }
+            continue
+        }
+        if p.i == before { swift_skip_balanced_or_stmt(mut p) }
+        if p.i == before { swift_p_bump(mut p) }
+    }
+
+    // Merge extensions onto target type declarations (conformances, methods, fields, typealiases).
+    for ei in 0..idx.extensions.len() {
+        let ext = idx.extensions[ei]
+        if idx.types.lookup_str(ext.target) is .Some(td) {
+            for ci in 0..ext.conformances.len() {
+                let c = ext.conformances[ci]
+                if !td.conformances.contains(c) { td.conformances.push(c.clone()) }
+            }
+            for mi in 0..ext.methods.len() {
+                td.methods.push(ext.methods[mi].clone())
+            }
+            for fi in 0..ext.fields.len() {
+                td.fields.push(ext.fields[fi].clone())
+            }
+            let keys = ext.typealiases.keys_view()
+            for ki in 0..keys.len() {
+                let k = keys[ki]
+                if ext.typealiases.lookup_str(k) is .Some(v) {
+                    td.typealiases.insert(k.clone(), v)
+                }
+            }
+            idx.types.insert(ext.target.clone(), td)
+        }
+    }
+
+    // Resolve field initializers (`var y = 42` -> `Int`) and top-level `let`/`var` initializers.
+    let type_names: Vec<str> = []
+    for k in idx.types.keys_view() { type_names.push(k.clone()) }
+    for ti in 0..type_names.len() {
+        let tname = type_names[ti]
+        if idx.types.lookup_str(tname) is .Some(td) {
+            let changed = false
+            for fi in 0..td.fields.len() {
+                if td.fields[fi].ty is .Unknown && td.fields[fi].init_expr != "" {
+                    let res = swift_infer(idx, Map.new(), td.fields[fi].init_expr, .None)
+                    if !(res.0 is .Unknown) {
+                        td.fields[fi].ty = res.0
+                        changed = true
+                    }
+                }
+            }
+            if changed { idx.types.insert(tname.clone(), td) }
+        }
+    }
+
+    let var_names: Vec<str> = []
+    for k in idx.vars.keys_view() { var_names.push(k.clone()) }
+    for vi in 0..var_names.len() {
+        let vname = var_names[vi]
+        if idx.vars.lookup_str(vname) is .Some(vd) {
+            if vd.init_expr != "" {
+                let res = swift_infer(idx, Map.new(), vd.init_expr, vd.annotated_ty.clone())
+                if vd.annotated_ty is .Some(at_ty) {
+                    vd.inferred_ty = at_ty.clone()
+                } else {
+                    vd.inferred_ty = res.0
+                }
+                idx.vars.insert(vname.clone(), vd)
+            } else if vd.annotated_ty is .Some(at_ty) {
+                vd.inferred_ty = at_ty.clone()
+                idx.vars.insert(vname.clone(), vd)
+            }
+        }
+    }
+
+    idx
+}
+
+// ---- Protocol conformance, associatedtype & member resolution
+
+priv fn swift_strip_args(s: str) -> str {
+    if (try std.text.find(s, "<")).ok() is .Some(pos) {
+        return s[0..pos].trim()
+    }
+    s.trim()
+}
+
+priv fn swift_proto_inherits(idx: SwIndex, proto: str, want: str, mut seen: Set<str>, depth: u32) -> bool {
+    if depth > SWIFT_MAX_DEPTH { return false }
+    let p_clean = swift_strip_args(proto)
+    let w_clean = swift_strip_args(want)
+    if p_clean == w_clean { return true }
+    if !seen.insert(p_clean.clone()) { return false }
+    if idx.protocols.get_view_str(p_clean) is .Some(pr) {
+        for i in 0..pr.inherits.len() {
+            if swift_proto_inherits(idx, pr.inherits[i], w_clean, mut seen, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether concrete/generic type `ty` conforms to protocol `proto_name`,
+/// respecting type conformances, merged extensions, protocol inheritance, and builtin conformances.
+pub fn swift_conforms(idx: SwIndex, ty: SwTy, proto_name: str) -> bool {
+    let seen: Set<str> = Set.new()
+    swift_conforms_rec(idx, ty, swift_strip_args(proto_name), mut seen, 0)
+}
+
+priv fn swift_conforms_rec(idx: SwIndex, ty: SwTy, want: str, mut seen: Set<str>, depth: u32) -> bool {
+    if depth > SWIFT_MAX_DEPTH { return false }
+    match ty {
+        .Named(raw_name, args) => {
+            let name = swift_strip_args(raw_name)
+            if name == want { return true }
+            if !seen.insert(name.clone()) { return false }
+            if name == "Int" || name == "Double" || name == "Float" || name == "String" {
+                if want == "Equatable" || want == "Hashable" || want == "Comparable" || want == "Sendable" { return true }
+            }
+            if name == "Bool" {
+                if want == "Equatable" || want == "Hashable" || want == "Sendable" { return true }
+            }
+            if name == "Error" && want == "Error" { return true }
+
+            if idx.types.get_view_str(name) is .Some(td) {
+                for i in 0..td.conformances.len() {
+                    let p_seen: Set<str> = Set.new()
+                    if swift_proto_inherits(idx, td.conformances[i], want, mut p_seen, 0) {
+                        return true
+                    }
+                }
+                for i in 0..td.supers.len() {
+                    let sup_name = swift_strip_args(td.supers[i])
+                    if idx.types.contains(sup_name) {
+                        if swift_conforms_rec(idx, .Named(sup_name, []), want, mut seen, depth + 1) {
+                            return true
+                        }
+                    }
+                }
+            }
+            for ei in 0..idx.extensions.len() {
+                let ext = idx.extensions[ei]
+                if swift_strip_args(ext.target) == name {
+                    for ci in 0..ext.conformances.len() {
+                        let p_seen: Set<str> = Set.new()
+                        if swift_proto_inherits(idx, ext.conformances[ci], want, mut p_seen, 0) {
+                            return true
+                        }
+                    }
+                }
+            }
+            let _ = args
+            false
+        }
+        .Array(elem) => {
+            if want == "Sequence" || want == "Collection" { return true }
+            if want == "Equatable" || want == "Hashable" { return swift_conforms_rec(idx, elem, want, mut seen, depth + 1) }
+            false
+        }
+        .Dict(_, v) => {
+            if want == "Sequence" || want == "Collection" { return true }
+            if want == "Equatable" || want == "Hashable" { return swift_conforms_rec(idx, v, want, mut seen, depth + 1) }
+            false
+        }
+        .Optional(inner) => {
+            if want == "Equatable" || want == "Hashable" { return swift_conforms_rec(idx, inner, want, mut seen, depth + 1) }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn swift_type_env(td: SwTypeDecl, args: Vec<SwTy>, self_ty: SwTy) -> Map<str, SwTy> {
+    let env: Map<str, SwTy> = Map.new()
+    env.insert("Self", self_ty.clone())
+    for i in 0..td.tparams.len() {
+        if i < args.len() {
+            env.insert(td.tparams[i].name.clone(), args[i].clone())
+        }
+    }
+    env
+}
+
+/// Resolves an `associatedtype` projection (e.g. `Box<String>.Item` -> `String`)
+/// via `typealias` declarations in the conforming type, its merged extensions,
+/// superclass chain, or protocol default `associatedtype`.
+pub fn swift_resolve_assoc(idx: SwIndex, ty: SwTy, assoc_name: str) -> Option<SwTy> {
+    let seen: Set<str> = Set.new()
+    swift_resolve_assoc_rec(idx, ty, assoc_name, mut seen, 0)
+}
+
+priv fn swift_resolve_assoc_rec(idx: SwIndex, ty: SwTy, assoc_name: str, mut seen: Set<str>, depth: u32) -> Option<SwTy> {
+    if depth > SWIFT_MAX_DEPTH { return .None }
+    match ty {
+        .Named(raw_name, args) => {
+            let name = swift_strip_args(raw_name)
+            if !seen.insert(name.clone()) { return .None }
+            if idx.types.get_view_str(name) is .Some(td) {
+                let env = swift_type_env(td, args.clone(), .Named(raw_name.clone(), args.clone()))
+                if td.typealiases.lookup_str(assoc_name) is .Some(raw_alias) {
+                    let sub = raw_alias.subst(env)
+                    return .Some(swift_resolve_type_projections(idx, sub, depth + 1))
+                }
+                for ci in 0..td.conformances.len() {
+                    let pn = swift_strip_args(td.conformances[ci])
+                    if idx.protocols.get_view_str(pn) is .Some(pr) {
+                        for ai in 0..pr.assoc_types.len() {
+                            if pr.assoc_types[ai].name == assoc_name {
+                                if pr.assoc_types[ai].default_ty is .Some(dt) {
+                                    return .Some(dt.subst(env))
+                                }
+                            }
+                        }
+                    }
+                }
+                for si in 0..td.supers.len() {
+                    let sname = swift_strip_args(td.supers[si])
+                    if idx.types.contains(sname) {
+                        if swift_resolve_assoc_rec(idx, .Named(sname, []), assoc_name, mut seen, depth + 1) is .Some(res) {
+                            return .Some(res)
+                        }
+                    }
+                }
+            }
+            for ei in 0..idx.extensions.len() {
+                let ext = idx.extensions[ei]
+                if swift_strip_args(ext.target) == name {
+                    if ext.typealiases.lookup_str(assoc_name) is .Some(raw_alias) {
+                        return .Some(raw_alias)
+                    }
+                }
+            }
+            .None
+        }
+        .Array(elem) => {
+            if assoc_name == "Element" { .Some(elem.clone()) } else { .None }
+        }
+        .Dict(k, v) => {
+            if assoc_name == "Key" { .Some(k.clone()) }
+            else if assoc_name == "Value" { .Some(v.clone()) }
+            else { .None }
+        }
+        .Optional(inner) => {
+            if assoc_name == "Wrapped" { .Some(inner.clone()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Looks up a field, method, enum case, or associatedtype on `ty` with generic substitution.
+pub fn swift_lookup_member(idx: SwIndex, ty: SwTy, name: str) -> Option<SwTy> {
+    let seen: Set<str> = Set.new()
+    swift_lookup_member_rec(idx, ty, name, mut seen, 0)
+}
+
+priv fn swift_lookup_member_rec(idx: SwIndex, ty: SwTy, name: str, mut seen: Set<str>, depth: u32) -> Option<SwTy> {
+    if depth > SWIFT_MAX_DEPTH { return .None }
+    match ty {
+        .Named(raw_name, args) => {
+            let tname = swift_strip_args(raw_name)
+            if !seen.insert(tname.clone()) { return .None }
+            let self_ty: SwTy = .Named(raw_name.clone(), args.clone())
+            if idx.types.get_view_str(tname) is .Some(td) {
+                let env = swift_type_env(td, args.clone(), self_ty.clone())
+                for fi in 0..td.fields.len() {
+                    if td.fields[fi].name == name {
+                        return .Some(td.fields[fi].ty.subst(env))
+                    }
+                }
+                for mi in 0..td.methods.len() {
+                    if td.methods[mi].name == name {
+                        return .Some(td.methods[mi].func_ty().subst(env))
+                    }
+                }
+                for ci in 0..td.enum_cases.len() {
+                    if td.enum_cases[ci].name == name {
+                        if td.enum_cases[ci].payloads.len() == 0 {
+                            return .Some(self_ty.clone())
+                        }
+                        let ps: Vec<SwTy> = []
+                        for pi in 0..td.enum_cases[ci].payloads.len() {
+                            ps.push(td.enum_cases[ci].payloads[pi].subst(env))
+                        }
+                        return .Some(.Func(ps, self_ty.clone(), .None))
+                    }
+                }
+                if swift_resolve_assoc(idx, self_ty, name) is .Some(at_ty) {
+                    return .Some(at_ty)
+                }
+                for si in 0..td.supers.len() {
+                    let sname = swift_strip_args(td.supers[si])
+                    if idx.types.contains(sname) {
+                        if swift_lookup_member_rec(idx, .Named(sname, []), name, mut seen, depth + 1) is .Some(res) {
+                            return .Some(res)
+                        }
+                    }
+                }
+            }
+            if idx.protocols.get_view_str(tname) is .Some(pr) {
+                for pi in 0..pr.props.len() {
+                    if pr.props[pi].name == name { return .Some(pr.props[pi].ty.clone()) }
+                }
+                for mi in 0..pr.methods.len() {
+                    if pr.methods[mi].name == name { return .Some(pr.methods[mi].func_ty()) }
+                }
+            }
+            for ei in 0..idx.extensions.len() {
+                let ext = idx.extensions[ei]
+                if swift_strip_args(ext.target) == tname {
+                    for fi in 0..ext.fields.len() {
+                        if ext.fields[fi].name == name { return .Some(ext.fields[fi].ty.clone()) }
+                    }
+                    for mi in 0..ext.methods.len() {
+                        if ext.methods[mi].name == name { return .Some(ext.methods[mi].func_ty()) }
+                    }
+                }
+            }
+            if tname == "String" {
+                if name == "count" { return .Some(SwTy.int_ty()) }
+                if name == "isEmpty" { return .Some(SwTy.bool_ty()) }
+            }
+            .None
+        }
+        .Array(elem) => {
+            if name == "count" { .Some(SwTy.int_ty()) }
+            else if name == "isEmpty" { .Some(SwTy.bool_ty()) }
+            else if name == "first" || name == "last" { .Some(.Optional(elem.clone())) }
+            else if name == "append" { .Some(.Func([elem.clone()], SwTy.void_ty(), .None)) }
+            else { .None }
+        }
+        .Dict(_, _) => {
+            if name == "count" { .Some(SwTy.int_ty()) }
+            else if name == "isEmpty" { .Some(SwTy.bool_ty()) }
+            else { .None }
+        }
+        _ => .None
+    }
+}
+
+// ---- 3. Bounded Constraint Solver
+
+pub enum SwConstraint {
+    Unify(SwTy, SwTy)
+    Conforms(SwTy, str)
+    HasMember(SwTy, str, SwTy)
+}
+
+pub struct SwSolver {
+    pub next_var: u32 = 0
+    pub bindings: Map<u32, SwTy> = Map.new()
+    pub constraints: Vec<SwConstraint> = []
+    pub errors: Vec<str> = []
+    pub steps: u32 = 0
+    pub max_steps: u32 = SWIFT_MAX_STEPS
+    pub max_depth: u32 = SWIFT_MAX_DEPTH
+}
+
+pub fn SwSolver.new() -> SwSolver { SwSolver {} }
+
+pub fn SwSolver.fresh_var(mut s: SwSolver) -> SwTy {
+    let id = s.next_var
+    s.next_var += 1
+    .TypeVar(id)
+}
+
+pub fn SwSolver.add(mut s: SwSolver, move c: SwConstraint) {
+    s.constraints.push(c)
+}
+
+priv fn SwSolver.head(s: SwSolver, t: SwTy) -> SwTy {
+    let cur = t.clone()
+    let steps: u32 = 0
+    while steps < s.max_depth {
+        if cur is .TypeVar(id) {
+            if s.bindings.lookup(id) is .Some(next) {
+                cur = next
+                steps += 1
+                continue
+            }
+        }
+        break
+    }
+    cur
+}
+
+pub fn SwSolver.resolve(s: SwSolver, t: SwTy, depth: u32) -> SwTy {
+    if depth >= s.max_depth { return t.clone() }
+    match t {
+        .TypeVar(id) => {
+            if s.bindings.lookup(id) is .Some(next) {
+                return s.resolve(next, depth + 1)
+            }
+            .TypeVar(id)
+        }
+        .Named(name, args) => {
+            let out_a: Vec<SwTy> = []
+            for i in 0..args.len() { out_a.push(s.resolve(args[i], depth + 1)) }
+            .Named(name.clone(), out_a)
+        }
+        .Func(ps, ret, thr) => {
+            let out_p: Vec<SwTy> = []
+            for i in 0..ps.len() { out_p.push(s.resolve(ps[i], depth + 1)) }
+            let out_r = s.resolve(ret, depth + 1)
+            let out_t: Option<SwTy> = if thr is .Some(et) { .Some(s.resolve(et, depth + 1)) } else { .None }
+            .Func(out_p, out_r, out_t)
+        }
+        .Optional(inner) => .Optional(s.resolve(inner, depth + 1))
+        .Array(elem) => .Array(s.resolve(elem, depth + 1))
+        .Dict(k, v) => .Dict(s.resolve(k, depth + 1), s.resolve(v, depth + 1))
+        .Tuple(elems) => {
+            let out_e: Vec<SwTy> = []
+            for i in 0..elems.len() { out_e.push(s.resolve(elems[i], depth + 1)) }
+            .Tuple(out_e)
+        }
+        .Unknown => .Unknown
+    }
+}
+
+pub fn SwSolver.occurs(s: SwSolver, var_id: u32, t: SwTy, depth: u32) -> bool {
+    if depth >= s.max_depth { return true }
+    let cur = s.head(t)
+    match cur {
+        .TypeVar(id) => id == var_id
+        .Named(_, args) => {
+            for i in 0..args.len() {
+                if s.occurs(var_id, args[i], depth + 1) { return true }
+            }
+            false
+        }
+        .Func(ps, ret, thr) => {
+            for i in 0..ps.len() {
+                if s.occurs(var_id, ps[i], depth + 1) { return true }
+            }
+            if s.occurs(var_id, ret, depth + 1) { return true }
+            if thr is .Some(et) { if s.occurs(var_id, et, depth + 1) { return true } }
+            false
+        }
+        .Optional(inner) => s.occurs(var_id, inner, depth + 1)
+        .Array(elem) => s.occurs(var_id, elem, depth + 1)
+        .Dict(k, v) => s.occurs(var_id, k, depth + 1) || s.occurs(var_id, v, depth + 1)
+        .Tuple(elems) => {
+            for i in 0..elems.len() {
+                if s.occurs(var_id, elems[i], depth + 1) { return true }
+            }
+            false
+        }
+        .Unknown => false
+    }
+}
+
+pub fn SwSolver.unify(mut s: SwSolver, a: SwTy, b: SwTy, depth: u32) -> bool {
+    s.steps += 1
+    if s.steps > s.max_steps || depth > s.max_depth {
+        s.errors.push("solver step/depth limit exceeded")
+        return false
+    }
+    let ra = s.head(a)
+    let rb = s.head(b)
+    if ra is .Unknown || rb is .Unknown { return true }
+    if ra is .TypeVar(ia) && rb is .TypeVar(ib) && ia == ib { return true }
+    if ra is .TypeVar(ia) {
+        if s.occurs(ia, rb.clone(), 0) {
+            s.errors.push("occurs check failed for ?T$ia")
+            return false
+        }
+        s.bindings.insert(ia, rb)
+        return true
+    }
+    if rb is .TypeVar(ib) {
+        if s.occurs(ib, ra.clone(), 0) {
+            s.errors.push("occurs check failed for ?T$ib")
+            return false
+        }
+        s.bindings.insert(ib, ra)
+        return true
+    }
+    let sa = ra.show()
+    let sb = rb.show()
+    match (ra, rb) {
+        (.Named(na, aa), .Named(nb, ab)) => {
+            if na != nb || aa.len() != ab.len() {
+                s.errors.push("type mismatch: $sa vs $sb")
+                return false
+            }
+            for i in 0..aa.len() {
+                if !s.unify(aa[i], ab[i], depth + 1) { return false }
+            }
+            true
+        }
+        (.Named(na, aa), .Tuple(eb)) if na == "Void" && aa.len() == 0 && eb.len() == 0 => true
+        (.Tuple(ea), .Named(nb, ab)) if nb == "Void" && ab.len() == 0 && ea.len() == 0 => true
+        (.Optional(ia), .Optional(ib)) => s.unify(ia, ib, depth + 1)
+        (.Array(ea), .Array(eb)) => s.unify(ea, eb, depth + 1)
+        (.Dict(ka, va), .Dict(kb, vb)) => s.unify(ka, kb, depth + 1) && s.unify(va, vb, depth + 1)
+        (.Tuple(ea), .Tuple(eb)) => {
+            if ea.len() != eb.len() {
+                s.errors.push("tuple arity mismatch: $sa vs $sb")
+                return false
+            }
+            for i in 0..ea.len() {
+                if !s.unify(ea[i], eb[i], depth + 1) { return false }
+            }
+            true
+        }
+        (.Func(pa, reta, ta), .Func(pb, retb, tb)) => {
+            if pa.len() != pb.len() {
+                s.errors.push("function arity mismatch: $sa vs $sb")
+                return false
+            }
+            for i in 0..pa.len() {
+                if !s.unify(pa[i], pb[i], depth + 1) { return false }
+            }
+            if !s.unify(reta, retb, depth + 1) { return false }
+            match (ta, tb) {
+                (.Some(ea), .Some(eb)) => s.unify(ea, eb, depth + 1)
+                (.None, .None) => true
+                _ => {
+                    s.errors.push("throws mismatch: $sa vs $sb")
+                    false
+                }
+            }
+        }
+        _ => {
+            s.errors.push("type mismatch: $sa vs $sb")
+            false
+        }
+    }
+}
+
+/// Solves all accumulated constraints in a bounded fixpoint loop.
+pub fn SwSolver.solve_all(mut s: SwSolver, idx: SwIndex) -> bool {
+    let ok = true
+    let done: Vec<bool> = Vec.filled<bool>(s.constraints.len(), false)
+    let pass: u32 = 0
+    while pass < 32 && s.steps < s.max_steps {
+        let progressed = false
+        let remaining = false
+        for i in 0..s.constraints.len() {
+            if done[i] { continue }
+            s.steps += 1
+            if s.steps > s.max_steps {
+                s.errors.push("solver step limit exceeded")
+                return false
+            }
+            let c = s.constraints[i].clone()
+            match c {
+                .Unify(a, b) => {
+                    if !s.unify(a, b, 0) { ok = false }
+                    done[i] = true
+                    progressed = true
+                }
+                .Conforms(t, proto) => {
+                    let rt = s.resolve(t, 0)
+                    if rt is .TypeVar(_) {
+                        remaining = true
+                    } else if rt is .Unknown {
+                        done[i] = true
+                    } else {
+                        if !swift_conforms(idx, rt.clone(), proto) {
+                            s.errors.push("type ${rt.show()} does not conform to $proto")
+                            ok = false
+                        }
+                        done[i] = true
+                        progressed = true
+                    }
+                }
+                .HasMember(t, mname, ret_ty) => {
+                    let rt = s.resolve(t, 0)
+                    if rt is .TypeVar(_) {
+                        remaining = true
+                    } else if rt is .Unknown {
+                        done[i] = true
+                    } else {
+                        if swift_lookup_member(idx, rt.clone(), mname) is .Some(m_ty) {
+                            if !s.unify(m_ty, ret_ty, 0) { ok = false }
+                        } else {
+                            s.errors.push("type ${rt.show()} has no member '$mname'")
+                            ok = false
+                        }
+                        done[i] = true
+                        progressed = true
+                    }
+                }
+            }
+        }
+        if !remaining || !progressed { break }
+        pass += 1
+    }
+    ok
+}
+
+// ---- Expression Type Inference
+
+struct SwExprCx {
+    src: [u8]
+    toks: [Tok]
+    i: u64 = 0
+    end: u64 = 0
+}
+
+@inline priv fn swift_ex_tok(c: SwExprCx) -> Tok {
+    if c.i < c.end && c.i < c.toks.len() { c.toks[c.i] } else { Tok { at: 0, end: 0, h: 0, kind: T_EOF, flags: 0 } }
+}
+@inline priv fn swift_ex_peek(c: SwExprCx, n: u64) -> Tok {
+    let j = c.i + n
+    if j < c.end && j < c.toks.len() { c.toks[j] } else { Tok { at: 0, end: 0, h: 0, kind: T_EOF, flags: 0 } }
+}
+@inline priv fn swift_ex_eof(c: SwExprCx) -> bool { c.i >= c.end || swift_ex_tok(c).kind == T_EOF }
+@inline priv fn swift_ex_bump(mut c: SwExprCx) { if c.i < c.end { c.i += 1 } }
+@inline priv fn swift_ex_at_p(c: SwExprCx, h: u32) -> bool { let t = swift_ex_tok(c); t.kind == T_PUNCT && t.h == h }
+@inline priv fn swift_ex_at_kw(c: SwExprCx, h: u32) -> bool { let t = swift_ex_tok(c); t.kind == T_IDENT && t.h == h }
+priv fn swift_ex_eat_p(mut c: SwExprCx, h: u32) -> bool { if swift_ex_at_p(c, h) { swift_ex_bump(mut c); true } else { false } }
+priv fn swift_ex_eat_kw(mut c: SwExprCx, h: u32) -> bool { if swift_ex_at_kw(c, h) { swift_ex_bump(mut c); true } else { false } }
+priv fn swift_ex_txt(c: SwExprCx, t: Tok) -> str {
+    let a = t.at.to_u64()
+    let b = t.end.to_u64()
+    if b <= a || b > c.src.len() { return "" }
+    std.text.from_utf8_lossy(c.src[a..b])
+}
+
+priv fn swift_is_float_lit(s: str) -> bool {
+    let is_hex = s.starts_with("0x") || s.starts_with("0X")
+    for idx in 0..s.len() {
+        let ch = s.byte(idx)
+        if ch == '.' { return true }
+        if !is_hex && (ch == 'e' || ch == 'E') { return true }
+        if is_hex && (ch == 'p' || ch == 'P') { return true }
+    }
+    false
+}
+
+/// Infers the type of a Swift expression string using `SwSolver` and `idx`.
+pub fn swift_infer(idx: SwIndex, env: Map<str, SwTy>, expr_src: str, expected: Option<SwTy>) -> (SwTy, SwSolver) {
+    let solver = SwSolver.new()
+    let raw = swift_infer_expr(idx, mut solver, env, expr_src, expected)
+    let _ = solver.solve_all(idx)
+    let resolved = solver.resolve(raw, 0)
+    (resolved, solver)
+}
+
+/// Infers an expression into an existing `SwSolver`.
+pub fn swift_infer_expr(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, expr_src: str, expected: Option<SwTy>) -> SwTy {
+    let b = std.bytes.of_str(expr_src)
+    let toks: Vec<Tok> = []
+    lex(.Swift, b, mut toks)
+    let end = if toks.len() > 0 && toks[toks.len() - 1].kind == T_EOF { toks.len() - 1 } else { toks.len() }
+    let c = SwExprCx { src: b, toks: toks.view_of(), i: 0, end }
+    swift_infer_expr_rec(idx, mut s, env, mut c, expected, 0)
+}
+
+priv fn swift_infer_expr_rec(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH || s.steps >= s.max_steps || swift_ex_eof(c) { return .Unknown }
+    swift_infer_ternary(idx, mut s, env, mut c, expected, depth + 1)
+}
+
+priv fn swift_infer_ternary(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    let lhs = swift_infer_nil_coalesce(idx, mut s, env, mut c, expected.clone(), depth + 1)
+    if swift_ex_eat_p(mut c, QUES) {
+        s.add(.Unify(lhs, SwTy.bool_ty()))
+        let t_branch = swift_infer_expr_rec(idx, mut s, env, mut c, expected.clone(), depth + 1)
+        if swift_ex_eat_p(mut c, COLON) {
+            let f_branch = swift_infer_expr_rec(idx, mut s, env, mut c, expected, depth + 1)
+            s.add(.Unify(t_branch.clone(), f_branch))
+        }
+        return t_branch
+    }
+    lhs
+}
+
+priv fn swift_has_top_nil_coalesce(c: SwExprCx) -> bool {
+    let d: u64 = 0
+    let j = c.i
+    while j < c.end && j < c.toks.len() {
+        let t = c.toks[j]
+        if is_open(t) { d += 1 }
+        else if is_close(t) {
+            if d == 0 { return false }
+            d -= 1
+        } else if d == 0 && t.kind == T_PUNCT {
+            if t.h == pk("??") { return true }
+            if t.h == COMMA || t.h == SEMI || t.h == COLON || t.h == QUES { return false }
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn swift_infer_nil_coalesce(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    let has_nc = swift_has_top_nil_coalesce(c)
+    let lhs_exp: Option<SwTy> = if has_nc {
+        if expected is .Some(et) { .Some(.Optional(et.clone())) } else { .None }
+    } else {
+        expected.clone()
+    }
+    let lhs = swift_infer_logic_or(idx, mut s, env, mut c, lhs_exp, depth + 1)
+    while swift_ex_eat_p(mut c, pk("??")) {
+        let rhs = swift_infer_logic_or(idx, mut s, env, mut c, expected.clone(), depth + 1)
+        s.add(.Unify(lhs, .Optional(rhs.clone())))
+        lhs = rhs
+    }
+    lhs
+}
+
+priv fn swift_infer_logic_or(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    let lhs = swift_infer_logic_and(idx, mut s, env, mut c, expected, depth + 1)
+    while swift_ex_eat_p(mut c, pk("||")) {
+        let rhs = swift_infer_logic_and(idx, mut s, env, mut c, .Some(SwTy.bool_ty()), depth + 1)
+        s.add(.Unify(lhs, SwTy.bool_ty()))
+        s.add(.Unify(rhs, SwTy.bool_ty()))
+        lhs = SwTy.bool_ty()
+    }
+    lhs
+}
+
+priv fn swift_infer_logic_and(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    let lhs = swift_infer_cmp(idx, mut s, env, mut c, expected, depth + 1)
+    while swift_ex_eat_p(mut c, pk("&&")) {
+        let rhs = swift_infer_cmp(idx, mut s, env, mut c, .Some(SwTy.bool_ty()), depth + 1)
+        s.add(.Unify(lhs, SwTy.bool_ty()))
+        s.add(.Unify(rhs, SwTy.bool_ty()))
+        lhs = SwTy.bool_ty()
+    }
+    lhs
+}
+
+priv fn swift_is_cmp_op(t: Tok) -> bool {
+    t.kind == T_PUNCT && (t.h == pk("==") || t.h == pk("!=") || t.h == LT || t.h == GT || t.h == pk("<=") || t.h == pk(">="))
+}
+
+priv fn swift_infer_cmp(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    let lhs = swift_infer_add(idx, mut s, env, mut c, expected, depth + 1)
+    while !swift_ex_eof(c) && swift_is_cmp_op(swift_ex_tok(c)) {
+        swift_ex_bump(mut c)
+        let rhs = swift_infer_add(idx, mut s, env, mut c, .Some(lhs.clone()), depth + 1)
+        s.add(.Unify(lhs, rhs))
+        lhs = SwTy.bool_ty()
+    }
+    lhs
+}
+
+priv fn swift_infer_add(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    let lhs = swift_infer_mul(idx, mut s, env, mut c, expected, depth + 1)
+    while !swift_ex_eof(c) && (swift_ex_at_p(c, PLUS) || swift_ex_at_p(c, MINUS)) {
+        swift_ex_bump(mut c)
+        let rhs = swift_infer_mul(idx, mut s, env, mut c, .Some(lhs.clone()), depth + 1)
+        s.add(.Unify(lhs.clone(), rhs.clone()))
+        if s.resolve(lhs.clone(), 0) is .TypeVar(_) && !(s.resolve(rhs.clone(), 0) is .TypeVar(_)) {
+            lhs = rhs
+        }
+    }
+    lhs
+}
+
+priv fn swift_infer_mul(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    let lhs = swift_infer_cast(idx, mut s, env, mut c, expected, depth + 1)
+    while !swift_ex_eof(c) && (swift_ex_at_p(c, STAR) || swift_ex_at_p(c, pk("/")) || swift_ex_at_p(c, pk("%"))) {
+        swift_ex_bump(mut c)
+        let rhs = swift_infer_cast(idx, mut s, env, mut c, .Some(lhs.clone()), depth + 1)
+        s.add(.Unify(lhs.clone(), rhs.clone()))
+        if s.resolve(lhs.clone(), 0) is .TypeVar(_) && !(s.resolve(rhs.clone(), 0) is .TypeVar(_)) {
+            lhs = rhs
+        }
+    }
+    lhs
+}
+
+priv fn swift_infer_cast(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    let lhs = swift_infer_unary(idx, mut s, env, mut c, expected, depth + 1)
+    while swift_ex_eat_kw(mut c, SWIFT_KW_AS) || swift_ex_eat_kw(mut c, SWIFT_KW_IS) {
+        let was_is = c.i > 0 && c.toks[c.i - 1].h == SWIFT_KW_IS
+        let opt = swift_ex_eat_p(mut c, QUES)
+        let _ = swift_ex_eat_p(mut c, BANG)
+        let tp = SwParser { src: c.src, toks: c.toks, i: c.i, file: 0, depth: 0 }
+        let target = swift_parse_type(mut tp)
+        c.i = tp.i
+        if was_is {
+            lhs = SwTy.bool_ty()
+        } else if opt {
+            lhs = .Optional(target)
+        } else {
+            lhs = target
+        }
+    }
+    lhs
+}
+
+priv fn swift_infer_unary(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    if swift_ex_eat_kw(mut c, SWIFT_KW_TRY) {
+        if swift_ex_eat_p(mut c, QUES) {
+            let inner = swift_infer_unary(idx, mut s, env, mut c, .None, depth + 1)
+            return .Optional(inner)
+        }
+        let _ = swift_ex_eat_p(mut c, BANG)
+        return swift_infer_unary(idx, mut s, env, mut c, expected, depth + 1)
+    }
+    if swift_ex_eat_kw(mut c, SWIFT_KW_AWAIT) {
+        return swift_infer_unary(idx, mut s, env, mut c, expected, depth + 1)
+    }
+    if swift_ex_eat_p(mut c, BANG) {
+        let e = swift_infer_unary(idx, mut s, env, mut c, .Some(SwTy.bool_ty()), depth + 1)
+        s.add(.Unify(e, SwTy.bool_ty()))
+        return SwTy.bool_ty()
+    }
+    if swift_ex_eat_p(mut c, MINUS) {
+        return swift_infer_unary(idx, mut s, env, mut c, expected, depth + 1)
+    }
+    swift_infer_postfix(idx, mut s, env, mut c, expected, depth + 1)
+}
+
+priv fn swift_instantiate_func(idx: SwIndex, mut s: SwSolver, f: SwFunc) -> (Vec<SwTy>, SwTy, Option<SwTy>) {
+    let tmap: Map<str, SwTy> = Map.new()
+    for i in 0..f.tparams.len() {
+        let gp = f.tparams[i]
+        let tv = s.fresh_var()
+        for bi in 0..gp.bounds.len() {
+            s.add(.Conforms(tv.clone(), gp.bounds[bi].clone()))
+        }
+        tmap.insert(gp.name.clone(), tv)
+    }
+    let ps: Vec<SwTy> = []
+    for i in 0..f.params.len() {
+        let pty = f.params[i].ty.subst(tmap)
+        ps.push(swift_resolve_type_projections(idx, pty, 0))
+    }
+    let ret = swift_resolve_type_projections(idx, f.ret.subst(tmap), 0)
+    let thr: Option<SwTy> = if f.throws_ty is .Some(et) {
+        .Some(swift_resolve_type_projections(idx, et.subst(tmap), 0))
+    } else { .None }
+    (ps, ret, thr)
+}
+
+priv fn swift_infer_call_args(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, param_tys: Vec<SwTy>, depth: u32) {
+    let arg_idx: u64 = 0
+    if swift_ex_at_p(c, LP) {
+        let close_p = past_group(c.toks, c.i)
+        swift_ex_bump(mut c)
+        while !swift_ex_eof(c) && !swift_ex_at_p(c, RP) && c.i < close_p {
+            let before = c.i
+            if swift_ex_tok(c).kind == T_IDENT && swift_ex_peek(c, 1).kind == T_PUNCT && swift_ex_peek(c, 1).h == COLON {
+                swift_ex_bump(mut c); swift_ex_bump(mut c)
+            }
+            let exp_arg: Option<SwTy> = if arg_idx < param_tys.len() { .Some(param_tys[arg_idx].clone()) } else { .None }
+            let arg_ty = swift_infer_expr_rec(idx, mut s, env, mut c, exp_arg, depth + 1)
+            if arg_idx < param_tys.len() {
+                s.add(.Unify(arg_ty, param_tys[arg_idx].clone()))
+            }
+            arg_idx += 1
+            if !swift_ex_eat_p(mut c, COMMA) {
+                if c.i == before { swift_ex_bump(mut c) }
+                break
+            }
+        }
+        if swift_ex_at_p(c, RP) { swift_ex_bump(mut c) } else if c.i < close_p { c.i = close_p }
+    }
+    if swift_ex_at_p(c, LC) {
+        let exp_cl: Option<SwTy> = if arg_idx < param_tys.len() { .Some(param_tys[arg_idx].clone()) } else { .None }
+        let cl_ty = swift_infer_closure(idx, mut s, env, mut c, exp_cl, depth + 1)
+        if arg_idx < param_tys.len() {
+            s.add(.Unify(cl_ty, param_tys[arg_idx].clone()))
+        }
+    }
+}
+
+priv fn swift_infer_postfix(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    if swift_ex_tok(c).kind == T_IDENT {
+        let name = swift_ex_txt(c, swift_ex_tok(c))
+        let after_name = c.i + 1
+        if after_name < c.end && is_punct(c.toks[after_name], LT) && idx.types.contains(name) {
+            let close_a = past_angles(c.toks, after_name)
+            if close_a > after_name + 1 && is_punct(c.toks[close_a - 1], GT) {
+                let tp = SwParser { src: c.src, toks: c.toks, i: c.i, file: 0, depth: 0 }
+                let full_ty = swift_parse_type(mut tp)
+                c.i = tp.i
+                let resolved_ty = swift_resolve_type_projections(idx, full_ty, 0)
+                if swift_ex_at_p(c, LP) || swift_ex_at_p(c, LC) {
+                    let ctor_params: Vec<SwTy> = []
+                    if idx.types.get_view_str(name) is .Some(td) {
+                        let targs: Vec<SwTy> = if resolved_ty is .Named(_, a) { a.clone() } else { [] }
+                        let env_t = swift_type_env(td, targs, resolved_ty.clone())
+                        for mi in 0..td.methods.len() {
+                            if td.methods[mi].is_init {
+                                for pi in 0..td.methods[mi].params.len() {
+                                    ctor_params.push(td.methods[mi].params[pi].ty.subst(env_t))
+                                }
+                                break
+                            }
+                        }
+                        if ctor_params.len() == 0 {
+                            for fi in 0..td.fields.len() {
+                                ctor_params.push(td.fields[fi].ty.subst(env_t))
+                            }
+                        }
+                    }
+                    swift_infer_call_args(idx, mut s, env, mut c, ctor_params, depth + 1)
+                    return resolved_ty
+                }
+                return swift_infer_postfix_tail(idx, mut s, env, mut c, resolved_ty, expected, depth + 1)
+            }
+        }
+        if (after_name < c.end && (is_punct(c.toks[after_name], LP) || is_punct(c.toks[after_name], LC))) && !env.contains(name) {
+            if idx.funcs.get_view_str(name) is .Some(flist) && flist.len() > 0 {
+                swift_ex_bump(mut c)
+                let inst = swift_instantiate_func(idx, mut s, flist[0])
+                swift_infer_call_args(idx, mut s, env, mut c, inst.0, depth + 1)
+                if expected is .Some(exp_r) {
+                    s.add(.Unify(inst.1.clone(), exp_r.clone()))
+                }
+                return swift_infer_postfix_tail(idx, mut s, env, mut c, inst.1, expected, depth + 1)
+            }
+            if idx.types.get_view_str(name) is .Some(td) {
+                swift_ex_bump(mut c)
+                let targs: Vec<SwTy> = []
+                let tmap: Map<str, SwTy> = Map.new()
+                for ti in 0..td.tparams.len() {
+                    let tv = s.fresh_var()
+                    for bi in 0..td.tparams[ti].bounds.len() {
+                        s.add(.Conforms(tv.clone(), td.tparams[ti].bounds[bi].clone()))
+                    }
+                    tmap.insert(td.tparams[ti].name.clone(), tv.clone())
+                    targs.push(tv)
+                }
+                let self_ty: SwTy = .Named(name.clone(), targs)
+                tmap.insert("Self", self_ty.clone())
+                let ctor_params: Vec<SwTy> = []
+                for mi in 0..td.methods.len() {
+                    if td.methods[mi].is_init {
+                        for pi in 0..td.methods[mi].params.len() {
+                            ctor_params.push(td.methods[mi].params[pi].ty.subst(tmap))
+                        }
+                        break
+                    }
+                }
+                if ctor_params.len() == 0 {
+                    for fi in 0..td.fields.len() {
+                        ctor_params.push(td.fields[fi].ty.subst(tmap))
+                    }
+                }
+                swift_infer_call_args(idx, mut s, env, mut c, ctor_params, depth + 1)
+                if expected is .Some(exp_r) {
+                    s.add(.Unify(self_ty.clone(), exp_r.clone()))
+                }
+                return swift_infer_postfix_tail(idx, mut s, env, mut c, self_ty, expected, depth + 1)
+            }
+        }
+    }
+
+    let cur = swift_infer_primary(idx, mut s, env, mut c, expected.clone(), depth + 1)
+    swift_infer_postfix_tail(idx, mut s, env, mut c, cur, expected, depth + 1)
+}
+
+priv fn swift_infer_postfix_tail(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, init_cur: SwTy, expected: Option<SwTy>, depth: u32) -> SwTy {
+    let cur = init_cur.clone()
+    if depth > SWIFT_MAX_DEPTH { return cur }
+    loop {
+        if swift_ex_eat_p(mut c, DOT) {
+            if swift_ex_tok(c).kind == T_IDENT {
+                let mname = swift_ex_txt(c, swift_ex_tok(c))
+                swift_ex_bump(mut c)
+                let cur_now = s.resolve(cur.clone(), 0)
+                if swift_resolve_assoc(idx, cur_now.clone(), mname) is .Some(assoc_ty) {
+                    cur = assoc_ty
+                    continue
+                }
+                if swift_ex_at_p(c, LP) || swift_ex_at_p(c, LC) {
+                    let arg_ps: Vec<SwTy> = []
+                    let ret_ty = s.fresh_var()
+                    let thr_ty: Option<SwTy> = .None
+                    let matched_direct = false
+                    if cur_now is .Named(tn, ta) {
+                        let base_self: SwTy = .Named(tn.clone(), ta.clone())
+                        if idx.types.get_view_str(swift_strip_args(tn)) is .Some(td) {
+                            let env_t = swift_type_env(td, ta.clone(), base_self)
+                            for mi in 0..td.methods.len() {
+                                if td.methods[mi].name == mname {
+                                    let inst = swift_instantiate_func(idx, mut s, td.methods[mi])
+                                    for pi in 0..inst.0.len() { arg_ps.push(inst.0[pi].subst(env_t)) }
+                                    ret_ty = inst.1.subst(env_t)
+                                    thr_ty = inst.2
+                                    matched_direct = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if matched_direct {
+                        swift_infer_call_args(idx, mut s, env, mut c, arg_ps, depth + 1)
+                        cur = ret_ty
+                    } else {
+                        let arg_tys = swift_infer_untyped_call_args(idx, mut s, env, mut c, depth + 1)
+                        let fn_tv: SwTy = .Func(arg_tys, ret_ty.clone(), thr_ty)
+                        s.add(.HasMember(cur, mname, fn_tv))
+                        cur = ret_ty
+                    }
+                    continue
+                }
+                let mem_tv = s.fresh_var()
+                s.add(.HasMember(cur, mname, mem_tv.clone()))
+                cur = mem_tv
+                continue
+            }
+            break
+        }
+        if swift_ex_at_p(c, LP) || swift_ex_at_p(c, LC) {
+            let cur_now = s.resolve(cur.clone(), 0)
+            if cur_now is .Func(ps, ret, _) {
+                swift_infer_call_args(idx, mut s, env, mut c, ps.clone(), depth + 1)
+                cur = ret.clone()
+            } else {
+                let arg_tys = swift_infer_untyped_call_args(idx, mut s, env, mut c, depth + 1)
+                let ret_tv = s.fresh_var()
+                s.add(.Unify(cur, .Func(arg_tys, ret_tv.clone(), .None)))
+                cur = ret_tv
+            }
+            continue
+        }
+        if swift_ex_at_p(c, LB) {
+            let close_b = past_group(c.toks, c.i)
+            swift_ex_bump(mut c)
+            let idx_ty = swift_infer_expr_rec(idx, mut s, env, mut c, .None, depth + 1)
+            if swift_ex_at_p(c, RB) { swift_ex_bump(mut c) } else if c.i < close_b { c.i = close_b }
+            let cur_now = s.resolve(cur.clone(), 0)
+            match cur_now {
+                .Array(elem) => {
+                    s.add(.Unify(idx_ty, SwTy.int_ty()))
+                    cur = elem
+                }
+                .Dict(k, v) => {
+                    s.add(.Unify(idx_ty, k))
+                    cur = .Optional(v)
+                }
+                _ => { cur = s.fresh_var() }
+            }
+            continue
+        }
+        if swift_ex_eat_p(mut c, BANG) {
+            let inner = s.fresh_var()
+            s.add(.Unify(cur, .Optional(inner.clone())))
+            cur = inner
+            continue
+        }
+        break
+    }
+    let _ = expected
+    cur
+}
+
+priv fn swift_infer_untyped_call_args(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, depth: u32) -> Vec<SwTy> {
+    let out: Vec<SwTy> = []
+    if swift_ex_at_p(c, LP) {
+        let close_p = past_group(c.toks, c.i)
+        swift_ex_bump(mut c)
+        while !swift_ex_eof(c) && !swift_ex_at_p(c, RP) && c.i < close_p {
+            let before = c.i
+            if swift_ex_tok(c).kind == T_IDENT && swift_ex_peek(c, 1).kind == T_PUNCT && swift_ex_peek(c, 1).h == COLON {
+                swift_ex_bump(mut c); swift_ex_bump(mut c)
+            }
+            out.push(swift_infer_expr_rec(idx, mut s, env, mut c, .None, depth + 1))
+            if !swift_ex_eat_p(mut c, COMMA) {
+                if c.i == before { swift_ex_bump(mut c) }
+                break
+            }
+        }
+        if swift_ex_at_p(c, RP) { swift_ex_bump(mut c) } else if c.i < close_p { c.i = close_p }
+    }
+    if swift_ex_at_p(c, LC) {
+        out.push(swift_infer_closure(idx, mut s, env, mut c, .None, depth + 1))
+    }
+    out
+}
+
+priv fn swift_infer_primary(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH || swift_ex_eof(c) { return .Unknown }
+    let t = swift_ex_tok(c)
+    if t.kind == T_NUM {
+        let txt = swift_ex_txt(c, t)
+        swift_ex_bump(mut c)
+        if swift_is_float_lit(txt) { return SwTy.double_ty() }
+        if expected is .Some(et) {
+            let ret = s.resolve(et, 0)
+            if ret is .Named(en, _) && (en == "Double" || en == "Float") { return ret }
+        }
+        return SwTy.int_ty()
+    }
+    if t.kind == T_STR {
+        swift_ex_bump(mut c)
+        return SwTy.string_ty()
+    }
+    if t.kind == T_IDENT {
+        if t.h == SWIFT_KW_TRUE || t.h == SWIFT_KW_FALSE {
+            swift_ex_bump(mut c)
+            return SwTy.bool_ty()
+        }
+        if t.h == SWIFT_KW_NIL {
+            swift_ex_bump(mut c)
+            let inner = s.fresh_var()
+            let opt_ty: SwTy = .Optional(inner)
+            if expected is .Some(et) { s.add(.Unify(opt_ty.clone(), et.clone())) }
+            return opt_ty
+        }
+        let name = swift_ex_txt(c, t)
+        swift_ex_bump(mut c)
+        if env.lookup_str(name) is .Some(local_ty) { return local_ty }
+        if idx.vars.get_view_str(name) is .Some(vd) {
+            if !(vd.inferred_ty is .Unknown) { return vd.inferred_ty.clone() }
+            if vd.annotated_ty is .Some(at_ty) { return at_ty.clone() }
+        }
+        if idx.funcs.get_view_str(name) is .Some(flist) && flist.len() > 0 {
+            let inst = swift_instantiate_func(idx, mut s, flist[0])
+            return .Func(inst.0, inst.1, inst.2)
+        }
+        if idx.types.get_view_str(name) is .Some(td) {
+            let targs: Vec<SwTy> = []
+            for _i in 0..td.tparams.len() { targs.push(s.fresh_var()) }
+            return .Named(name, targs)
+        }
+        if name == "Int" || name == "Double" || name == "Float" || name == "String" || name == "Bool" || name == "Void" || name == "Never" {
+            return .Named(name, [])
+        }
+        return .Unknown
+    }
+    if swift_ex_at_p(c, LB) {
+        return swift_infer_collection(idx, mut s, env, mut c, expected, depth + 1)
+    }
+    if swift_ex_at_p(c, LC) {
+        return swift_infer_closure(idx, mut s, env, mut c, expected, depth + 1)
+    }
+    if swift_ex_at_p(c, LP) {
+        let close_p = past_group(c.toks, c.i)
+        swift_ex_bump(mut c)
+        if swift_ex_at_p(c, RP) {
+            swift_ex_bump(mut c)
+            return .Tuple([])
+        }
+        let elems: Vec<SwTy> = []
+        let exp_elems: Vec<SwTy> = if expected is .Some(.Tuple(es)) { es.clone() } else { [] }
+        let idx_e: u64 = 0
+        while !swift_ex_eof(c) && !swift_ex_at_p(c, RP) && c.i < close_p {
+            let before = c.i
+            if swift_ex_tok(c).kind == T_IDENT && swift_ex_peek(c, 1).kind == T_PUNCT && swift_ex_peek(c, 1).h == COLON {
+                swift_ex_bump(mut c); swift_ex_bump(mut c)
+            }
+            let ee: Option<SwTy> = if idx_e < exp_elems.len() { .Some(exp_elems[idx_e].clone()) }
+                else if idx_e == 0 { expected.clone() }
+                else { .None }
+            elems.push(swift_infer_expr_rec(idx, mut s, env, mut c, ee, depth + 1))
+            idx_e += 1
+            if !swift_ex_eat_p(mut c, COMMA) {
+                if c.i == before { swift_ex_bump(mut c) }
+                break
+            }
+        }
+        if swift_ex_at_p(c, RP) { swift_ex_bump(mut c) } else if c.i < close_p { c.i = close_p }
+        return if elems.len() == 1 { elems[0].clone() } else { .Tuple(elems) }
+    }
+    if swift_ex_eat_p(mut c, DOT) && swift_ex_tok(c).kind == T_IDENT {
+        let mname = swift_ex_txt(c, swift_ex_tok(c))
+        swift_ex_bump(mut c)
+        if expected is .Some(exp_ty) {
+            let tv = s.fresh_var()
+            s.add(.HasMember(exp_ty.clone(), mname, tv))
+            return exp_ty.clone()
+        }
+        return .Unknown
+    }
+    swift_ex_bump(mut c)
+    .Unknown
+}
+
+priv fn swift_infer_collection(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    let close_b = past_group(c.toks, c.i)
+    swift_ex_bump(mut c)
+    if swift_ex_eat_p(mut c, RB) {
+        if expected is .Some(.Dict(ek, ev)) { return .Dict(ek.clone(), ev.clone()) }
+        if expected is .Some(.Array(ee)) { return .Array(ee.clone()) }
+        return .Array(s.fresh_var())
+    }
+    if swift_ex_eat_p(mut c, COLON) {
+        if swift_ex_at_p(c, RB) { swift_ex_bump(mut c) } else if c.i < close_b { c.i = close_b }
+        if expected is .Some(.Dict(ek, ev)) { return .Dict(ek.clone(), ev.clone()) }
+        return .Dict(s.fresh_var(), s.fresh_var())
+    }
+
+    let exp_elem: Option<SwTy> = if expected is .Some(.Array(ee)) { .Some(ee.clone()) } else { .None }
+    let exp_k: Option<SwTy> = if expected is .Some(.Dict(ek, _)) { .Some(ek.clone()) } else { .None }
+    let exp_v: Option<SwTy> = if expected is .Some(.Dict(_, ev)) { .Some(ev.clone()) } else { .None }
+
+    let first_exp = if exp_k is .Some(_) { exp_k } else { exp_elem.clone() }
+    let first_val = swift_infer_expr_rec(idx, mut s, env, mut c, first_exp, depth + 1)
+    if swift_ex_eat_p(mut c, COLON) {
+        let k_tv = s.fresh_var()
+        let v_tv = s.fresh_var()
+        if expected is .Some(.Dict(ek, ev)) {
+            s.add(.Unify(k_tv.clone(), ek.clone()))
+            s.add(.Unify(v_tv.clone(), ev.clone()))
+        }
+        s.add(.Unify(first_val, k_tv.clone()))
+        let first_v = swift_infer_expr_rec(idx, mut s, env, mut c, exp_v, depth + 1)
+        s.add(.Unify(first_v, v_tv.clone()))
+        while swift_ex_eat_p(mut c, COMMA) && !swift_ex_at_p(c, RB) && c.i < close_b {
+            let ki = swift_infer_expr_rec(idx, mut s, env, mut c, .Some(k_tv.clone()), depth + 1)
+            s.add(.Unify(ki, k_tv.clone()))
+            if swift_ex_eat_p(mut c, COLON) {
+                let vi = swift_infer_expr_rec(idx, mut s, env, mut c, .Some(v_tv.clone()), depth + 1)
+                s.add(.Unify(vi, v_tv.clone()))
+            }
+        }
+        if swift_ex_at_p(c, RB) { swift_ex_bump(mut c) } else if c.i < close_b { c.i = close_b }
+        return .Dict(k_tv, v_tv)
+    }
+
+    let elem_tv = s.fresh_var()
+    if exp_elem is .Some(ee) { s.add(.Unify(elem_tv.clone(), ee)) }
+    s.add(.Unify(first_val, elem_tv.clone()))
+    while swift_ex_eat_p(mut c, COMMA) && !swift_ex_at_p(c, RB) && c.i < close_b {
+        let ei = swift_infer_expr_rec(idx, mut s, env, mut c, .Some(elem_tv.clone()), depth + 1)
+        s.add(.Unify(ei, elem_tv.clone()))
+    }
+    if swift_ex_at_p(c, RB) { swift_ex_bump(mut c) } else if c.i < close_b { c.i = close_b }
+    .Array(elem_tv)
+}
+
+priv fn swift_find_closure_in(toks: [Tok], start: u64, limit: u64) -> Option<u64> {
+    let d: u64 = 0
+    let j = start
+    while j < limit && j < toks.len() {
+        let t = toks[j]
+        if is_open(t) { d += 1 }
+        else if is_close(t) {
+            if d == 0 { return .None }
+            d -= 1
+        } else if d == 0 && t.kind == T_IDENT && t.h == SWIFT_KW_IN {
+            return .Some(j)
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn swift_infer_closure(idx: SwIndex, mut s: SwSolver, env: Map<str, SwTy>, mut c: SwExprCx, expected: Option<SwTy>, depth: u32) -> SwTy {
+    if depth > SWIFT_MAX_DEPTH { return .Unknown }
+    let close_c = past_group(c.toks, c.i)
+    let body_end = if close_c > 0 { close_c - 1 } else { c.i }
+    swift_ex_bump(mut c)
+
+    let exp_params: Vec<SwTy> = []
+    let exp_ret: Option<SwTy> = .None
+    let exp_throws: Option<SwTy> = .None
+    let has_exp_fn = false
+    if expected is .Some(et) {
+        let resolved_exp = s.resolve(et, 0)
+        if resolved_exp is .Func(ps, r, thr) {
+            has_exp_fn = true
+            exp_params = ps.clone()
+            exp_ret = .Some(r.clone())
+            exp_throws = thr.clone()
+        }
+    }
+
+    let cl_env = env.clone()
+    let param_tys: Vec<SwTy> = []
+    let ann_ret: Option<SwTy> = .None
+    let cl_throws: Option<SwTy> = exp_throws.clone()
+
+    if swift_find_closure_in(c.toks, c.i, body_end) is .Some(in_pos) {
+        if swift_ex_at_p(c, LB) && c.i < in_pos {
+            c.i = past_group(c.toks, c.i)
+        }
+        let pidx: u64 = 0
+        if swift_ex_at_p(c, LP) && c.i < in_pos {
+            let close_p = past_group(c.toks, c.i)
+            swift_ex_bump(mut c)
+            while c.i < close_p && c.i < in_pos && !swift_ex_at_p(c, RP) {
+                let before = c.i
+                if swift_ex_tok(c).kind == T_IDENT {
+                    let pname = swift_ex_txt(c, swift_ex_tok(c))
+                    swift_ex_bump(mut c)
+                    let pty = if swift_ex_eat_p(mut c, COLON) {
+                        let tp = SwParser { src: c.src, toks: c.toks, i: c.i, file: 0, depth: 0 }
+                        let pt = swift_parse_type(mut tp)
+                        c.i = tp.i
+                        pt
+                    } else if pidx < exp_params.len() {
+                        exp_params[pidx].clone()
+                    } else {
+                        s.fresh_var()
+                    }
+                    if pidx < exp_params.len() {
+                        s.add(.Unify(pty.clone(), exp_params[pidx].clone()))
+                    }
+                    if pname != "_" { cl_env.insert(pname, pty.clone()) }
+                    param_tys.push(pty)
+                    pidx += 1
+                }
+                if !swift_ex_eat_p(mut c, COMMA) {
+                    if c.i == before { swift_ex_bump(mut c) }
+                    break
+                }
+            }
+            if swift_ex_at_p(c, RP) { swift_ex_bump(mut c) } else if c.i < close_p { c.i = close_p }
+        } else {
+            while c.i < in_pos {
+                let before = c.i
+                if swift_ex_tok(c).kind == T_IDENT {
+                    let pname = swift_ex_txt(c, swift_ex_tok(c))
+                    swift_ex_bump(mut c)
+                    let pty = if pidx < exp_params.len() {
+                        exp_params[pidx].clone()
+                    } else {
+                        s.fresh_var()
+                    }
+                    if pname != "_" { cl_env.insert(pname, pty.clone()) }
+                    param_tys.push(pty)
+                    pidx += 1
+                }
+                if !swift_ex_eat_p(mut c, COMMA) {
+                    if c.i == before { swift_ex_bump(mut c) }
+                    break
+                }
+            }
+        }
+        if c.i < in_pos && swift_ex_eat_kw(mut c, SWIFT_KW_THROWS) {
+            if swift_ex_at_p(c, LP) {
+                let gp = SwParser { src: c.src, toks: c.toks, i: c.i + 1, file: 0, depth: 0 }
+                let et = swift_parse_type(mut gp)
+                c.i = past_group(c.toks, c.i)
+                cl_throws = if et is .Named(en, _) && en == "Never" { .None } else { .Some(et) }
+            } else {
+                cl_throws = .Some(SwTy.error_ty())
+            }
+        }
+        if c.i < in_pos && swift_ex_eat_p(mut c, ARROW) {
+            let rp = SwParser { src: c.src, toks: c.toks, i: c.i, file: 0, depth: 0 }
+            let rt = swift_parse_type(mut rp)
+            c.i = rp.i
+            ann_ret = .Some(rt)
+        }
+        c.i = in_pos + 1
+    } else if has_exp_fn {
+        for pi in 0..exp_params.len() {
+            param_tys.push(exp_params[pi].clone())
+        }
+    }
+
+    let ret_ty = if ann_ret is .Some(ar) {
+        if exp_ret is .Some(er) { s.add(.Unify(ar.clone(), er.clone())) }
+        ar.clone()
+    } else if exp_ret is .Some(er) {
+        er.clone()
+    } else {
+        s.fresh_var()
+    }
+
+    let saved_end = c.end
+    c.end = body_end
+    let last_ty: SwTy = SwTy.void_ty()
+    let saw_return = false
+    while !swift_ex_eof(c) {
+        let before = c.i
+        if swift_ex_eat_p(mut c, SEMI) { continue }
+        if swift_ex_eat_kw(mut c, SWIFT_KW_RETURN) {
+            saw_return = true
+            if !swift_ex_eof(c) {
+                let rval = swift_infer_expr_rec(idx, mut s, cl_env, mut c, .Some(ret_ty.clone()), depth + 1)
+                s.add(.Unify(rval.clone(), ret_ty.clone()))
+                last_ty = rval
+            } else {
+                s.add(.Unify(SwTy.void_ty(), ret_ty.clone()))
+            }
+            continue
+        }
+        if swift_ex_eat_kw(mut c, SWIFT_KW_LET) || swift_ex_eat_kw(mut c, SWIFT_KW_VAR) {
+            if swift_ex_tok(c).kind == T_IDENT {
+                let vname = swift_ex_txt(c, swift_ex_tok(c))
+                swift_ex_bump(mut c)
+                let v_ann: Option<SwTy> = .None
+                if swift_ex_eat_p(mut c, COLON) {
+                    let tp = SwParser { src: c.src, toks: c.toks, i: c.i, file: 0, depth: 0 }
+                    v_ann = .Some(swift_parse_type(mut tp))
+                    c.i = tp.i
+                }
+                let vty = if v_ann is .Some(va) { va.clone() } else { s.fresh_var() }
+                if swift_ex_eat_p(mut c, EQ) {
+                    let rhs = swift_infer_expr_rec(idx, mut s, cl_env, mut c, .Some(vty.clone()), depth + 1)
+                    s.add(.Unify(rhs, vty.clone()))
+                }
+                cl_env.insert(vname, vty)
+            }
+            continue
+        }
+        let expr_exp: Option<SwTy> = if !saw_return { .Some(ret_ty.clone()) } else { .None }
+        last_ty = swift_infer_expr_rec(idx, mut s, cl_env, mut c, expr_exp, depth + 1)
+        if c.i == before { swift_ex_bump(mut c) }
+    }
+    if !saw_return {
+        s.add(.Unify(last_ty, ret_ty.clone()))
+    }
+    c.end = saved_end
+    c.i = close_c
+
+    .Func(param_tys, ret_ty, cl_throws)
+}
