@@ -35,7 +35,7 @@ TYPE_KEYWORDS = {
 
 DESCRIBE_HDR_RE = re.compile(
     r"^(function|method|constructor|destructor|struct|class|union|enum|"
-    r"interface|trait|impl|variant|field|variable|constant|const|type|macro|namespace)\s+(\S+)\s+(\S+):(\d+):(\d+)\s*$"
+    r"interface|trait|impl|variant|field|variable|constant|const|type|macro|namespace|module)\s+(\S+)\s+(.+?):(\d+):(\d+)\s*$"
 )
 
 
@@ -57,6 +57,7 @@ def norm_ty(s: str) -> str:
         s = s.replace("* *", "**")
     s = re.sub(r"\(\s*(\*+)\s*\)", r"(\1)", s)
     s = re.sub(r"\(\s*(\*+)", r"(\1", s)
+    s = re.sub(r"\(\s+", "(", s)
     s = re.sub(r"\*\s+\(\*", "*(", s)
     s = re.sub(r"(\w)\(\*", r"\1 (*", s)
     s = re.sub(r"(\(\*+\))\s+\(", r"\1(", s)
@@ -231,24 +232,52 @@ def split_top_level_args(param_str: str) -> List[str]:
     depth_paren = 0
     depth_angle = 0
     depth_bracket = 0
+    depth_brace = 0
+    in_str = False
+    escaped = False
+    prev = ""
     for ch in param_str:
-        if ch == "(":
+        if in_str:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            prev = ch
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
             depth_paren += 1
         elif ch == ")":
             depth_paren = max(0, depth_paren - 1)
         elif ch == "<":
             depth_angle += 1
-        elif ch == ">":
+        elif ch == ">" and prev != "-":
             depth_angle = max(0, depth_angle - 1)
         elif ch == "[":
             depth_bracket += 1
         elif ch == "]":
             depth_bracket = max(0, depth_bracket - 1)
-        elif ch == "," and depth_paren == 0 and depth_angle == 0 and depth_bracket == 0:
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif (
+            ch == ","
+            and depth_paren == 0
+            and depth_angle == 0
+            and depth_bracket == 0
+            and depth_brace == 0
+        ):
             parts.append("".join(cur).strip())
             cur = []
+            prev = ch
             continue
         cur.append(ch)
+        prev = ch
     tail = "".join(cur).strip()
     if tail:
         parts.append(tail)
@@ -587,7 +616,8 @@ _SWIFT_DECL_PREFIX_RE = re.compile(
     r"^(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s*|"
     r"(?:public|private|internal|fileprivate|open|package|static|class|final|override|"
     r"mutating|nonmutating|weak|unowned(?:\([^)]*\))?|lazy|required|convenience|"
-    r"indirect|nonisolated|isolated|distributed|consuming|borrowing|async|reasync)\s+)*"
+    r"indirect|nonisolated|isolated|distributed|consuming|borrowing|async|reasync|"
+    r"prefix|postfix|infix|optional|dynamic)\s+)*"
 )
 
 
@@ -604,9 +634,15 @@ def _extract_decl_ident(decl: str, is_field: bool = False, is_swift: bool = Fals
         m_init = re.match(r"^(init|deinit|subscript)\b", s)
         if m_init:
             return m_init.group(1)
-        m_kw = re.match(r"^(?:func|let|var|typealias|associatedtype|case)\s+([A-Za-z_]\w*)", s)
+        m_kw = re.match(r"^(?:func|let|var|typealias|associatedtype|case)\s+`?([A-Za-z_]\w*)`?", s)
         if m_kw:
             return m_kw.group(1)
+        m_op = re.match(r"^func\s+([/=+\-!*\%<>&|^~?.]+)(?=\s*[(<])", s)
+        if m_op:
+            return m_op.group(1)
+        m_op2 = re.match(r"^func\s+([^\s(`\"]+?)(?=\s*[(<])", s)
+        if m_op2:
+            return m_op2.group(1)
     decl = re.sub(r"\bOF\s*\(\(", "(", decl)
     fp_pat = r"^[^(]*\(\s*(?:[A-Za-z_]\w*\s+)?\*+\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\)\s*\("
     fp = re.match(fp_pat, decl)
@@ -679,19 +715,22 @@ def ls_outline(bin_path: str, root: str, rel_file: str, is_swift: bool = False) 
 
         # Check if this line opens a record/class/union/enum/namespace/protocol/actor/extension scope
         rec_pat = (
-            r"\b(struct|class|union|protocol|actor|extension)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)\b"
+            r"\b(struct|class|union|protocol|actor|extension)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\b"
             if is_swift
             else r"\b(struct|class|union)\s+([A-Za-z_]\w*)\b"
         )
         rec_m = re.search(rec_pat, decl)
         enum_m = re.search(r"\benum(?:\s+class)?\s+([A-Za-z_]\w*)\b", decl)
         ns_m = re.match(r"^namespace\s+([A-Za-z_]\w*)\b", decl)
+        swift_non_type_decl = False
         if is_swift:
             s_clean = _strip_swift_prefixes(decl)
             if re.match(r"^(?:let|var|typealias|associatedtype|case)\b", s_clean):
                 is_func_sig = False
+                swift_non_type_decl = True
             elif re.match(r"^(?:func|init|deinit|subscript)\b", s_clean):
                 is_func_sig = True
+                swift_non_type_decl = True
             else:
                 is_func_sig = _has_top_level_paren_before_eq(decl)
         else:
@@ -702,7 +741,7 @@ def ls_outline(bin_path: str, root: str, rel_file: str, is_swift: bool = False) 
             syms[ns_m.group(1)] = "sym"
             continue
 
-        if rec_m and not is_func_sig and "*" not in decl.split(rec_m.group(2), 1)[0]:
+        if rec_m and not is_func_sig and not swift_non_type_decl and "*" not in decl.split(rec_m.group(2), 1)[0]:
             # Careful: `struct cJSON *next` inside a struct is a field, not a new record!
             # Only treat as record header if `struct X` is not followed by `*` or a field name
             after = decl[rec_m.end() :].strip()
@@ -716,7 +755,7 @@ def ls_outline(bin_path: str, root: str, rel_file: str, is_swift: bool = False) 
                 stack.append((indent, "record", rname))
                 continue
 
-        if enum_m and not is_func_sig:
+        if enum_m and not is_func_sig and not swift_non_type_decl:
             after = decl[enum_m.end() :].strip()
             valid_enum_after = (":", "<", "{", "where") if is_swift else (":", "{")
             if not after or after.startswith(valid_enum_after):
@@ -801,20 +840,12 @@ class DescribeBlock:
     ty: str
 
 
-def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str, lang: str = "c") -> List[DescribeBlock]:
-    env = dict(os.environ, LANGSERVE_NO_CACHE="1")
-    p = subprocess.run(
-        [bin_path, "--root", root, "ask", "describe", f"symbol={symbol}", f"file={rel_file}"],
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    if p.returncode != 0 or not p.stdout.strip():
-        return []
+def _parse_describe_output(stdout: str, lang: str) -> Tuple[List[DescribeBlock], bool]:
     blocks: List[DescribeBlock] = []
     cur: Optional[DescribeBlock] = None
     in_sig = False
     sig_lines: List[str] = []
+    truncated = False
 
     def finish():
         nonlocal cur, in_sig, sig_lines
@@ -825,7 +856,7 @@ def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str, lang: str 
         in_sig = False
         sig_lines = []
 
-    for line in p.stdout.splitlines():
+    for line in stdout.splitlines():
         hm = DESCRIBE_HDR_RE.match(line.strip())
         if hm:
             finish()
@@ -848,11 +879,65 @@ def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str, lang: str 
             in_sig = False
         elif line.startswith(("doc:", "noexcept", "throws:")):
             in_sig = False
+        elif re.match(r"^\(\d+ more declarations share the name", line.strip()):
+            truncated = True
+            in_sig = False
         elif not line.strip():
             in_sig = False
         elif in_sig:
             sig_lines.append(line.strip())
     finish()
+    return blocks, truncated
+
+
+def ls_describe(bin_path: str, root: str, rel_file: str, symbol: str, lang: str = "c") -> List[DescribeBlock]:
+    env = dict(os.environ, LANGSERVE_NO_CACHE="1")
+    p = subprocess.run(
+        [bin_path, "--root", root, "ask", "describe", f"symbol={symbol}", f"file={rel_file}"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if p.returncode != 0 or not p.stdout.strip():
+        return []
+    blocks, truncated = _parse_describe_output(p.stdout, lang)
+    if truncated:
+        sp = subprocess.run(
+            [bin_path, "--root", root, "ask", "search_symbols", f"query={symbol}", f"path={rel_file}", "limit=200"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if sp.returncode == 0 and sp.stdout.strip():
+            seen_lines = {b.line for b in blocks}
+            norm_rel = os.path.normpath(rel_file)
+            is_qual = ("." in symbol) or ("::" in symbol)
+            for sline in sp.stdout.splitlines():
+                sm = re.match(r"^\S+\s+(\S+)\s+(.+?):(\d+):(\d+):", sline.strip())
+                if not sm:
+                    continue
+                sym_name, mfile, ln_s, col_s = sm.group(1), sm.group(2), sm.group(3), sm.group(4)
+                if os.path.normpath(mfile) != norm_rel:
+                    continue
+                if is_qual:
+                    if sym_name != symbol:
+                        continue
+                else:
+                    if sym_name.split(".")[-1].split("::")[-1] != symbol:
+                        continue
+                ln = int(ln_s)
+                if ln in seen_lines:
+                    continue
+                seen_lines.add(ln)
+                lp = subprocess.run(
+                    [bin_path, "--root", root, "ask", "describe", f"file={rel_file}", f"line={ln}", f"column={col_s}"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                if lp.returncode == 0 and lp.stdout.strip():
+                    extra, _ = _parse_describe_output(lp.stdout, lang)
+                    blocks.extend(extra)
     return blocks
 
 
@@ -985,6 +1070,40 @@ def pick_cold_symbol_fast(first_path: str, first_file: str) -> str:
     return os.path.splitext(os.path.basename(first_file))[0]
 
 
+def _strip_swift_param_attrs(head: str) -> str:
+    s = head.strip()
+    while s.startswith("@"):
+        m = re.match(r"^@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*", s)
+        if not m:
+            break
+        pos = m.end()
+        if pos < len(s) and s[pos] == "(":
+            dp = 0
+            in_str = False
+            escaped = False
+            while pos < len(s):
+                ch = s[pos]
+                if in_str:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_str = False
+                elif ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    dp += 1
+                elif ch == ")":
+                    dp -= 1
+                    if dp == 0:
+                        pos += 1
+                        break
+                pos += 1
+        s = s[pos:].strip()
+    return s
+
+
 def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
     """Extract Swift parameter label/name strings from a langserve describe signature."""
     s = re.sub(r"\s+", " ", sig).strip()
@@ -992,10 +1111,14 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
         return None
     idx = -1
     bare = func_name.split(".")[-1] if func_name else ""
+    is_operator = bool(bare and bare != "init" and not re.match(r"^[A-Za-z_]\w*$", bare))
     if bare == "init":
-        m = re.search(r"\binit[?!]?\s*", s)
+        m = re.search(r"\binit[?!]?\s*(?=[<(])", s)
     elif bare:
-        m = re.search(rf"\bfunc\s+{re.escape(bare)}\b\s*", s)
+        if is_operator:
+            m = re.search(rf"\bfunc\s+{re.escape(bare)}(?=\s*[(<])\s*", s)
+        else:
+            m = re.search(rf"\bfunc\s+{re.escape(bare)}\b\s*", s)
     else:
         m = None
     if m:
@@ -1005,7 +1128,7 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
             while pos < len(s):
                 if s[pos] == "<":
                     da += 1
-                elif s[pos] == ">":
+                elif s[pos] == ">" and (pos == 0 or s[pos - 1] != "-"):
                     da -= 1
                     if da == 0:
                         pos += 1
@@ -1021,10 +1144,23 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
         return None
     depth = 0
     end_idx = -1
+    in_str = False
+    escaped = False
     for i in range(idx, len(s)):
-        if s[i] == "(":
+        ch = s[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
             depth += 1
-        elif s[i] == ")":
+        elif ch == ")":
             depth -= 1
             if depth == 0:
                 end_idx = i
@@ -1042,14 +1178,26 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
         # Strip top-level `= default`
         dp = da = db = dc = 0
         eq_pos = -1
+        in_str = False
+        escaped = False
         for i, ch in enumerate(p):
-            if ch == "(":
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
                 dp += 1
             elif ch == ")":
                 dp = max(0, dp - 1)
             elif ch == "<":
                 da += 1
-            elif ch == ">":
+            elif ch == ">" and (i == 0 or p[i - 1] != "-"):
                 da = max(0, da - 1)
             elif ch == "[":
                 db += 1
@@ -1067,14 +1215,26 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
         # Find top-level `:` separating label(s) from parameter type
         dp = da = db = dc = 0
         colon_pos = -1
+        in_str = False
+        escaped = False
         for i, ch in enumerate(p):
-            if ch == "(":
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
                 dp += 1
             elif ch == ")":
                 dp = max(0, dp - 1)
             elif ch == "<":
                 da += 1
-            elif ch == ">":
+            elif ch == ">" and (i == 0 or p[i - 1] != "-"):
                 da = max(0, da - 1)
             elif ch == "[":
                 db += 1
@@ -1087,13 +1247,16 @@ def parse_swift_sig_params(sig: str, func_name: str) -> Optional[List[str]]:
             elif ch == ":" and dp == 0 and da == 0 and db == 0 and dc == 0:
                 colon_pos = i
                 break
-        head = p[:colon_pos].strip() if colon_pos >= 0 else p
+        head = _strip_swift_param_attrs(p[:colon_pos].strip() if colon_pos >= 0 else p)
         toks = re.findall(r"[A-Za-z_]\w*", head)
         if len(toks) >= 2:
             ext, internal = toks[-2], toks[-1]
             params.append(internal if ext == internal else f"{ext} {internal}")
         elif len(toks) == 1:
-            params.append(toks[0])
+            if is_operator and toks[0] != "_":
+                params.append(f"_ {toks[0]}")
+            else:
+                params.append(toks[0])
         else:
             params.append("")
     return params
