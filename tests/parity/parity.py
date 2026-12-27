@@ -694,6 +694,8 @@ def plain_python(t):
         return " | ".join(sorted(out - {"Unknown", "Unbound"}) or ["Unknown"])
     t = re.sub(r"Literal\[((?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^\]\[])*)\]", literal, t.strip())
     t = re.sub(r" = (?:\"[^\"]*\"|'[^']*'|[^,()]|\([^)]*\))+", "", t)
+    # `?` is how the server says that it does not know a part.
+    t = t.replace("?", "Unknown")
     for a, b in ((r"\bLiteralString\b", "str"), (r"\bAny\b", "Unknown"), (r"@[\w.]+", ""), (r"\*(?=\w)", ""), (r"\bCoroutineType\b", "Coroutine"), (r"\bNoReturn\b", "Never")): t = re.sub(a, b, t)
     # `typing.List[int]` is `list[int]`, whatever name it was written by.
     t = re.sub(r"\b(List|Dict|Set|Tuple|Type)\[", lambda m: m[0].lower(), t)

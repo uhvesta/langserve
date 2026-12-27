@@ -3,11 +3,31 @@
 Very fast language servers written in [Blood](https://github.com/anomalyco/blood). They answer from the sources alone, better with a build
 system, and never fall over on failures. Usable as a library, from an editor (LSP) and by language models (MCP).
 
+## What it is for
+Understanding code: what a name is, what type it has, who uses it, what it calls, and how it can fail. Checking types is a
+means to that, not the aim. When choosing work, ask whether it makes an answer about real code righter, clearer or faster.
+
 ## Order of work
-1. **The same index as the compiler.** For every name in valid, real code: the same definition, and the same inferred type. Wrong is
-   worse than unknown, unknown is worse than right.
-2. **Three modes**, once the answers are right: efficient (least memory), balanced, instant (fastest at any cost).
-3. **Full type checker parity**: every error of the compiler, on the same line, and no others.
+1. **The same index as the compiler.** For every name and expression in valid, real code: the same definition, the same uses and the
+   same inferred type. Wrong is worse than unknown, unknown is worse than right.
+2. **How code fails**, shown where it is written: for every function and call the errors it can give (exceptions, error values, panics),
+   which of them, from where they come, and whether they are handled here. Known, "may also fail otherwise" and "cannot fail"
+   are three different answers, and the reader must see which one it is.
+3. **At once.** First answers before the project is read, better ones as it goes on, never one that is taken back.
+4. **Three modes**: efficient (least memory), balanced, instant (fastest at any cost).
+5. **Full type checking**, only once 1 to 4 are fully working. Until then nobody works on finding more mistakes (borrow checker, item
+   rules, constants, exhaustiveness, planted mistakes). What there is stays: inference needs it. It never says that good code is broken.
+
+Fully working means, for every language and on real projects:
+- definitions, types, uses, implementations and call hierarchy measured against the compiler, and the same;
+- how code fails measured, with nothing wrong and what is unknown marked as such;
+- the first right hover near instant in a project never opened before, and no answer taken back;
+- no false error on good code.
+
+## Checking your own work
+`python3 tests/validate.py build/dev --quick` after every edit, `python3 tests/validate.py build/dev --against OLD --oss ~/oss` before a
+branch is handed over, OLD being the same kind of build of origin/main. It runs everything below, compares names, types, CPU and
+memory with OLD, and exits 1 when anything got worse. `blood check` and `blood test` come before it.
 
 ## How it is measured
 - `python3 tests/errors/score.py build/langserve tests/spec/<lang>`: small cases; `verify.py` there checks the cases themselves against
