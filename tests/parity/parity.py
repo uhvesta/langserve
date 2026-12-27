@@ -403,23 +403,25 @@ def names_rust(root, files, opt):
             c = l.rstrip("\n").split("\t")
             f = os.path.normpath(c[0])
             if len(c) == 7 and f.startswith(base + "/") and f[len(base) + 1:] in files: got[f[len(base) + 1:], int(c[1])].add((c[2], os.path.normpath(c[3]), int(c[4]), c[5], c[6]))
-    if not opt.get("dump"): shutil.rmtree(top, ignore_errors=True)
-    for (f, at), rows in sorted(got.items()):
-        # Several targets compile a file; where they disagree nobody is judged.
-        kind, path, off, _, name = min(rows)
-        kind, _, full = kind.partition("|")
-        if len({r[1:3] for r in rows}) > 1 or kind in ("Err", "Other", "SelfTy") or path in ("<macro>",) or name in KEYWORDS["rust"] or " " in name: continue
-        if path == "<none>" and kind != "Prim" or text(root + "/" + f)[at:at + len(name.encode())] != name.encode(): continue
-        types = {r[3] for r in rows}
-        r = {"file": f, "at": at, "name": name, "type": types.pop() if len(types) == 1 else ""}
-        if kind != "Prim":
-            r["line"] = text(path).count(b"\n", 0, off) + 1 if path.startswith(base) or os.path.exists(path) else 0
-            r["def"] = root + path[len(base):] if path.startswith(base + "/") else path
-            # The trait or type a member belongs to.
-            parts = [x for x in re.split(r"::", re.sub(r"<[^<>]*>", "", re.sub(r"<[^<>]*>", "", re.sub(r"<[^<>]*>", "", full)))) if x]
-            if kind == "Mod": r["of"] = "mod"
-            if kind.startswith("Assoc") and len(parts) > 1: r["of"] = re.sub(r"\W.*", "", parts[-2])
-        yield r
+    try:
+        for (f, at), rows in sorted(got.items()):
+            # Several targets compile a file; where they disagree nobody is judged.
+            kind, path, off, _, name = min(rows)
+            kind, _, full = kind.partition("|")
+            if len({r[1:3] for r in rows}) > 1 or kind in ("Err", "Other", "SelfTy") or path in ("<macro>",) or name in KEYWORDS["rust"] or " " in name: continue
+            if path == "<none>" and kind != "Prim" or text(root + "/" + f)[at:at + len(name.encode())] != name.encode(): continue
+            types = {r[3] for r in rows}
+            r = {"file": f, "at": at, "name": name, "type": types.pop() if len(types) == 1 else ""}
+            if kind != "Prim":
+                r["line"] = text(path).count(b"\n", 0, off) + 1 if path.startswith(base) or os.path.exists(path) else 0
+                r["def"] = root + path[len(base):] if path.startswith(base + "/") else path
+                # The trait or type a member belongs to.
+                parts = [x for x in re.split(r"::", re.sub(r"<[^<>]*>", "", re.sub(r"<[^<>]*>", "", re.sub(r"<[^<>]*>", "", full)))) if x]
+                if kind == "Mod": r["of"] = "mod"
+                if kind.startswith("Assoc") and len(parts) > 1: r["of"] = re.sub(r"\W.*", "", parts[-2])
+            yield r
+    finally:
+        if not opt.get("dump"): shutil.rmtree(top, ignore_errors=True)
 
 
 def names_java(root, files, opt):
