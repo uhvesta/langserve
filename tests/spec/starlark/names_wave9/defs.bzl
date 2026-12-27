@@ -2,7 +2,7 @@ def _tr_impl(settings, attr):
     cm = attr.compilation_mode
 #   ^ type: string
     pl = attr.platform
-#   ^ type: Label | NoneType
+#   ^ type: NoneType | Label
     return settings
 
 tr = transition(
