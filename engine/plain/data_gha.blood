@@ -1,0 +1,823 @@
+/// GitHub Actions workflows and composite actions: remote/local `uses:`, `with:`, `secrets:`,
+/// and `steps.<id>.outputs.<out>`. Pure `Q`/`DtTree` logic — never performs network or subprocess I/O.
+namespace langserve
+
+@derive(Copy, Eq, Show)
+pub enum GhaKind { Local, Action, Workflow, Docker }
+
+pub struct GhaUses {
+    pub kind: GhaKind
+    pub raw: str
+    pub owner: str
+    pub repo: str
+    pub subpath: str
+    pub ref_name: str
+    pub ref_key: str
+    pub target_at: u32
+    pub target_end: u32
+    pub ref_at: u32
+    pub ref_end: u32
+}
+
+pub struct GhaRefMeta {
+    pub ref_name: str
+    pub sha: str
+    pub tag_sha: str
+    pub kind: str
+    pub url: str
+}
+
+fn is_gha_workflow_path(path: str) -> bool {
+    let d = dir_of(path)
+    let base = base_of(path)
+    (d.ends_with("/.github/workflows") || d == ".github/workflows") && (base.ends_with(".yml") || base.ends_with(".yaml"))
+}
+
+pub fn is_gha_path(path: str) -> bool {
+    let base = base_of(path)
+    is_gha_workflow_path(path) || base == "action.yml" || base == "action.yaml"
+}
+
+fn is_gha_doc(path: str, t: DtTree, src: [u8]) -> bool {
+    if t.docs.len() == 0 { return false }
+    if is_gha_workflow_path(path) { return true }
+    let base = base_of(path)
+    if base == "action.yml" || base == "action.yaml" {
+        let root = t.docs[0]
+        return t.get(src, root, b"runs") is .Some(_) || t.get(src, root, b"inputs") is .Some(_) || t.get(src, root, b"outputs") is .Some(_)
+    }
+    false
+}
+
+pub fn is_gha_hex40(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0..40u64 {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+fn gha_seg_byte(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+}
+
+pub fn gha_valid_seg(s: str) -> bool {
+    if s.len() == 0 || s.len() > 128 || s == "." || s == ".." { return false }
+    for i in 0..s.len() { if !gha_seg_byte(s.byte(i)) { return false } }
+    true
+}
+
+pub fn gha_valid_ref(s: str) -> bool {
+    if s.len() == 0 || s.len() > 200 { return false }
+    if s.starts_with("-") || s.starts_with("/") || s.starts_with(".") { return false }
+    if s.ends_with("/") || s.ends_with(".") || s.ends_with(".lock") { return false }
+    if s.contains("..") || s.contains("//") || s.contains("@{") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(gha_seg_byte(c) || c == '/') { return false }
+    }
+    true
+}
+
+pub fn gha_valid_uses(u: GhaUses) -> bool {
+    match u.kind {
+        .Docker => true
+        .Local => {
+            if !u.raw.starts_with("./") { return false }
+            for i in 0..u.raw.len() {
+                let c = u.raw.byte(i)
+                if c < 32 || c == 127 { return false }
+            }
+            for seg in std.text.split(u.raw, "/") { if seg == ".." { return false } }
+            true
+        }
+        .Action | .Workflow => {
+            if !gha_valid_seg(u.owner) || u.owner.starts_with(".") || u.owner.starts_with("-") { return false }
+            if !gha_valid_seg(u.repo) || u.repo.starts_with(".") { return false }
+            if u.subpath != "" {
+                for seg in std.text.split(u.subpath, "/") { if !gha_valid_seg(seg) { return false } }
+            }
+            gha_valid_ref(u.ref_name)
+        }
+    }
+}
+
+pub fn gha_ref_key(ref_name: str) -> str {
+    let r = ref_name.replace("%", "%25").replace("/", "%2F")
+    if r == "." { return "%2E" }
+    if r == ".." { return "%2E%2E" }
+    r
+}
+
+pub fn gha_cache_dir(cache_root: str, u: GhaUses) -> str {
+    "$cache_root/${u.owner}/${u.repo}/${u.ref_key}"
+}
+
+pub fn gha_ref_file(cache_root: str, u: GhaUses) -> str {
+    "${gha_cache_dir(cache_root, u)}/.ref"
+}
+
+pub fn gha_manifest_candidates(cache_root: str, u: GhaUses) -> Vec<str> {
+    let dir = gha_cache_dir(cache_root, u)
+    match u.kind {
+        .Workflow => ["$dir/${u.subpath}"]
+        .Action => {
+            let base = if u.subpath == "" { dir } else { "$dir/${u.subpath}" }
+            ["$base/action.yml", "$base/action.yaml", "$base/Dockerfile"]
+        }
+        _ => []
+    }
+}
+
+pub fn parse_gha_uses(val: str, val_at: u32, val_end: u32) -> Option<GhaUses> {
+    if val == "" || val.contains("\n") || val.contains("\r") { return .None }
+    for i in 0..val.len() { if val.byte(i) == '$' { return .None } }
+    if val.starts_with("docker://") {
+        let u = GhaUses { kind: .Docker, raw: val.clone(), owner: "", repo: "", subpath: "", ref_name: "", ref_key: "", target_at: val_at, target_end: val_end, ref_at: 0, ref_end: 0 }
+        return if gha_valid_uses(u) { .Some(u) } else { .None }
+    }
+    if val.starts_with("./") {
+        let u = GhaUses { kind: .Local, raw: val.clone(), owner: "", repo: "", subpath: "", ref_name: "", ref_key: "", target_at: val_at, target_end: val_end, ref_at: 0, ref_end: 0 }
+        return if gha_valid_uses(u) { .Some(u) } else { .None }
+    }
+    let cut = std.text.find(val, "@") ?? return .None
+    if cut == 0 || cut + 1 >= val.len() { return .None }
+    let spec = val[0..cut].clone()
+    let ref_name = val[cut + 1..val.len()].clone()
+    if ref_name.contains("@") { return .None }
+    let parts = std.text.split(spec, "/")
+    if parts.len() < 2 { return .None }
+    let owner = parts[0].clone()
+    let repo = parts[1].clone()
+    let subpath = if parts.len() > 2 { std.text.join(parts[2..].to_vec(), "/") } else { "" }
+    let kind = if subpath.starts_with(".github/workflows/") && (subpath.ends_with(".yml") || subpath.ends_with(".yaml")) { GhaKind.Workflow } else { GhaKind.Action }
+    let target_end = val_at + cut.to_u32()
+    let ref_at = target_end + 1
+    let ref_end = if val_end >= ref_at { val_end } else { ref_at }
+    let u = GhaUses { kind, raw: val.clone(), owner, repo, subpath, ref_name: ref_name.clone(), ref_key: gha_ref_key(ref_name), target_at: val_at, target_end, ref_at, ref_end }
+    if gha_valid_uses(u) { .Some(u) } else { .None }
+}
+
+pub fn parse_gha_ref_meta(text: str) -> GhaRefMeta {
+    let m = GhaRefMeta { ref_name: "", sha: "", tag_sha: "", kind: "", url: "" }
+    for line in text.lines() {
+        let l = line.trim()
+        if l == "" || l.starts_with("#") { continue }
+        let eq = std.text.find(l, "=") ?? continue
+        let k = l[0..eq].trim()
+        let v = l[eq + 1..l.len()].trim()
+        match k {
+            "ref" => m.ref_name = v
+            "sha" => m.sha = v
+            "tag_sha" => m.tag_sha = v
+            "kind" => m.kind = v
+            "url" => m.url = v
+            _ => {}
+        }
+    }
+    m
+}
+
+pub fn gha_uses_url(u: GhaUses) -> str {
+    if u.kind is .Workflow { return "https://github.com/${u.owner}/${u.repo}/blob/${u.ref_name}/${u.subpath}" }
+    if u.kind is .Action {
+        if u.subpath != "" { return "https://github.com/${u.owner}/${u.repo}/tree/${u.ref_name}/${u.subpath}" }
+        return "https://github.com/${u.owner}/${u.repo}/tree/${u.ref_name}"
+    }
+    ""
+}
+
+fn gha_inner_span(t: DtTree, src: [u8], i: u32) -> (u32, u32) {
+    let n = t.n(i)
+    let q: u32 = if n.style != Y_PLAIN && n.style < Y_LITERAL && n.end > n.at + 1 && src[n.end.to_u64() - 1] == src[n.at.to_u64()] { 1 } else { 0 }
+    (n.at + q, n.end - q)
+}
+
+fn gha_parse_node_uses(t: DtTree, src: [u8], u_node: u32) -> Option<GhaUses> {
+    if t.n(u_node).kind != N_STR { return .None }
+    let (a, b) = gha_inner_span(t, src, u_node)
+    parse_gha_uses(t.value(src, u_node), a, b)
+}
+
+fn gha_is_remote(u: GhaUses) -> bool { u.kind is .Action || u.kind is .Workflow }
+
+pub fn gha_uses_in(path: str, src: [u8]) -> Vec<GhaUses> {
+    let out: Vec<GhaUses> = []
+    let t = yaml_tree(src)
+    if !is_gha_doc(path, t, src) { return out }
+    let root = t.docs[0]
+    if is_gha_workflow_path(path) {
+        for j in kids_of(t, t.get(src, root, b"jobs")) {
+            if t.get(src, j, b"uses") is .Some(un) {
+                if gha_parse_node_uses(t, src, un) is .Some(u) { if gha_is_remote(u) { out.push(u) } }
+            }
+            for s in kids_of(t, t.get(src, j, b"steps")) {
+                if t.get(src, s, b"uses") is .Some(un) {
+                    if gha_parse_node_uses(t, src, un) is .Some(u) { if gha_is_remote(u) { out.push(u) } }
+                }
+            }
+        }
+    } else {
+        for s in kids_of(t, t.walk(src, root, ["runs", "steps"])) {
+            if t.get(src, s, b"uses") is .Some(un) {
+                if gha_parse_node_uses(t, src, un) is .Some(u) { if gha_is_remote(u) { out.push(u) } }
+            }
+        }
+    }
+    out
+}
+
+fn gha_node_contains(t: DtTree, node: u32, pos: u32) -> bool {
+    let n = t.n(node)
+    if n.kat != NONE && n.kat <= pos && pos <= n.kend { return true }
+    if n.at <= pos && pos <= n.end { return true }
+    false
+}
+
+fn gha_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+struct GhaOutExpr { at: u32, end: u32, step_id: str, out_name: str }
+
+fn gha_scan_step_outputs(src: [u8], from: u32, to: u32, mut out: Vec<GhaOutExpr>) {
+    let a = from.to_u64()
+    let b = to.to_u64()
+    if b > src.len() { b = src.len() }
+    let i = a
+    while i + 2 < b {
+        if src[i] == '$' && src[i + 1] == '{' && src[i + 2] == '{' {
+            let expr_a = i + 3
+            let j = expr_a
+            let in_str = false
+            while j < b {
+                if in_str {
+                    if src[j] == '\'' {
+                        if j + 1 < b && src[j + 1] == '\'' { j += 2; continue }
+                        in_str = false
+                    }
+                    j += 1
+                    continue
+                }
+                if src[j] == '\'' { in_str = true; j += 1; continue }
+                if j + 1 < b && src[j] == '}' && src[j + 1] == '}' { break }
+                j += 1
+            }
+            let expr_b = if j < b { j } else { b }
+            let k = expr_a
+            let in_s2 = false
+            while k + 16 < expr_b {
+                if in_s2 {
+                    if src[k] == '\'' {
+                        if k + 1 < expr_b && src[k + 1] == '\'' { k += 2; continue }
+                        in_s2 = false
+                    }
+                    k += 1
+                    continue
+                }
+                if src[k] == '\'' { in_s2 = true; k += 1; continue }
+                if src[k] == 's' && std.bytes.eq(src[k..k + 6], b"steps.") {
+                    let ok_prev = k == expr_a || !(gha_ident_byte(src[k - 1]) || src[k - 1] == '.')
+                    if ok_prev {
+                        let id_a = k + 6
+                        let id_b = id_a
+                        while id_b < expr_b && gha_ident_byte(src[id_b]) { id_b += 1 }
+                        if id_b > id_a && id_b + 9 <= expr_b && std.bytes.eq(src[id_b..id_b + 9], b".outputs.") {
+                            let out_a = id_b + 9
+                            let out_b = out_a
+                            while out_b < expr_b && gha_ident_byte(src[out_b]) { out_b += 1 }
+                            let ok_next = out_b > out_a && (out_b == expr_b || !(gha_ident_byte(src[out_b]) || src[out_b] == '.'))
+                            if ok_next {
+                                out.push(GhaOutExpr { at: k.to_u32(), end: out_b.to_u32(), step_id: std.text.from_utf8_lossy(src[id_a..id_b]), out_name: std.text.from_utf8_lossy(src[out_a..out_b]) })
+                                k = out_b
+                                continue
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+            i = if j + 1 < b { j + 2 } else { b }
+            continue
+        }
+        i += 1
+    }
+}
+
+fn gha_collect_out_exprs(t: DtTree, src: [u8], root_sub: u32) -> Vec<GhaOutExpr> {
+    let out: Vec<GhaOutExpr> = []
+    let todo: Vec<u32> = [root_sub]
+    while todo.len() > 0 {
+        let cur = todo.pop() ?? break
+        let n = t.n(cur)
+        if n.kind < N_SEQ {
+            if n.end > n.at { gha_scan_step_outputs(src, n.at, n.end, mut out) }
+        } else if n.kind == DT_N_MAP || n.kind == N_SEQ {
+            let c = n.child
+            while c != NONE { todo.push(c); c = t.n(c).next }
+        }
+    }
+    out
+}
+
+fn gha_step_uses_by_id(t: DtTree, src: [u8], steps_opt: Option<u32>, step_id: str) -> Option<GhaUses> {
+    for s in kids_of(t, steps_opt) {
+        let id_n = t.get(src, s, b"id") ?? continue
+        if t.n(id_n).kind >= N_SEQ || t.value(src, id_n) != step_id { continue }
+        let un = t.get(src, s, b"uses") ?? return .None
+        return gha_parse_node_uses(t, src, un)
+    }
+    .None
+}
+
+pub fn gha_uses_at(path: str, src: [u8], pos: u32) -> Option<GhaUses> {
+    let t = yaml_tree(src)
+    if !is_gha_doc(path, t, src) { return .None }
+    let root = t.docs[0]
+    if is_gha_workflow_path(path) {
+        for j in kids_of(t, t.get(src, root, b"jobs")) {
+            if t.get(src, j, b"uses") is .Some(un) {
+                if gha_parse_node_uses(t, src, un) is .Some(u) {
+                    if gha_is_remote(u) {
+                        if u.target_at <= pos && pos <= u.ref_end { return .Some(u) }
+                        if t.get(src, j, b"with") is .Some(w) && gha_node_contains(t, w, pos) { return .Some(u) }
+                        if t.get(src, j, b"secrets") is .Some(sc) && t.n(t.real(sc)).kind == DT_N_MAP && gha_node_contains(t, sc, pos) { return .Some(u) }
+                    }
+                }
+            }
+            let steps_opt = t.get(src, j, b"steps")
+            for s in kids_of(t, steps_opt) {
+                if t.get(src, s, b"uses") is .Some(un) {
+                    if gha_parse_node_uses(t, src, un) is .Some(u) {
+                        if gha_is_remote(u) {
+                            if u.target_at <= pos && pos <= u.ref_end { return .Some(u) }
+                            if t.get(src, s, b"with") is .Some(w) && gha_node_contains(t, w, pos) { return .Some(u) }
+                        }
+                    }
+                }
+            }
+            if gha_node_contains(t, j, pos) {
+                for ex in gha_collect_out_exprs(t, src, j) {
+                    if ex.at <= pos && pos <= ex.end {
+                        if gha_step_uses_by_id(t, src, steps_opt, ex.step_id) is .Some(u) {
+                            if gha_is_remote(u) { return .Some(u) }
+                        }
+                    }
+                }
+            }
+        }
+    } else if t.get(src, root, b"runs") is .Some(runs) {
+        let steps_opt = t.get(src, runs, b"steps")
+        for s in kids_of(t, steps_opt) {
+            if t.get(src, s, b"uses") is .Some(un) {
+                if gha_parse_node_uses(t, src, un) is .Some(u) {
+                    if gha_is_remote(u) {
+                        if u.target_at <= pos && pos <= u.ref_end { return .Some(u) }
+                        if t.get(src, s, b"with") is .Some(w) && gha_node_contains(t, w, pos) { return .Some(u) }
+                    }
+                }
+            }
+        }
+        if gha_node_contains(t, root, pos) {
+            for ex in gha_collect_out_exprs(t, src, root) {
+                if ex.at <= pos && pos <= ex.end {
+                    if gha_step_uses_by_id(t, src, steps_opt, ex.step_id) is .Some(u) {
+                        if gha_is_remote(u) { return .Some(u) }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ---- Resolution on Q (cached & local only, never network/subprocess)
+
+fn Q.raw_file(mut q: Q, p: str) -> Option<Vec<u8>> {
+    if q.w.raw_files.lookup_str(p) is .Some(b) { return .Some(b) }
+    q.need(.Raw(p.clone()))
+    .None
+}
+
+fn gha_repo_root(q: Q, path: str) -> str {
+    if (try std.text.find(path, "/.github/")).ok() is .Some(k) { return path[0..k].clone() }
+    if q.w.root != "" { return q.w.root.clone() }
+    dir_of(path)
+}
+
+fn Q.gha_resolve_uses(mut q: Q, path: str, u: GhaUses) -> (str, Option<GhaRefMeta>) {
+    match u.kind {
+        .Docker => ("", .None)
+        .Local => {
+            let top = gha_repo_root(q, path)
+            let p = join_path(top, u.raw)
+            if p.ends_with(".yml") || p.ends_with(".yaml") {
+                return if q.there(p) == .Some(true) { (p, .None) } else { ("", .None) }
+            }
+            let found = ""
+            for name in ["action.yml", "action.yaml", "Dockerfile"] {
+                if q.there("$p/$name") == .Some(true) && found == "" { found = "$p/$name" }
+            }
+            (found, .None)
+        }
+        .Action | .Workflow => {
+            if q.w.gha_cache == "" { return ("", .None) }
+            let found = ""
+            for cand in gha_manifest_candidates(q.w.gha_cache, u) {
+                if q.there(cand) == .Some(true) && found == "" { found = cand.clone() }
+            }
+            let meta: Option<GhaRefMeta> = .None
+            if q.raw_file(gha_ref_file(q.w.gha_cache, u)) is .Some(bytes) {
+                meta = .Some(parse_gha_ref_meta(std.text.from_utf8_lossy(bytes)))
+            }
+            (found, meta)
+        }
+    }
+}
+
+fn gha_is_yaml_manifest(manifest: str) -> bool {
+    manifest != "" && !manifest.ends_with("/Dockerfile")
+}
+
+fn Q.gha_target_inputs(mut q: Q, manifest: str, is_workflow: bool) -> Option<(Vec<u8>, DtTree, u32)> {
+    if !gha_is_yaml_manifest(manifest) { return .None }
+    let (src2, t2) = q.data_file(manifest)?
+    if t2.docs.len() == 0 { return .None }
+    let root2 = t2.docs[0]
+    let m = if is_workflow { t2.walk(src2, root2, ["on", "workflow_call", "inputs"]) } else { t2.get(src2, root2, b"inputs") }
+    if m is .Some(n) { .Some((src2, t2, n)) } else { .None }
+}
+
+fn Q.gha_target_secrets(mut q: Q, manifest: str) -> Option<(Vec<u8>, DtTree, u32)> {
+    if !gha_is_yaml_manifest(manifest) { return .None }
+    let (src2, t2) = q.data_file(manifest)?
+    if t2.docs.len() == 0 { return .None }
+    let m = t2.walk(src2, t2.docs[0], ["on", "workflow_call", "secrets"])?
+    .Some((src2, t2, m))
+}
+
+fn Q.gha_target_outputs(mut q: Q, manifest: str, is_workflow: bool) -> Option<(Vec<u8>, DtTree, u32)> {
+    if !gha_is_yaml_manifest(manifest) { return .None }
+    let (src2, t2) = q.data_file(manifest)?
+    if t2.docs.len() == 0 { return .None }
+    let root2 = t2.docs[0]
+    let m = if is_workflow { t2.walk(src2, root2, ["on", "workflow_call", "outputs"]) } else { t2.get(src2, root2, b"outputs") }
+    if m is .Some(n) { .Some((src2, t2, n)) } else { .None }
+}
+
+fn Q.gha_with_refs(mut q: Q, t: DtTree, src: [u8], with_node: u32, manifest: str, is_wf: bool, mut out: Vec<KRef>) {
+    if !gha_is_yaml_manifest(manifest) { return }
+    let (src2, t2, inputs_map) = q.gha_target_inputs(manifest, is_wf) ?? return
+    for k in kids_of(t, .Some(with_node)) {
+        if t.n(k).kat == NONE { continue }
+        let name = t.key(src, k)
+        if t2.get(src2, inputs_map, std.bytes.of_str(name)) is .Some(found) {
+            let sp = t.key_span(k)
+            out.push(KRef { at: sp.0, end: sp.1, to: .Some(node_loc(manifest, t2, found)), say: "" })
+        }
+    }
+}
+
+fn Q.gha_secrets_refs(mut q: Q, t: DtTree, src: [u8], sec_node: u32, manifest: str, mut out: Vec<KRef>) {
+    if !gha_is_yaml_manifest(manifest) { return }
+    if t.n(t.real(sec_node)).kind != DT_N_MAP { return }
+    let (src2, t2, sec_map) = q.gha_target_secrets(manifest) ?? return
+    for k in kids_of(t, .Some(sec_node)) {
+        if t.n(k).kat == NONE { continue }
+        let name = t.key(src, k)
+        if t2.get(src2, sec_map, std.bytes.of_str(name)) is .Some(found) {
+            let sp = t.key_span(k)
+            out.push(KRef { at: sp.0, end: sp.1, to: .Some(node_loc(manifest, t2, found)), say: "" })
+        }
+    }
+}
+
+fn Q.gha_uses_refs(mut q: Q, path: str, u: GhaUses, mut out: Vec<KRef>) -> (str, bool) {
+    let (manifest, meta) = q.gha_resolve_uses(path, u)
+    let is_wf = u.kind is .Workflow || (u.kind is .Local && (manifest.ends_with(".yml") || manifest.ends_with(".yaml")) && is_gha_workflow_path(manifest))
+    if gha_is_remote(u) {
+        out.push(KRef { at: u.target_at, end: u.target_end, to: if manifest != "" { .Some(Loc { path: manifest.clone(), at: 0, end: 0 }) } else { .None }, say: "" })
+        if u.ref_at > 0 && u.ref_end >= u.ref_at {
+            let ref_p = if q.w.gha_cache != "" { gha_ref_file(q.w.gha_cache, u) } else { "" }
+            let ref_to: Option<Loc> = if meta is .Some(_) && ref_p != "" { .Some(Loc { path: ref_p, at: 0, end: 0 }) } else if manifest != "" { .Some(Loc { path: manifest.clone(), at: 0, end: 0 }) } else { .None }
+            out.push(KRef { at: u.ref_at, end: u.ref_end, to: ref_to, say: "" })
+        }
+    }
+    (manifest, is_wf)
+}
+
+fn Q.gha_step_output_refs(mut q: Q, path: str, t: DtTree, src: [u8], scope_node: u32, steps_opt: Option<u32>, mut out: Vec<KRef>) {
+    let exprs = gha_collect_out_exprs(t, src, scope_node)
+    if exprs.is_empty() { return }
+    for ex in exprs {
+        let u = gha_step_uses_by_id(t, src, steps_opt, ex.step_id) ?? continue
+        let (manifest, _) = q.gha_resolve_uses(path, u)
+        let is_wf = u.kind is .Workflow
+        if q.gha_target_outputs(manifest, is_wf) is .Some(got) {
+            let (src2, t2, outs_map) = move got
+            if t2.get(src2, outs_map, std.bytes.of_str(ex.out_name)) is .Some(found) {
+                out.push(KRef { at: ex.at, end: ex.end, to: .Some(node_loc(manifest, t2, found)), say: "" })
+            }
+        }
+    }
+}
+
+pub fn Q.gha_refs(mut q: Q, path: str, t: DtTree, src: [u8], mut out: Vec<KRef>) {
+    if !is_gha_doc(path, t, src) { return }
+    let root = t.docs[0]
+    if is_gha_workflow_path(path) {
+        for j in kids_of(t, t.get(src, root, b"jobs")) {
+            if t.get(src, j, b"uses") is .Some(un) {
+                if gha_parse_node_uses(t, src, un) is .Some(u) {
+                    let (manifest, is_wf) = q.gha_uses_refs(path, u, mut out)
+                    if t.get(src, j, b"with") is .Some(w) { q.gha_with_refs(t, src, w, manifest, is_wf, mut out) }
+                    if t.get(src, j, b"secrets") is .Some(sc) { q.gha_secrets_refs(t, src, sc, manifest, mut out) }
+                }
+            }
+            let steps_opt = t.get(src, j, b"steps")
+            for s in kids_of(t, steps_opt) {
+                let un = t.get(src, s, b"uses") ?? continue
+                let u = gha_parse_node_uses(t, src, un) ?? continue
+                let (manifest, is_wf) = q.gha_uses_refs(path, u, mut out)
+                if t.get(src, s, b"with") is .Some(w) { q.gha_with_refs(t, src, w, manifest, is_wf, mut out) }
+            }
+            q.gha_step_output_refs(path, t, src, j, steps_opt, mut out)
+        }
+    } else if t.get(src, root, b"runs") is .Some(runs) {
+        let steps_opt = t.get(src, runs, b"steps")
+        for s in kids_of(t, steps_opt) {
+            let un = t.get(src, s, b"uses") ?? continue
+            let u = gha_parse_node_uses(t, src, un) ?? continue
+            let (manifest, is_wf) = q.gha_uses_refs(path, u, mut out)
+            if t.get(src, s, b"with") is .Some(w) { q.gha_with_refs(t, src, w, manifest, is_wf, mut out) }
+        }
+        q.gha_step_output_refs(path, t, src, root, steps_opt, mut out)
+    }
+}
+
+// ---- Hover
+
+fn gha_input_doc(t2: DtTree, src2: [u8], inp: u32) -> str {
+    let lines: Vec<str> = []
+    if t2.get(src2, inp, b"description") is .Some(n) && t2.n(n).kind < N_SEQ { lines.push(t2.value(src2, n)) }
+    if t2.get(src2, inp, b"required") is .Some(n) && t2.n(n).kind < N_SEQ { lines.push("Required: `${t2.value(src2, n)}`") }
+    if t2.get(src2, inp, b"default") is .Some(n) && t2.n(n).kind < N_SEQ { lines.push("Default: `${t2.value(src2, n)}`") }
+    if t2.get(src2, inp, b"type") is .Some(n) && t2.n(n).kind < N_SEQ { lines.push("Type: `${t2.value(src2, n)}`") }
+    if t2.get(src2, inp, b"deprecationMessage") is .Some(n) && t2.n(n).kind < N_SEQ { lines.push("Deprecated: ${t2.value(src2, n)}") }
+    std.text.join(lines, "\n\n")
+}
+
+fn gha_secret_doc(t2: DtTree, src2: [u8], sec: u32) -> str {
+    let lines: Vec<str> = []
+    if t2.get(src2, sec, b"description") is .Some(n) && t2.n(n).kind < N_SEQ { lines.push(t2.value(src2, n)) }
+    if t2.get(src2, sec, b"required") is .Some(n) && t2.n(n).kind < N_SEQ { lines.push("Required: `${t2.value(src2, n)}`") }
+    std.text.join(lines, "\n\n")
+}
+
+fn Q.gha_hover_uses(mut q: Q, path: str, u: GhaUses, pos: u32) -> Option<Hover> {
+    if u.kind is .Docker { return .None }
+    if u.ref_at > 0 && pos >= u.ref_at - 1 && pos <= u.ref_end {
+        let (_manifest, meta) = q.gha_resolve_uses(path, u)
+        let lines: Vec<str> = []
+        let url = gha_uses_url(u)
+        if meta is .Some(m) {
+            if m.sha != "" { lines.push("SHA: `${m.sha}`") }
+            if m.tag_sha != "" && m.tag_sha != m.sha { lines.push("Tag SHA: `${m.tag_sha}`") }
+            if m.kind != "" { lines.push("Kind: `${m.kind}`") }
+            let u2 = if m.url != "" { m.url.clone() } else { url }
+            if u2 != "" { lines.push(u2) }
+        } else {
+            lines.push("Ref `${u.ref_name}` (not cached locally)")
+            if url != "" { lines.push(url) }
+        }
+        return .Some(Hover { at: u.ref_at - 1, end: u.ref_end, lang: .Yaml, code: "${u.owner}/${u.repo}@${u.ref_name}", doc: std.text.join(lines, "\n\n"), fails: "", ty: "" })
+    }
+    let on_target = u.target_at <= pos && (pos < u.target_end || u.ref_at == 0 && pos <= u.target_end)
+    if !on_target { return .None }
+    let (manifest, meta) = q.gha_resolve_uses(path, u)
+    let is_wf = u.kind is .Workflow || (u.kind is .Local && is_gha_workflow_path(manifest))
+    let name = ""
+    let desc = ""
+    let using = ""
+    let inputs_summary: Vec<str> = []
+    if gha_is_yaml_manifest(manifest) {
+        if q.data_file(manifest) is .Some((src2, t2)) && t2.docs.len() > 0 {
+            let root2 = t2.docs[0]
+            if t2.get(src2, root2, b"name") is .Some(nn) && t2.n(nn).kind < N_SEQ { name = t2.value(src2, nn) }
+            if t2.get(src2, root2, b"description") is .Some(dn) && t2.n(dn).kind < N_SEQ { desc = t2.value(src2, dn) }
+            if is_wf { using = "reusable workflow" }
+            else if t2.walk(src2, root2, ["runs", "using"]) is .Some(un) && t2.n(un).kind < N_SEQ { using = t2.value(src2, un) }
+            let inp_map = if is_wf { t2.walk(src2, root2, ["on", "workflow_call", "inputs"]) } else { t2.get(src2, root2, b"inputs") }
+            for inp in kids_of(t2, inp_map) {
+                if inputs_summary.len() >= 20 { break }
+                let kn = t2.key(src2, inp)
+                let req = t2.get(src2, inp, b"required") is .Some(rn) && t2.value(src2, rn) == "true"
+                inputs_summary.push(if req { "`$kn` (required)" } else { "`$kn`" })
+            }
+        }
+    }
+    let code = if name != "" { "$name (${u.raw})" } else { u.raw.clone() }
+    let lines: Vec<str> = []
+    if desc != "" { lines.push(desc) }
+    if using != "" { lines.push(if is_wf { "Reusable workflow" } else { "Runs using: `$using`" }) }
+    let url = gha_uses_url(u)
+    if meta is .Some(m) {
+        let rline = if m.sha != "" { "Resolved: `${u.ref_name}` -> `${m.sha}`" } else { "Ref: `${u.ref_name}`" }
+        if m.tag_sha != "" && m.tag_sha != m.sha { rline = "$rline (tag `${m.tag_sha}`)" }
+        if m.kind != "" { rline = "$rline (${m.kind})" }
+        lines.push(rline)
+        let u2 = if m.url != "" { m.url.clone() } else { url }
+        if u2 != "" { lines.push(u2) }
+    } else if gha_is_remote(u) {
+        if manifest == "" { lines.push("Not cached locally") }
+        if url != "" { lines.push(url) }
+    }
+    if inputs_summary.len() > 0 { lines.push("Inputs: ${std.text.join(inputs_summary, ", ")}") }
+    if u.kind is .Local && manifest == "" && lines.is_empty() { return .None }
+    .Some(Hover { at: u.target_at, end: u.target_end, lang: .Yaml, code, doc: std.text.join(lines, "\n\n"), fails: "", ty: "" })
+}
+
+fn Q.gha_hover_with(mut q: Q, path: str, t: DtTree, src: [u8], u: GhaUses, with_node: u32, pos: u32) -> Option<Hover> {
+    if !gha_node_contains(t, with_node, pos) { return .None }
+    let (manifest, _) = q.gha_resolve_uses(path, u)
+    let is_wf = u.kind is .Workflow || (u.kind is .Local && is_gha_workflow_path(manifest))
+    let (src2, t2, inputs_map) = q.gha_target_inputs(manifest, is_wf)?
+    for k in kids_of(t, .Some(with_node)) {
+        let kn = t.n(k)
+        if kn.kat == NONE || pos < kn.kat || pos > kn.kend { continue }
+        let name = t.key(src, k)
+        let inp = t2.get(src2, inputs_map, std.bytes.of_str(name)) ?? return .None
+        return .Some(Hover { at: kn.kat, end: kn.kend, lang: .Yaml, code: "with.$name", doc: gha_input_doc(t2, src2, inp), fails: "", ty: "" })
+    }
+    .None
+}
+
+fn Q.gha_hover_secrets(mut q: Q, path: str, t: DtTree, src: [u8], u: GhaUses, sec_node: u32, pos: u32) -> Option<Hover> {
+    if t.n(t.real(sec_node)).kind != DT_N_MAP || !gha_node_contains(t, sec_node, pos) { return .None }
+    let (manifest, _) = q.gha_resolve_uses(path, u)
+    let (src2, t2, sec_map) = q.gha_target_secrets(manifest)?
+    for k in kids_of(t, .Some(sec_node)) {
+        let kn = t.n(k)
+        if kn.kat == NONE || pos < kn.kat || pos > kn.kend { continue }
+        let name = t.key(src, k)
+        let sec = t2.get(src2, sec_map, std.bytes.of_str(name)) ?? return .None
+        return .Some(Hover { at: kn.kat, end: kn.kend, lang: .Yaml, code: "secrets.$name", doc: gha_secret_doc(t2, src2, sec), fails: "", ty: "" })
+    }
+    .None
+}
+
+fn Q.gha_hover_step_outputs(mut q: Q, path: str, t: DtTree, src: [u8], scope_node: u32, steps_opt: Option<u32>, pos: u32) -> Option<Hover> {
+    if !gha_node_contains(t, scope_node, pos) { return .None }
+    for ex in gha_collect_out_exprs(t, src, scope_node) {
+        if pos < ex.at || pos > ex.end { continue }
+        let u = gha_step_uses_by_id(t, src, steps_opt, ex.step_id) ?? return .None
+        let (manifest, _) = q.gha_resolve_uses(path, u)
+        let (src2, t2, outs_map) = q.gha_target_outputs(manifest, u.kind is .Workflow)?
+        let out_n = t2.get(src2, outs_map, std.bytes.of_str(ex.out_name)) ?? return .None
+        let doc = ""
+        if t2.get(src2, out_n, b"description") is .Some(dn) && t2.n(dn).kind < N_SEQ { doc = t2.value(src2, dn) }
+        return .Some(Hover { at: ex.at, end: ex.end, lang: .Yaml, code: "steps.${ex.step_id}.outputs.${ex.out_name}", doc, fails: "", ty: "" })
+    }
+    .None
+}
+
+pub fn Q.gha_hover(mut q: Q, path: str, t: DtTree, src: [u8], pos: u32) -> Option<Hover> {
+    if !is_gha_doc(path, t, src) { return .None }
+    let root = t.docs[0]
+    if is_gha_workflow_path(path) {
+        for j in kids_of(t, t.get(src, root, b"jobs")) {
+            if t.get(src, j, b"uses") is .Some(un) {
+                if gha_parse_node_uses(t, src, un) is .Some(u) {
+                    if q.gha_hover_uses(path, u, pos) is .Some(h) { return .Some(h) }
+                    if t.get(src, j, b"with") is .Some(w) { if q.gha_hover_with(path, t, src, u, w, pos) is .Some(h) { return .Some(h) } }
+                    if t.get(src, j, b"secrets") is .Some(sc) { if q.gha_hover_secrets(path, t, src, u, sc, pos) is .Some(h) { return .Some(h) } }
+                }
+            }
+            let steps_opt = t.get(src, j, b"steps")
+            for s in kids_of(t, steps_opt) {
+                let un = t.get(src, s, b"uses") ?? continue
+                let u = gha_parse_node_uses(t, src, un) ?? continue
+                if q.gha_hover_uses(path, u, pos) is .Some(h) { return .Some(h) }
+                if t.get(src, s, b"with") is .Some(w) { if q.gha_hover_with(path, t, src, u, w, pos) is .Some(h) { return .Some(h) } }
+            }
+            if q.gha_hover_step_outputs(path, t, src, j, steps_opt, pos) is .Some(h) { return .Some(h) }
+        }
+    } else if t.get(src, root, b"runs") is .Some(runs) {
+        let steps_opt = t.get(src, runs, b"steps")
+        for s in kids_of(t, steps_opt) {
+            let un = t.get(src, s, b"uses") ?? continue
+            let u = gha_parse_node_uses(t, src, un) ?? continue
+            if q.gha_hover_uses(path, u, pos) is .Some(h) { return .Some(h) }
+            if t.get(src, s, b"with") is .Some(w) { if q.gha_hover_with(path, t, src, u, w, pos) is .Some(h) { return .Some(h) } }
+        }
+        if q.gha_hover_step_outputs(path, t, src, root, steps_opt, pos) is .Some(h) { return .Some(h) }
+    }
+    .None
+}
+
+// ---- Completion
+
+fn gha_item_detail(t2: DtTree, src2: [u8], node: u32) -> str {
+    let tag = ""
+    if t2.get(src2, node, b"deprecationMessage") is .Some(_) { tag = "[deprecated] " }
+    else if t2.get(src2, node, b"required") is .Some(rn) && t2.value(src2, rn) == "true" { tag = "(required) " }
+    let desc = if t2.get(src2, node, b"description") is .Some(dn) && t2.n(dn).kind < N_SEQ { first_line(t2.value(src2, dn)) } else { "" }
+    if desc == "" { tag.trim() } else { "$tag$desc" }
+}
+
+fn Q.gha_input_items(mut q: Q, path: str, u: GhaUses) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let (manifest, _) = q.gha_resolve_uses(path, u)
+    let is_wf = u.kind is .Workflow || (u.kind is .Local && is_gha_workflow_path(manifest))
+    let (src2, t2, inputs_map) = q.gha_target_inputs(manifest, is_wf) ?? return out
+    for inp in kids_of(t2, .Some(inputs_map)) {
+        out.push(Item { name: t2.key(src2, inp), kind: K_FIELD, detail: gha_item_detail(t2, src2, inp) })
+    }
+    out
+}
+
+fn Q.gha_secret_items(mut q: Q, path: str, u: GhaUses) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let (manifest, _) = q.gha_resolve_uses(path, u)
+    let (src2, t2, sec_map) = q.gha_target_secrets(manifest) ?? return out
+    for sec in kids_of(t2, .Some(sec_map)) {
+        out.push(Item { name: t2.key(src2, sec), kind: K_FIELD, detail: gha_item_detail(t2, src2, sec) })
+    }
+    out
+}
+
+pub fn Q.gha_keys_at(mut q: Q, path: str, t: DtTree, src: [u8], up: u32, _quote: str) -> Vec<Item> {
+    if !is_gha_doc(path, t, src) { return [] }
+    let up_real = t.real(up)
+    let root = t.docs[0]
+    if is_gha_workflow_path(path) {
+        for j in kids_of(t, t.get(src, root, b"jobs")) {
+            if t.get(src, j, b"uses") is .Some(un) {
+                if gha_parse_node_uses(t, src, un) is .Some(u) {
+                    if t.get(src, j, b"with") is .Some(w) && t.real(w) == up_real { return q.gha_input_items(path, u) }
+                    if t.get(src, j, b"secrets") is .Some(sc) && t.real(sc) == up_real { return q.gha_secret_items(path, u) }
+                }
+            }
+            for s in kids_of(t, t.get(src, j, b"steps")) {
+                if t.get(src, s, b"with") is .Some(w) && t.real(w) == up_real {
+                    if t.get(src, s, b"uses") is .Some(un) {
+                        if gha_parse_node_uses(t, src, un) is .Some(u) { return q.gha_input_items(path, u) }
+                    }
+                    return []
+                }
+            }
+        }
+    } else if t.get(src, root, b"runs") is .Some(runs) {
+        for s in kids_of(t, t.get(src, runs, b"steps")) {
+            if t.get(src, s, b"with") is .Some(w) && t.real(w) == up_real {
+                if t.get(src, s, b"uses") is .Some(un) {
+                    if gha_parse_node_uses(t, src, un) is .Some(u) { return q.gha_input_items(path, u) }
+                }
+                return []
+            }
+        }
+    }
+    []
+}
+
+// ---- Document links
+
+fn Q.gha_push_doc_link(mut q: Q, path: str, u: GhaUses, mut out: Vec<DocLink>) {
+    if gha_is_remote(u) {
+        let end = if u.ref_end > u.target_at { u.ref_end } else { u.target_end }
+        out.push(DocLink { at: u.target_at, end, url: gha_uses_url(u), loc: .None })
+    } else if u.kind is .Local {
+        let (manifest, _) = q.gha_resolve_uses(path, u)
+        if manifest != "" {
+            out.push(DocLink { at: u.target_at, end: u.target_end, url: "", loc: .Some(Loc { path: manifest, at: 0, end: 0 }) })
+        }
+    }
+}
+
+pub fn Q.gha_doc_links(mut q: Q, path: str, src: [u8]) -> Vec<DocLink> {
+    let out: Vec<DocLink> = []
+    let t = yaml_tree(src)
+    if !is_gha_doc(path, t, src) { return out }
+    let root = t.docs[0]
+    if is_gha_workflow_path(path) {
+        for j in kids_of(t, t.get(src, root, b"jobs")) {
+            if t.get(src, j, b"uses") is .Some(un) {
+                if gha_parse_node_uses(t, src, un) is .Some(u) { q.gha_push_doc_link(path, u, mut out) }
+            }
+            for s in kids_of(t, t.get(src, j, b"steps")) {
+                if t.get(src, s, b"uses") is .Some(un) {
+                    if gha_parse_node_uses(t, src, un) is .Some(u) { q.gha_push_doc_link(path, u, mut out) }
+                }
+            }
+        }
+    } else if t.get(src, root, b"runs") is .Some(runs) {
+        for s in kids_of(t, t.get(src, runs, b"steps")) {
+            if t.get(src, s, b"uses") is .Some(un) {
+                if gha_parse_node_uses(t, src, un) is .Some(u) { q.gha_push_doc_link(path, u, mut out) }
+            }
+        }
+    }
+    out
+}

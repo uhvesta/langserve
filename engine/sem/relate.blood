@@ -11,10 +11,21 @@ pub fn Q.implementations(mut q: Q, r: Ref) -> Vec<Ref> {
         if y.parent == NONE { return out }
         owner = Ref { file: r.file, sym: y.parent }
     } else if !is_type_kind(y.kind) { return out }
+    if lang is .Java && y.kind == K_CTOR { return out }
+    if lang is .Rust && q.w.x.sym(owner).kind != K_INTERFACE { return out }
     let subs: Vec<Ref> = []
     if lang is .Go { subs = q.go_implementers(owner) } else { subs = q.subtypes(owner) }
     if owner == r { return subs }
     for s in subs {
+        if lang is .Java {
+            for m in q.w.x.kids_of(s, y.h) {
+                let v = q.w.x.sym(m)
+                if is_callable(v.kind) != is_callable(y.kind) { continue }
+                if is_callable(y.kind) && !q.java_same_override(m, r) { continue }
+                out.push(m)
+            }
+            continue
+        }
         let z = q.w.x.sym(s)
         for m in q.w.x.members_of(if z.kind == K_IMPL { z.own } else { z.h }) {
             let v = q.w.x.sym(m)
@@ -28,6 +39,35 @@ pub fn Q.implementations(mut q: Q, r: Ref) -> Vec<Ref> {
     out
 }
 
+/// Whether Java method `sub_m` matches `super_m`'s arity and erased parameter signature
+/// (after substituting `super_m`'s owner type parameters along `sub_m`'s inheritance chain).
+pub fn Q.java_same_override(mut q: Q, sub_m: Ref, super_m: Ref) -> bool {
+    let sub_y = q.w.x.sym(sub_m)
+    let sup_y = q.w.x.sym(super_m)
+    if sub_y.kind != K_METHOD || sup_y.kind != K_METHOD || sub_y.h != sup_y.h { return false }
+    if sub_y.parent == NONE || sup_y.parent == NONE { return false }
+    if (sub_y.flags & (S_PRIVATE | S_STATIC)) != 0 || (sup_y.flags & (S_PRIVATE | S_STATIC)) != 0 { return false }
+    if sub_y.pmax == 0 || sup_y.pmax == 0 { return sub_y.pmax == sup_y.pmax }
+    if sub_y.params.len == 0 || sup_y.params.len == 0 { return sub_y.pmin == sup_y.pmin && sub_y.pmax == sup_y.pmax }
+    let sub_ps = q.java_params_of(sub_m)
+    let sup_ps = q.java_params_of(super_m)
+    if sub_ps.len() != sup_ps.len() { return false }
+    let sub_own = Ref { file: sub_m.file, sym: sub_y.parent }
+    let sup_own = Ref { file: super_m.file, sym: sup_y.parent }
+    let sub_self = q.java_self(sub_own)
+    let sup_args: Vec<Ty> = []
+    if q.java_as(sub_self, sup_own) is .Some(as_sup) {
+        sup_args = as_sup.args
+    }
+    for k in 0..sub_ps.len() {
+        let a = sub_ps[k]
+        let b = if sup_args.len() > 0 { java_subst(sup_ps[k], sup_own, sup_args) } else { sup_ps[k].clone() }
+        if !a.known() || !b.known() { continue }
+        if !q.java_same_erased(a, b) { return false }
+    }
+    true
+}
+
 /// Types whose base list names a type in `todo`, found through the identifier postings.
 priv fn Q.subtypes(mut q: Q, root: Ref) -> Vec<Ref> {
     let out: Vec<Ref> = []
@@ -38,6 +78,7 @@ priv fn Q.subtypes(mut q: Q, root: Ref) -> Vec<Ref> {
         i += 1
         let h = q.w.x.sym(t).h
         let name = q.w.x.name(t)
+        let rust = q.w.x.files[t.file.to_u64()].file.lang is .Rust
         for f in q.w.x.mentioning(h, true) {
             if q.w.x.files[f.to_u64()].file.lang != q.w.x.files[t.file.to_u64()].file.lang { continue }
             q.near = q.w.x.path(f)
@@ -46,12 +87,15 @@ priv fn Q.subtypes(mut q: Q, root: Ref) -> Vec<Ref> {
                 let z = e.syms[k]
                 if !(is_type_kind(z.kind) && z.kind != K_ALIAS || z.kind == K_IMPL) || z.ty.len == 0 || !word_in(e.bytes(z.ty), std.bytes.of_str(name)) { continue }
                 let r = Ref { file: f, sym: k.to_u32() }
-                if r == t || out.contains(r) { continue }
-                if z.kind == K_IMPL { out.push(r); continue }
+                if r == t || r == root || out.contains(r) { continue }
+                if z.kind == K_IMPL {
+                    q.fuel = 4000
+                    if !rust || q.rust_impl_trait(r) == t { out.push(r) }
+                    continue
+                }
                 q.fuel = 4000
-                let java = e.lang is .Java
                 let is = Ty { k: TY_INST, r }
-                let bases = if java { q.java_bases(is).0 } else { q.py_bases(is).0 }
+                let bases = if e.lang is .Java { q.java_bases(is).0 } else if rust { if z.kind == K_INTERFACE { q.rust_supers(is) } else { [] } } else { q.py_bases(is).0 }
                 for b in bases { if b.r == t { out.push(r); todo.push(r); break } }
             }
         }
@@ -244,17 +288,46 @@ priv fn Gc.go_match_ty(mut c: Gc, x: u32, y: u32, mut binds: Vec<(u32, u32)>, d:
 
 pub struct Call { pub to: Ref, pub at: u32, pub end: u32 }
 
+priv fn java_is_new_call(toks: [Tok], i: u64) -> bool {
+    let after = past_angles(toks, i + 1)
+    if after <= i + 1 || after >= toks.len() || !is_punct(toks[after], LP) { return false }
+    let k = i
+    loop {
+        if k >= 2 && is_punct(toks[k - 1], DOT) {
+            k -= 2
+            if k > 0 && is_punct(toks[k], GT) {
+                let o = angles_back(toks, k)
+                if o == k || o == 0 { return false }
+                k = o - 1
+            }
+            continue
+        }
+        break
+    }
+    k > 0 && toks[k - 1].kind == T_IDENT && toks[k - 1].h == KW_NEW
+}
+
 /// Calls written in the body of `r`, resolved, in order.
 pub fn Q.calls_from(mut q: Q, r: Ref) -> Vec<Call> {
     let out: Vec<Call> = []
     let y = q.w.x.sym(r)
     if q.w.x.files[r.file.to_u64()].file.lang is .Shell { return q.shell_calls(r) }
     let d = q.doc(r.file) ?? return out
+    if d.toks.len() < 2 { return out }
     for i in 0..d.toks.len() - 1 {
         let t = d.toks[i]
-        if t.at < y.head || t.at >= y.end || t.kind != T_IDENT || is_keyword(d.lang, t.h) { continue }
+        if t.at < y.head || t.at >= y.end || t.kind != T_IDENT { continue }
+        let mref = d.lang is .Java && i > 0 && (
+            is_punct(d.toks[i - 1], PATHSEP) ||
+            (i > 2 && is_punct(d.toks[i - 1], GT) && {
+                let o = angles_back(d.toks, i - 1)
+                o > 0 && o < i - 1 && is_punct(d.toks[o - 1], PATHSEP)
+            })
+        )
+        if is_keyword(d.lang, t.h) && !(mref && t.h == KW_NEW) { continue }
         let bang = is_punct(d.toks[i + 1], BANG) && d.lang is .Rust
-        if !is_punct(d.toks[i + 1], LP) && !bang { continue }
+        let j_new_gen = d.lang is .Java && is_punct(d.toks[i + 1], LT) && java_is_new_call(d.toks, i)
+        if !is_punct(d.toks[i + 1], LP) && !bang && !j_new_gen && !mref { continue }
         q.fuel = 4000
         let h = q.at(d, i)
         if h.def == DEF_SYM { out.push(Call { to: h.r, at: t.at, end: t.end }) }
