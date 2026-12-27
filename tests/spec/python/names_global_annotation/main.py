@@ -4,7 +4,8 @@ _cached: int | None = None
 def get_val() -> int:
     global _cached
           #^ type: int | None
+    cur = _cached
+   #^ type: int | None
     if _cached is None:
-      #^ type: int | None
         _cached = 1
     return _cached
