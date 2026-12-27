@@ -714,6 +714,93 @@ priv fn Q.rsm_is_std_ready(mut q: Q, w: RsWalk, x: RsXp, i: u64, k: u64) -> bool
     rh.def == DEF_SYM && rh.used.to_u64() == hs.len() && rh.r.file == std_
 }
 
+/// Whether `[i, k]` before `!` is `tokio::select!` (or imported `select!`).
+priv fn Q.rsm_is_tokio_select(q: Q, x: RsXp, file: u32, i: u64, k: u64) -> bool {
+    let h = hash(b"select")
+    if k >= x.toks.len() || i > k || x.toks[k].kind != T_IDENT || x.toks[k].h != h { return false }
+    if i + 2 <= k && x.toks[k - 2].kind == T_IDENT && x.toks[k - 2].h == hash(b"tokio") { return true }
+    if i == k {
+        for im in q.w.x.files[file.to_u64()].file.imports {
+            if im.alias_h == h && q.w.x.str_of(file, im.path).starts_with("tokio") { return true }
+        }
+    }
+    false
+}
+
+/// Rewrites `tokio::select! { pat = fut => body, ... }` into `{ if let pat = (fut).await { body } ... }`
+/// so locals, patterns, futures, and arm bodies type-check with exact source token mappings.
+priv fn Q.rsm_expand_select(mut q: Q, mut w: RsWalk, x: RsXp, a: u64, b: u64, mut out: RsXp, depth: u32) {
+    out.punct('{')
+    let p = a
+    if p + 1 < b && x.toks[p].kind == T_IDENT && x.toks[p].h == hash(b"biased") && is_punct(x.toks[p + 1], SEMI) { p += 2 }
+    let first = true
+    while p < b {
+        if is_punct(x.toks[p], COMMA) { p += 1; continue }
+        // `else => body`
+        if p + 1 < b && rs_kw(x.toks[p], RS_ELSE) && is_punct(x.toks[p + 1], FATARROW) {
+            let bs = p + 2
+            let be = if bs < b && is_punct(x.toks[bs], LC) { x.past(bs) } else {
+                let z = bs
+                while z < b && !is_punct(x.toks[z], COMMA) { z = if is_open(x.toks[z]) { x.past(z) } else { z + 1 } }
+                z
+            }
+            if !first { out.put_str(b" else ") }
+            out.punct('{')
+            q.rsm_walk(mut w, x, bs, be, true, mut out, depth + 1)
+            out.punct('}')
+            p = be
+            if p < b && is_punct(x.toks[p], COMMA) { p += 1 }
+            break
+        }
+        // Find top-level `=` (pattern = future) and `=>` (arm body).
+        let eq = b
+        let z = p
+        while z < b && !is_punct(x.toks[z], FATARROW) {
+            if is_punct(x.toks[z], EQ) { eq = z; break }
+            z = if is_open(x.toks[z]) { x.past(z) } else { z + 1 }
+        }
+        if eq >= b { break }
+        let arrow = b
+        let guard_comma = b
+        z = eq + 1
+        while z < b {
+            if is_punct(x.toks[z], FATARROW) { arrow = z; break }
+            if guard_comma == b && is_punct(x.toks[z], COMMA) && z + 1 < b && rs_kw(x.toks[z + 1], RS_IF) { guard_comma = z }
+            z = if is_open(x.toks[z]) { x.past(z) } else { z + 1 }
+        }
+        if arrow >= b { break }
+        let fut_end = if guard_comma < arrow { guard_comma } else { arrow }
+        let bs = arrow + 1
+        let be = if bs < b && is_punct(x.toks[bs], LC) { x.past(bs) } else {
+            let k = bs
+            while k < b && !is_punct(x.toks[k], COMMA) { k = if is_open(x.toks[k]) { x.past(k) } else { k + 1 } }
+            k
+        }
+        if !first { out.put_str(b" else ") }
+        first = false
+        out.put_str(b"if let ")
+        q.rsm_walk(mut w, x, p, eq, false, mut out, depth + 1)
+        out.put_str(b" = (")
+        q.rsm_walk(mut w, x, eq + 1, fut_end, false, mut out, depth + 1)
+        out.put_str(b").await { ")
+        if guard_comma < arrow {
+            out.put_str(b"if ")
+            q.rsm_walk(mut w, x, guard_comma + 2, arrow, false, mut out, depth + 1)
+            out.put_str(b" { ")
+        }
+        if bs < be && is_punct(x.toks[bs], LC) && be == x.past(bs) {
+            q.rsm_walk(mut w, x, bs + 1, be - 1, true, mut out, depth + 1)
+        } else {
+            q.rsm_walk(mut w, x, bs, be, false, mut out, depth + 1)
+        }
+        if guard_comma < arrow { out.put_str(b" }") }
+        out.put_str(b" }")
+        p = be
+        if p < b && is_punct(x.toks[p], COMMA) { p += 1 }
+    }
+    out.punct('}')
+}
+
 /// Copies tokens `[a, b)` of `x` with what the macros they call stand for. `block`: they are
 /// statements, or arms.
 fn Q.rsm_walk(mut q: Q, mut w: RsWalk, x: RsXp, a: u64, b: u64, block: bool, mut out: RsXp, depth: u32) {
@@ -767,6 +854,20 @@ fn Q.rsm_walk(mut q: Q, mut w: RsWalk, x: RsXp, a: u64, b: u64, block: bool, mut
                 while k + 2 < b && is_punct(x.toks[k + 1], PATHSEP) && x.toks[k + 2].kind == T_IDENT { k += 2 }
                 if k + 2 < b && is_punct(x.toks[k + 1], BANG) && is_open(x.toks[k + 2]) && !rs_kw(x.toks[k], RSM_RULES) {
                     let e = x.past(k + 2)
+                    if !w.items && depth < RSM_DEPTH && out.toks.len() < RSM_TOKENS && e <= b && is_punct(x.toks[k + 2], LC) && q.rsm_is_tokio_select(x, w.file, i, k) {
+                        w.any = true
+                        q.rsm_expand_select(mut w, x, k + 3, e - 1, mut out, depth + 1)
+                        let nt = if e < b { x.toks[e] } else { Tok { at: 0, end: 0, h: 0, kind: T_EOF, flags: 0 } }
+                        if block && start && e < b && !is_punct(nt, SEMI) && !is_punct(nt, DOT) && !is_punct(nt, QUES) && !is_punct(nt, FATARROW) {
+                            out.punct(';')
+                            w.sep = out.toks.len()
+                        } else {
+                            start = false
+                        }
+                        i = e
+                        fresh = true
+                        continue
+                    }
                     let m = if depth < RSM_DEPTH && out.toks.len() < RSM_TOKENS && e <= b { q.rsm_find(w, x, i, k) } else { NONE }
                     let y = if m == NONE { Option<RsXp>.None } else { q.rsm_expand(m, x, k + 3, e - 1) }
                     if y is .Some(sub) {
