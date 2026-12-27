@@ -7,7 +7,7 @@ def read_only() -> int:
 
 
 def augmented() -> None:
-    total += 1  # ERROR local read before assignment
+    total += 1  # ERROR! local read before assignment
 
 
 def declared() -> None:

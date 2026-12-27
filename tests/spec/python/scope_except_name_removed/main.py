@@ -4,7 +4,7 @@ def f() -> None:
         int("x")
     except ValueError as err:
         print(err.args)
-    print(err)  # ERROR name unbound after except block
+    print(err)  # ERROR! name unbound after except block
 
 
 def g() -> None:

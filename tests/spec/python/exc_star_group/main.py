@@ -7,4 +7,4 @@ except* ValueError as eg:
         print(item)
     eg.message.upper()
 except* TypeError as eg2:
-    eg2.nope  # ERROR no such attribute
+    eg2.nope  # ERROR! no such attribute

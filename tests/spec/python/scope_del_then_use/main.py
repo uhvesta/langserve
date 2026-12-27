@@ -2,7 +2,7 @@
 def f() -> None:
     a = 1
     del a
-    print(a)  # ERROR unbound after del
+    print(a)  # ERROR! unbound after del
 
 
 def g() -> None:

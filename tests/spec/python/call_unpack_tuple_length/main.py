@@ -5,7 +5,7 @@ def f(a: int, b: str) -> None: ...
 pair: tuple[int, str] = (1, "a")
 f(*pair)
 triple = (1, "a", 2)
-f(*triple)  # ERROR too many arguments
+f(*triple)  # ERROR! too many arguments
 f(*(1, 2))  # ERROR int for str
 
 

@@ -52,12 +52,12 @@ javac -nowarn -proc:none -cp "$TOOLING_JAR:$SLF4J_JAR" -d "$OUT/classes" "$SCRIP
 jar cf "$OUT/lib/langserve-java-rpc.jar" -C "$OUT/classes" .
 rm -rf "$OUT/classes"
 cp "$TOOLING_JAR" "$SLF4J_JAR" "$OUT/lib/"
-echo "2" > "$OUT/version.txt"
+echo "3" > "$OUT/version.txt"
 
 # Build minimal stripped JVM runtime with jlink.
 # jdeps confirms gradle-tooling-api + slf4j-api only require java.base;
-# java.logging, java.management, java.xml, and jdk.jdi cover Gradle daemon IPC & JDI.
-MODULES="java.base,java.logging,java.management,java.xml,jdk.jdi"
+# java.logging, java.management, java.xml, jdk.compiler, and jdk.jdi cover Gradle daemon IPC, AP/plugins & JDI.
+MODULES="java.base,java.logging,java.management,java.xml,jdk.compiler,jdk.jdi"
 if ! jlink \
     --add-modules "$MODULES" \
     --strip-debug --no-man-pages --no-header-files --compress=zip-9 \

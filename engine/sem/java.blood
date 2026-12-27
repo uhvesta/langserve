@@ -673,11 +673,120 @@ pub fn Q.java_member_of(mut q: Q, t: Ty, h: u32) -> Hit {
     }
     if want == ANY_ARGC && q.w.x.sym(t.r).kind == K_ENUM {
         let me = Ty { k: TY_INST, r: t.r }
-        if h == JV_VALUES { return Hit.builtin("values()", Ty.of("func", [Ty.of("array", [me])])) }
-        if h == JV_VALUEOF { return Hit.builtin("valueOf(String)", Ty.of("func", [me])) }
+        if h == JV_VALUES { return Hit { def: DEF_SYM, r: t.r, path: "values()", ty: Ty.of("func", [Ty.of("array", [me])]) } }
+        if h == JV_VALUEOF { return Hit { def: DEF_SYM, r: t.r, path: "valueOf(String)", ty: Ty.of("func", [me]) } }
     }
+    if q.java_lombok_hit(t, h, want) is .Some(lh) { return lh }
     // What is known only by a bound may have more members.
     if q.line(id).sure && t.w == 0 { Hit.absent() } else { Hit.none() }
+}
+
+const LB_GETTER: u16 = 1
+const LB_SETTER: u16 = 2
+const LB_DATA: u16 = 4
+const LB_VALUE: u16 = 8
+const LB_BUILDER: u16 = 16
+const LB_CTOR: u16 = 32
+const LB_WITH: u16 = 64
+const LB_LOG: u16 = 128
+
+/// Detects Lombok annotations on class `r` directly from source headers (0 cost when Lombok is not imported).
+pub fn Q.java_lombok(mut q: Q, r: Ref) -> u16 {
+    if r.file == NONE || q.w.x.files[r.file.to_u64()].external { return 0 }
+    let f = q.w.x.files[r.file.to_u64()].file
+    let has_lb = false
+    for m in f.imports {
+        let p = f.str_of(m.path)
+        if p == "lombok" || p.starts_with("lombok.") { has_lb = true; break }
+    }
+    if !has_lb { return 0 }
+    let y = f.syms[r.sym.to_u64()]
+    if !is_type_kind(y.kind) { return 0 }
+    let ha = y.start.to_u64()
+    let hb = y.at.to_u64()
+    let flags: u16 = 0
+    if q.text(r.file) is .Some(tvec) {
+        let src = tvec.view_of()
+        if hb <= src.len && ha < hb {
+            let hdr = std.text.from_utf8_lossy(src[ha..hb])
+            if hdr.contains("@Data") { flags |= LB_DATA | LB_GETTER | LB_SETTER | LB_CTOR }
+            if hdr.contains("@Value") { flags |= LB_VALUE | LB_GETTER | LB_CTOR }
+            if hdr.contains("@Getter") { flags |= LB_GETTER }
+            if hdr.contains("@Setter") { flags |= LB_SETTER }
+            if hdr.contains("@Builder") || hdr.contains("@SuperBuilder") { flags |= LB_BUILDER | LB_CTOR }
+            if hdr.contains("@AllArgsConstructor") || hdr.contains("@NoArgsConstructor") || hdr.contains("@RequiredArgsConstructor") { flags |= LB_CTOR }
+            if hdr.contains("@With") { flags |= LB_WITH }
+            if hdr.contains("@Slf4j") || hdr.contains("@Log") || hdr.contains("@CommonsLog") || hdr.contains("@JBossLog") || hdr.contains("@Flogger") || hdr.contains("@CustomLog") { flags |= LB_LOG }
+        }
+    }
+    flags
+}
+
+/// Uppercases the first ASCII byte of `s` (e.g., `"foo"` -> `"Foo"`).
+priv fn lb_cap(s: str) -> str {
+    if s.len() == 0 { return "" }
+    let b = s.byte(0)
+    if b >= 'a' && b <= 'z' {
+        let o = ""
+        o.push_byte(b - 32)
+        if s.len() > 1 { o.push(s[1..].clone()) }
+        return o
+    }
+    s.clone()
+}
+
+/// Synthesizes Lombok-generated fields/methods in pure source mode (zero JVM needed).
+pub fn Q.java_lombok_hit(mut q: Q, t: Ty, h: u32, want: u32) -> Option<Hit> {
+    if t.r.file == NONE { return .None }
+    let lb = q.java_lombok(t.r)
+    if lb == 0 { return .None }
+    if lb & LB_LOG != 0 && h == hash(b"log") && (want == NONE || want == ANY_ARGC || want == VAR_ONLY) {
+        let lr = q.java_class("org.slf4j.Logger", t.r.file)
+        let lty = if lr.file != NONE { Ty { k: TY_INST, r: lr } } else { Ty {} }
+        return .Some(Hit.builtin("log", lty))
+    }
+    if lb & LB_BUILDER != 0 && (h == hash(b"builder") || h == hash(b"toBuilder")) && (want == 0 || want == ANY_ARGC) {
+        return .Some(Hit { def: DEF_BUILTIN, path: if h == hash(b"builder") { "builder()" } else { "toBuilder()" }, ty: Ty.of("func", [Ty {}]), vague: true })
+    }
+    let want_get = lb & LB_GETTER != 0 && (want == 0 || want == ANY_ARGC)
+    let want_set = lb & LB_SETTER != 0 && (want == 1 || want == ANY_ARGC)
+    let want_with = lb & LB_WITH != 0 && (want == 1 || want == ANY_ARGC)
+    if !want_get && !want_set && !want_with { return .None }
+    let y = q.w.x.sym(t.r)
+    let fn_len = q.w.x.files[t.r.file.to_u64()].file.syms.len()
+    for j in t.r.sym.to_u64() + 1..fn_len {
+        let fy = q.w.x.files[t.r.file.to_u64()].file.syms[j]
+        if fy.start >= y.end { break }
+        if fy.parent != t.r.sym || fy.kind != K_FIELD || fy.flags & S_STATIC != 0 { continue }
+        let fref = Ref { file: t.r.file, sym: j.to_u32() }
+        let cap = lb_cap(q.w.x.name(fref))
+        if cap == "" { continue }
+        if want_get {
+            let gnm = "get$cap"
+            if hash(std.bytes.of_str(gnm)) == h {
+                let ft = q.java_sym_ty(fref, t.args)
+                return .Some(Hit { def: DEF_SYM, r: fref, path: "$gnm()", ty: Ty.of("func", [ft]) })
+            }
+            let inm = "is$cap"
+            if hash(std.bytes.of_str(inm)) == h {
+                let ft = q.java_sym_ty(fref, t.args)
+                return .Some(Hit { def: DEF_SYM, r: fref, path: "$inm()", ty: Ty.of("func", [ft]) })
+            }
+        }
+        if want_set && fy.flags & S_FINAL == 0 {
+            let snm = "set$cap"
+            if hash(std.bytes.of_str(snm)) == h {
+                return .Some(Hit { def: DEF_SYM, r: fref, path: "$snm(value)", ty: Ty.of("func", [Ty.builtin("void")]) })
+            }
+        }
+        if want_with {
+            let wnm = "with$cap"
+            if hash(std.bytes.of_str(wnm)) == h {
+                return .Some(Hit { def: DEF_SYM, r: fref, path: "$wnm(value)", ty: Ty.of("func", [Ty { k: TY_INST, r: t.r, args: t.args.clone() }]) })
+            }
+        }
+    }
+    .None
 }
 
 priv fn Q.java_found(mut q: Q, t: Ty, id: u32, k: u64, p: Pick) -> Hit {
@@ -992,7 +1101,7 @@ pub fn Q.java_foreign(mut q: Q, t: Ty, own: Ref, m: Ref) -> Ty {
 priv fn Q.java_local(q: Q, t: Ty, own: Ref, m: Ref) -> Ty {
     if t.k == TY_VAR {
         // One of a class around the declaration, seen from elsewhere.
-        if t.r.file != own.file || t.r == m || t.r == own { return t.clone() }
+        if t.r.file != own.file || t.r == m || t.r == own || q.java_inside(t.r) { return t.clone() }
         let s = q.w.x.sym(own).parent
         while s != NONE { if s == t.r.sym { return Ty {} }; s = q.w.x.sym(Ref { file: own.file, sym: s }).parent }
         return t.clone()
@@ -1259,6 +1368,14 @@ priv fn java_has_unk(t: Ty, depth: u32) -> bool {
     false
 }
 
+priv fn Q.java_has_unk_or_raw(q: Q, t: Ty, depth: u32) -> bool {
+    if depth > 8 { return false }
+    if !t.known() { return true }
+    if t.k == TY_INST && t.args.len() == 0 && t.r.file != NONE && q.w.x.sym(t.r).tparams.len > 0 { return true }
+    for a in t.args { if q.java_has_unk_or_raw(a, depth + 1) { return true } }
+    false
+}
+
 /// The type parameters of method `f` as the arguments at `lp` fix them.
 pub fn Q.java_binds(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<Ty> {
     let binds: Vec<Ty> = []
@@ -1341,6 +1458,26 @@ pub fn Q.java_binds(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<Ty> 
             for bd in q.java_bounds(sa[j]) {
                 if has_var(bd, f.r) { q.java_unify(bd, java_plain(binds[j]), f.r, mut binds, 0) }
             }
+        }
+        for j in 0..sa.len() {
+            if j >= binds.len() || binds[j].k != TY_INST || binds[j].args.len() == 0 || !java_has_unk(binds[j], 0) { continue }
+            let filled = binds[j].clone()
+            for bd in q.java_bounds(sa[j]) {
+                let bd2 = java_plain(java_subst(java_subst(bd, own, f.args), f.r, binds))
+                if bd2.k == TY_INST && bd2.args.len() > 0 {
+                    let self_c = q.java_self(filled.r)
+                    if q.java_as(self_c, bd2.r) is .Some(as_bd) {
+                        let cbinds: Vec<Ty> = []
+                        q.java_unify(as_bd, bd2, filled.r, mut cbinds, 0)
+                        for ci in 0..filled.args.len() {
+                            if !filled.args[ci].known() && ci < cbinds.len() && cbinds[ci].known() && !q.java_has_unk_or_raw(cbinds[ci], 0) {
+                                filled.args[ci] = java_plain(cbinds[ci])
+                            }
+                        }
+                    }
+                }
+            }
+            if !java_has_unk(filled, 0) { binds[j] = filled }
         }
     }
     if lambdas && n == 0 && f.args.len() == 0 && !q.doubt && e < cx.toks.len && (is_punct(cx.toks[e], SEMI) || is_punct(cx.toks[e], COLON)) {
@@ -1562,7 +1699,46 @@ pub fn Q.java_body_ty(mut q: Q, cx: Cx, a: u64, b: u64, shape: u8, given: Option
         if n.h == KW_NEW && dot > a && is_punct(cx.toks[dot - 1], RB) { return q.java_type_at(cx, a, dot) }
         let t = q.java_range(cx, a, dot)
         if t.k == TY_UNKNOWN && is_punct(cx.toks[dot - 1], GT) { t = q.java_type_at(cx, a, dot).as_type() }
-        if n.h == KW_NEW { let o = t.instance(); if o.k == TY_INST && o.args.len() == 0 { for _x in 0..q.java_self(o.r).args.len() { o.args.push(Ty {}) } }; return o }
+        if n.h == KW_NEW {
+            let o = t.instance()
+            if o.k == TY_INST && o.args.len() == 0 {
+                let sa = q.java_self(o.r).args
+                if sa.len() > 0 {
+                    for _x in 0..sa.len() { o.args.push(Ty {}) }
+                    if given is .Some(gs) && gs.len() > 0 {
+                        let cf = q.w.x.files[o.r.file.to_u64()].file
+                        let cy = cf.syms[o.r.sym.to_u64()]
+                        let gn = gs.len().to_u32()
+                        let best_c = NONE
+                        let multi = false
+                        let cvarargs = false
+                        for j in o.r.sym.to_u64() + 1..cf.syms.len() {
+                            let sy = cf.syms[j]
+                            if sy.start >= cy.end { break }
+                            if sy.parent != o.r.sym || sy.kind != K_CTOR { continue }
+                            if gn < sy.pmin.to_u32() || (sy.pmax != 255 && gn > sy.pmax.to_u32()) { continue }
+                            if best_c == NONE { best_c = j.to_u32(); cvarargs = sy.pmax == 255 } else { multi = true }
+                        }
+                        if best_c != NONE && !multi {
+                            let cref = Ref { file: o.r.file, sym: best_c }
+                            let cps = q.java_params_of(cref)
+                            let cbinds: Vec<Ty> = []
+                            for gi in 0..gs.len() {
+                                if !gs[gi].known() { continue }
+                                let pty = if cvarargs && gi + 1 >= cps.len() && cps.len() > 0 { cps[cps.len() - 1].arg(0) }
+                                    else if gi < cps.len() { cps[gi].clone() }
+                                    else { continue }
+                                q.java_unify(pty, gs[gi], o.r, mut cbinds, 0)
+                            }
+                            for ji in 0..o.args.len() {
+                                if ji < cbinds.len() && cbinds[ji].known() { o.args[ji] = java_plain(cbinds[ji]) }
+                            }
+                        }
+                    }
+                }
+            }
+            return o
+        }
         let m = q.java_mref(cx, a, dot, n.h, given)
         if m.vague || m.ty.k != TY_FUNC { return Ty {} }
         let bound: Vec<Ty> = if dot + 1 < b - 1 { q.java_args(cx, dot + 1) } else { [] }
@@ -2789,10 +2965,7 @@ pub fn Q.java_trace_ty(mut q: Q, d: Doc, i: u64, h: Hit) -> str {
         // Method reference: `X::m`.
         let prev = if i > 0 { d.toks[i - 1] } else { t }
         if is_punct(prev, PATHSEP) {
-            let s = i - 1
-            while s > 0 && (d.toks[s - 1].kind == T_IDENT || is_punct(d.toks[s - 1], DOT) || is_punct(d.toks[s - 1], PATHSEP) || is_punct(d.toks[s - 1], GT)) {
-                if is_punct(d.toks[s - 1], GT) { s = angles_back(d.toks, s - 1) } else { s -= 1 }
-            }
+            let s = if i >= 2 { receiver_start(d.toks, i - 2, .Java) } else { 0 }
             let tgt = q.java_target(cx, s)
             if tgt.k == TY_INST && tgt.args.len() > 0 {
                 let gargs: Vec<Ty> = []

@@ -17,6 +17,6 @@ g["a"]  # ERROR key must be a pair
 g[0] = 1  # ERROR value must be str
 del g[0]  # ERROR no __delitem__
 +g  # ERROR no __pos__
-~1.5  # ERROR float cannot be inverted
+~1.5  # ERROR! float cannot be inverted
 [1, 2][1:].append(3)
 "abc"["a":]  # ERROR slice bounds must be int

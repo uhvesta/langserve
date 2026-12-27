@@ -3,4 +3,4 @@ import pkg.sub as ps
 from pkg import sub as other
 
 ps.f() + other.f()
-sub.f()  # ERROR the original name is not bound
+sub.f()  # ERROR! the original name is not bound

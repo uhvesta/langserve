@@ -7,4 +7,4 @@ class Odd:
 
 
 Odd().bit_length()
-Odd().upper()  # ERROR int has no upper
+Odd().upper()  # ERROR! int has no upper

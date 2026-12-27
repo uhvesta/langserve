@@ -20,4 +20,4 @@ class Impl(Greets):
 
 
 Impl().greet().upper()
-Greets()  # ERROR cannot instantiate protocol
+Greets()  # ERROR! cannot instantiate protocol
