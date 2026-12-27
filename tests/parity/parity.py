@@ -726,12 +726,16 @@ def in_impl(text, at, trait):
 def run_timed(cmd, env):
     import time
     with tempfile.TemporaryFile("w+") as out_f, tempfile.TemporaryFile("w+") as err_f:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         p = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, env=env)
         _, status, ru = os.wait4(p.pid, 0)
-        elapsed = time.monotonic() - t0
-        out_f.seek(0); err_f.seek(0)
-        return out_f.read(), err_f.read(), os.waitstatus_to_exitcode(status), elapsed, ru.ru_maxrss / 1024.0
+        elapsed = time.perf_counter() - t0
+        p.returncode = os.waitstatus_to_exitcode(status)
+        # macOS reports bytes. Linux reports KiB.
+        rss_mib = ru.ru_maxrss / (1024.0 ** (2 if sys.platform == "darwin" else 1))
+        out_f.seek(0)
+        err_f.seek(0)
+        return out_f.read(), err_f.read(), p.returncode, elapsed, rss_mib
 
 
 def compare_names(tool, name, snap, oss, loud, everything):
@@ -789,7 +793,7 @@ def compare_names(tool, name, snap, oss, loud, everything):
             tys[k] += 1
             if k != "same": show["type " + k].append("%s  want %s  got %s" % (at_, want[:110], have[:110]))
     share = lambda c: "same %6.2f%%  unknown %6.2f%%  different %6.2f%%" % tuple(100 * c[k] / max(1, sum(c.values())) for k in ("same", "unknown", "different"))
-    print("%s: %d names  (%.2fs, %.1f MB RSS)\n    definitions  %s\n    types        %s" % (name.replace(".json.gz", ""), sum(defs.values()), elapsed, rss_mb, share(defs), share(tys)) + ("  (%d left out: partly unknown to pyright)" % left if left else "") + ("  (%d bare generic / fn item)" % bare_or_fn if bare_or_fn else ""))
+    print("%s: %d names  (%.2fs, %.1f MiB RSS)\n    definitions  %s\n    types        %s" % (name.replace(".json.gz", ""), sum(defs.values()), elapsed, rss_mb, share(defs), share(tys)) + ("  (%d left out: partly unknown to pyright)" % left if left else "") + ("  (%d bare generic / fn item)" % bare_or_fn if bare_or_fn else ""))
     rnd = random.Random(1)
     if loud:
         for k, v in sorted(show.items()):
