@@ -19,10 +19,37 @@ pub struct CfMemo {
     pub inactive: Map<u32, Vec<(u32, u32)>>
     /// Cached active `#define` macros at end of each file.
     pub pp_macros: Map<u32, Vec<PpMacro>>
+    /// Cached Swift declaration indices per file.
+    pub swift_idx: Map<u32, SwIndex>
+    /// Cached Objective-C declaration indices per file.
+    pub objc_idx: Map<u32, ObjcIndex>
 }
 
 pub fn CfMemo.new() -> CfMemo {
-    CfMemo { insts: Map.new(), incs: Map.new(), headers: Map.new(), includers: Map.new(), inactive: Map.new(), pp_macros: Map.new() }
+    CfMemo {
+        insts: Map.new(), incs: Map.new(), headers: Map.new(), includers: Map.new(),
+        inactive: Map.new(), pp_macros: Map.new(), swift_idx: Map.new(), objc_idx: Map.new(),
+    }
+}
+
+priv fn Q.cf_swift_index(mut q: Q, file: u32) -> SwIndex {
+    if q.cf.swift_idx.lookup(file) is .Some(idx) { return idx }
+    if q.text(file) is .Some(src) {
+        let idx = swift_analyze(src.view_of(), file)
+        q.cf.swift_idx.insert(file, move idx)
+        return q.cf.swift_idx.lookup(file) ?? SwIndex.new()
+    }
+    SwIndex.new()
+}
+
+priv fn Q.cf_objc_index(mut q: Q, file: u32) -> ObjcIndex {
+    if q.cf.objc_idx.lookup(file) is .Some(idx) { return idx }
+    if q.text(file) is .Some(src) {
+        let idx = objc_analyze(src.view_of(), file)
+        q.cf.objc_idx.insert(file, move idx)
+        return q.cf.objc_idx.lookup(file) ?? ObjcIndex.new()
+    }
+    ObjcIndex.new()
 }
 
 const CF_MAX_INC_DEPTH: u32 = 12
@@ -450,7 +477,7 @@ priv fn Q.cf_pick_best(mut q: Q, refs: Vec<Ref>) -> Hit {
         let inactive = if check_pp && (y.kind == K_MACRO || y.kind == K_ALIAS) {
             cf_in_ranges(y.at, q.cf_inactive_ranges(r.file))
         } else { false }
-        let sc: i64 = if inactive { 0 } else if y.flags & S_BODY != 0 { 10 } else if y.kind != K_MACRO { 5 } else { 1 }
+        let sc: i64 = if inactive { 0 } else if y.flags & S_BODY != 0 { 10 } else if y.kind == K_IMPL { 2 } else if y.kind != K_MACRO { 5 } else { 1 }
         if sc > best_score {
             if best_score >= 0 { more.push(best) }
             best = r
@@ -465,12 +492,14 @@ priv fn Q.cf_pick_best(mut q: Q, refs: Vec<Ref>) -> Hit {
 
 /// Resolves an unqualified name `h` in `file` inside `owner`.
 pub fn Q.cf_name(mut q: Q, file: u32, owner: u32, h: u32) -> Hit {
+    let flang = q.w.x.files[file.to_u64()].file.lang
     // 1. Inside enclosing class/struct/namespace (and base classes).
     let scope = owner
     let sdepth: u32 = 0
     while scope != NONE && sdepth < 16 {
-        let sy_kind = q.w.x.files[file.to_u64()].file.syms[scope.to_u64()].kind
-        let sy_parent = q.w.x.files[file.to_u64()].file.syms[scope.to_u64()].parent
+        let sy = q.w.x.files[file.to_u64()].file.syms[scope.to_u64()]
+        let sy_kind = sy.kind
+        let sy_parent = sy.parent
         let hits: Vec<Ref> = []
         for r in q.w.x.within(file, h) {
             if q.w.x.sym(r).parent == scope { hits.push(r) }
@@ -479,7 +508,7 @@ pub fn Q.cf_name(mut q: Q, file: u32, owner: u32, h: u32) -> Hit {
             if q.argc != NONE && hits.len() > 1 { return q.cf_pick_overload(hits, q.argc) }
             return q.cf_pick_best(hits)
         }
-        if sy_kind == K_CLASS || sy_kind == K_STRUCT {
+        if sy_kind == K_CLASS || sy_kind == K_STRUCT || sy_kind == K_ENUM || sy_kind == K_INTERFACE || sy_kind == K_IMPL {
             let mh = q.cf_member(Ty { k: TY_INST, r: Ref { file, sym: scope } }, h, file)
             if mh.found() { return mh }
         }
@@ -491,6 +520,7 @@ pub fn Q.cf_name(mut q: Q, file: u32, owner: u32, h: u32) -> Hit {
     let local_hits: Vec<Ref> = []
     for r in q.w.x.within(file, h) {
         let y = q.w.x.sym(r)
+        if y.kind == K_IMPL { continue }
         if y.parent == NONE || y.kind == K_VARIANT { local_hits.push(r) }
     }
     if !local_hits.is_empty() {
@@ -500,58 +530,67 @@ pub fn Q.cf_name(mut q: Q, file: u32, owner: u32, h: u32) -> Hit {
 
     // 3. Transitively included headers.
     let hdr_hits: Vec<Ref> = []
-    for hid in q.cf_headers(file) {
-        for r in q.w.x.within(hid, h) {
-            let y = q.w.x.sym(r)
-            if y.parent == NONE || y.kind == K_VARIANT { hdr_hits.push(r) }
-        }
-    }
-    // 4. `using namespace` imports (C++).
-    let f = q.w.x.files[file.to_u64()].file
-    for m in f.imports {
-        if m.flags & I_STAR == 0 { continue }
-        let ns_name = f.str_of(m.path)
-        let ns_h = hash(std.bytes.of_str(last_seg(ns_name)))
-        for nr in q.w.x.named(ns_h) {
-            if q.w.x.sym(nr).kind != K_MODULE { continue }
-            for mr in q.w.x.kids_of(nr, h) { hdr_hits.push(mr) }
-        }
-    }
-    if !hdr_hits.is_empty() {
-        if q.argc != NONE && hdr_hits.len() > 1 { return q.cf_pick_overload(hdr_hits, q.argc) }
-        return q.cf_pick_best(hdr_hits)
-    }
-
-    // 5. If inside a `.h` file, check includers' headers/definitions!
-    for inc in q.cf_includers(file) {
-        for r in q.w.x.within(inc, h) {
-            let y = q.w.x.sym(r)
-            if y.parent == NONE || y.kind == K_VARIANT { hdr_hits.push(r) }
-        }
-        if hdr_hits.is_empty() {
-            for hid in q.cf_headers(inc) {
-                if hid == file { continue }
-                for r in q.w.x.within(hid, h) {
-                    let y = q.w.x.sym(r)
-                    if y.parent == NONE || y.kind == K_VARIANT { hdr_hits.push(r) }
-                }
+    if !(flang is .Swift) {
+        for hid in q.cf_headers(file) {
+            for r in q.w.x.within(hid, h) {
+                let y = q.w.x.sym(r)
+                if y.parent == NONE || y.kind == K_VARIANT { hdr_hits.push(r) }
             }
         }
-        if !hdr_hits.is_empty() { return q.cf_pick_best(hdr_hits) }
+        // 4. `using namespace` imports (C++).
+        let f = q.w.x.files[file.to_u64()].file
+        for m in f.imports {
+            if m.flags & I_STAR == 0 { continue }
+            let ns_name = f.str_of(m.path)
+            let ns_h = hash(std.bytes.of_str(last_seg(ns_name)))
+            for nr in q.w.x.named(ns_h) {
+                if q.w.x.sym(nr).kind != K_MODULE { continue }
+                for mr in q.w.x.kids_of(nr, h) { hdr_hits.push(mr) }
+            }
+        }
+        if !hdr_hits.is_empty() {
+            if q.argc != NONE && hdr_hits.len() > 1 { return q.cf_pick_overload(hdr_hits, q.argc) }
+            return q.cf_pick_best(hdr_hits)
+        }
+
+        // 5. If inside a `.h` file, check includers' headers/definitions!
+        for inc in q.cf_includers(file) {
+            for r in q.w.x.within(inc, h) {
+                let y = q.w.x.sym(r)
+                if y.parent == NONE || y.kind == K_VARIANT { hdr_hits.push(r) }
+            }
+            if hdr_hits.is_empty() {
+                for hid in q.cf_headers(inc) {
+                    if hid == file { continue }
+                    for r in q.w.x.within(hid, h) {
+                        let y = q.w.x.sym(r)
+                        if y.parent == NONE || y.kind == K_VARIANT { hdr_hits.push(r) }
+                    }
+                }
+            }
+            if !hdr_hits.is_empty() { return q.cf_pick_best(hdr_hits) }
+        }
     }
 
-    // 6. Workspace C-family fallback (e.g. definitions in sibling `.c`/`.cpp` files).
+    // 6. Workspace C-family / Swift sibling files fallback.
     let dir = q.w.x.files[file.to_u64()].dir
     let ws_hits: Vec<Ref> = []
     let same_dir_hits: Vec<Ref> = []
     for r in q.w.x.named(h) {
         let rf = q.w.x.files[r.file.to_u64()]
-        if !rf.file.lang.cfamily() { continue }
+        if flang is .Swift {
+            if !(rf.file.lang is .Swift) { continue }
+        } else {
+            if !rf.file.lang.cc_like() { continue }
+        }
         let y = q.w.x.sym(r)
+        if y.kind == K_IMPL { continue }
         if y.parent != NONE && y.kind != K_VARIANT { continue }
         if y.flags & S_STATIC != 0 && r.file != file { continue }
-        if rf.dir == dir { same_dir_hits.push(r) }
-        ws_hits.push(r)
+        if rf.dir == dir {
+            if same_dir_hits.len() < 64 { same_dir_hits.push(r) }
+        }
+        if ws_hits.len() < 64 { ws_hits.push(r) }
     }
     if !same_dir_hits.is_empty() {
         if q.argc != NONE && same_dir_hits.len() > 1 { return q.cf_pick_overload(same_dir_hits, q.argc) }
@@ -594,9 +633,350 @@ priv fn Q.cf_pick_overload(mut q: Q, cands: Vec<Ref>, argc: u32) -> Hit {
 
 // ---- Symbol & type resolution (with typedef unwrapping & template instantiation caching)
 
+priv fn cf_swift_literal_ty(raw: str) -> Ty {
+    let s = raw.trim()
+    if s == "true" || s == "false" { return Ty.builtin("Bool") }
+    if s.starts_with("\"") { return Ty.builtin("String") }
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 { return Ty {} }
+    let i: u64 = 0
+    if b[0] == '-' || b[0] == '+' { i = 1 }
+    if i >= b.len() || b[i] < '0' || b[i] > '9' { return Ty {} }
+    let is_hex = i + 1 < b.len() && b[i] == '0' && (b[i + 1] == 'x' || b[i + 1] == 'X')
+    let is_float = false
+    while i < b.len() {
+        let c = b[i]
+        if c == '.' {
+            if i + 1 < b.len() && b[i + 1] == '.' { return Ty {} }
+            is_float = true
+        } else if !is_hex && (c == 'e' || c == 'E') {
+            is_float = true
+        } else if is_hex && (c == 'p' || c == 'P') {
+            is_float = true
+        } else if !((c >= '0' && c <= '9') || c == '_' || (is_hex && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == 'x' || c == 'X')) || (!is_hex && (c == 'b' || c == 'B' || c == 'o' || c == 'O'))) {
+            return Ty {}
+        }
+        i += 1
+    }
+    Ty.builtin(if is_float { "Double" } else { "Int" })
+}
+
+const CF_SW_ANY: u32 = hash(b"any")
+const CF_SW_SOME: u32 = hash(b"some")
+const CF_SW_BIGSELF: u32 = hash(b"Self")
+
+priv fn cf_swty_has_var(sw: SwTy, depth: u32) -> bool {
+    if depth > 24 { return true }
+    match sw {
+        .TypeVar(_) => true
+        .Unknown => true
+        .Optional(inner) => cf_swty_has_var(inner, depth + 1)
+        .Array(elem) => cf_swty_has_var(elem, depth + 1)
+        .Dict(k, v) => cf_swty_has_var(k, depth + 1) || cf_swty_has_var(v, depth + 1)
+        .Named(_, args) => {
+            for i in 0..args.len() {
+                if cf_swty_has_var(args[i], depth + 1) { return true }
+            }
+            false
+        }
+        .Tuple(elems) => {
+            for i in 0..elems.len() {
+                if cf_swty_has_var(elems[i], depth + 1) { return true }
+            }
+            false
+        }
+        .Func(ps, ret, thr) => {
+            for i in 0..ps.len() {
+                if cf_swty_has_var(ps[i], depth + 1) { return true }
+            }
+            if cf_swty_has_var(ret, depth + 1) { return true }
+            if thr is .Some(et) { return cf_swty_has_var(et, depth + 1) }
+            false
+        }
+    }
+}
+
+priv fn cf_has_swift_tvar(s: str) -> bool {
+    let t = s.trim()
+    if t == "" || t == "?" { return true }
+    if t.starts_with("?T") { return true }
+    let b = std.bytes.of_str(t)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '?' && i + 1 < b.len() {
+            let c1 = b[i + 1]
+            if c1 >= '0' && c1 <= '9' { return true }
+            if c1 == 'T' && i + 2 < b.len() && b[i + 2] >= '0' && b[i + 2] <= '9' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn cf_has_swift_existential(toks: [Tok], n: u64) -> bool {
+    for i in 0..n {
+        let tk = toks[i]
+        if tk.kind == T_IDENT && (tk.h == CF_SW_ANY || tk.h == CF_SW_SOME) {
+            if !(i > 0 && is_punct(toks[i - 1], DOT)) { return true }
+        }
+    }
+    false
+}
+
+priv fn Q.cf_swift_qualify_type(mut q: Q, file: u32, owner: u32, raw: str) -> str {
+    let s = raw.trim()
+    if s.len() == 0 || owner == NONE || file == NONE { return s.clone() }
+    let f = q.w.x.files[file.to_u64()].file
+    let enc = enclosing_type(f, owner)
+    if enc == NONE { return s.clone() }
+    let ey = f.syms[enc.to_u64()]
+    let enc_kind = ey.kind
+    if enc_kind != K_IMPL && enc_kind != K_INTERFACE { return s.clone() }
+    let ext_name = if enc_kind == K_IMPL { f.sym_name(enc).clone() } else { "" }
+    if enc_kind == K_IMPL && (ext_name == "" || ext_name == "Self" || !s.contains("Self")) {
+        return s.clone()
+    }
+    let b = std.bytes.of_str(s)
+    let toks: Vec<Tok> = []
+    lex(.Swift, b, mut toks)
+    let n = if toks.len() > 0 && toks[toks.len() - 1].kind == T_EOF { toks.len() - 1 } else { toks.len() }
+    if n == 0 { return s.clone() }
+    let out = ""
+    let prev_end: u64 = 0
+    let changed = false
+    for ti in 0..n {
+        let tk = toks[ti]
+        let ta = tk.at.to_u64()
+        let tb = tk.end.to_u64()
+        if ta > prev_end && ta <= b.len() {
+            out.push(std.text.from_utf8_lossy(b[prev_end..ta]))
+        }
+        let replaced = false
+        if tk.kind == T_IDENT && !(ti > 0 && is_punct(toks[ti - 1], DOT)) {
+            if enc_kind == K_IMPL && tk.h == CF_SW_BIGSELF {
+                out.push(ext_name)
+                replaced = true
+                changed = true
+            } else if enc_kind == K_INTERFACE {
+                let is_assoc = false
+                let kids = q.w.x.kids_of(Ref { file, sym: enc }, tk.h)
+                for ki in 0..kids.len() {
+                    let ky = q.w.x.sym(kids[ki])
+                    if ky.kind == K_ALIAS {
+                        let kstart = ky.start.to_u64()
+                        let kat = ky.at.to_u64()
+                        let kty_len = ky.ty.len
+                        if q.text(file) is .Some(fsrc) {
+                            if kstart <= kat && kat <= fsrc.len() {
+                                let pre = std.text.from_utf8_lossy(fsrc.view_of()[kstart..kat])
+                                if pre.contains("associatedtype") {
+                                    is_assoc = true
+                                    break
+                                }
+                            }
+                        } else if kty_len == 0 {
+                            is_assoc = true
+                            break
+                        }
+                    }
+                }
+                if is_assoc {
+                    out.push("Self.")
+                    out.push(std.text.from_utf8_lossy(b[ta..tb]))
+                    replaced = true
+                    changed = true
+                }
+            }
+        }
+        if !replaced {
+            out.push(std.text.from_utf8_lossy(b[ta..tb]))
+        }
+        prev_end = tb
+    }
+    if prev_end < b.len() {
+        out.push(std.text.from_utf8_lossy(b[prev_end..b.len()]))
+    }
+    if changed { out } else { s.clone() }
+}
+
+priv fn Q.cf_swift_swty_to_ty(mut q: Q, file: u32, owner: u32, sw: SwTy) -> Ty {
+    if cf_swty_has_var(sw, 0) || q.depth > 24 || q.burn() { return Ty {} }
+    let shown = sw.show()
+    if cf_has_swift_tvar(shown) { return Ty {} }
+    let qshown = q.cf_swift_qualify_type(file, owner, shown)
+    if sw is .Named(name, args) && qshown == shown {
+        let h = hash(std.bytes.of_str(name.clone()))
+        let hit = q.cf_name(file, owner, h)
+        if hit.def == DEF_SYM {
+            let sym = q.w.x.sym(hit.r)
+            if sym.kind == K_STRUCT || sym.kind == K_CLASS || sym.kind == K_ENUM || sym.kind == K_INTERFACE {
+                if args.len() == 0 { return Ty { k: TY_INST, r: hit.r } }
+                let targs: Vec<Ty> = []
+                q.depth += 1
+                for i in 0..args.len() {
+                    let ta = q.cf_swift_swty_to_ty(file, owner, args[i].clone())
+                    if !ta.known() {
+                        q.depth -= 1
+                        return Ty {}
+                    }
+                    targs.push(ta)
+                }
+                q.depth -= 1
+                return q.cf_instantiate(hit.r, move targs)
+            }
+        }
+    }
+    Ty.builtin(qshown)
+}
+
+priv fn Q.cf_swift_eval_type(mut q: Q, file: u32, owner: u32, env: Env, raw: str) -> Ty {
+    let raw_trim = raw.trim()
+    if raw_trim.len() == 0 || q.depth > 24 || q.burn() { return Ty {} }
+    let s = q.cf_swift_qualify_type(file, owner, raw_trim)
+    if s.len() == 0 { return Ty {} }
+    let b = std.bytes.of_str(s)
+    let toks: Vec<Tok> = []
+    lex(.Swift, b, mut toks)
+    let n = if toks.len() > 0 && toks[toks.len() - 1].kind == T_EOF { toks.len() - 1 } else { toks.len() }
+    if n == 0 { return Ty {} }
+
+    if n == 1 && toks[0].kind == T_IDENT {
+        if env.get(toks[0].h) is .Some(tv) && tv.known() { return tv }
+        let hit = q.cf_name(file, owner, toks[0].h)
+        if hit.def == DEF_SYM {
+            let sym = q.w.x.sym(hit.r)
+            if sym.kind == K_ALIAS {
+                q.depth += 1
+                let resolved = q.cf_sym_ty(hit.r, []).instance()
+                q.depth -= 1
+                if resolved.known() { return resolved }
+            } else if sym.kind == K_STRUCT || sym.kind == K_CLASS || sym.kind == K_ENUM || sym.kind == K_INTERFACE {
+                return Ty { k: TY_INST, r: hit.r }
+            }
+        }
+        return Ty.builtin(s)
+    }
+
+    if n >= 4 && toks[0].kind == T_IDENT && is_punct(toks[1], LT) {
+        let ge = past_angles(toks, 1)
+        if ge == n && is_punct(toks[ge - 1], GT) {
+            let hit = q.cf_name(file, owner, toks[0].h)
+            if hit.def == DEF_SYM {
+                let sym = q.w.x.sym(hit.r)
+                if sym.kind == K_STRUCT || sym.kind == K_CLASS || sym.kind == K_ENUM || sym.kind == K_INTERFACE {
+                    let parts = split_commas(toks, 2, ge - 1)
+                    let targs: Vec<Ty> = []
+                    for pi in 0..parts.len() - 1 {
+                        let pa = parts[pi]
+                        let pb = parts[pi + 1] - 1
+                        if pb > pa {
+                            let arg_s = std.text.from_utf8_lossy(b[toks[pa].at.to_u64()..toks[pb - 1].end.to_u64()]).trim()
+                            q.depth += 1
+                            targs.push(q.cf_swift_eval_type(file, owner, env.clone(), arg_s))
+                            q.depth -= 1
+                        }
+                    }
+                    return q.cf_instantiate(hit.r, move targs)
+                }
+            }
+        }
+    }
+
+    if !s.contains("->") && !cf_has_swift_existential(toks.view_of(), n) && s.contains(".") {
+        let sidx = q.cf_swift_index(file)
+        let sw = swift_eval_type(sidx, s, Map.new())
+        if !cf_swty_has_var(sw, 0) {
+            let shown = sw.show()
+            if shown != "" && shown != "?" && shown != s && !cf_has_swift_tvar(shown) {
+                let res = q.cf_swift_swty_to_ty(file, owner, sw)
+                if res.known() { return res }
+            }
+        }
+    }
+    Ty.builtin(s)
+}
+
+priv fn Q.cf_swift_sym_ty(mut q: Q, r: Ref, args: Vec<Ty>) -> Ty {
+    let f = q.w.x.files[r.file.to_u64()].file
+    let y = f.syms[r.sym.to_u64()]
+    if y.kind == K_ALIAS {
+        let raw = f.str_of(y.ty).trim()
+        if raw == "" { return Ty { k: TY_TYPE, r, args: args.clone() } }
+        let env = q.cf_env_for(r, args)
+        let target = q.cf_swift_eval_type(r.file, y.parent, env, raw)
+        if target.known() { return target.as_type() }
+        return Ty { k: TY_TYPE, r, args: args.clone() }
+    }
+    if is_type_kind(y.kind) || y.kind == K_IMPL { return Ty { k: TY_TYPE, r, args: args.clone() } }
+    if is_callable(y.kind) { return Ty { k: TY_FUNC, r, args: args.clone() } }
+    if y.kind == K_FIELD || y.kind == K_VAR || y.kind == K_CONST {
+        let raw = f.str_of(y.ty).trim().clone()
+        let vname = f.str_of(y.name).clone()
+        let y_parent = y.parent
+        let y_at = y.at
+        let y_name_len = y.name.len
+        if raw == "" { return Ty {} }
+        let is_init = false
+        let expr_owned = raw.clone()
+        if raw.starts_with("= ") {
+            is_init = true
+            expr_owned = raw[2..].trim().clone()
+        } else if raw.starts_with("=") {
+            is_init = true
+            expr_owned = raw[1..].trim().clone()
+        } else if q.text(r.file) is .Some(src) {
+            let k = (y_at + y_name_len).to_u64()
+            while k < src.len() && (src[k] == ' ' || src[k] == '\t') { k += 1 }
+            if k < src.len() && src[k] == '=' { is_init = true }
+        } else if cf_swift_literal_ty(raw).known() {
+            is_init = true
+        }
+        if is_init {
+            let sidx = q.cf_swift_index(r.file)
+            if y_parent == NONE {
+                if sidx.vars.get_view_str(vname) is .Some(vd) && !cf_swty_has_var(vd.inferred_ty, 0) {
+                    let t = q.cf_swift_swty_to_ty(r.file, y_parent, vd.inferred_ty)
+                    if t.known() && !cf_has_swift_tvar(q.cf_show(t)) { return t }
+                }
+            } else {
+                let pname = q.w.x.files[r.file.to_u64()].file.sym_name(y_parent).clone()
+                if sidx.types.get_view_str(pname) is .Some(td) {
+                    for fi in 0..td.fields.len() {
+                        if td.fields[fi].name == vname && !cf_swty_has_var(td.fields[fi].ty, 0) {
+                            let t = q.cf_swift_swty_to_ty(r.file, y_parent, td.fields[fi].ty)
+                            if t.known() && !cf_has_swift_tvar(q.cf_show(t)) { return t }
+                        }
+                    }
+                }
+            }
+            let inf = swift_infer(sidx, Map.new(), expr_owned, .None)
+            if !cf_swty_has_var(inf.0, 0) {
+                let t = q.cf_swift_swty_to_ty(r.file, y_parent, inf.0)
+                if t.known() && !cf_has_swift_tvar(q.cf_show(t)) { return t }
+            }
+            let env = q.cf_env_for(r, args)
+            q.depth += 1
+            let et = q.cf_eval_expr_str(r.file, y_parent, move env, expr_owned)
+            q.depth -= 1
+            if et.known() && !cf_has_swift_tvar(q.cf_show(et)) { return et }
+            let lit = cf_swift_literal_ty(expr_owned)
+            if lit.known() { return lit }
+            if !raw.starts_with("=") {
+                let env2 = q.cf_env_for(r, args)
+                return q.cf_swift_eval_type(r.file, y_parent, env2, raw)
+            }
+            return Ty {}
+        }
+        let env = q.cf_env_for(r, args)
+        return q.cf_swift_eval_type(r.file, y_parent, env, raw)
+    }
+    Ty {}
+}
+
 pub fn Q.cf_sym_ty(mut q: Q, r: Ref, args: Vec<Ty>) -> Ty {
     if q.depth > 24 || q.burn() { return Ty {} }
     let f = q.w.x.files[r.file.to_u64()].file
+    if f.lang is .Swift { return q.cf_swift_sym_ty(r, args) }
     let y = f.syms[r.sym.to_u64()]
     if y.kind == K_ALIAS {
         if y.ty.len == 0 { return Ty { k: TY_TYPE, r, args: args.clone() } }
@@ -632,6 +1012,7 @@ pub fn Q.cf_ret_ty(mut q: Q, f: Ty) -> Ty {
     let y = file.syms[f.r.sym.to_u64()]
     if y.kind == K_CTOR { return Ty { k: TY_INST, r: Ref { file: f.r.file, sym: y.parent }, args: f.args.clone() } }
     if y.kind == K_MACRO { return Ty {} }
+    if file.lang is .Swift && y.ty.len == 0 { return Ty.builtin("Void") }
     if y.ty.len == 0 { return Ty {} }
     let env = q.cf_env_for(f.r, f.args)
     q.depth += 1
@@ -661,17 +1042,21 @@ priv fn Q.cf_env_for(q: Q, r: Ref, args: Vec<Ty>) -> Env {
     e
 }
 
-/// Extracts C++ template parameter names from `typename T, class U = int, int N`.
+/// Extracts C++ / Swift generic parameter names from `typename T, class U = int` or `T: Proto, U`.
 priv fn cf_tparam_names(f: File, tp: Txt) -> Vec<u32> {
     let out: Vec<u32> = []
     if tp.len == 0 { return out }
     let src = f.bytes(tp)
     let toks: Vec<Tok> = []
-    lex(.Cpp, src, mut toks)
+    lex(if f.lang is .Swift { .Swift } else { .Cpp }, src, mut toks)
     let parts = split_commas(toks, 0, if toks.len() > 0 { toks.len() - 1 } else { 0 })
     for i in 0..parts.len() - 1 {
         let a = parts[i]
         let b = parts[i + 1] - 1
+        if f.lang is .Swift {
+            if a < b && toks[a].kind == T_IDENT { out.push(toks[a].h) }
+            continue
+        }
         // Strip default `= ...`
         let end = b
         for k in a..b { if is_punct(toks[k], EQ) { end = k; break } }
@@ -696,31 +1081,34 @@ pub fn Q.cf_instantiate(mut q: Q, r: Ref, move args: Vec<Ty>) -> Ty {
     t
 }
 
-/// Evaluates a C/C++ type string in `(file, owner, env)`.
+/// Evaluates a C/C++/ObjC/Swift type string in `(file, owner, env)`.
 pub fn Q.cf_eval_type_str(mut q: Q, file: u32, owner: u32, move env: Env, text: str) -> Ty {
     if text.len() == 0 || q.depth > 24 || q.burn() { return Ty {} }
+    let lang = q.w.x.files[file.to_u64()].file.lang
+    if lang is .Swift { return q.cf_swift_eval_type(file, owner, env, text) }
     let src = std.bytes.of_str(text)
     let toks: Vec<Tok> = []
-    lex(.Cpp, src, mut toks)
+    lex(if lang is .C { .Cpp } else { lang }, src, mut toks)
     let n = if toks.len() > 0 { toks.len() - 1 } else { 0 }
     if n == 0 { return Ty {} }
     let none: Vec<Local> = []
     let ord: Vec<u32> = []
-    let cx = Cx { src, toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file, lang: q.w.x.files[file.to_u64()].file.lang, owner, env }
+    let cx = Cx { src, toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file, lang, owner, env }
     q.cf_type_at(cx, 0, n)
 }
 
 /// Evaluates an expression string (e.g. `auto` initializer) in `(file, owner, env)`.
 priv fn Q.cf_eval_expr_str(mut q: Q, file: u32, owner: u32, move env: Env, text: str) -> Ty {
     if text.len() == 0 || q.depth > 24 || q.burn() { return Ty {} }
+    let lang = q.w.x.files[file.to_u64()].file.lang
     let src = std.bytes.of_str(text)
     let toks: Vec<Tok> = []
-    lex(.Cpp, src, mut toks)
+    lex(if lang is .C { .Cpp } else { lang }, src, mut toks)
     let n = if toks.len() > 0 { toks.len() - 1 } else { 0 }
     if n == 0 { return Ty {} }
     let none: Vec<Local> = []
     let ord: Vec<u32> = []
-    let cx = Cx { src, toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file, lang: q.w.x.files[file.to_u64()].file.lang, owner, env }
+    let cx = Cx { src, toks: toks.view_of(), locals: none.view_of(), order: ord.view_of(), file, lang, owner, env }
     q.expr(cx, 0, n)
 }
 
@@ -890,6 +1278,23 @@ priv fn cf_eval_const_int(expr_text: str) -> Option<i64> {
     .Some(v)
 }
 
+priv fn Q.cf_dim_sym_val(q: Q, hit: Hit, tname: str) -> str {
+    if hit.def != DEF_SYM { return "" }
+    let sym = q.w.x.sym(hit.r)
+    if sym.kind == K_MACRO && sym.ty.len > 0 && (sym.flags & S_CLSM) == 0 {
+        let rep = q.w.x.files[hit.r.file.to_u64()].file.str_of(sym.ty).trim()
+        if rep.len() > 0 && rep.len() <= 200 && rep != tname { return rep }
+    }
+    if (sym.kind == K_VARIANT || sym.kind == K_CONST) && sym.ty.len > 0 {
+        let raw = q.w.x.files[hit.r.file.to_u64()].file.str_of(sym.ty).trim()
+        let val_s = if raw.starts_with("=") { raw[1..].trim() } else { raw }
+        if val_s.len() > 0 && val_s.len() <= 200 && val_s != tname && cf_eval_const_int(val_s) is .Some(_) {
+            return val_s
+        }
+    }
+    ""
+}
+
 priv fn Q.cf_eval_dim(mut q: Q, cx: Cx, raw: str) -> str {
     let trimmed = raw.trim()
     if trimmed.len() == 0 || cf_is_dec_int(trimmed) || q.depth > 20 || q.burn() { return trimmed }
@@ -920,19 +1325,20 @@ priv fn Q.cf_eval_dim(mut q: Q, cx: Cx, raw: str) -> str {
                 let tname = std.text.from_utf8_lossy(cbytes[ta..tb])
                 q.depth += 1
                 let hit = q.cf_name(cx.file, cx.owner, tk.h)
+                let rep = q.cf_dim_sym_val(hit, tname)
+                if rep == "" && cx.owner != NONE {
+                    // Array bounds cannot refer to enclosing struct fields (e.g. bitfield widths);
+                    // retry at file/header scope so `#define` macros in headers are found.
+                    let top_hit = q.cf_name(cx.file, NONE, tk.h)
+                    rep = q.cf_dim_sym_val(top_hit, tname)
+                }
                 q.depth -= 1
-                if hit.def == DEF_SYM {
-                    let sym = q.w.x.sym(hit.r)
-                    if sym.kind == K_MACRO && sym.ty.len > 0 && (sym.flags & S_CLSM) == 0 {
-                        let rep = q.w.x.files[hit.r.file.to_u64()].file.str_of(sym.ty).trim()
-                        if rep.len() > 0 && rep.len() <= 200 && rep != tname {
-                            next_s.push(" ")
-                            next_s.push(rep)
-                            next_s.push(" ")
-                            replaced = true
-                            changed = true
-                        }
-                    }
+                if rep.len() > 0 && rep.len() <= 200 && rep != tname {
+                    next_s.push(" ")
+                    next_s.push(rep)
+                    next_s.push(" ")
+                    replaced = true
+                    changed = true
                 }
             }
             if !replaced {
@@ -979,6 +1385,15 @@ priv fn cf_trim_param_name(cx: Cx, pa: u64, pb: u64) -> u64 {
 /// Parses a C/C++ type at token range `[a, b)` into a `Ty`, preserving pointer depth and unwrapping typedefs.
 pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
     if a >= b || q.depth > 24 || q.burn() { return Ty {} }
+    if cx.lang is .Swift {
+        let sa = cx.toks[a].at.to_u64()
+        let sb = cx.toks[b - 1].end.to_u64()
+        if sa < sb && sb <= cx.src.len {
+            let raw = std.text.from_utf8_lossy(cx.src[sa..sb]).trim()
+            return q.cf_swift_eval_type(cx.file, cx.owner, cx.env, raw)
+        }
+        return Ty {}
+    }
     let ptr: u8 = 0
     let dims: Vec<str> = []
     let ptr_to_arr = false
@@ -986,6 +1401,7 @@ pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
     let prim_words: Vec<str> = []
     let base_ty = Ty {}
     let saw_tag = false
+    let saw_tag_name = ""
 
     while i < b {
         let t = cx.toks[i]
@@ -1016,12 +1432,24 @@ pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
                         else { NONE.to_u64() }
                     if param_lp != NONE.to_u64() {
                         let stars: u8 = 0
+                        let has_caret = false
                         let k = i + 1
                         while k < e - 1 {
                             let kt = cx.toks[k]
                             if is_open(kt) { k = past_group(cx.toks, k); continue }
                             if is_punct(kt, STAR) { if stars < 16 { stars += 1 } }
+                            else if is_punct(kt, 94) { has_caret = true }
                             k += 1
+                        }
+                        if has_caret {
+                            let param_end_outer = past_group(cx.toks, param_lp)
+                            if param_end_outer > param_lp + 1 && param_end_outer <= b && is_punct(cx.toks[param_end_outer - 1], RP) {
+                                let ra = cx.toks[a].at.to_u64()
+                                let rb = cx.toks[param_end_outer - 1].end.to_u64()
+                                if ra < rb && rb <= cx.src.len {
+                                    return Ty.builtin(std.text.from_utf8_lossy(cx.src[ra..rb]).trim())
+                                }
+                            }
                         }
                         if stars > 0 {
                             let ret_ty = if base_ty.known() { base_ty.clone() }
@@ -1107,6 +1535,19 @@ pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
                 i += 2
                 continue
             }
+            if t.h == LT && base_ty.k == TY_BUILTIN && base_ty.name == "id" {
+                let ge = past_angles(cx.toks, i)
+                if ge > i + 1 && is_punct(cx.toks[ge - 1], GT) {
+                    let sa = cx.toks[i].at.to_u64()
+                    let sb = cx.toks[ge - 1].end.to_u64()
+                    if sa < sb && sb <= cx.src.len {
+                        let proto_part = std.text.from_utf8_lossy(cx.src[sa..sb])
+                        base_ty = Ty.builtin("id$proto_part")
+                    }
+                    i = ge
+                    continue
+                }
+            }
             if t.h == LT && (base_ty.k == TY_INST || base_ty.k == TY_TYPE) {
                 let ge = past_angles(cx.toks, i)
                 if ge > i + 1 && is_punct(cx.toks[ge - 1], GT) {
@@ -1133,7 +1574,12 @@ pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
                 if i < b && is_punct(cx.toks[i], LP) { i = past_group(cx.toks, i) }
                 continue
             }
-            if h == CF_STRUCT || h == CF_UNION || h == CX_ENUM || h == CF_CLASS { saw_tag = true; i += 1; continue }
+            if h == CF_STRUCT || h == CF_UNION || h == CX_ENUM || h == CF_CLASS {
+                saw_tag = true
+                saw_tag_name = std.text.from_utf8_lossy(cx.src[t.at.to_u64()..t.end.to_u64()])
+                i += 1
+                continue
+            }
             let word = std.text.from_utf8_lossy(cx.src[t.at.to_u64()..t.end.to_u64()])
             if !saw_tag && !base_ty.known() && (h == CF_VOID || h == CF_BOOL || h == CF_CBOOL || h == CF_CHAR || h == CF_SHORT || h == CF_INT || h == CF_LONG || h == CF_SIGNED || h == CF_UNSIGNED || h == CF_FLOAT || h == CF_DOUBLE) {
                 prim_words.push(word)
@@ -1205,6 +1651,8 @@ pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
         else if prim_words.len() > 0 {
             let n = cf_normalize_prim(prim_words)
             if n != "" { Ty.builtin(n) } else { Ty {} }
+        } else if saw_tag && saw_tag_name != "" {
+            Ty.builtin(saw_tag_name)
         } else { Ty {} }
 
     if out.known() {
@@ -1228,6 +1676,113 @@ pub fn Q.cf_type_at(mut q: Q, cx: Cx, a: u64, b: u64) -> Ty {
 pub fn Q.cf_member(mut q: Q, t: Ty, h: u32, from: u32) -> Hit {
     let seen: Set<Ref> = Set.new()
     q.cf_member_rec(t, h, from, 0, mut seen)
+}
+
+priv fn cf_objc_sel_head(sel: str) -> str {
+    if (try std.text.find(sel, ":")).ok() is .Some(pos) {
+        return sel[0..pos].clone()
+    }
+    sel.clone()
+}
+
+priv fn Q.cf_objc_member_hit(mut q: Q, fid: u32, sel_or_name: str, ret_ty_str: str, at_off: u32, want_kind: u8) -> Hit {
+    let head = cf_objc_sel_head(sel_or_name)
+    let hh = hash(std.bytes.of_str(head))
+    let f = q.w.x.files[fid.to_u64()].file
+    let sym_idx = NONE
+    for i in 0..f.syms.len() {
+        let sy = f.syms[i]
+        if sy.h == hh && (sy.kind == want_kind || (want_kind == K_FIELD && sy.kind == K_METHOD)) {
+            if sy.start <= at_off && at_off <= sy.end || sy.at == at_off {
+                sym_idx = i.to_u32()
+                break
+            }
+            if sym_idx == NONE { sym_idx = i.to_u32() }
+        }
+    }
+    let rt = if ret_ty_str.trim() == "" { Ty.builtin("id") }
+        else { q.cf_eval_type_str(fid, NONE, Env {}, ret_ty_str) }
+    if sym_idx != NONE {
+        return Hit { def: DEF_SYM, r: Ref { file: fid, sym: sym_idx }, ty: rt }
+    }
+    Hit.builtin(sel_or_name, move rt)
+}
+
+priv fn Q.cf_swift_member_lookup(mut q: Q, fid: u32, t: Ty, tname: str, h: u32, parent: u32) -> Hit {
+    let sidx = q.cf_swift_index(fid)
+    let cand = ""
+    if sidx.types.get_view_str(tname) is .Some(td) {
+        for fi in 0..td.fields.len() {
+            if hash(std.bytes.of_str(td.fields[fi].name)) == h { cand = td.fields[fi].name.clone(); break }
+        }
+        if cand == "" {
+            for mi in 0..td.methods.len() {
+                if hash(std.bytes.of_str(td.methods[mi].name)) == h { cand = td.methods[mi].name.clone(); break }
+            }
+        }
+        if cand == "" {
+            for ci in 0..td.enum_cases.len() {
+                if hash(std.bytes.of_str(td.enum_cases[ci].name)) == h { cand = td.enum_cases[ci].name.clone(); break }
+            }
+        }
+        if cand == "" {
+            for k in td.typealiases.keys_view() {
+                let ks = k.clone()
+                if hash(std.bytes.of_str(ks)) == h { cand = ks; break }
+            }
+        }
+    }
+    if cand == "" && sidx.protocols.get_view_str(tname) is .Some(pr) {
+        for pi in 0..pr.props.len() {
+            if hash(std.bytes.of_str(pr.props[pi].name)) == h { cand = pr.props[pi].name.clone(); break }
+        }
+        if cand == "" {
+            for mi in 0..pr.methods.len() {
+                if hash(std.bytes.of_str(pr.methods[mi].name)) == h { cand = pr.methods[mi].name.clone(); break }
+            }
+        }
+        if cand == "" {
+            for ai in 0..pr.assoc_types.len() {
+                if hash(std.bytes.of_str(pr.assoc_types[ai].name)) == h { cand = pr.assoc_types[ai].name.clone(); break }
+            }
+        }
+    }
+    if cand == "" {
+        for ei in 0..sidx.extensions.len() {
+            if sidx.extensions[ei].target == tname {
+                for fi in 0..sidx.extensions[ei].fields.len() {
+                    if hash(std.bytes.of_str(sidx.extensions[ei].fields[fi].name)) == h {
+                        cand = sidx.extensions[ei].fields[fi].name.clone()
+                        break
+                    }
+                }
+                if cand == "" {
+                    for mi in 0..sidx.extensions[ei].methods.len() {
+                        if hash(std.bytes.of_str(sidx.extensions[ei].methods[mi].name)) == h {
+                            cand = sidx.extensions[ei].methods[mi].name.clone()
+                            break
+                        }
+                    }
+                }
+                if cand != "" { break }
+            }
+        }
+    }
+    if cand == "" && tname == "String" {
+        if h == hash(b"count") { cand = "count" }
+        else if h == hash(b"isEmpty") { cand = "isEmpty" }
+    }
+    if cand == "" { return Hit.none() }
+    let sw_args: Vec<SwTy> = []
+    for i in 0..t.args.len() {
+        let s = q.cf_show(t.args[i])
+        if s != "" && s != "?" { sw_args.push(SwTy.named(s)) }
+    }
+    let sw_self: SwTy = .Named(tname.clone(), sw_args)
+    if swift_lookup_member(sidx, sw_self, cand) is .Some(mty) {
+        return Hit.builtin(cand, q.cf_swift_swty_to_ty(fid, parent, mty))
+    }
+    Hit.none()
 }
 
 priv fn Q.cf_member_rec(mut q: Q, t: Ty, h: u32, from: u32, depth: u32, mut seen: Set<Ref>) -> Hit {
@@ -1255,6 +1810,11 @@ priv fn Q.cf_member_rec(mut q: Q, t: Ty, h: u32, from: u32, depth: u32, mut seen
     if !seen.insert(t.r) { return Hit.none() }
 
     let y = q.w.x.sym(t.r)
+    let tlang = q.w.x.files[t.r.file.to_u64()].file.lang
+    let from_lang = if from != NONE && from.to_u64() < q.w.x.files.len() { q.w.x.files[from.to_u64()].file.lang } else { tlang }
+    let is_swift = tlang is .Swift
+    let is_objc = tlang is .ObjC || from_lang is .ObjC
+
     // Unwrap typedef / using alias to its underlying struct/class.
     if y.kind == K_ALIAS {
         let u = q.cf_sym_ty(t.r, t.args).instance()
@@ -1267,9 +1827,30 @@ priv fn Q.cf_member_rec(mut q: Q, t: Ty, h: u32, from: u32, depth: u32, mut seen
     // 1. Direct children of `t.r`.
     let hits: Vec<Ref> = []
     for r in q.w.x.kids_of(t.r, h) { hits.push(r) }
-    // 2. Out-of-line C++ methods with `own == y.h`.
+    // 2. Out-of-line C++ methods / Swift extensions / ObjC categories with `own == y.h`.
     for r in q.w.x.members_of(y.h) {
+        let rlang = q.w.x.files[r.file.to_u64()].file.lang
+        if is_swift && !(rlang is .Swift) { continue }
+        if !is_swift && (rlang is .Swift) { continue }
         if q.w.x.sym(r).h == h && !hits.contains(r) { hits.push(r) }
+    }
+    // For Objective-C, also search all @interface / @implementation / category blocks with same class name.
+    let same_cls_refs: Vec<Ref> = []
+    if is_objc {
+        for r in q.w.x.named(y.h) {
+            if same_cls_refs.len() >= 32 { break }
+            let rf = q.w.x.files[r.file.to_u64()]
+            if !rf.file.lang.cc_like() { continue }
+            let sy = q.w.x.sym(r)
+            if sy.kind == K_CLASS || sy.kind == K_INTERFACE {
+                same_cls_refs.push(r)
+                if r != t.r {
+                    for kr in q.w.x.kids_of(r, h) {
+                        if !hits.contains(kr) { hits.push(kr) }
+                    }
+                }
+            }
+        }
     }
     if !hits.is_empty() {
         let h0 = if q.argc != NONE && hits.len() > 1 { q.cf_pick_overload(hits, q.argc) } else { q.cf_pick_best(hits) }
@@ -1277,6 +1858,169 @@ priv fn Q.cf_member_rec(mut q: Q, t: Ty, h: u32, from: u32, depth: u32, mut seen
             h0.ty = q.cf_sym_ty(h0.r, t.args)
         }
         return h0
+    }
+
+    // 3. Base classes / protocols / Swift extensions.
+    if is_swift {
+        // If `t.r` is a Swift `extension Foo`, also check the target type `Foo` itself.
+        if y.kind == K_IMPL {
+            let th = q.cf_name(t.r.file, NONE, y.h)
+            if th.def == DEF_SYM && th.r != t.r {
+                let bh = q.cf_member_rec(Ty { k: TY_INST, r: th.r, args: t.args.clone() }, h, from, depth + 1, mut seen)
+                if bh.found() { return bh }
+            }
+        }
+        let base_lists: Vec<(u32, u32, str)> = []
+        if y.ty.len > 0 {
+            base_lists.push((t.r.file, y.parent, q.w.x.files[t.r.file.to_u64()].file.str_of(y.ty)))
+        }
+        for ir in q.w.x.named(y.h) {
+            if base_lists.len() >= 16 { break }
+            if !(q.w.x.files[ir.file.to_u64()].file.lang is .Swift) { continue }
+            let iy = q.w.x.sym(ir)
+            if iy.kind == K_IMPL && iy.ty.len > 0 {
+                base_lists.push((ir.file, iy.parent, q.w.x.files[ir.file.to_u64()].file.str_of(iy.ty)))
+            }
+        }
+        let env = q.cf_env_for(t.r, t.args)
+        for bl in base_lists {
+            let bases = bl.2.clone()
+            if (try std.text.find(bases, " where ")).ok() is .Some(wp) {
+                bases = bases[0..wp].clone()
+            }
+            for raw in std.text.split(bases, ",") {
+                let btxt = raw.trim()
+                if btxt.len() == 0 { continue }
+                let bt = q.cf_swift_eval_type(bl.0, bl.1, env.clone(), btxt)
+                if bt.k == TY_INST {
+                    let bh = q.cf_member_rec(bt, h, from, depth + 1, mut seen)
+                    if bh.found() { return bh }
+                }
+            }
+        }
+        // Fallback to `swift_lookup_member` (handles enum cases, subscripts, String/collection helpers).
+        if depth < 8 {
+            let tname = q.w.x.name(t.r)
+            let sh = q.cf_swift_member_lookup(t.r.file, t, tname, h, y.parent)
+            if sh.found() { return sh }
+            if from != NONE && from != t.r.file && from_lang is .Swift {
+                let sh2 = q.cf_swift_member_lookup(from, t, tname, h, y.parent)
+                if sh2.found() { return sh2 }
+            }
+        }
+        return Hit.none()
+    }
+
+    if is_objc {
+        let env = q.cf_env_for(t.r, t.args)
+        let cls_refs: Vec<Ref> = [t.r]
+        for cr in same_cls_refs {
+            if cr != t.r { cls_refs.push(cr) }
+        }
+        for cr in cls_refs {
+            let cy = q.w.x.sym(cr)
+            if cy.ty.len > 0 && (cy.kind == K_CLASS || cy.kind == K_INTERFACE) {
+                let bases = q.w.x.files[cr.file.to_u64()].file.str_of(cy.ty)
+                for raw in std.text.split(bases, ",") {
+                    let btxt = raw.trim()
+                    if btxt.len() == 0 { continue }
+                    let bt = q.cf_eval_type_str(cr.file, cy.parent, env.clone(), btxt)
+                    if bt.k == TY_INST {
+                        let bh = q.cf_member_rec(bt, h, from, depth + 1, mut seen)
+                        if bh.found() { return bh }
+                    }
+                }
+            }
+        }
+        // Fallback to `objc_analyze` + `objc_resolve_msg` (property getters/setters, backing ivars, categories/protocols).
+        if depth < 8 {
+            let cls_name = q.w.x.name(t.r)
+            let cand_files: Vec<u32> = [t.r.file]
+            if from != NONE && !cand_files.contains(from) { cand_files.push(from) }
+            for hid in q.cf_headers(t.r.file) {
+                if cand_files.len() >= 16 { break }
+                if !cand_files.contains(hid) && q.w.x.files[hid.to_u64()].file.mentions(y.h) { cand_files.push(hid) }
+            }
+            if from != NONE && from != t.r.file {
+                for hid in q.cf_headers(from) {
+                    if cand_files.len() >= 16 { break }
+                    if !cand_files.contains(hid) && q.w.x.files[hid.to_u64()].file.mentions(y.h) { cand_files.push(hid) }
+                }
+            }
+            for fid in cand_files {
+                let oidx = q.cf_objc_index(fid)
+                if oidx.class_info(cls_name) is .Some(cls) {
+                    for ii in 0..cls.ivars.len() {
+                        let iv_name = cls.ivars[ii].name.clone()
+                        if hash(std.bytes.of_str(iv_name)) == h {
+                            return q.cf_objc_member_hit(fid, iv_name, cls.ivars[ii].ty.clone(), cls.ivars[ii].at, K_FIELD)
+                        }
+                    }
+                    for pi in 0..cls.properties.len() {
+                        let pname = cls.properties[pi].name.clone()
+                        let pgetter = cls.properties[pi].getter.clone()
+                        let psetter = cls.properties[pi].setter.clone()
+                        let is_ro = cls.properties[pi].readonly
+                        let is_cls = cls.properties[pi].is_class
+                        let pat = cls.properties[pi].at
+                        let gsel = if pgetter != "" { pgetter } else { pname.clone() }
+                        if hash(std.bytes.of_str(pname)) == h || hash(std.bytes.of_str(gsel)) == h {
+                            if objc_resolve_msg(oidx, cls_name, gsel, is_cls) is .Some(rm) {
+                                return q.cf_objc_member_hit(fid, gsel, rm.ret_ty, pat, K_FIELD)
+                            }
+                        }
+                        if !is_ro && psetter != "" {
+                            let s_bare = if psetter.ends_with(":") { psetter[0..psetter.len() - 1].clone() } else { psetter.clone() }
+                            if hash(std.bytes.of_str(psetter)) == h || hash(std.bytes.of_str(s_bare)) == h {
+                                if objc_resolve_msg(oidx, cls_name, psetter, is_cls) is .Some(rm) {
+                                    return q.cf_objc_member_hit(fid, psetter, rm.ret_ty, pat, K_FIELD)
+                                }
+                            }
+                        }
+                    }
+                    for mi in 0..cls.methods.len() {
+                        let msel = cls.methods[mi].selector.clone()
+                        let mcls = cls.methods[mi].is_class
+                        let head = cf_objc_sel_head(msel)
+                        if hash(std.bytes.of_str(msel)) == h || hash(std.bytes.of_str(head)) == h {
+                            if objc_resolve_msg(oidx, cls_name, msel, mcls) is .Some(rm) {
+                                return q.cf_objc_member_hit(fid, rm.selector, rm.ret_ty, rm.at, K_METHOD)
+                            }
+                        }
+                    }
+                    for pi in 0..cls.protocols.len() {
+                        let pn = cls.protocols[pi].clone()
+                        if oidx.protocol_info(pn) is .Some(pr) {
+                            for mi in 0..pr.methods.len() {
+                                let msel = pr.methods[mi].selector.clone()
+                                let mcls = pr.methods[mi].is_class
+                                let head = cf_objc_sel_head(msel)
+                                if hash(std.bytes.of_str(msel)) == h || hash(std.bytes.of_str(head)) == h {
+                                    if objc_resolve_msg(oidx, cls_name, msel, mcls) is .Some(rm) {
+                                        return q.cf_objc_member_hit(fid, rm.selector, rm.ret_ty, rm.at, K_METHOD)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if cls.super_name != "" {
+                        let sh = q.cf_name(fid, NONE, hash(std.bytes.of_str(cls.super_name)))
+                        if sh.def == DEF_SYM && sh.r != t.r {
+                            let bh = q.cf_member_rec(Ty { k: TY_INST, r: sh.r }, h, from, depth + 1, mut seen)
+                            if bh.found() { return bh }
+                        }
+                    }
+                    for pi in 0..cls.protocols.len() {
+                        let ph = q.cf_name(fid, NONE, hash(std.bytes.of_str(cls.protocols[pi])))
+                        if ph.def == DEF_SYM && ph.r != t.r {
+                            let bh = q.cf_member_rec(Ty { k: TY_INST, r: ph.r }, h, from, depth + 1, mut seen)
+                            if bh.found() { return bh }
+                        }
+                    }
+                }
+            }
+        }
+        return Hit.none()
     }
 
     // 3. C++ base classes (`public Base, protected Other<T>`).
