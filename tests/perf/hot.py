@@ -76,5 +76,5 @@ for l in a.lang.split(","):
     if a.repo: break
 if a.sample and T:
     print("\n%-64s | %s" % ("on top of the stack", "anywhere on it"))
-    for (k, v), (m, w) in zip(S.most_common(a.top), [z for z in I.most_common(a.top + 80) if not re.search(r"[Tt]hread|start|main|blood_rt|rt\\.|wait|qfnthunk|par_tiles", z[0])][:a.top] + [("", 0)] * a.top): print("%5.1f%% %-57s | %5.1f%% %s" % (100 * v / T, k[:57], 100 * w / T, m[:70]))
+    for (k, v), (m, w) in zip(S.most_common(a.top), [z for z in I.most_common(a.top + 80) if not re.search(r"[Tt]hread|start|main|blood_rt|std\.rt|wait|qfnthunk|par_tiles", z[0])][:a.top] + [("", 0)] * a.top): print("%5.1f%% %-57s | %5.1f%% %s" % (100 * v / T, k[:57], 100 * w / T, m[:70]))
 sys.exit(bad)
