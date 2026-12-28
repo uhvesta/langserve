@@ -188,7 +188,7 @@ about checking again and about `serve`. "Answers" says whether the change could 
 | 8 | data files: `$ref` checks walk up and search | mended: 3% of kubernetes (not 30%, see below) | small | duplicated work | no |
 | 9 | kept results never written on macOS | 8x to 40x CPU on a re-check | re-check of ruff: 220x as shipped, 5x with them | duplicated work | they go live |
 | 10 | Go in `serve`: follows imports step by step | 39% of `serve` on kubernetes | `serve` only | duplicated work | no |
-| 11 | `serve` checks on one core | 3x the wall time of `check` | `serve` wall only | parallelism | no |
+| 11 | `serve` checks on one core | mended: all cores while nobody types | `serve` wall only | parallelism | no |
 
 ### 1. Rust: `rs_all_named` collects every declaration of a name each time
 - `engine/sem/rust_low.blood:152` over `Index.chain` (`index.blood:357`): a linked list walked into a new `Vec`,
@@ -346,6 +346,28 @@ taken (`blood profile --alloc` was not tried).
 - Other reports on repositories that build, not examined (some trees hold deliberately broken fixtures):
   ruff 7391 errors, cpython 334, kubernetes 55 (without GOROOT), guava 53, hugo 5 and prometheus 5 (with).
 
+## Design: what a kept answer rests on
+What checking a file found is kept, in `serve` and from one `check` to the next. It holds as long as the file's text
+and everything it asked for are the same. That is told by names, not by files (`engine/api.blood`, `outline_of`, `reach`,
+`passes_on`; `engine/syn/file.blood`, `sign`):
+
+- **What others can see of a file** is its outline: for each declared name a digest of its declaration (`Sym.sig`) and how
+  far a change of it goes. A changed body is not in it, so it reaches the file itself and nobody else.
+- **Who is reached** by a changed name: files that mention it. A method also reaches everything if an interface, a
+  Python protocol or an abstract class asks for that name, since a conversion names neither. A type that is made
+  differently reaches everything.
+- **What has no type of its own passes a change on**: `var W = V` changes with `V`, though its text is the same, and
+  whoever uses `W` names only `W`. `passes_on` adds such names until there are no more.
+- **Python**: a check takes the result of a function without annotations as unknown (`Ck.guess` is off), so its body is
+  not in the digest. What does show of a body: the attributes it sets (with the whole function, if they are made of its
+  names), whether it is a generator (`async`), and whether it only ever raises. With `checks = "all"` results are
+  inferred: there an edit counts as one of every such function in the file, and it passes on (`bodies_of`).
+- **Outside the workspace**: each file, listing or tree that was looked at, by its stamp.
+
+A new check that looks at something else of another file has to add it here, with a case in `engine/reach_tests.blood`:
+otherwise it is a stale answer. `python3 tests/same_after_edits.py` looks for these; `python3 tests/perf/again.py`
+measures.
+
 ## Design: answers before the project is read
 What `serve` does today: `initialize` is answered, then everything is found, parsed and entered into the index, and
 only then does the next message get its turn. On kubernetes that is about two seconds.
@@ -369,8 +391,20 @@ early only if nothing that is still unread can change it.
    that notes the gap, hover waits for the project.
 4. **Order of reading** (only worth it after 3): the open file, its directory and what it imports first.
 
-**The background check on all cores** is not in (branch work/perf-fix-serve). Three runs each on a machine that was busy
-otherwise, one core against all: everything is checked in about half the time (cpython 13.0 to 5.7 s, guava 28.1 to 15.2 s,
-hugo 4.2 to 2.5 s) with no more processor time, but hover waits longer meanwhile: the median goes from 5 to 14, 10 to 14
-and 9 to 15 ms, the slowest twentieth from 51 to 100, 108 to 156 and 83 to 131 ms. Letting a message cut in after 10 ms of
-a file instead of 30 did not help. It needs a core that is kept free for whoever asks.
+## Design: hover while the project is checked (`engine/desk.blood`, `cli/app/beside.blood`)
+While the workers of the background check run, nothing they read changes. So one more task answers hover from the same
+state, and nobody has to stop: that is what lets the check use all cores. The rules that keep the answers the same:
+
+- Only when every message before it was dealt with, so an edit is never overtaken. The reader hands the question over
+  itself, and the check does not go on to publish anything until that answer is written.
+- What needs something not loaded yet, Rust (each question reads further) and workflow files (actions may be fetched)
+  gets no answer there: the message rings the bell as all others do, and the check stops for it.
+- After such a ring one core checks until nothing has rung for half a second. The more files are under way, the longer
+  it takes until all have stopped, and who types should not feel that. For the same reason a file gets 10 ms instead
+  of 30 after a ring while all work, and Rust is always checked on one core.
+
+One core with a stop for each hover against this (median, slowest twentieth, all checked): cpython 3.2 to 0.6 ms, 17 to
+19 ms, 8.8 to 3.6 s; guava 4.6 to 0.3 ms, 36 to 22 ms, 10.8 to 5.3 s; hugo 3.3 to 1.0 ms, 42 to 19 ms, 1.7 to 1.5 s.
+Typing without a pause is as before. The first edit after a pause waits longer, 8 to 16 ms in the median on a busy
+machine, since all have to stop. Most memory of `serve`: cpython 140 to 277 MiB, guava 108 to 138, hugo 74 to 81.
+`tests/latency.py --edits` asks after an edit each time, which always rings.

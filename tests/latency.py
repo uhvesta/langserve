@@ -1,17 +1,18 @@
 """How long the editor waits while the whole workspace is checked in the background.
 
-    python3 tests/latency.py PROJECT FILE:LINE:COLUMN BINARY [BINARY ...] [--every MS] [--runs N] [--level LEVEL]
+    python3 tests/latency.py PROJECT FILE:LINE:COLUMN BINARY [BINARY ...] [--every MS] [--runs N] [--level LEVEL] [--edits]
 
 Starts `serve` with an empty cache, asks for hover at the place (all counted from 1) every MS milliseconds
 (default 150) from the first answer until everything is checked, and prints for each binary: the
 times to the file's outline and to the first hover, the median, the 95th of a hundred and the longest wait after it, and when
-everything was checked with how much processor time. The binaries take turns. All must publish the
+everything was checked with how much processor time. With --edits a line is
+added to or taken from the end of the file before each question. The binaries take turns. All must publish the
 same diagnostics and answer every question alike, or it exits 1."""
 import argparse, json, os, resource, shutil, statistics, subprocess, sys, tempfile, threading, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("project"); ap.add_argument("place"); ap.add_argument("tools", nargs="+")
-ap.add_argument("--every", type=float, default=150); ap.add_argument("--runs", type=int, default=2); ap.add_argument("--level", default="balanced")
+ap.add_argument("--every", type=float, default=150); ap.add_argument("--runs", type=int, default=2); ap.add_argument("--level", default="balanced"); ap.add_argument("--edits", action="store_true")
 o = ap.parse_args()
 root = os.path.realpath(o.project)
 rel, line, col = o.place.rsplit(":", 2)
@@ -45,14 +46,16 @@ def once(tool):
 
     threading.Thread(target=read, daemon=True).start()
     uri = "file://" + path
+    with open(path, encoding="utf-8") as f: text = f.read()
     send({"id": 1, "method": "initialize", "params": {"processId": None, "rootUri": "file://" + root, "capabilities": {}}})
     send({"method": "initialized", "params": {}})
-    send({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "x", "version": 1, "text": open(path, encoding="utf-8").read()}}})
+    send({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "x", "version": 1, "text": text}}})
     n = 2
     with got: asked[2] = t0
     send({"id": 2, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": uri}}})
     while "t" not in end:
         n += 1
+        if o.edits and n > 3: send({"method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": n}, "contentChanges": [{"text": text + "\n" * (n % 2)}]}})
         with got: asked[n] = time.perf_counter() if n > 3 else t0
         send({"id": n, "method": "textDocument/hover", "params": {"textDocument": {"uri": uri}, "position": {"line": int(line) - 1, "character": int(col) - 1}}})
         with got:
