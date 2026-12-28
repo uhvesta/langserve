@@ -12,3 +12,15 @@ use a::t;
 use b::t;
 use a::S;
 use b::S; // ERROR defined multiple times
+macro_rules! cfg_never {
+    ($($i:item)*) => {
+        $(#[cfg(any())]
+        $i)*
+    };
+}
+pub mod by_build {
+    pub use super::a::S;
+    cfg_never! {
+        pub use super::b::S;
+    }
+}

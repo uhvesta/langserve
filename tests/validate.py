@@ -89,14 +89,18 @@ if not a.quick:
         with tempfile.TemporaryFile("w+") as out:
             p = subprocess.Popen([b, "check", "--root", d], stdout=out, stderr=subprocess.DEVNULL, env=dict(os.environ, LANGSERVE_NO_CACHE="1"))
             _, _, u = os.wait4(p.pid, 0); out.seek(0)
-            return u.ru_utime, u.ru_maxrss / 1024
+            return u.ru_utime, u.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)  # macOS counts bytes, Linux KiB
+    def costs(d):
+        """Medians of five runs each, old and new by turns: one run's memory varies by a tenth."""
+        got = [(cost(new, d), cost(old, d) if old else (0, 0)) for _ in range(5)]
+        return [sorted(x[i][j] for x in got)[2] for i in (0, 1) for j in (0, 1)]
     heavy, lines = [], []
     for n in repos:
         d = os.path.join(a.oss, n)
         if not os.path.isdir(d): continue
-        t, m = min(cost(new, d) for _ in range(3)); l = "%-10s CPU %6.2f s  memory %5.0f MB" % (n, t, m)
+        t, m, u, k = costs(d); l = "%-10s CPU %6.2f s  memory %5.0f MB" % (n, t, m)
         if old:
-            u, k = min(cost(old, d) for _ in range(3)); l += "   was %6.2f s %5.0f MB" % (u, k)
+            l += "   was %6.2f s %5.0f MB" % (u, k)
             if t > u * 1.1 + 0.05 or m > k * 1.1 + 5: heavy.append(n)
         lines.append(l)
     step("cost", not heavy, "\n".join(lines) + ("\ndearer: " + " ".join(heavy) if heavy else ""))
