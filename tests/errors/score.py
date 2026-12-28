@@ -46,6 +46,17 @@ def java_package(top, d):
     return False
 
 
+# SPEC_DISK_ONLY=1 leaves out the cases that a native test in engine/spec holds too: the merge gate runs those there.
+NATIVE = set()
+if os.environ.get("SPEC_DISK_ONLY") == "1":
+    spec_dir = os.path.join(here, "..", "..", "engine", "spec")
+    for f in os.listdir(spec_dir):
+        if f.endswith("_tests.blood"): NATIVE |= set(re.findall(r'^test "([^"]+)"', open(os.path.join(spec_dir, f)).read(), re.M))
+
+
+def has_twin(top, d): return bool(NATIVE) and os.path.basename(top) + "/" + os.path.relpath(d, top) in NATIVE
+
+
 def projects(top):
     names = sorted(os.listdir(top))
     if any(n.endswith(ENDS) or n in ("Cargo.toml", "go.mod", "src") for n in names if n != "score.py" and n != "verify.py"):
@@ -192,7 +203,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
         for top in tops:
             total, notes = collections.Counter(), []
-            for d, r, n in pool.map(judge, projects(top)):
+            for d, r, n in pool.map(judge, [d for d in projects(top) if not has_twin(top, d)]):
                 total += r
                 notes += ["  %s: %s" % (os.path.relpath(d, top), x) for x in n]
             name = "/".join(top.split("/")[-2:])
