@@ -11,7 +11,7 @@ The loop is one bug, one small native test, one command:
 blood test engine -k "langserve.<lang>/<name>"
 ```
 
-About 3 s after an edit the test reaches, 0.3 s after one it does not. If yours takes longer, mend the test or the code it reaches before you go on: every later loop pays for it.
+About 3 s after an edit the test reaches, 0.3 s after one it does not. Choosing other tests than last time recompiles (about 8-10 s); rerunning the same selection does not. If yours takes longer, mend the test or the code it reaches before you go on: every later loop pays for it.
 
 ## Steps
 1. **Reduce the bug** to the fewest lines that show it, and say what is right: from the language's compiler or its specification, not from our output.
@@ -36,7 +36,7 @@ score.py, parity, sweep, good and builds belong before a submission, not after e
 ## What makes a test fast
 A result is kept until code that the test reaches changes. So a test should reach little, and nothing outside the program.
 - **Call the layer that has the bug.** A parser bug: the parser. A type relation: the relation. Only what needs a project uses `*_case`. Never `Workspace.open`.
-- **No outside world**: no files on disk, processes, clock, environment, network, random numbers or threads. Files are texts in the test, passed as values. `std.sys.MemFs` does not help: a test that can reach it is never kept.
+- **No outside world**: no files on disk, processes, clock, environment, network, random numbers or threads. Files are texts in the test, passed as values. `std.sys.MemFs` does not help: a test that can reach it is HostEffectful, and its result is kept only when the patched compiler is told so (`BLOOD_CACHE_HERMETIC`, for tests that read nothing real).
 
 Why a result is not kept, and the other traps: `.claude/skills/fast-iteration/SKILL.md`.
 - **Library parts are stubs** of the few declarations used (`go_std`, `java_std`), not a JDK or GOROOT.

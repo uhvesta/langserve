@@ -5,7 +5,7 @@ description: How to make and keep the edit, build, test loop fast in any Blood c
 
 # Fast iteration in a Blood codebase
 
-Blood keeps each test's result, keyed by the compiler, the settings and the code that test reaches (its cone). The work is to make results keepable and cones small. Measured on Blood 0.0.25 with the `uhvesta/fast-testing-cache` patch, macOS arm64; tiers may differ elsewhere, so measure.
+Blood keeps each test's result, keyed by the compiler, the settings and the code that test reaches (its cone). The work is to make results keepable and cones small. Measured on Blood 0.0.25 with the `uhvesta/fast-testing-cache` patch, macOS arm64; tiers may differ elsewhere, so measure. A patched build: <https://github.com/uhvesta/blood/releases/tag/v0.0.25-fast.1>.
 
 ## Diagnose a slow codebase
 
@@ -28,13 +28,15 @@ Blood keeps each test's result, keyed by the compiler, the settings and the code
 | Pure | yes | plain code, `Vec.sort`, `Map`, own stateless service, layer with no or integer state |
 | Sandboxed | yes | `provide { std.sys.Clock.Fixed }` |
 | RunDependent | only patched compiler + `BLOOD_CACHE_RUN_DEPENDENT=1` | `Vec.sort_unstable`, raw loads and stores |
-| HostEffectful | never | the effect traps below |
+| HostEffectful | only patched compiler + `BLOOD_CACHE_HERMETIC` | the effect traps below |
+
+`BLOOD_CACHE_HERMETIC` is a comma-separated list of parts of test names (ours: `python/,starlark/`). Their results are kept although HostEffectful: 468 python tests took 0.3 s when unchanged. List only tests that read nothing from the real machine; a result is keyed on code, so one that reads files, clock or environment can keep an outdated pass.
 
 ## Effect traps: symptom, cause, fix
 
 | symptom | cause | fix |
 |---|---|---|
-| test with files "in memory" always runs | `std.sys.MemFs` is HostEffectful | pass texts as values; put the decision in a function that takes them |
+| test with files "in memory" always runs | `std.sys.MemFs` is HostEffectful | pass texts as values, or, if it reads nothing real, list it in `BLOOD_CACHE_HERMETIC` |
 | fixed environment or deterministic tasks, still runs | `std.sys.Env.Fixed`, `std.tasks.Tasks.Deterministic` are HostEffectful | pass the values; test the per-item function, not the parallel driver |
 | your own fake layer, still runs | layer state is `str`, `[u8]` or `Vec` (integer state is fine) | stateless layer (constants, or `match` on the argument), or pass data as parameters |
 | a path the test never takes uses the disk, test always runs | the cone is static: `if has_x { run_in_memfs() }` counts | two helpers; the pure one must not mention the other |
@@ -80,19 +82,21 @@ Failed tests are never kept.
   o=$(grep -l "\"physical_path\":\"$(pwd -P)\"" ~/.cache/blood/v1/ws/*/origin | head -1)
   ls "${o%/origin}"/f*/k2-cache/std/
   ```
-  Missing means std is proved again in this project. Cause (a toolchain bug, being patched): a package outside std declares a trait whose method name std looked up. Seen with the `regex` (private trait `CandidateSink`) and `jsonrpc` (trait `Handler`) packages. Until patched: drop such a dependency if you can. What it costs in time is not measured.
-- Type-checked project work is per worktree: a new one starts cold. Run `blood check` once first (first test run about 8 s instead of about 20 s).
+  Missing means std is proved again in this project. Cause (a toolchain bug, being patched): a package outside std declares a trait whose method name std looked up. Seen with the `regex` (private trait `CandidateSink`) and `jsonrpc` (trait `Handler`) packages. A patch for this gave no measured gain (only test runs were measured), so do not restructure for it.
+- Type-checked project work is per worktree. Branch `work/speedtools` seeds a new one from kept results (`docs/tooling-speed.md`: first `check` 0.5 s instead of 95 s). Without that it starts cold: run `blood check` once first (first test run about 8 s instead of about 20 s).
 - A `--dev` build finds type errors itself; `blood check` before optimised builds.
 - Do not delete stores to "clean up".
+- **Memory.** `MallocLargeCache=0` cut a cold check's peak by 17-24% for 2-5% more CPU. Fewer `BLOOD_JOBS` does not lower the peak. mimalloc used 6-23% more memory.
 
 ## Measure
 
 - Always report: nothing changed, edit reached by the test, edit not reached, cold worktree. One number hides which cache failed.
 - Under load, compare CPU seconds, medians, old and new interleaved. `BLOOD_TEST_PROFILE=1`, `--slowest N` and `--self-profile` show where time goes.
-- Reference from our codebase: reached edit about 21 s to 3.2 s with the patch; identical run 0.3 s; another `-k` selection about 8 s.
+- Reference from our codebase: reached edit about 21 s to 3.2 s with the patch; identical run 0.3 s; another `-k` selection about 8 s. The test cache has a single slot, so a changed selection recompiles; rerunning the same one does not.
 
 ## In langserve
 
 - Binding rules and the gate: `.claude/skills/fast-tests/SKILL.md` and `python3 tests/fast_tests.py`.
 - Worked examples: `Stop` in `engine/sem/ty.blood`; direct runners in `engine/spec/*_direct_tests.blood`; the Java stubs given by name (`java_std_named`, branch `work/native-rest`).
-- Open trap: Python tests (`py_direct_tests.blood`: `py_check` needs `Fs`, run under `MemFs`) and Starlark tests (`star_direct_case` reaches `spec_run`, which provides `MemFs`, `Env.Fixed`, `Tasks.Deterministic`) are HostEffectful and run every time, several hundred cases. `fast_tests.py` would refuse a new one. Candidates, none tried: a narrow own service in `engine/pyt` with a stateless test layer; a stateless host-free `Fs` layer (empty file system); for Starlark, a runner that does not mention `spec_run`. An own `Fs` layer that holds the files as state would not help.
+- Python tests (`py_direct_tests.blood`, under `MemFs`) and Starlark tests (`star_direct_case` reaches `spec_run`, which provides `MemFs`, `Env.Fixed`, `Tasks.Deterministic`) are HostEffectful. Their results are kept only with the patched compiler and `BLOOD_CACHE_HERMETIC="python/,starlark/"`. `fast_tests.py` still asks a new test to be kept.
+- Shared build queue, warm worktrees and tests by what changed (`tools/reaching.py`): `docs/tooling-speed.md` on branch `work/speedtools`.
