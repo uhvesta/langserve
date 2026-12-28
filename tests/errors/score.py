@@ -32,10 +32,21 @@ if os.path.exists(registry):
         with open(f, "w") as out: out.write(text)
 
 
+def java_package(top, d):
+    """Whether the directory `d` is a Java package counted from `top`, which is then one project of several packages."""
+    for base, _, files in os.walk(d):
+        for f in files:
+            if f.endswith(".java"):
+                m = re.search(r"^package ([\w.]+);", open(os.path.join(base, f), encoding="utf-8", errors="replace").read(), re.M)
+                return bool(m) and os.path.relpath(base, top).replace(os.sep, ".") == m[1]
+    return False
+
+
 def projects(top):
     names = sorted(os.listdir(top))
     if any(n.endswith(ENDS) or n in ("Cargo.toml", "go.mod", "src") for n in names if n != "score.py" and n != "verify.py"):
         return [top]
+    if any(java_package(top, os.path.join(top, n)) for n in names if os.path.isdir(os.path.join(top, n))): return [top]
     return [p for n in names if os.path.isdir(os.path.join(top, n)) for p in projects(os.path.join(top, n))]
 
 
