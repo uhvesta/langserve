@@ -140,7 +140,7 @@ def strip_errors(d, errors):
         for i in sorted(n - 1 for g, n in errors if g == f):
             start, end = i, block_end(lines, i) if lines[i].split('//')[0].rstrip().endswith('{') else i
             for j in range(i, -1, -1):
-                if re.match(r'\s*(pub(\([^)]*\))? )?(const |async |unsafe )*fn ', lines[j]):
+                if re.match(r'\s*(#\[[^\]]*\] )?(pub(\([^)]*\))? )?(const |async |unsafe )*fn ', lines[j]):
                     last = block_end(lines, j)
                     if last >= i:
                         start, end = j, last
@@ -213,6 +213,9 @@ def check_defs(d, edition, defs):
         wf, _, wl = want.rpartition(':')
         wf = os.path.normpath(os.path.join(os.path.dirname(f), wf)) if wf else f
         wl = int(wl)
+        if not os.path.isfile(os.path.join(d, wf)):
+            bad.append('%s:%d: marker for `%s` names %s, which is not there' % (f, line, name, wf))
+            continue
         if (f, line, col) in local:
             at = local[(f, line, col)]
             # `let mut $x` in a macro: the name itself was written in the call.
@@ -222,19 +225,24 @@ def check_defs(d, edition, defs):
             if at != (wf, wl):
                 bad.append('%s:%d: `%s` is bound at %s, marker says %s' % (f, line, name, local[(f, line, col)], want))
             continue
-        with tempfile.TemporaryDirectory() as t:
-            c = os.path.join(t, 'c')
-            shutil.copytree(d, c)
-            path = os.path.join(c, wf)
-            lines = open(path).read().split('\n')
-            lines[wl - 1] = '#[deprecated(note = "probe")] ' + lines[wl - 1].lstrip()
-            open(path, 'w').write('\n'.join(lines))
-            diags, _, _ = diagnostics(c)
-            hit = any(s['is_primary'] and s['line_start'] == line and os.path.normpath(s['file_name']) == f
-                      and s['column_start'] <= col < max(s['column_end'], s['column_start'] + 1)
-                      for m, _ in diags if (m.get('code') or {}).get('code') == 'deprecated' for s in m['spans'])
-            if not hit:
-                bad.append('%s:%d: cannot confirm `%s` leads to %s' % (f, line, name, want))
+        # A use of the item warns when it is deprecated; in what a macro writes, only that it is gone, or has
+        # another name, shows.
+        for probe, code in (('#[deprecated(note = "probe")] ', 'deprecated'), ('#[cfg(any())] ', 'E'), (None, 'E')):
+            with tempfile.TemporaryDirectory() as t:
+                c = os.path.join(t, 'c')
+                shutil.copytree(d, c)
+                path = os.path.join(c, wf)
+                lines = open(path).read().split('\n')
+                lines[wl - 1] = probe + lines[wl - 1].lstrip() if probe else re.sub(r'\b%s\b' % re.escape(name), name + '_probe', lines[wl - 1], count=1)
+                open(path, 'w').write('\n'.join(lines))
+                diags, _, _ = diagnostics(c)
+                hit = any(s['is_primary'] and s['line_start'] == line and os.path.normpath(s['file_name']) == f
+                          and s['column_start'] <= col < max(s['column_end'], s['column_start'] + 1)
+                          for m, _ in diags if ((m.get('code') or {}).get('code') or '').startswith(code) for s in m['spans'])
+            if hit:
+                break
+        if not hit:
+            bad.append('%s:%d: cannot confirm `%s` leads to %s' % (f, line, name, want))
     return bad
 
 
