@@ -837,6 +837,9 @@ def compare_names(tool, name, snap, oss, loud, everything):
             if not same and snap["lang"] == "rust" and "{async block@" in want:
                 same = plain("rust", have, True) == plain("rust", want, True)
             k = "unknown" if have in ("", "?", "_") else "same" if same else "different"
+            # A Go type with a part that is not known (`*?` for want of a module) claims nothing wrong
+            # as long as the rest is right.
+            if k == "different" and snap["lang"] == "go" and "?" in have and re.fullmatch(".+".join(re.escape(x) for x in plain("go", have).split("?")), plain("go", want)): k = "unknown"
             # Where pyright itself does not know a part, a difference tells nothing.
             if k != "same" and snap["lang"] == "python" and "Unknown" in plain("python", want): left += 1; continue
             if k == "different" and snap["lang"] == "rust":
