@@ -138,6 +138,14 @@ pub fn Entry.same_as(e: Entry, lang: Lang, text: [u8]) -> bool { e.key != 0 && e
 
 /// Adds a file or replaces what the index knew about it. Returns its number, which is stable.
 pub fn Index.put(mut x: Index, path: str, move file: File, external: bool, move text: Option<Vec<u8>>, version: i64, key: u64) -> u32 {
+    let id = x.enter(path, move file, external, move text, version, key)
+    x.add_rows(id)
+    if x.dead > 100000 && x.dead * 2 > x.names.rows.len() { x.compact() }
+    id
+}
+
+/// `put`, but for the tables.
+priv fn Index.enter(mut x: Index, path: str, move file: File, external: bool, move text: Option<Vec<u8>>, version: i64, key: u64) -> u32 {
     let id: u32 = 0
     let gen: u32 = 1
     if x.by_path.lookup_str(path) is .Some(old) {
@@ -177,8 +185,6 @@ pub fn Index.put(mut x: Index, path: str, move file: File, external: bool, move 
         if gen == 1 || x.files[id.to_u64()].pkg_h != ph { x.pkgs.push_entry(pkg, id) }
         x.files[id.to_u64()].pkg_h = ph
     }
-    x.add_rows(id, gen)
-    if x.dead > 100000 && x.dead * 2 > x.names.rows.len() { x.compact() }
     id
 }
 
@@ -203,33 +209,79 @@ pub fn Index.subdir(x: Index, dir: str, h: u32) -> Option<str> {
 /// Whether `dir` or anything below it holds an indexed file.
 pub fn Index.has_dir(x: Index, dir: str) -> bool { x.dirs.contains_str(dir) || x.kids.contains_str(dir) }
 
-priv fn Index.add_rows(mut x: Index, id: u32, gen: u32) {
-    let n = x.files[id.to_u64()].file.syms.len()
-    let java = x.files[id.to_u64()].file.lang is .Java
-    let ph = x.files[id.to_u64()].pkg_h
-    x.files[id.to_u64()].by_name = name_order(x.files[id.to_u64()].file.syms)
-    x.files[id.to_u64()].bits = name_bits(x.files[id.to_u64()].file.syms)
-    let go = x.files[id.to_u64()].file.lang is .Go
-    let dir = x.files[id.to_u64()].dir
-    for k in 0..x.files[id.to_u64()].file.stores.len() { let h = x.files[id.to_u64()].file.stores[k]; x.stores.add(h, Ref { file: id, sym: 0 }, gen) }
-    for i in 0..n {
-        let s = x.files[id.to_u64()].file.syms[i]
-        let r = Ref { file: id, sym: i.to_u32() }
-        if s.kind == K_CLASS && s.ty.len > 0 && x.files[id.to_u64()].file.lang is .Python {
-            for h in base_names(x.files[id.to_u64()].file.bytes(s.ty)) { x.subs.add(h, r, gen) }
+/// The tables, by number: names, members, Java types, bases, attributes from outside, Go.
+const TABLES: u64 = 6
+
+priv fn Index.swap_table(mut x: Index, k: u64, move t: Table) -> Table {
+    if k == 0 { std.mem.replace(mut x.names, t) } else if k == 1 { std.mem.replace(mut x.members, t) } else if k == 2 { std.mem.replace(mut x.tops, t) }
+    else if k == 3 { std.mem.replace(mut x.subs, t) } else if k == 4 { std.mem.replace(mut x.stores, t) } else { std.mem.replace(mut x.scoped, t) }
+}
+
+/// Adds what file `id` has for table `k`.
+priv fn Index.fill(x: Index, k: u64, mut t: Table, id: u32) {
+    let e = x.files[id.to_u64()]
+    let gen = e.gen
+    let f = e.file
+    let n = f.syms.len()
+    if k < 2 {
+        for i in 0..n {
+            let s = f.syms[i]
+            if s.flags & S_LOCAL != 0 { continue }
+            if k == 0 { t.add(s.h, Ref { file: id, sym: i.to_u32() }, gen) } else if s.own != 0 { t.add(s.own, Ref { file: id, sym: i.to_u32() }, gen) }
         }
-        if s.flags & S_LOCAL != 0 { continue }
-        x.names.add(s.h, r, gen)
-        if s.own != 0 { x.members.add(s.own, r, gen) }
-        if java && s.parent == NONE && is_type_kind(s.kind) { x.tops.add(top_key(ph, s.h), r, gen) }
-        if go {
-            x.scoped.add(scope_key(dir, s.own, s.h), r, gen)
-            if s.flags & S_SAME != 0 && s.parent == NONE {
-                let to = hash(bare(x.files[id.to_u64()].file.bytes(s.ty)))
-                x.scoped.add(scope_key(dir, SAME_OWN, to), r, gen)
-            }
+    } else if k == 2 {
+        if !(f.lang is .Java) { return }
+        for i in 0..n { let s = f.syms[i]; if s.flags & S_LOCAL == 0 && s.parent == NONE && is_type_kind(s.kind) { t.add(top_key(e.pkg_h, s.h), Ref { file: id, sym: i.to_u32() }, gen) } }
+    } else if k == 3 {
+        if !(f.lang is .Python) { return }
+        for i in 0..n { let s = f.syms[i]; if s.kind == K_CLASS && s.ty.len > 0 { for h in base_names(f.bytes(s.ty)) { t.add(h, Ref { file: id, sym: i.to_u32() }, gen) } } }
+    } else if k == 4 {
+        for h in f.stores { t.add(h, Ref { file: id, sym: 0 }, gen) }
+    } else {
+        if !(f.lang is .Go) { return }
+        for i in 0..n {
+            let s = f.syms[i]
+            if s.flags & S_LOCAL != 0 { continue }
+            let r = Ref { file: id, sym: i.to_u32() }
+            t.add(scope_key(e.dir, s.own, s.h), r, gen)
+            if s.flags & S_SAME != 0 && s.parent == NONE { t.add(scope_key(e.dir, SAME_OWN, hash(bare(f.bytes(s.ty)))), r, gen) }
         }
     }
+}
+
+priv fn Index.add_rows(mut x: Index, id: u32) {
+    x.files[id.to_u64()].by_name = name_order(x.files[id.to_u64()].file.syms)
+    x.files[id.to_u64()].bits = name_bits(x.files[id.to_u64()].file.syms)
+    for k in 0..TABLES {
+        let t = x.swap_table(k, Table { heads: [], rows: [] })
+        x.fill(k, mut t, id)
+        let _ = x.swap_table(k, t)
+    }
+}
+
+/// Enters many files that are not there yet, with the same outcome as `put` for one after the
+/// other: each table is made on a core of its own.
+pub fn Index.put_all(mut x: Index, move ps: Vec<Parsed>) needs { std.tasks.Tasks } {
+    let from = x.files.len()
+    for p in move ps {
+        let Parsed { path, file, key, stamp, .. } = move p
+        let _ = x.enter(path, move file, false, .None, stamp, key)
+    }
+    let ids: Vec<u32> = []
+    for i in from..x.files.len() { ids.push(i.to_u32()) }
+    {
+        let y: Index = x
+        let order = std.tasks.par_map_dynamic(ids.view_of(), 64, { i => let ss = y.files[i.to_u64()].file.syms; (name_order(ss), name_bits(ss)) })
+        let i = from
+        for o in move order { let (by, bits) = move o; x.files[i].by_name = by; x.files[i].bits = bits; i += 1 }
+    }
+    let ks: Vec<u64> = []
+    for k in 0..TABLES { ks.push(k) }
+    let y: Index = x
+    let ts = std.tasks.par_map_dynamic(ks.view_of(), 1, { k => let t = Table.new(); for i in 0..y.files.len() { y.fill(k, mut t, i.to_u32()) }; t })
+    let k: u64 = 0
+    for t in move ts { let _ = x.swap_table(k, t); k += 1 }
+    x.dead = 0
 }
 
 fn name_order(syms: [Sym]) -> Vec<u32> {
@@ -349,8 +401,7 @@ priv fn Index.compact(mut x: Index) {
     x.scoped = Table.new()
     x.dead = 0
     for i in 0..x.files.len() {
-        let g = x.files[i].gen
-        x.add_rows(i.to_u32(), g)
+        x.add_rows(i.to_u32())
     }
 }
 
