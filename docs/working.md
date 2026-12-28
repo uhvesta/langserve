@@ -7,6 +7,9 @@ system, and never fall over on failures. Usable as a library, from an editor (LS
 Understanding code: what a name is, what type it has, who uses it, what it calls, and how it can fail. Checking types is a
 means to that, not the aim. When choosing work, ask whether it makes an answer about real code righter, clearer or faster.
 
+It must serve a repository that was just opened (nothing indexed, no other revision to compare with) as well as a change against
+a base: diagnostics, hover, definitions, references, inlay hints and how code fails, all of them, in both. Measure both.
+
 ## Order of work
 1. **The same index as the compiler.** For every name and expression in valid, real code: the same definition, the same uses and the
    same inferred type. Wrong is worse than unknown, unknown is worse than right.
