@@ -46,6 +46,8 @@ pub struct Workspace {
     /// Files affected by changes that `take_changes` has not told yet.
     affected: Set<str> = Set.new()
     affected_all: bool = false
+    /// `Index.proto_edits` when classes were last offered from `.proto` files.
+    pb_seen: u64 = 0
     /// What checking found, for files nothing has touched since, when `track` is on.
     known: Map<u32, Known> = Map.new()
     /// Which build of the program this is; 0 when that is not known, and nothing is kept on disk.
@@ -307,6 +309,7 @@ fn asks_for(f: File, h: u32) -> bool {
 }
 
 priv fn Workspace.touch(mut ws: Workspace, f: u32) {
+    if ws.w.x.proto_made && ws.w.x.files[f.to_u64()].file.lang is .Proto { ws.affected_all = true }
     if ws.w.x.files[f.to_u64()].file.lang is .Starlark { ws.changed_star = true }
     for s in ws.w.schemas { if s.1 == ws.w.x.files[f.to_u64()].path { ws.affected_all = true } }
     let _ = ws.known.remove(f)
@@ -522,6 +525,7 @@ pub fn Workspace.settle<R>(mut ws: Workspace, f: |mut Q| -> R) -> R needs { std.
 
 /// As `settle`, asking again up to `rounds` times.
 pub fn Workspace.settle_long<R>(mut ws: Workspace, rounds: u32, f: |mut Q| -> R) -> R needs { std.sys.Fs } {
+    ws.pb_renew()
     for _round in 0..rounds {
         let q = Q.new(ws.w)
         ws.go_kept.most = ws.w.perf.go_types()
@@ -909,11 +913,12 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
                 if ps.len() == 0 { ws.w.here.insert(d.clone()) }
                 for p in ps { let _ = ws.load_file(p) }
             }
-            .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { ws.put_class(read_class(ws.jars, at)) } }
+            .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { if at >> 32 == PB_JAR { ws.pb_make_java((at & 0xffffffff).to_u32()) } else { ws.put_class(read_class(ws.jars, at)) } } }
             .Jars => {
                 for p in jar_paths(ws.w.proj) { ws.add_jar(Jar.open(p)) }
                 if jdk_image(ws.w.proj) is .Some(m) { for n in JDK_MODULES { ws.add_jar(m.jar(n)) } }
                 ws.w.jars_known = true
+                ws.pb_offer_java()
             }
             .Links(d) => {
                 let names: Vec<str> = []
@@ -1082,7 +1087,7 @@ fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>, bell: Option<view Bel
     let at: Vec<u64> = []
     for n in wants {
         if n is .Class(k) {
-            if !ws.w.tried.contains(n) && ws.w.jar_classes.lookup(k) is .Some(a) { at.push(a) }
+            if !ws.w.tried.contains(n) && ws.w.jar_classes.lookup(k) is .Some(a) { if a >> 32 == PB_JAR { ws.pb_make_java((a & 0xffffffff).to_u32()) } else { at.push(a) } }
             ws.w.tried.insert(n.clone())
         } else if n is .Jars {
             let paths = jar_paths(ws.w.proj)
@@ -1093,6 +1098,7 @@ fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>, bell: Option<view Bel
                 for j in move ms { ws.add_jar(move j) }
             }
             ws.w.jars_known = true
+            ws.pb_offer_java()
             ws.w.tried.insert(n.clone())
         } else { rest.push(n.clone()) }
     }
@@ -1153,6 +1159,45 @@ priv fn read_class(jars: Vec<Jar>, at: u64) -> Class needs { std.sys.Fs } {
     let sc = Scratch.new()
     let file = parse(.Java, src, false, mut sc)
     Class { path: "langserve:/jar/${base_of(j.path)}/$name.java", src, file }
+}
+
+/// Java: the classes that generators would make of `.proto` files, where no source and no library has them, count as those of
+/// one more library.
+priv fn Workspace.pb_offer_java(mut ws: Workspace) {
+    ws.pb_seen = ws.w.x.proto_edits
+    for p in ws.w.x.protos {
+        let e = ws.w.x.files[p.to_u64()]
+        if e.file.size == 0 { continue }
+        for k in pb_java_tops(e.file, e.path) { if !ws.w.jar_classes.contains(k) && ws.w.x.java_tops((k >> 32).to_u32(), (k & 0xffffffff).to_u32()).is_empty() { ws.w.jar_classes.insert(k, (PB_JAR << 32) | p.to_u64()) } }
+    }
+}
+
+/// Puts the classes that would be made of `.proto` file `p` into the index.
+priv fn Workspace.pb_make_java(mut ws: Workspace, p: u32) {
+    let made: Vec<(str, str)> = []
+    { let q = Q.new(ws.w); made = q.pb_java_write(p) }
+    for m in made {
+        let path = "${PB_MADE}$p/${m.0}.java"
+        if ws.w.x.find(path) is .Some(f) { if ws.w.x.files[f.to_u64()].file.size > 0 { continue } }
+        let text: Vec<u8> = std.bytes.of_str(m.1)
+        let sc = Scratch.new()
+        let f = parse(.Java, text, false, mut sc)
+        let _ = ws.w.x.put(path, move f, true, .Some(text), 0, 0)
+    }
+    ws.w.x.proto_made = true
+}
+
+/// Forgets what was made of `.proto` files when one of them is not what it was.
+fn Workspace.pb_renew(mut ws: Workspace) {
+    if ws.pb_seen == ws.w.x.proto_edits || !ws.w.jars_known { return }
+    let paths: Vec<str> = []
+    for e in ws.w.x.files { if e.external && e.file.size > 0 && e.path.starts_with(PB_MADE) { paths.push(e.path.clone()) } }
+    for p in paths { ws.w.x.remove(p) }
+    let ks: Vec<u64> = []
+    for k in ws.w.jar_classes.keys_view() { if (ws.w.jar_classes.lookup(k) ?? 0) >> 32 == PB_JAR { ks.push(k) } }
+    for k in ks { let _ = ws.w.jar_classes.remove(k); let _ = ws.w.tried.remove(.Class(k)) }
+    ws.pb_offer_java()
+    ws.w.unlink()
 }
 
 priv fn Workspace.put_class(mut ws: Workspace, move c: Class) {
@@ -2107,7 +2152,9 @@ pub fn Workspace.symbol_at(mut ws: Workspace, path: str, pos: u32) -> Option<Ref
     }
     if ws.ahead.at(f, pos) is .Some(t) { return if t.target.file == NONE { .None } else { .Some(t.target) } }
     let r = ws.settle({ q => q.use_target(f, pos).0 })
-    if r.file == NONE { .None } else { .Some(r) }
+    if r.file == NONE { return .None }
+    if ws.w.x.pb_unseen(r.file) { return ws.settle({ q => q.pb_above(r) }) }
+    .Some(r)
 }
 
 /// Forgets what was looked for and not found, and reopens the class path, after the project model
