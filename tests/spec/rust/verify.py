@@ -6,7 +6,7 @@ compared with the local types in rustc's MIR, and `//^ def:` markers with HIR re
 a `#[deprecated]` probe added at the definition (items). Everything is built in a temporary directory.
 Usage: verify.py [project ...]
 """
-import json, os, re, shutil, subprocess, sys, tempfile
+import glob, json, os, re, shutil, subprocess, sys, tempfile
 
 sys.dont_write_bytecode = True
 
@@ -18,6 +18,8 @@ UNASKED = 'not asked: '
 
 
 def run(cmd, cwd, env=None):
+    # A stable compiler takes `#![feature(..)]` only when told to.
+    if any('#![feature(' in open(f).read() for f in glob.glob(os.path.join(cwd, '**', '*.rs'), recursive=True)): env = dict(env or {}, RUSTC_BOOTSTRAP='1')
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=300,
                           env=dict(os.environ, **(env or {})))
 
