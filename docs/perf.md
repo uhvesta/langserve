@@ -188,7 +188,7 @@ about checking again and about `serve`. "Answers" says whether the change could 
 | 8 | data files: `$ref` checks walk up and search | mended: 3% of kubernetes (not 30%, see below) | small | duplicated work | no |
 | 9 | kept results never written on macOS | 8x to 40x CPU on a re-check | re-check of ruff: 220x as shipped, 5x with them | duplicated work | they go live |
 | 10 | Go in `serve`: follows imports step by step | 39% of `serve` on kubernetes | `serve` only | duplicated work | no |
-| 11 | `serve` checks on one core | 3x the wall time of `check` | `serve` wall only | parallelism | no |
+| 11 | `serve` checks on one core | mended: all cores while nobody types | `serve` wall only | parallelism | no |
 
 ### 1. Rust: `rs_all_named` collects every declaration of a name each time
 - `engine/sem/rust_low.blood:152` over `Index.chain` (`index.blood:357`): a linked list walked into a new `Vec`,
@@ -369,8 +369,18 @@ early only if nothing that is still unread can change it.
    that notes the gap, hover waits for the project.
 4. **Order of reading** (only worth it after 3): the open file, its directory and what it imports first.
 
-**The background check on all cores** is not in (branch work/perf-fix-serve). Three runs each on a machine that was busy
-otherwise, one core against all: everything is checked in about half the time (cpython 13.0 to 5.7 s, guava 28.1 to 15.2 s,
-hugo 4.2 to 2.5 s) with no more processor time, but hover waits longer meanwhile: the median goes from 5 to 14, 10 to 14
-and 9 to 15 ms, the slowest twentieth from 51 to 100, 108 to 156 and 83 to 131 ms. Letting a message cut in after 10 ms of
-a file instead of 30 did not help. It needs a core that is kept free for whoever asks.
+## Design: hover while the project is checked (`engine/desk.blood`, `cli/app/beside.blood`)
+While the workers of the background check run, nothing they read changes. So one more task answers hover from the same
+state, and nobody has to stop: that is what lets the check use all cores. The rules that keep the answers the same:
+
+- Only when every message before it was dealt with, so an edit is never overtaken. The reader hands the question over
+  itself, and the check does not go on to publish anything until that answer is written.
+- What needs something not loaded yet, Rust (each question reads further) and workflow files (actions may be fetched)
+  gets no answer there: the message rings the bell as all others do, and the check stops for it.
+- After such a ring one core checks until nothing has rung for half a second. The more files are under way, the longer
+  it takes until all have stopped, and who types should not feel that. For the same reason a file gets 10 ms instead
+  of 30 after a ring while all work, and Rust is always checked on one core.
+
+Five runs each, one core with a stop for each hover against this (median, slowest twentieth, all checked): cpython 5.7
+to 0.5 ms, 36 to 23 ms, 13.4 to 6.3 s; guava 5.3 to 0.4 ms, 42 to 28 ms, 10.5 to 5.3 s; hugo 1.8 to 0.9 ms, 81 to 12 ms,
+1.7 s both. `tests/latency.py --edits` asks after an edit each time, which always rings.
