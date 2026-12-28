@@ -27,10 +27,21 @@ Growth, in CPU seconds for sets of crates of aws-emulator (n1, n2: after causes 
 
 There was no hang: cost had a part that grew with the square of the size. Up to 7.4M lines it is a line now.
 
-The whole of aws-emulator (130,359 files with what it leads to) finishes since: 230 s, 974 CPU s, 2.86 GiB,
-on a machine with a load of 28; before, it was stopped after 900 s and 2,116 CPU s without an end. That is 30
-CPU s per million lines and not the 11 of the sets above, so either something still grows or the load of
-the machine tells; no profile of the whole has been taken. Opening takes 7.6 s of it.
+The whole of aws-emulator, 139,020 files with what it leads to, by the causes 6 to 10 below. The output, 138
+errors, is the same in each row. Wall time follows the load of the machine, which others used as well; the
+instructions do not.
+
+| after | G instructions | G cycles | CPU s | wall s | load | memory |
+|---|---|---|---|---|---|---|
+| (before) | 7338 | 3738 | 1289 | 561 | 33 to 124 | 1.96 GiB |
+| 6, 7 | 4161 | 2187 | 766 | 256 | 26 to 37 | 2.56 GiB |
+| 8 | 3773 | 1803 | 625 | 245 | 42 to 59 | 2.56 GiB |
+| 9 | 2494 | 1148 | 396 | 147 | 45 to 49 | 2.55 GiB |
+| 10 | 2160 | 1155 | 409 | 201 | 37 to 42 | 2.18 GiB |
+
+The profiler ran for 150 s of the last row and only for some seconds of the others, so its CPU and wall time
+are too high. That is 12 CPU s per million lines, as in the smaller sets: nothing is known to grow any more.
+The main thread is in the parallel check for 88% of the time, in loading and the survey after it for 8%.
 
 ## What was wrong
 1. `Type::new` went through every function called `new` anywhere (`Index.chain`, 28% of the time at 7.4M
@@ -42,6 +53,17 @@ the machine tells; no profile of the whole has been taken. Opening takes 7.6 s o
    load only what the embedded library's own declarations say is kept: a first version kept every answer
    that lacked nothing, and serde then had false errors in some runs, since a name can lead elsewhere once
    more files are there.
+
+6. Growth again, seen only in the whole of aws-emulator. Whether a declaration has a twin went through all
+   of its name in the repository to use the first 301, and the crate of a file for which something was
+   missing was worked out for each of them, by comparing its path with those of 474 manifests: 91 to 96% of
+   the first 95 seconds.
+7. Every Markdown page compared all names in every directory above it with those of site generators.
+8. An associated name was looked for with each of the 5,256 types whose name may be an alias (93 crates:
+   42 thousand times), and each call asked for 92 functions of traits whether a crate has their file.
+9. One `type Builder = ..` anywhere made the impls of every `Builder` candidates for each call. An impl
+   without a trait has to be in the crate of its type.
+10. After each load, a file that no usual place declares went through all manifests.
 
 ## The budget for 10 s
 10 s is about 90 CPU s, or 350 to 400 G instructions: 11k to 12k per line.
