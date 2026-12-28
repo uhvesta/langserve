@@ -21,6 +21,9 @@ loud = "-v" in sys.argv
 tool = os.path.abspath(args[0])
 ENDS = (".go", ".py", ".pyi", ".rs", ".java", ".c", ".h", ".cpp", ".hpp", ".m", ".mm", ".swift", ".bzl", ".scl", ".bazel", ".tf", ".tofu", ".tfvars", ".hcl", ".md", ".yaml", ".yml", ".tpl", ".json", ".jsonc", ".toml", ".sh", ".bash", ".bats", "BUILD", "WORKSPACE")
 
+# A case says itself what environment it has; one that happens to be active around the run is not it.
+for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "CONDA_PREFIX"): os.environ.pop(name, None)
+
 CACHE = tempfile.mkdtemp(prefix="langserve-score-")
 atexit.register(shutil.rmtree, CACHE, True)
 registry = os.path.join(here, "..", "spec", "bcr.txt")

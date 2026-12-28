@@ -138,6 +138,12 @@ checks = "certain"
 # Default "off". An editor can set it itself: the LSP option `hints.errors`, or a change of settings.
 [hints]
 errors = "calls"
+# Also inferred types of variables and parameter names at calls, and in multi-line method chains
+# and on closures (Rust) the types in between. All default false, and are set the same ways.
+types = true
+parameters = true
+closures = false
+chains = false
 
 # "certain" (default) reports what the Rust type checker finds; "off" leaves that out, for a check
 # that costs less. Hover and definitions are the same. Also the LSP option `rust.checks`.
