@@ -768,6 +768,26 @@ def plain_python(t):
     return re.sub(r"\btype\[Unknown\]", "type", re.sub(r"\s+", "", ordered(t)))
 
 
+def renamed(repo, file, want, told={}):
+    """`want` with each name replaced that `file` gives a class by a plain `name = Class`, or that the
+    files of the same top directory give one and the same class."""
+    if repo not in told:
+        told[repo] = {}
+        for p in sources("python", repo, ""):
+            named = told[repo][p] = collections.defaultdict(set)
+            with open(os.path.join(repo, p), encoding="utf-8", errors="replace") as h:
+                for n, c in re.findall(r"^[ \t]*(\w+) = (?:\w+\.)*([A-Z]\w*)[ \t]*(?:#.*)?$", h.read(), re.M):
+                    if n != c and c not in ("None", "True", "False"): named[n].add(c)
+    out = set()
+    for n in set(re.findall(r"\w+", want)):
+        cs = told[repo].get(file, {}).get(n, ())
+        if not cs:
+            cs = set().union(*(m[n] for p, m in told[repo].items() if n in m and p.split("/")[0] == file.split("/")[0]))
+            if len(cs) > 1: continue
+        for c in cs: out.add(plain_python(re.sub(r"\b%s\b" % n, c, want).replace("|", " | ")))
+    return out
+
+
 def heads(t):
     """The parts of a union without what they hold: `dict[string, list[int] | None] | int` is dict and int."""
     while "[" in t:
@@ -846,6 +866,8 @@ def compare_names(tool, name, snap, oss, loud, everything):
             same = snap["lang"] == "starlark" and set(want.split("|")) <= set(heads(have)) or plain(snap["lang"], have) == plain(snap["lang"], want)
             if not same and snap["lang"] == "rust" and "{async block@" in want:
                 same = plain("rust", have, True) == plain("rust", want, True)
+            # pyright names what `response_class = HTTPResponse` makes by the left name, we by the class.
+            if not same and snap["lang"] == "python" and have not in ("", "?"): same = plain("python", have) in renamed(repo, f, plain("python", want))
             k = "unknown" if have in ("", "?", "_") else "same" if same else "different"
             # A Go type with a part that is not known (`*?` for want of a module) claims nothing wrong
             # as long as the rest is right.
