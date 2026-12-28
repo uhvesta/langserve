@@ -1760,6 +1760,49 @@ priv fn Q.java_params_use_var(mut q: Q, r: Ref) -> bool {
     false
 }
 
+/// Whether `t` has the type parameter at `i` of `of` in it.
+priv fn java_mentions(t: Ty, of: Ref, i: u64) -> bool {
+    if t.k == TY_VAR && t.r == of && t.ptr.to_u64() == i { return true }
+    for a in t.args { if java_mentions(a, of, i) { return true } }
+    false
+}
+
+/// Infers the generic calls among the arguments at `lp` once more where their types came out with
+/// unknown parts, now that the other arguments say what is expected of them: `toSet()` in
+/// `mapping(P::name, toSet())` collects what `P::name` yields.
+priv fn Q.java_again(mut q: Q, cx: Cx, f: Ty, lp: u64, ps: [Ty], mut binds: Vec<Ty>) {
+    if q.nesting > 8 || q.to_given.len() > 4 { return }
+    let y = q.w.x.sym(f.r)
+    let own = Ref { file: f.r.file, sym: y.parent }
+    let args = java_commas(cx.toks, lp + 1, past_group(cx.toks, lp) - 1)
+    for k in 0..args.len() - 1 {
+        let (a, b) = (args[k], args[k + 1] - 1)
+        if k >= ps.len || y.pmax == 255 && k + 1 >= ps.len || a >= b || !is_punct(cx.toks[b - 1], RP) || !has_var(ps[k], f.r) || arg_shape(cx.toks, a, b) != ARG_VALUE { continue }
+        if receiver_start(cx.toks, back_group(cx.toks, b - 1) - 1, .Java) != a || !java_has_unk(q.expr(cx, a, b), 0) { continue }
+        let p = java_subst(ps[k], own, f.args)
+        let to = java_subst(p, f.r, binds)
+        let some = false
+        for t in to.args { if t.known() && t.w != W_MIXED { some = true } }
+        if !some { continue }
+        // Without the caches, which hold what is known without this.
+        q.lam_given.push((NONE, Ty {}))
+        q.to_given.push((a, to))
+        q.nesting += 1
+        let t = q.expr(cx, a, b)
+        q.nesting -= 1
+        let _ = try q.to_given.pop()
+        let _ = try q.lam_given.pop()
+        if t.k != TY_INST { continue }
+        let more: Vec<Ty> = []
+        q.java_unify(p, t, f.r, mut more, 0)
+        for j in 0..more.len() {
+            if !more[j].known() || java_has_unk(more[j], 0) { continue }
+            while binds.len() <= j { binds.push(Ty {}) }
+            if java_has_unk(binds[j], 0) { binds[j] = more[j].clone() }
+        }
+    }
+}
+
 pub fn Q.java_binds(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<Ty> {
     let binds: Vec<Ty> = []
     let y = q.w.x.sym(f.r)
@@ -1808,6 +1851,8 @@ pub fn Q.java_binds(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<Ty> 
         }
     }
     let rerun_mref: u64 = 0
+    // Type parameters that a lambda's result decides, when that is not known.
+    let unknown_result: u64 = 0
     for pass in 0..4u32 {
         if pass == 2 {
             let sa = q.java_self(f.r).args
@@ -1928,6 +1973,7 @@ pub fn Q.java_binds(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<Ty> 
                     }
                 }
                 if !skip_unify { q.java_unify(r, got, f.r, mut binds, 0) }
+                if !got.known() { for j in 0..q.java_self(f.r).args.len() { if j < 64 && java_mentions(r, f.r, j) { unknown_result |= 1u64 << j } } }
                 if pass == 1 && shape == ARG_METHOD && (java_has_unk(got, 0) || java_has_unk(java_subst(r, f.r, binds), 0)) {
                     rerun_mref |= 1u64 << k
                 }
@@ -2141,6 +2187,7 @@ pub fn Q.java_binds(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<Ty> 
             let fps = q.java_params_of(f.r)
             for j in 0..self_args.len() {
                 if j < binds.len() && binds[j].known() { continue }
+                if j < 64 && unknown_result & (1u64 << j) != 0 { continue }
                 let bs = q.java_bounds(self_args[j])
                 let fill = obj.clone()
                 if bs.len() > 0 && bs[0].k == TY_INST && !q.is_java(bs[0], JV_OBJECT) {
@@ -2197,6 +2244,7 @@ pub fn Q.java_binds(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<Ty> 
                 let (fts, _fsure) = q.java_throws(f.r)
                 for j in 0..sa2.len() {
                     if j < binds.len() && binds[j].known() { continue }
+                    if j < 64 && unknown_result & (1u64 << j) != 0 { continue }
                     let bs = q.java_bounds(sa2[j])
                     if bs.len() == 1 && bs[0].k == TY_INST && !java_is_obj_ref(bs[0], q.w.x) {
                         let is_thrown = false
@@ -2670,9 +2718,11 @@ pub fn Q.java_body_ty(mut q: Q, cx: Cx, a: u64, b: u64, shape: u8, given: Option
     }
     let res = Ty {}
     if !is_punct(cx.toks[i + 1], LC) {
-        res = q.expr(cx, i + 1, b)
+        res = if open { q.java_open_ty(cx, i + 1, b) } else { q.expr(cx, i + 1, b) }
     } else {
-        // A block: its first `return` that is known.
+        // A block: its first `return` that is known; `null` when it returns nothing else.
+        let nul = Ty {}
+        let unk = false
         let e = past_group(cx.toks, i + 1)
         let k = i + 2
         while k + 1 < e {
@@ -2681,13 +2731,15 @@ pub fn Q.java_body_ty(mut q: Q, cx: Cx, a: u64, b: u64, shape: u8, given: Option
             if t.kind == T_IDENT && t.h == FX_RETURN {
                 let z = k + 1
                 while z < e && !is_punct(cx.toks[z], SEMI) { z = if is_open(cx.toks[z]) { past_group(cx.toks, z) } else { z + 1 } }
-                let r = q.expr(cx, k + 1, z)
+                let r = if open { q.java_open_ty(cx, k + 1, z) } else { q.expr(cx, k + 1, z) }
                 if r.known() && !r.is_b("null") { res = r; break }
+                if r.known() { nul = r } else { unk = true }
                 k = z
                 continue
             }
             k += 1
         }
+        if !res.known() && !unk { res = nul }
     }
     q.lam_given.truncate(mark)
     res
