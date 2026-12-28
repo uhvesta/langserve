@@ -274,7 +274,6 @@ about checking again and about `serve`. "Answers" says whether the change could 
 - Change: ask the system for the path of the running program.
 - Answers: kept results become live on macOS, so `tests/same_after_edits.py` must pass there first (today it exits
   at once). A file named like the first argument is stamped in place of the program.
-- Open: cpython reuses nothing even with the shim, though `.kept` is written and its `base` and names are stable.
 
 ### 10. Go in `serve`: the imports are followed again in small steps
 - `engine/api.blood:638` `follow` makes a new `Q` for each run of 64 files, and `serve` calls it for each step of at
@@ -345,6 +344,48 @@ taken (`blood profile --alloc` was not tried).
   (`hugo/cache/dynacache/dynacache_test.go:173`, `prometheus/promql/engine.go:1183`) end in `panic(...)`.
 - Other reports on repositories that build, not examined (some trees hold deliberately broken fixtures):
   ruff 7391 errors, cpython 334, kubernetes 55 (without GOROOT), guava 53, hugo 5 and prometheus 5 (with).
+
+## Design: what a kept answer rests on
+What checking a file found is kept, in `serve` and from one `check` to the next. It holds as long as the file's text
+and everything it asked for are the same. That is told by names, not by files (`engine/api.blood`, `outline_of`, `reach`,
+`passes_on`; `engine/syn/file.blood`, `sign`):
+
+- **What others can see of a file** is its outline: for each declared name a digest of its declaration (`Sym.sig`) and how
+  far a change of it goes. A changed body is not in it, so it reaches the file itself and nobody else.
+- **Who is reached** by a changed name: files that mention it. A method also reaches everything if an interface, a
+  Python protocol or an abstract class asks for that name, since a conversion names neither. A type that is made
+  differently reaches everything.
+- **What has no type of its own passes a change on**: `var W = V` changes with `V`, though its text is the same, and
+  whoever uses `W` names only `W`. `passes_on` adds such names until there are no more.
+- **Python**: a check takes the result of a function without annotations as unknown (`Ck.guess` is off), so its body is
+  not in the digest. What does show of a body: the attributes it sets (with the whole function, if they are made of its
+  names), whether it is a generator (`async`), and whether it only ever raises. With `checks = "all"` results are
+  inferred: there an edit counts as one of every such function in the file, and it passes on (`bodies_of`).
+- **Outside the workspace**: each file, listing or tree that was looked at, by its stamp.
+
+A new check that looks at something else of another file has to add it here, with a case in `engine/reach_tests.blood`:
+otherwise it is a stale answer. `python3 tests/same_after_edits.py` looks for these; `python3 tests/perf/again.py`
+measures.
+
+`check` again with kept results, processor cycles as a share of a first check, before and after (2026-12-28; a body
+means a function many files use, a method there, or a leaf file):
+
+| | nothing | a body | a signature |
+|---|---|---|---|
+| cpython | 4 → 5% | 94-97 → 6% | 97 → 95% |
+| django | 12 → 12% | 19-105 → 15-22% | 21 → 107% |
+| guava | 2% | 7% | 33% |
+| kubernetes | 16% | 19-23 → 19-22% | 31 → 28% |
+| tokio | 3% | 6-8% | 9% |
+| ruff | 4 → 5% | 6-7% (before: not measured) | 12% |
+
+django's signature got dearer because the old answer could be stale: the function is handed on as a value, and what is
+made of it changes too. With nothing changed, what is left is mostly the system: each directory is opened and listed
+and each file is looked at once.
+
+In `serve`, after a save (processor seconds): a body costs at most 0.12 s on all six in source mode. Before, it cost
+cpython 3.2-7.2 s and django up to 2.7 s. A signature still costs cpython 6.7 s and django 2.9 s, about an open. In
+auto mode a body costs django up to 0.1 s and ruff 0.6-2.3 s.
 
 ## Design: answers before the project is read
 What `serve` does today: `initialize` is answered, then everything is found, parsed and entered into the index, and
