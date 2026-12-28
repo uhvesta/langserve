@@ -1,7 +1,7 @@
 from old.identity import Credential
 from older.identity import Credential as Other
-from old.core.missing import X  # ERROR!
-from older.core.missing import Y  # ERROR!
+from old.core.certificate import X
+from older.core.certificate import Y
 from own.missing import Z  # ERROR!
 from own.data.missing import W  # ERROR!
 

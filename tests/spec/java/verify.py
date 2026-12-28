@@ -2,6 +2,9 @@
 """Compiles every case with javac and compares its errors, types and definitions with the markers.
 
 Usage: verify.py [case-directory-name ...]
+
+`absent.txt` in a case holds sources of a library that langserve is not given, each after a line `== path.java`:
+javac sees them. A `maven.compiler.release` in its pom.xml is the release javac compiles for.
 """
 import os, re, subprocess, sys, tempfile
 
@@ -23,17 +26,19 @@ import java.util.*;
 public class Driver {
     // argv: a plan file with "case|<dir>|<out>", "src|<relative>", "ask|<relative>|<line>|<column>" lines
     public static void main(String[] args) throws Exception {
-        String dir = null, out = null;
+        String dir = null, out = null, lib = "", release = "";
         List<String> sources = new ArrayList<>(), queries = new ArrayList<>();
         List<String> plan = new ArrayList<>(Files.readAllLines(Path.of(args[0])));
         plan.add("case|.|.");
         for (String line : plan) {
             String[] p = line.split("\\|", 2);
             if (p[0].equals("case")) {
-                if (dir != null) run(dir, out, sources, queries);
-                String[] d = p[1].split("\\|");
+                if (dir != null) run(dir, out, lib, release, sources, queries);
+                String[] d = p[1].split("\\|", -1);
                 dir = d[0];
                 out = d[1];
+                lib = d.length > 2 ? d[2] : "";
+                release = d.length > 3 ? d[3] : "";
                 sources.clear();
                 queries.clear();
             } else if (p[0].equals("src")) sources.add(p[1]);
@@ -41,13 +46,16 @@ public class Driver {
         }
     }
 
-    static void run(String dir, String out, List<String> sources, List<String> queries) throws Exception {
+    static void run(String dir, String out, String lib, String release, List<String> sources, List<String> queries) throws Exception {
         System.out.println("case|" + dir);
         var compiler = ToolProvider.getSystemJavaCompiler();
         var files = compiler.getStandardFileManager(null, Locale.ROOT, null);
         List<File> paths = new ArrayList<>();
         for (String s : sources) paths.add(new File(dir, s));
-        var options = List.of("-Xmaxerrs", "1000", "-proc:none", "-encoding", "utf-8", "-d", out);
+        var options = new ArrayList<>(List.of("-Xmaxerrs", "1000", "-proc:none", "-encoding", "utf-8", "-d", out));
+        var plain = new ArrayList<>(List.of("-proc:none"));
+        if (!lib.isEmpty()) { options.addAll(List.of("-sourcepath", lib)); plain.addAll(List.of("-sourcepath", lib)); }
+        if (!release.isEmpty()) { options.addAll(List.of("--release", release)); plain.addAll(List.of("--release", release)); }
         DiagnosticListener<JavaFileObject> report = d -> {
             if (d.getKind() != Diagnostic.Kind.ERROR) return;
             String file = d.getSource() == null ? "" : d.getSource().getName().substring(dir.length() + 1);
@@ -59,7 +67,7 @@ public class Driver {
         compiler.getTask(sink, files, report, options, null, files.getJavaFileObjectsFromFiles(paths)).call();
         if (queries.isEmpty()) return;
         // a second, attribution-only pass for types and declarations
-        var task = (JavacTask) compiler.getTask(sink, files, d -> {}, List.of("-proc:none"), null,
+        var task = (JavacTask) compiler.getTask(sink, files, d -> {}, plain, null,
                 files.getJavaFileObjectsFromFiles(paths));
         List<CompilationUnitTree> all = new ArrayList<>();
         task.parse().forEach(all::add);
@@ -118,6 +126,26 @@ def sources(case):
     for base, _, names in os.walk(case):
         found += [os.path.relpath(os.path.join(base, n), case) for n in names if n.endswith(".java")]
     return sorted(found)
+
+
+def absent(case, to):
+    """Writes the library in `absent.txt` below `to`; empty when there is none."""
+    path = os.path.join(case, "absent.txt")
+    if not os.path.exists(path):
+        return ""
+    with open(path, encoding="utf-8") as fh:
+        for part in ("\n" + fh.read()).split("\n== ")[1:]:
+            name, _, text = part.partition("\n")
+            os.makedirs(os.path.dirname(os.path.join(to, name)), exist_ok=True)
+            with open(os.path.join(to, name), "w") as out:
+                out.write(text)
+    return to
+
+
+def release(case):
+    path = os.path.join(case, "pom.xml")
+    m = os.path.exists(path) and re.search(r"<maven.compiler.release>(\d+)<", open(path, encoding="utf-8").read())
+    return m[1] if m else ""
 
 
 def markers(case, files):
@@ -185,7 +213,8 @@ def main():
             wanted[case] = markers(case, files)
             errors, types, defs = wanted[case]
             totals = [a + b for a, b in zip(totals, map(len, wanted[case]))]
-            plan.append(f"case|{case}|{os.path.join(tmp, 'out', str(index))}")
+            plan.append(f"case|{case}|{os.path.join(tmp, 'out', str(index))}"
+                        f"|{absent(case, os.path.join(tmp, 'lib', str(index)))}|{release(case)}")
             plan += [f"src|{f}" for f in files]
             plan += sorted({f"ask|{f}|{n}|{c}" for f, n, c, _ in types + defs})
         with open(os.path.join(tmp, "plan"), "w") as fh:
