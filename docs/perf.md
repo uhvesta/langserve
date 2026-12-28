@@ -274,7 +274,6 @@ about checking again and about `serve`. "Answers" says whether the change could 
 - Change: ask the system for the path of the running program.
 - Answers: kept results become live on macOS, so `tests/same_after_edits.py` must pass there first (today it exits
   at once). A file named like the first argument is stamped in place of the program.
-- Open: cpython reuses nothing even with the shim, though `.kept` is written and its `base` and names are stable.
 
 ### 10. Go in `serve`: the imports are followed again in small steps
 - `engine/api.blood:638` `follow` makes a new `Q` for each run of 64 files, and `serve` calls it for each step of at
@@ -367,6 +366,26 @@ and everything it asked for are the same. That is told by names, not by files (`
 A new check that looks at something else of another file has to add it here, with a case in `engine/reach_tests.blood`:
 otherwise it is a stale answer. `python3 tests/same_after_edits.py` looks for these; `python3 tests/perf/again.py`
 measures.
+
+`check` again with kept results, processor cycles as a share of a first check, before and after (2026-12-28; a body
+means a function many files use, a method there, or a leaf file):
+
+| | nothing | a body | a signature |
+|---|---|---|---|
+| cpython | 4 → 5% | 94-97 → 6% | 97 → 95% |
+| django | 12 → 12% | 19-105 → 15-22% | 21 → 107% |
+| guava | 2% | 7% | 33% |
+| kubernetes | 16% | 19-23 → 19-22% | 31 → 28% |
+| tokio | 3% | 6-8% | 9% |
+| ruff | 4 → 5% | 6-7% (before: not measured) | 12% |
+
+django's signature got dearer because the old answer could be stale: the function is handed on as a value, and what is
+made of it changes too. With nothing changed, what is left is mostly the system: each directory is opened and listed
+and each file is looked at once.
+
+In `serve`, after a save (processor seconds): a body costs at most 0.12 s on all six in source mode. Before, it cost
+cpython 3.2-7.2 s and django up to 2.7 s. A signature still costs cpython 6.7 s and django 2.9 s, about an open. In
+auto mode a body costs django up to 0.1 s and ruff 0.6-2.3 s.
 
 ## Design: answers before the project is read
 What `serve` does today: `initialize` is answered, then everything is found, parsed and entered into the index, and
