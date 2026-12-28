@@ -36,6 +36,8 @@ class Main {
 
     static void take(Ref r) {}
 
+    static void any(Element e) {}
+
     void ok(Ref r, Ref[] a, Ref[] b, Base base, boolean flag) {
         update(r, e -> { take(e); });
         Integer n = update(r, e -> take(e));
@@ -43,6 +45,7 @@ class Main {
         Object[] d = add(base.hashCode() > 0 ? a : b, flag);
         walk(r, "", r);
         Object[] e = add(base.all(), flag);
+        give(base.self(), x -> { any(x); });
     }
 
     static Integer give(Context c, Consumer<Updater> u) { return 1; }
