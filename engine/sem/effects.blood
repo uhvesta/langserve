@@ -27,6 +27,8 @@ pub struct Effects {
     pub panics: Vec<Thrown>
     /// Calls that could not be followed. When positive, `throws` may be incomplete.
     pub unknown: u32
+    /// Calls whose panics are not known: no body to read, or too far away.
+    pub open: u32 = 0
 }
 
 pub fn Effects.none() -> Effects { Effects { throws: [], panics: [], unknown: 0 } }
@@ -653,40 +655,15 @@ priv fn Q.go_fx(mut q: Q, d: Doc, y: Sym, a: u64, h: u64, b: u64, depth: u32, mu
         return
     }
     let _ = a
-    let recovered = false
-    let defer_panics: Vec<Thrown> = []
+    let _ = q.go_leaves(d, h, b, mut e.panics)
     let i = h
     while i + 1 < b {
         let t = d.toks[i]
         if t.kind == T_IDENT && t.h == GO_FUNC && is_punct(d.toks[i + 1], LP) {
             let z = go_type_end(d.toks, i, b)
             if is_punct(d.toks[z], LC) {
-                let end = past_group(d.toks, z)
-                if i > h && d.toks[i - 1].kind == T_IDENT && d.toks[i - 1].h == hash(b"defer") {
-                    let k = z + 1
-                    while k + 1 < end {
-                        let dt = d.toks[k]
-                        if dt.kind == T_IDENT && dt.h == GO_FUNC && is_punct(d.toks[k + 1], LP) {
-                            let dz = go_type_end(d.toks, k, end)
-                            if is_punct(d.toks[dz], LC) { k = past_group(d.toks, dz); continue }
-                        }
-                        if dt.kind == T_IDENT && dt.h == hash(b"recover") && is_punct(d.toks[k + 1], LP) { recovered = true }
-                        if dt.kind == T_IDENT && dt.h == FX_PANIC && is_punct(d.toks[k + 1], LP) { add(mut defer_panics, Thrown { name: "panic", note: first_str(d, k + 1), file: d.file, at: dt.at }) }
-                        k += 1
-                    }
-                }
-                i = end
+                i = past_group(d.toks, z)
                 continue
-            }
-        }
-        if t.kind == T_IDENT && t.h == hash(b"recover") && is_punct(d.toks[i + 1], LP) && i > h && d.toks[i - 1].kind == T_IDENT && d.toks[i - 1].h == hash(b"defer") { recovered = true }
-        if t.kind == T_IDENT && t.h == FX_PANIC && is_punct(d.toks[i + 1], LP) { add(mut e.panics, Thrown { name: "panic", note: first_str(d, i + 1), file: d.file, at: t.at }) }
-        if t.kind == T_IDENT && is_punct(d.toks[i + 1], LP) && i >= h + 2 && is_punct(d.toks[i - 1], DOT) && d.toks[i - 2].kind == T_IDENT {
-            let pkg = d.toks[i - 2].h
-            if pkg == hash(b"log") && (t.h == hash(b"Fatal") || t.h == hash(b"Fatalf") || t.h == hash(b"Fatalln")) {
-                add(mut e.panics, Thrown { name: "log.${d.tok_text(i)}", note: first_str(d, i + 1), file: d.file, at: t.at })
-            } else if pkg == hash(b"os") && t.h == hash(b"Exit") {
-                add(mut e.panics, Thrown { name: "os.Exit", note: "", file: d.file, at: t.at })
             }
         }
         if fails && t.kind == T_IDENT && t.h == FX_RETURN {
@@ -702,10 +679,138 @@ priv fn Q.go_fx(mut q: Q, d: Doc, y: Sym, a: u64, h: u64, b: u64, depth: u32, mu
         }
         i += 1
     }
-    if recovered { e.panics = [] }
-    for dp in defer_panics { add(mut e.panics, dp.clone()) }
     if fails && e.throws.len() == 0 && e.unknown == 0 { return }
     if fails && tail != "error" && e.throws.len() == 0 { e.throws.push(Thrown { name: tail, file: d.file, at: y.at, declared: true }) }
+}
+
+/// Where Go code leaves without returning: the panics and exits written in `[h, b)` go to `out`, the
+/// names of its calls come back. A function literal counts where it is called or deferred on the spot;
+/// what is recovered does not leave.
+priv fn Q.go_leaves(mut q: Q, d: Doc, h: u64, b: u64, mut out: Vec<Thrown>) -> Vec<u64> {
+    let panics: Vec<Thrown> = []
+    let late: Vec<Thrown> = []
+    let calls: Vec<u64> = []
+    let late_calls: Vec<u64> = []
+    let recovered = false
+    let i = h
+    while i + 1 < b {
+        let t = d.toks[i]
+        let deferred = i > h && d.toks[i - 1].kind == T_IDENT && d.toks[i - 1].h == hash(b"defer")
+        if t.kind == T_IDENT && t.h == GO_FUNC && is_punct(d.toks[i + 1], LP) {
+            let z = go_type_end(d.toks, i, b)
+            if is_punct(d.toks[z], LC) {
+                let end = past_group(d.toks, z)
+                let started = i > h && d.toks[i - 1].kind == T_IDENT && d.toks[i - 1].h == hash(b"go")
+                if !started && end < b && is_punct(d.toks[end], LP) {
+                    if deferred {
+                        late_calls.append_move(q.go_leaves(d, z, end, mut late))
+                        if go_recovers(d, z, end) { recovered = true }
+                    } else { calls.append_move(q.go_leaves(d, z, end, mut panics)) }
+                }
+                i = end
+                continue
+            }
+        }
+        // `f(`, `f[int](`, and `f()(`, whose function nobody names.
+        if is_punct(t, LP) && i > h {
+            let n = i - 1
+            let prev = d.toks[n]
+            if is_punct(prev, RB) { n = back_group(d.toks, n); if n > h { n -= 1 } }
+            else if is_punct(prev, RP) && prev.end == t.at {
+                let o = back_group(d.toks, n)
+                if !is_punct(d.toks[o + 1], STAR) { calls.push(i) }
+                i += 1
+                continue
+            }
+            let c = d.toks[n]
+            if c.kind == T_IDENT && !is_keyword(d.lang, c.h) {
+                let bare = !is_punct(d.toks[n - 1], DOT)
+                let started = n > h && d.toks[n - 1].kind == T_IDENT && d.toks[n - 1].h == hash(b"go")
+                let pkg = if !bare && n >= h + 2 && d.toks[n - 2].kind == T_IDENT { d.toks[n - 2].h } else { 0 }
+                q.fuel = 4000
+                if bare && c.h == hash(b"recover") {
+                    if n > h && d.toks[n - 1].kind == T_IDENT && d.toks[n - 1].h == hash(b"defer") { recovered = true }
+                } else if bare && c.h == FX_PANIC && q.at(d, n).def != DEF_SYM {
+                    let th = Thrown { name: "panic", note: first_str(d, i), file: d.file, at: c.at }
+                    if n > h && d.toks[n - 1].kind == T_IDENT && d.toks[n - 1].h == hash(b"defer") { add(mut late, th) } else { add(mut panics, th) }
+                } else if pkg == hash(b"log") && (c.h == hash(b"Fatal") || c.h == hash(b"Fatalf") || c.h == hash(b"Fatalln")) {
+                    add(mut panics, Thrown { name: "log.${d.tok_text(n)}", note: first_str(d, i), file: d.file, at: c.at })
+                } else if pkg == hash(b"os") && c.h == hash(b"Exit") {
+                    add(mut panics, Thrown { name: "os.Exit", note: "", file: d.file, at: c.at })
+                } else if !started { calls.push(n) }
+            }
+        }
+        i += 1
+    }
+    // Leaving the process cannot be recovered from; what a panic interrupts can.
+    for p in panics { if !recovered || p.name != "panic" { add(mut out, p.clone()) } }
+    for p in late { add(mut out, p.clone()) }
+    if recovered { calls = [] }
+    calls.append_move(late_calls)
+    calls
+}
+
+/// Whether the function literal's body `[z, end)` calls `recover` itself.
+priv fn go_recovers(d: Doc, z: u64, end: u64) -> bool {
+    let k = z + 1
+    while k + 1 < end {
+        let t = d.toks[k]
+        if t.kind == T_IDENT && t.h == GO_FUNC && is_punct(d.toks[k + 1], LP) {
+            let dz = go_type_end(d.toks, k, end)
+            if is_punct(d.toks[dz], LC) { k = past_group(d.toks, dz); continue }
+        }
+        if t.kind == T_IDENT && t.h == hash(b"recover") && is_punct(d.toks[k + 1], LP) { return true }
+        k += 1
+    }
+    false
+}
+
+/// How many calls into a library are followed: what lies deeper guards the library against itself.
+const GO_LIB_HOPS: u32 = 2
+
+priv struct GoStep { r: Ref, hops: u32, lib: u32, via: str, at: u32 }
+
+/// Adds the panics that reach Go function `r` from the functions it calls, `depth` calls away and in
+/// at most `most` functions, and counts the calls that could not be followed.
+pub fn Q.go_panics(mut q: Q, r: Ref, depth: u32, most: u64, mut e: Effects) {
+    let seen: Set<Ref> = Set.new()
+    seen.insert(r)
+    let todo: Vec<GoStep> = [GoStep { r, hops: 0, lib: 0, via: "", at: 0 }]
+    let i: u64 = 0
+    while i < todo.len() {
+        let s = todo[i].clone()
+        i += 1
+        if i > most { e.open += (todo.len() - i + 1).to_u32(); return }
+        let d = q.take_doc(s.r.file) ?? { e.open += 1; continue }
+        let y = d.f.syms[s.r.sym.to_u64()]
+        let b = d.tok_at(y.end)
+        while b > 0 && d.toks[b].at >= y.end { b -= 1 }
+        b += 1
+        let h = d.tok_at(y.at)
+        while h < b && d.toks[h].at < y.head { h += 1 }
+        if h >= b || !is_punct(d.toks[h], LC) { e.open += 1; q.docs.insert(s.r.file, move d); continue }
+        let own: Vec<Thrown> = []
+        let calls = q.go_leaves(d, h, b, mut own)
+        if s.hops > 0 { for t in own {
+            let note = if t.note == "" { "via ${s.via}()" } else { "${t.note} via ${s.via}()" }
+            add(mut e.panics, Thrown { name: t.name.clone(), note, file: r.file, at: s.at })
+        } }
+        for n in calls {
+            if !(d.toks[n].kind == T_IDENT) { e.open += 1; continue }
+            q.fuel = 4000
+            let hit = q.at(d, n)
+            if hit.def == DEF_BUILTIN { continue }
+            if hit.def != DEF_SYM { e.open += 1; continue }
+            let k = q.w.x.sym(hit.r).kind
+            if is_type_kind(k) { continue }
+            if !is_callable(k) { e.open += 1; continue }
+            if !seen.insert(hit.r) { continue }
+            let lib = if q.w.x.files[hit.r.file.to_u64()].external { s.lib + 1 } else { s.lib }
+            if s.hops >= depth || lib > GO_LIB_HOPS { e.open += 1; continue }
+            todo.push(GoStep { r: hit.r, hops: s.hops + 1, lib, via: if s.hops == 0 { d.tok_text(n) } else { s.via.clone() }, at: if s.hops == 0 { d.toks[n].at } else { s.at } })
+        }
+        q.docs.insert(s.r.file, move d)
+    }
 }
 
 priv fn go_w_verbs(msg: str) -> Vec<bool> {
@@ -947,8 +1052,9 @@ pub fn Effects.show(e: Effects, lang: Lang) -> str {
         o.push("may panic:")
         for t in e.panics {
             o.push("\n  ${t.name}")
-            if t.note != "" { o.push(": ${t.note}") }
+            if t.note != "" { o.push(if t.note.starts_with("via ") { " ${t.note}" } else { ": ${t.note}" }) }
         }
+        if e.open > 0 { o.push("\n  ... may also fail otherwise: ${e.open} call(s) could not be followed") }
     }
     o
 }
