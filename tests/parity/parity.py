@@ -810,12 +810,29 @@ def run_timed(cmd, env):
         return out_f.read(), err_f.read(), p.returncode, elapsed, rss_mib
 
 
+# Snapshots taken with another library than the released one, by the toolchain that has it. These four
+# were recorded with a Rust 1.100.0 whose core/src/iter/traits/iterator.rs is that of rust-lang/rust commit
+# 31922ed41: all 1649 rows that lead into the file fit it, and lie up to 14 lines further on in the release.
+# `1.100.0-parity` is the library of 1.100.0 with that one file; its sources are all that is needed.
+RUSTUP = os.path.expanduser("~/.cache/langserve-tools/rustup")
+RUST_LIBRARY = {"names-rust-%s-1.json.gz" % s: "1.100.0-parity" for s in ("clap", "ripgrep", "serde", "tokio")}
+
+
+def library_of(name):
+    """What to set for the server to read the library that snapshot `name` was recorded with."""
+    tc = RUST_LIBRARY.get(name)
+    if not tc: return {}
+    if os.path.isdir(os.path.join(RUSTUP, "toolchains", tc, "lib/rustlib/src/rust/library")): return {"RUSTUP_HOME": RUSTUP, "RUSTUP_TOOLCHAIN": tc}
+    print("%s: recorded with the library %s, which is not in %s: definitions in iterator.rs will differ" % (name, tc, RUSTUP))
+    return {}
+
+
 def compare_names(tool, name, snap, oss, loud, everything):
     repo = os.path.realpath(os.path.join(oss, snap.get("dir") or os.path.basename(snap["url"]).removesuffix(".git")))
     if run(["git", "rev-parse", "HEAD"], repo)[0].strip() != snap["commit"]: print("%s needs %s at %s" % (name, repo, snap["commit"][:10])); return
     with tempfile.NamedTemporaryFile("w") as f:
         f.write("\n".join(repo + "/" + p for p in snap["names"])); f.flush()
-        stdout, stderr, rc, elapsed, rss_mb = run_timed([tool, "trace", "@" + f.name, "--root", repo, "--mode", "source"], {**os.environ, "LANGSERVE_NO_CACHE": "1"})
+        stdout, stderr, rc, elapsed, rss_mb = run_timed([tool, "trace", "@" + f.name, "--root", repo, "--mode", "source"], {**os.environ, **library_of(name), "LANGSERVE_NO_CACHE": "1"})
     if rc not in (0, 1): print("%s exit %d %s" % (name, rc, stderr[-200:])); return
     ours, texts = {}, {}
     def line(p, at):
