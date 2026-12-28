@@ -142,6 +142,8 @@ Three counts are out of proportion:
 
 - **Candidates of a name.** A `Type::f` looks at 79 functions (diesel: 52) and a method call tries 16
   (diesel: 10) to find one. In the 31 crates trying them is 13% of the time and `Type::f` 7%.
+  Since then functions that take `&A` are passed by for a `&B` before their impl is instantiated: 125.4 ->
+  120.3 G in the 31 crates, ruff 84.1 -> 82.4, diesel 55.7 -> 55.3, tokio the same.
 - **Questions about traits in diesel**: 973k for 112k methods and bounds, since each impl tried asks for its
   own bounds. Of the questions put to the solver 35% (31 crates: 50%) are not found kept.
 - **Paths**, few but dear: one that is worked out costs about 39 thousand instructions.
@@ -174,13 +176,19 @@ If each gave all of it, tokio would come from 27 times the parse to about 9, and
 choosing impls, about 4 times the parse with nothing wasted; getting below that needs less work per
 expression, for which there is no measured plan.
 
+Of these, shared tables (2, 4) and resuming (1) are not built; see the counts above for what is left in them.
+
+Instructions of two runs of one program differ by 1 to 2%, since workers share the files differently each
+time. Smaller gains need one worker and several runs.
+
 ## Tried, and not worth it
 - Following the files that macros write, and those of crates, to their end before the first body. The
   output stays the same; tokio 27.8 G with none of it, 31.2 with what macros in the workspace write, 109
   with everything, 32.8 with macro calls alone. Diesel 66.6, 66.0, 165, 74.9. The rounds stay: what is
   missing comes from types that inference finds, not from imports.
 - One round for all files without a sample first: tokio 35.9 G, diesel 85.3, rust-analyzer 89.4 (from 63.7).
-- Passing by files made for macro calls that plainly lack a name, without a lookup of their own: 1 to 2%. It
-  is in, but they are not what makes a path dear.
+- Passing by files made for macro calls that plainly lack a name, without a lookup of their own, and
+  hashing the names of primitive types once. It is in, but gives little (one worker, median of three): 1.4% in
+  the 31 crates, 1.2% in ruff, nothing that can be told from chance in diesel and tokio.
 - A table of the impls of all traits, made once per round and shared: it saved 1 to 3%, cost 0.6% on
   aws-emulator, and as a second way to the same answer gave rust-analyzer 18 false errors.
