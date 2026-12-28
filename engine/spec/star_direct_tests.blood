@@ -1,0 +1,236 @@
+/// Direct Starlark-only spec runner: bypasses Workspace.open, Q.check, MemFs, Env, Tasks, Clock.
+namespace langserve
+
+priv fn parse_star_only(src: [u8], deep: bool) -> File {
+    let toks: Vec<Tok> = []
+    lex(.Starlark, src, mut toks)
+    let f = File.new(.Starlark)
+    f.size = src.len().to_u32()
+    let table: Vec<u32> = []
+    collect_uses(toks, mut table, mut f.uses)
+    let p = P { src, toks: toks.view_of(), i: 0, deep, f: move f, scopes: [], block: 0, func: NONE, run: (0, 0, 0, 0) }
+    check_brackets(mut p)
+    py_file(mut p, true)
+    let P { f: done, .. } = move p
+    if !deep { sign(mut done, src); done.fit() }
+    done
+}
+
+priv fn star_direct_doc(fid: u32, text: str) -> Doc {
+    let bytes = std.bytes.of_str(text)
+    let deep = parse_star_only(bytes.view_of(), true)
+    let toks: Vec<Tok> = []
+    lex(.Starlark, bytes.view_of(), mut toks)
+    let n = toks.len()
+    let order = local_order(deep.locals)
+    let decls: Vec<u64> = Vec.with_capacity(deep.syms.len())
+    for i in 0..deep.syms.len() { if deep.syms[i].kind != K_IMPL { decls.push((deep.syms[i].at.to_u64() << 32) | i) } }
+    decls.sort_unstable()
+    let imports_end: u32 = 0
+    for m in deep.imports { if m.end > imports_end { imports_end = m.end } }
+    Doc { file: fid, lang: .Starlark, src: move bytes, toks: move toks, main: n, f: move deep, order, decls, imports_end, go: GoDoc.empty() }
+}
+
+priv fn star_direct_proj(files: [(str, str)], root: str, x: Index, mut proj: Project) {
+    for f in files {
+        let path = "$root/${f.0}"
+        let b = base_of(path)
+        if b == ".bazelignore" {
+            let dir = dir_of(path)
+            for l in std.text.split(f.1, "\n") {
+                let t = l.trim()
+                if t != "" && !t.starts_with("#") { proj.skips.push(if t.starts_with("/") { normal(t) } else { normal("$dir/$t") }) }
+            }
+        } else if b == "REPO.bazel" && f.1.contains("ignore_directories") {
+            let dir = dir_of(path)
+            let toks: Vec<Tok> = []
+            lex(.Starlark, std.bytes.of_str(f.1), mut toks)
+            let on = false
+            let pats: Vec<str> = []
+            for i in 0..toks.len() {
+                let t = toks[i]
+                if t.h == hash(b"ignore_directories") { on = true }
+                if on && is_punct(t, RP) { break }
+                if on && t.kind == T_STR && t.end > t.at + 1 { pats.push(f.1[t.at.to_u64() + 1..t.end.to_u64() - 1].clone()) }
+            }
+            let globs = false
+            for pat in pats { if pat.contains("*") { globs = true } else if pat != "" { proj.skips.push(if pat.starts_with("/") { normal(pat) } else { normal("$dir/$pat") }) } }
+            if globs {
+                let seen: Set<str> = Set.new()
+                for e in x.files {
+                    if !(e.file.lang is .Starlark) || e.external || !is_build(base_of(e.path)) { continue }
+                    let d = dir_of(e.path)
+                    while d.len() > dir.len() && under(d, dir) && !seen.contains(d) {
+                        seen.insert(d.clone())
+                        let rel = d[dir.len() + 1..].clone()
+                        for pat in pats { if pat.contains("*") && glob_fits(std.bytes.of_str(pat), std.bytes.of_str(rel), true) { proj.skips.push(d.clone()); break } }
+                        d = dir_of(d)
+                    }
+                }
+            }
+        }
+    }
+    let space: u32 = 0
+    for f in files {
+        let path = "$root/${f.0}"
+        let b = base_of(path)
+        if b != "WORKSPACE" && b != "WORKSPACE.bazel" { continue }
+        let dir = dir_of(path)
+        let fid = x.find(path) ?? continue
+        space += 1
+        let e = x.files[fid.to_u64()]
+        let deps: Vec<Alias> = []
+        let found: Vec<Module> = []
+        for y in e.file.syms {
+            if y.kind != K_TARGET { continue }
+            let n = e.file.str_of(y.name)
+            let rule = e.file.str_of(y.ty)
+            if rule == "workspace" { deps.push(Alias { name: n, to: "" }); continue }
+            deps.push(Alias { name: n.clone(), to: n.clone() })
+            let at = ""
+            if rule == "local_repository" || rule == "new_local_repository" {
+                let a = if y.start.to_u64() < f.1.len() { y.start.to_u64() } else { f.1.len() }
+                let z = if y.end.to_u64() < f.1.len() { y.end.to_u64() } else { f.1.len() }
+                let body = f.1[a..z].clone()
+                let parts = std.text.split(body, "path = \"")
+                if parts.len() > 1 {
+                    let p = std.text.split(parts[1], "\"")[0]
+                    at = if p.starts_with("/") { normal(p) } else { normal("$dir/$p") }
+                }
+            }
+            found.push(Module { lang: .Starlark, name: n, dir: at, external: true, space })
+        }
+        proj.mods.push(Module { lang: .Starlark, name: "", dir, deps, space })
+        for m in move found { proj.mods.push(m) }
+    }
+    if space == 0 { proj.mods.push(Module { lang: .Starlark, name: "", dir: root.clone() }) }
+}
+
+/// Runs a Starlark spec case directly in memory when no `MODULE.bazel` is present, falling back to `spec_run` for bzlmod.
+fn star_direct_case(files: [(str, str)], kept: [(str, str)] = []) -> str {
+    let has_mod = false
+    for f in files { if f.0.ends_with("MODULE.bazel") { has_mod = true; break } }
+    if has_mod {
+        let all = star_bcr()
+        for k in kept { all.push((k.0.clone(), k.1.clone())) }
+        return spec_run(files, all.view_of(), false)
+    }
+    let root = "/w/p"
+    let want: Map<str, (str, bool)> = Map.new()
+    let asks: Vec<(u64, SpecAsk)> = []
+    for i in 0..files.len {
+        let code: (u64, u64) = (0, 0)
+        let at: u64 = 0
+        let n: u64 = 0
+        for l in std.text.split(files[i].1, "\n") {
+            n += 1
+            if spec_mark(l, "ERROR") is .Some(e) {
+                let sure = l[e..].starts_with("!")
+                want.insert("${files[i].0}:$n", (l[(if sure { e + 1 } else { e })..].trim().clone(), sure))
+            }
+            if spec_ask(l) is .Some(a) { asks.push((i, SpecAsk { at: code.0, line: code.1, col: a.0, def: a.1, want: a.2.clone() })) } else { code = (at, n) }
+            at += l.len() + 1
+        }
+    }
+    let w = World.new()
+    w.root = root.clone()
+    w.closed = true
+    w.perf = .Balanced
+    let dir_seen: Set<str> = Set.new()
+    let dir_lists: Map<str, Vec<str>> = Map.new()
+    for f in files {
+        let path = "$root/${f.0}"
+        let base = base_of(path)
+        if detect(std.bytes.of_str(base)) is .Some(.Starlark) {
+            let bytes = std.bytes.of_str(f.1)
+            let parsed = parse_star_only(bytes.view_of(), false)
+            let _ = w.x.put(path, move parsed, false, .Some(move bytes), 0, 0)
+        } else {
+            w.here.insert(path.clone())
+        }
+        let p = normal(path)
+        while p.len() > root.len() {
+            let d = dir_of(p)
+            let name = base_of(p)
+            let key = "$d/$name"
+            if !dir_seen.contains(key) {
+                dir_seen.insert(key)
+                dir_lists.push_entry(d.clone(), name)
+            }
+            if d.len() >= p.len() { break }
+            p = d
+        }
+    }
+    for e in move dir_lists.into_entries() {
+        let (d, names) = move e
+        let dh = hash(std.bytes.of_str(d))
+        for n in names { w.heads.insert(below(dh, head_of(n))) }
+        w.lists.insert(d, names)
+    }
+    star_direct_proj(files, root, w.x, mut w.proj)
+    let q = Q.new(w)
+    let got: Map<str, str> = Map.new()
+    for f in files {
+        let path = "$root/${f.0}"
+        let base = base_of(path)
+        if !(detect(std.bytes.of_str(base)) is .Some(.Starlark)) { continue }
+        let fid = q.w.x.find(path) ?? continue
+        q.near = path.clone()
+        let d = star_direct_doc(fid, f.1)
+        let ds: Vec<Diag> = []
+        for x in d.f.diags { ds.push(Diag { at: x.at, end: x.end, sev: x.sev, code: x.code.clone(), msg: x.msg.clone() }) }
+        let broken = ds.len() > 0
+        if st_own_name(base) {
+            q.check_imports(d, mut ds)
+            if !broken && !q.star_unread(path) {
+                q.check_star(d, mut ds)
+                let decl: Set<u32> = Set.new()
+                for y in d.f.syms { decl.insert(y.at) }
+                for l in d.f.locals { decl.insert(l.at) }
+                let i: u64 = 0
+                let im: u64 = 0
+                while i + 1 < d.toks.len() && !q.rung() {
+                    let t = d.toks[i]
+                    while im < d.f.imports.len() && d.f.imports[im].end <= t.at { im += 1 }
+                    if im < d.f.imports.len() && d.f.imports[im].at <= t.at { i += 1; continue }
+                    if t.kind == T_IDENT && !is_keyword(.Starlark, t.h) && !decl.contains(t.at) { q.check_name(d, i, mut ds) }
+                    i += 1
+                }
+                q.check_types(d, mut ds)
+            }
+        }
+        ds.sort_by { a, b => a.at.cmp(b.at) }
+        let src = std.bytes.of_str(f.1)
+        for diag in ds {
+            if diag.sev <= D_WARN { got.insert("${f.0}:${spec_line(src.view_of(), diag.at)}", diag.msg.clone()) }
+        }
+    }
+    let out: Vec<str> = []
+    for k in got.keys_view() { if !want.contains(k) { out.push("false $k ${got.lookup(k) ?? ""}") } }
+    for k in want.keys_view() { if !got.contains(k) && want.lookup(k) is .Some(w) { out.push("missed $k ${w.0}") } }
+    if asks.len() > 0 {
+        for (i, a) in asks {
+            let name = files[i].0.clone()
+            let path = "$root/$name"
+            let fid = q.w.x.find(path) ?? continue
+            let pos = spec_byte(files[i].1, a.at, a.col)
+            let where = "$name:${a.line}:${a.col + 1} want ${a.want}, got"
+            if !a.def {
+                let t = if q.hover(fid, pos) is .Some(h) { spec_shown(h) } else { "" }
+                if !spec_bare(t).contains(spec_bare(a.want)) { out.push("type $where ${if t == "" { "nothing" } else { std.text.join(std.text.split(t.trim(), "\n"), " ") }}") }
+                continue
+            }
+            let (f, line) = if (try std.text.rfind(a.want, ":")).ok() is .Some(c) { (a.want[..c].clone(), a.want[c + 1..].clone()) } else { ("", a.want.clone()) }
+            let to = if f == "" { path.clone() } else if q.w.x.find("$root/$f") is .Some(_) || q.w.here.contains("$root/$f") { normal("$root/$f") } else { normal("${dir_of(path)}/$f") }
+            let ls: Vec<str> = []
+            for l in q.definition(fid, pos) {
+                let lf = q.w.x.find(l.path)
+                let ln: u64 = if lf is .Some(id) { if q.w.x.files[id.to_u64()].text is .Some(b) { spec_line(b, l.at) } else { 1 } } else { 1 }
+                ls.push("${l.path}:$ln")
+            }
+            if !ls.contains("$to:$line") { out.push("def $where ${if ls.is_empty() { "nothing" } else { std.text.join(ls, " ").replace("$root/", "") }}") }
+        }
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
