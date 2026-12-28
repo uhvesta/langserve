@@ -262,9 +262,23 @@ priv fn Q.java_top(mut q: Q, pkg_h: u32, h: u32, near: u32) -> Ref {
     best
 }
 
+/// Whether the class is in a jar that the module of file `near` does not ask for, while something it asks for is not at
+/// hand: the class it means is one of that, perhaps of another version.
+priv fn Q.java_unasked(mut q: Q, ph: u32, h: u32, near: u32) -> bool {
+    let m = q.java_file_mod(near)
+    if m == NONE || !q.w.proj.mods[m.to_u64()].bounded || q.w.proj.mods[m.to_u64()].sure { return false }
+    let n = (q.w.jar_classes.lookup(class_key(ph, h)) ?? return false) >> 32
+    if n >= q.w.jar_at.len() || q.w.jar_at[n] == NONE { return false }
+    let at = q.w.jar_at[n].to_u64()
+    let w = at / 64
+    w < q.w.proj.mods[m.to_u64()].reach.len() && (q.w.proj.mods[m.to_u64()].reach[w] >> (at % 64)) & 1 == 0
+}
+
 /// The same, asking for the class when a jar has it.
 priv fn Q.java_find(mut q: Q, ph: u32, h: u32, near: u32) -> Ref {
     let r = q.java_top(ph, h, near)
+    if r.file != NONE && !q.w.x.files[r.file.to_u64()].external { return r }
+    if q.w.jars_known && q.java_unasked(ph, h, near) { return NOWHERE }
     if r.file != NONE || q.w.closed { return r }
     if !q.w.jars_known { q.need(.Jars); return r }
     if q.w.jar_classes.contains(class_key(ph, h)) { q.need(.Class(class_key(ph, h))) }
@@ -1245,11 +1259,14 @@ pub fn Q.java_special(mut q: Q, t: Ty, h: u32) -> Hit {
         let all_absent = t.r.file != NONE && q.java_inside(t.r)
         let bs = q.java_bounds(t)
         if bs.len() == 0 { all_absent = false }
+        // One that the arguments do not fit is an overload of those the other bounds have.
+        let weak = Hit.none()
         for b in bs {
             if b.k == TY_INST {
                 q.argc = want
                 q.argv = av.clone()
                 let m = q.java_member_of(b, h)
+                if m.weak && bs.len() > 1 { if !weak.found() { weak = m }; continue }
                 if m.found() { return m }
                 if m.def != DEF_ABSENT { all_absent = false }
             } else if b.k == TY_VAR && !q.below(9) {
@@ -1264,6 +1281,7 @@ pub fn Q.java_special(mut q: Q, t: Ty, h: u32) -> Hit {
                 all_absent = false
             }
         }
+        if weak.found() { return weak }
         if all_absent && !q.doubt {
             let o = q.java_lang("Object")
             if o.k == TY_INST {
@@ -1906,6 +1924,21 @@ fn arg_shape(toks: [Tok], a: u64, b: u64) -> u8 {
     ARG_VALUE
 }
 
+/// What `c ? A::new : B::new` in `[a, b)` chooses among, when it ends in a method reference.
+fn java_arms(toks: [Tok], a: u64, b: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if arg_shape(toks, a, b) != ARG_METHOD { return out }
+    let from: u64 = 0
+    let i = a
+    while i < b {
+        if is_open(toks[i]) { i = past_group(toks, i); continue }
+        if is_punct(toks[i], pk("?")) { from = i + 1 } else if is_punct(toks[i], COLON) && from > 0 { out.push((from, i)); from = i + 1 }
+        i += 1
+    }
+    if out.len() > 0 { out.push((from, b)) }
+    out
+}
+
 /// Matches a parameter type against an argument's to learn the method's type parameters.
 priv fn Q.java_unify(mut q: Q, p: Ty, a: Ty, of: Ref, mut binds: Vec<Ty>, depth: u32) {
     if depth > 6 || !a.known() || a.is_b("null") || a.is_b("void") { return }
@@ -2028,7 +2061,7 @@ priv fn Q.java_binds_in(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<
         // Its arguments are being worked out, so what they say is not known, which is no reason to take the bounds.
         // One that is given nothing itself, like `new Bag<>()`, says nothing.
         let open = e2 > lp + 2 && !(is_punct(cx.toks[e2 - 2], RP) && is_punct(cx.toks[e2 - 3], LP))
-        q.java_want(cx, f, lp, e2, mut binds, open)
+        q.java_want(cx, f, lp, e2, mut binds, open, 0)
         let _ = try q.busy.pop()
         return binds
     }
@@ -2066,129 +2099,156 @@ priv fn Q.java_binds_in(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<
     let rerun_mref: u64 = 0
     // Type parameters that a lambda's result decides, when that is not known.
     let unknown_result: u64 = 0
+    let waits: u64 = 0
+    // Those that an argument of unknown type has a say in.
+    let veiled: u64 = 0
     for pass in 0..4u32 {
         if pass == 2 {
             let sa = q.java_self(f.r).args
+            // It may be a wider type than what the others say it is at least.
+            for j in 0..binds.len() { if j < 64 && (veiled >> j) & 1 == 1 && binds[j].w == W_LOWER { binds[j] = Ty {} } }
             for j in 0..sa.len() {
                 if j >= binds.len() || !binds[j].known() { continue }
                 for bd in q.java_bounds(sa[j]) {
                     if has_var(bd, f.r) { q.java_unify(bd, java_plain(binds[j]), f.r, mut binds, 0) }
                 }
             }
-            q.java_want(cx, f, lp, e, mut binds, had_unk)
+            // What only the result of a lambda says is not known before that has been looked at (JLS 18.5.2.2).
+            if lambdas {
+                for k in 0..n {
+                    let (a, b) = (args[k], args[k + 1] - 1)
+                    if k >= ps.len() || arg_shape(cx.toks, a, b) != ARG_LAMBDA || java_typed_lambda(cx.toks, a) || is_punct(cx.toks[a], LP) && is_punct(cx.toks[a + 1], RP) { continue }
+                    if q.java_sam(java_subst(ps[k], own, f.args)) is .Some(m) {
+                        let from = Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }
+                        let r = java_subst(q.java_sig(m.r), from, m.args)
+                        let qs = q.java_params_of(m.r)
+                        for j in 0..sa.len() {
+                            if j >= 64 || !java_mentions(r, f.r, j) { continue }
+                            let given = false
+                            for x in qs { if java_mentions(java_subst(x, from, m.args), f.r, j) { given = true; break } }
+                            if !given { waits |= 1u64 << j }
+                        }
+                    }
+                }
+            }
+            q.java_want(cx, f, lp, e, mut binds, had_unk, waits)
             if !lambdas { break }
             continue
         }
         for k in 0..n {
-            let (a, b) = (args[k], args[k + 1] - 1)
-            let shape = arg_shape(cx.toks, a, b)
-            let early = shape == ARG_METHOD || is_punct(cx.toks[a], LP) && is_punct(cx.toks[a + 1], RP) || shape == ARG_LAMBDA && java_typed_lambda(cx.toks, a)
-            let want_pass: u32 = if shape == ARG_VALUE { 0 } else if early { 1 } else { 3 }
-            let rerun = pass == 3 && shape == ARG_METHOD && (rerun_mref & (1u64 << k)) != 0
-            if pass != want_pass && !rerun { continue }
-            let v = y.pmax == 255 && k + 1 >= ps.len()
-            let p0 = if v { ps[ps.len() - 1].clone() } else if k < ps.len() { ps[k].clone() } else { continue }
-            if !has_var(p0, f.r) { continue }
-            let p = java_subst(p0, own, f.args)
-            if shape == ARG_VALUE {
-                let t = q.expr(cx, a, b)
-                if java_has_unk(t, 0) { had_unk = true }
-                // One array may be all of `T...`, unless it is of primitives.
-                let whole = v && n == ps.len() && (t.is_b("array") && !(t.arg(0).k == TY_BUILTIN && !t.arg(0).is_b("array") && p.arg(0).k == TY_VAR) || !t.known())
-                q.java_unify(if v && !whole { p.arg(0) } else { p }, t, f.r, mut binds, 0)
-            } else if q.java_sam(p) is .Some(m) {
-                // What the body yields fixes the parameter its result has.
-                let own2 = Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }
-                let r = java_subst(q.java_sig(m.r), own2, m.args)
-                let qs = q.java_params_of(m.r)
-                let q0 = if qs.len() > 0 { java_subst(qs[0], own2, m.args) } else { Ty {} }
-                let has_r = has_var(r, f.r)
-                let has_p0 = shape == ARG_METHOD && qs.len() > 0 && has_var(q0, f.r)
-                if !has_r && !has_p0 { continue }
-                if has_p0 && !rerun {
-                    let mn = cx.toks[b - 1]
-                    let dot = b - 2
-                    while dot > a && !is_punct(cx.toks[dot], PATHSEP) { dot -= 1 }
-                    if mn.h != KW_NEW && dot > a {
-                        let rc = q.java_range(cx, a, dot)
-                        if rc.k == TY_TYPE {
-                            let st_cs: Vec<JCand> = []
-                            q.java_cands(rc, mn.h, qs.len().to_u32(), mut st_cs)
-                            let has_static = false
-                            for sc in st_cs { if q.w.x.sym(sc.r).flags & S_STATIC != 0 { has_static = true; break } }
-                            if !has_static {
-                                let in_cs: Vec<JCand> = []
-                                q.java_cands(rc.instance(), mn.h, qs.len().to_u32() - 1, mut in_cs)
-                                let has_inst = false
-                                for ic in in_cs { if q.w.x.sym(ic.r).flags & S_STATIC == 0 { has_inst = true; break } }
-                                if has_inst && q.w.x.sym(rc.r).tparams.len == 0 {
-                                    q.java_unify(q0, rc.instance(), f.r, mut binds, 0)
-                                }
-                            }
-                        } else if rc.k == TY_INST || rc.k == TY_VAR {
-                            let rc_inst = if rc.k == TY_INST { rc.clone() } else {
-                                let bs = q.java_bounds(rc)
-                                if bs.len() > 0 && bs[0].k == TY_INST { bs[0].clone() } else { Ty {} }
-                            }
-                            if rc_inst.k == TY_INST {
-                                let in_cs: Vec<JCand> = []
-                                q.java_cands(rc_inst, mn.h, qs.len().to_u32(), mut in_cs)
-                                let inst_n: u64 = 0
-                                let inst_i: u64 = 0
-                                for ii in 0..in_cs.len() {
-                                    if q.w.x.sym(in_cs[ii].r).flags & S_STATIC == 0 {
-                                        inst_n += 1
-                                        inst_i = ii
+            let arms = java_arms(cx.toks, args[k], args[k + 1] - 1)
+            for arm in 0..(if arms.len() > 0 { arms.len() } else { 1 }) {
+                let (a, b) = if arms.len() > 0 { arms[arm] } else { (args[k], args[k + 1] - 1) }
+                let shape = arg_shape(cx.toks, a, b)
+                let early = shape == ARG_METHOD || is_punct(cx.toks[a], LP) && is_punct(cx.toks[a + 1], RP) || shape == ARG_LAMBDA && java_typed_lambda(cx.toks, a)
+                let want_pass: u32 = if shape == ARG_VALUE { 0 } else if early { 1 } else { 3 }
+                let rerun = pass == 3 && shape == ARG_METHOD && (rerun_mref & (1u64 << k)) != 0
+                if pass != want_pass && !rerun { continue }
+                let v = y.pmax == 255 && k + 1 >= ps.len()
+                let p0 = if v { ps[ps.len() - 1].clone() } else if k < ps.len() { ps[k].clone() } else { continue }
+                if !has_var(p0, f.r) { continue }
+                let p = java_subst(p0, own, f.args)
+                if shape == ARG_VALUE {
+                    let t = q.expr(cx, a, b)
+                    if java_has_unk(t, 0) { had_unk = true }
+                    if !t.known() { for j in 0..q.java_self(f.r).args.len() { if j < 64 && java_mentions(p, f.r, j) { veiled |= 1u64 << j } } }
+                    // One array may be all of `T...`, unless it is of primitives.
+                    let whole = v && n == ps.len() && (t.is_b("array") && !(t.arg(0).k == TY_BUILTIN && !t.arg(0).is_b("array") && p.arg(0).k == TY_VAR) || !t.known())
+                    q.java_unify(if v && !whole { p.arg(0) } else { p }, t, f.r, mut binds, 0)
+                } else if q.java_sam(p) is .Some(m) {
+                    // What the body yields fixes the parameter its result has.
+                    let own2 = Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }
+                    let r = java_subst(q.java_sig(m.r), own2, m.args)
+                    let qs = q.java_params_of(m.r)
+                    let q0 = if qs.len() > 0 { java_subst(qs[0], own2, m.args) } else { Ty {} }
+                    let has_r = has_var(r, f.r)
+                    let has_p0 = shape == ARG_METHOD && qs.len() > 0 && has_var(q0, f.r)
+                    if !has_r && !has_p0 { continue }
+                    if has_p0 && !rerun {
+                        let mn = cx.toks[b - 1]
+                        let dot = b - 2
+                        while dot > a && !is_punct(cx.toks[dot], PATHSEP) { dot -= 1 }
+                        if mn.h != KW_NEW && dot > a {
+                            let rc = q.java_range(cx, a, dot)
+                            if rc.k == TY_TYPE {
+                                let st_cs: Vec<JCand> = []
+                                q.java_cands(rc, mn.h, qs.len().to_u32(), mut st_cs)
+                                let has_static = false
+                                for sc in st_cs { if q.w.x.sym(sc.r).flags & S_STATIC != 0 { has_static = true; break } }
+                                if !has_static {
+                                    let in_cs: Vec<JCand> = []
+                                    q.java_cands(rc.instance(), mn.h, qs.len().to_u32() - 1, mut in_cs)
+                                    let has_inst = false
+                                    for ic in in_cs { if q.w.x.sym(ic.r).flags & S_STATIC == 0 { has_inst = true; break } }
+                                    if has_inst && q.w.x.sym(rc.r).tparams.len == 0 {
+                                        q.java_unify(q0, rc.instance(), f.r, mut binds, 0)
                                     }
                                 }
-                                if inst_n == 1 {
-                                    let ic_r = in_cs[inst_i].r
-                                    let mps = q.java_params_of(ic_r)
-                                    let m_own = Ref { file: ic_r.file, sym: q.w.x.sym(ic_r).parent }
-                                    for pi in 0..qs.len() {
-                                        if pi >= mps.len() { break }
-                                        let mp = java_subst(mps[pi], m_own, in_cs[inst_i].args)
-                                        if mp.known() {
-                                            let mp_u = mp.clone()
-                                            if mp_u.w == 0 { mp_u.w = W_MIXED }
-                                            q.java_unify(java_subst(qs[pi], own2, m.args), mp_u, f.r, mut binds, 0)
+                            } else if rc.k == TY_INST || rc.k == TY_VAR {
+                                let rc_inst = if rc.k == TY_INST { rc.clone() } else {
+                                    let bs = q.java_bounds(rc)
+                                    if bs.len() > 0 && bs[0].k == TY_INST { bs[0].clone() } else { Ty {} }
+                                }
+                                if rc_inst.k == TY_INST {
+                                    let in_cs: Vec<JCand> = []
+                                    q.java_cands(rc_inst, mn.h, qs.len().to_u32(), mut in_cs)
+                                    let inst_n: u64 = 0
+                                    let inst_i: u64 = 0
+                                    for ii in 0..in_cs.len() {
+                                        if q.w.x.sym(in_cs[ii].r).flags & S_STATIC == 0 {
+                                            inst_n += 1
+                                            inst_i = ii
+                                        }
+                                    }
+                                    if inst_n == 1 {
+                                        let ic_r = in_cs[inst_i].r
+                                        let mps = q.java_params_of(ic_r)
+                                        let m_own = Ref { file: ic_r.file, sym: q.w.x.sym(ic_r).parent }
+                                        for pi in 0..qs.len() {
+                                            if pi >= mps.len() { break }
+                                            let mp = java_subst(mps[pi], m_own, in_cs[inst_i].args)
+                                            if mp.known() {
+                                                let mp_u = mp.clone()
+                                                if mp_u.w == 0 { mp_u.w = W_MIXED }
+                                                q.java_unify(java_subst(qs[pi], own2, m.args), mp_u, f.r, mut binds, 0)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                if !has_r { continue }
-                if rerun && !java_has_unk(java_subst(r, f.r, binds), 0) { continue }
-                let given: Vec<Ty> = []
-                for x in qs { given.push(java_plain(java_subst(java_subst(x, own2, m.args), f.r, binds))) }
-                let got = q.java_body_ty(cx, a, b, shape, .Some(given))
-                if shape == ARG_LAMBDA && r.k == TY_VAR && r.r == f.r && (r.w == 0 || r.w == W_EXTENDS) && got.k == TY_INST && got.args.len() > 0 && has_nested_q(got, 0) {
-                    got = mark_cap_q(got, 0)
-                }
-                let skip_unify = false
-                if rerun && r.k == TY_VAR && r.r == f.r {
-                    let ri = r.ptr.to_u64()
-                    if ri < binds.len() && binds[ri].known() {
-                        if !java_has_unk(binds[ri], 0) {
-                            skip_unify = true
-                        } else if binds[ri].k == TY_INST && got.k == TY_INST && !java_has_unk(got, 0) {
-                            if q.java_as(got, binds[ri].r) is .Some(gu) {
-                                for gi in 0..binds[ri].args.len() {
-                                    if gi < gu.args.len() && java_has_unk(binds[ri].args[gi], 0) && !java_has_unk(gu.args[gi], 0) {
-                                        binds[ri].args[gi] = gu.args[gi].clone()
+                    if !has_r { continue }
+                    if rerun && !java_has_unk(java_subst(r, f.r, binds), 0) { continue }
+                    let given: Vec<Ty> = []
+                    for x in qs { given.push(java_plain(java_subst(java_subst(x, own2, m.args), f.r, binds))) }
+                    let got = q.java_body_ty(cx, a, b, shape, .Some(given))
+                    if shape == ARG_LAMBDA && r.k == TY_VAR && r.r == f.r && (r.w == 0 || r.w == W_EXTENDS) && got.k == TY_INST && got.args.len() > 0 && has_nested_q(got, 0) {
+                        got = mark_cap_q(got, 0)
+                    }
+                    let skip_unify = false
+                    if rerun && r.k == TY_VAR && r.r == f.r {
+                        let ri = r.ptr.to_u64()
+                        if ri < binds.len() && binds[ri].known() {
+                            if !java_has_unk(binds[ri], 0) {
+                                skip_unify = true
+                            } else if binds[ri].k == TY_INST && got.k == TY_INST && !java_has_unk(got, 0) {
+                                if q.java_as(got, binds[ri].r) is .Some(gu) {
+                                    for gi in 0..binds[ri].args.len() {
+                                        if gi < gu.args.len() && java_has_unk(binds[ri].args[gi], 0) && !java_has_unk(gu.args[gi], 0) {
+                                            binds[ri].args[gi] = gu.args[gi].clone()
+                                        }
                                     }
                                 }
+                                if !java_has_unk(binds[ri], 0) { skip_unify = true }
                             }
-                            if !java_has_unk(binds[ri], 0) { skip_unify = true }
                         }
                     }
-                }
-                if !skip_unify { q.java_unify(r, got, f.r, mut binds, 0) }
-                if !got.known() { for j in 0..q.java_self(f.r).args.len() { if j < 64 && java_mentions(r, f.r, j) { unknown_result |= 1u64 << j } } }
-                if pass == 1 && shape == ARG_METHOD && (java_has_unk(got, 0) || java_has_unk(java_subst(r, f.r, binds), 0)) {
-                    rerun_mref |= 1u64 << k
+                    if !skip_unify { q.java_unify(r, got, f.r, mut binds, 0) }
+                    if !got.known() { for j in 0..q.java_self(f.r).args.len() { if j < 64 && java_mentions(r, f.r, j) { unknown_result |= 1u64 << j } } }
+                    if pass == 1 && shape == ARG_METHOD && (java_has_unk(got, 0) || java_has_unk(java_subst(r, f.r, binds), 0)) {
+                        rerun_mref |= 1u64 << k
+                    }
                 }
             }
         }
@@ -2513,7 +2573,7 @@ pub fn java_typed_lambda(toks: [Tok], a: u64) -> bool {
 }
 
 /// Learns type parameters of the call `f(...)` at `[lp, e)` from what its context expects.
-priv fn Q.java_want(mut q: Q, cx: Cx, f: Ty, lp: u64, e: u64, mut binds: Vec<Ty>, had_unk: bool) {
+priv fn Q.java_want(mut q: Q, cx: Cx, f: Ty, lp: u64, e: u64, mut binds: Vec<Ty>, had_unk: bool, waits: u64) {
     let y = q.w.x.sym(f.r)
     let own = Ref { file: f.r.file, sym: y.parent }
     let ret = java_subst(q.java_sig(f.r), own, f.args)
@@ -2662,7 +2722,7 @@ priv fn Q.java_want(mut q: Q, cx: Cx, f: Ty, lp: u64, e: u64, mut binds: Vec<Ty>
         let (fts, _fsure) = q.java_throws(f.r)
         let fps = q.java_params_of(f.r)
         for j in 0..self_args.len() {
-            if j < binds.len() && binds[j].known() { continue }
+            if j < binds.len() && binds[j].known() || j < 64 && (waits >> j) & 1 == 1 { continue }
             let bs = q.java_bounds(self_args[j])
             let b0 = if bs.len() == 1 { java_subst(bs[0], own, f.args) } else { Ty {} }
             if b0.k != TY_INST || q.is_java(b0, JV_OBJECT) { continue }
@@ -3081,6 +3141,42 @@ pub fn Q.java_lambda_param(mut q: Q, cx: Cx, l: Local) -> Ty {
     out
 }
 
+/// Where the lambda begins whose `{ .. }` body holds token `i`, or 0 when it is that of a method declared at `from`.
+priv fn java_lambda_around(toks: [Tok], i: u64, from: u32) -> u64 {
+    let k = i
+    while k > 1 {
+        k -= 1
+        if is_close(toks[k]) { k = back_group(toks, k); continue }
+        if toks[k].at <= from { return 0 }
+        if !is_punct(toks[k], LC) || !is_punct(toks[k - 1], ARROW) || k < 2 { continue }
+        // `case A, B -> {` and `default -> {` are no lambdas.
+        let rule = false
+        let z = k - 1
+        while z > 0 {
+            z -= 1
+            if is_close(toks[z]) { z = back_group(toks, z); continue }
+            if is_open(toks[z]) || is_punct(toks[z], SEMI) || is_punct(toks[z], ARROW) || is_punct(toks[z], EQ) { break }
+            if toks[z].kind == T_IDENT && (toks[z].h == JV_CASE || toks[z].h == JV_DEFAULT) { rule = true; break }
+        }
+        if rule { continue }
+        return if is_punct(toks[k - 2], RP) { back_group(toks, k - 2) } else { k - 2 }
+    }
+    0
+}
+
+/// What the lambda that begins at token `s` has to give, by its target.
+priv fn Q.java_lambda_gives(mut q: Q, cx: Cx, s: u64) -> Ty {
+    if q.is_busy(s) || q.over(12) { return Ty {} }
+    q.busy.push(s)
+    q.nesting += 1
+    let out = Ty {}
+    let t = q.java_target(cx, s)
+    if q.java_sam(t) is .Some(m) { out = java_subst(q.java_sig(m.r), Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }, m.args) }
+    q.nesting -= 1
+    let _ = try q.busy.pop()
+    out
+}
+
 /// The type the context of the lambda at token `s` expects.
 pub fn Q.java_target(mut q: Q, cx: Cx, s0: u64) -> Ty {
     for g in q.to_given { if g.0 == s0 { return g.1.clone() } }
@@ -3166,6 +3262,8 @@ priv fn Q.java_target_in(mut q: Q, cx: Cx, s0: u64) -> Ty {
     if pr.kind == T_IDENT && pr.h == FX_RETURN {
         let o = q.enclosing(cx.file, pr.at)
         if o == NONE { return Ty {} }
+        let lam = java_lambda_around(cx.toks, s - 1, q.w.x.sym(Ref { file: cx.file, sym: o }).at)
+        if lam > 0 { return q.java_lambda_gives(cx, lam) }
         return if q.w.x.sym(Ref { file: cx.file, sym: o }).kind == K_METHOD { q.java_sig(Ref { file: cx.file, sym: o }) } else { Ty {} }
     }
     if is_punct(pr, ARROW) {
@@ -3188,22 +3286,7 @@ priv fn Q.java_target_in(mut q: Q, cx: Cx, s0: u64) -> Ty {
             let lam_s = if is_punct(cx.toks[s - 2], RP) { back_group(cx.toks, s - 2) }
                 else if cx.toks[s - 2].kind == T_IDENT { s - 2 }
                 else { 0 }
-            if lam_s > 0 {
-                let seen = false
-                if q.is_busy(lam_s) { seen = true }
-                if !seen && !q.over(12) {
-                    q.busy.push(lam_s)
-                    q.nesting += 1
-                    let ltgt = q.java_target(cx, lam_s)
-                    let out = Ty {}
-                    if q.java_sam(ltgt) is .Some(m) {
-                        out = java_subst(q.java_sig(m.r), Ref { file: m.r.file, sym: q.w.x.sym(m.r).parent }, m.args)
-                    }
-                    q.nesting -= 1
-                    let _ = try q.busy.pop()
-                    if out.known() { return out }
-                }
-            }
+            if lam_s > 0 { return q.java_lambda_gives(cx, lam_s) }
         }
         return Ty {}
     }
@@ -4373,6 +4456,9 @@ pub fn Q.java_new_expr_ty(mut q: Q, cx: Cx, i: u64) -> Ty {
         let n_tp = q.java_arity(ty.r)
         let binds: Vec<Ty> = []
         let any_unk_arg = false
+        // What `.` follows is no poly expression: nothing around it says what its type is (JLS 15.9).
+        let alone = false
+        if e < cx.toks.len && is_punct(cx.toks[e], LP) { let z = past_group(cx.toks, e); alone = z < cx.toks.len && is_punct(cx.toks[z], DOT) }
         q.nesting += 1
         // 1. Infer from constructor arguments first.
         if e < cx.toks.len && is_punct(cx.toks[e], LP) {
@@ -4429,7 +4515,7 @@ pub fn Q.java_new_expr_ty(mut q: Q, cx: Cx, i: u64) -> Ty {
                                 if is_open(ct) || is_punct(ct, SEMI) || is_punct(ct, EQ) || is_punct(ct, ARROW) { break }
                             }
                         }
-                        if !already && !q.over(12) {
+                        if !already && !alone && !q.over(12) {
                             q.busy.push(sv)
                             q.nesting += 1
                             let tgt = q.java_target(cx, sv)
@@ -4500,7 +4586,7 @@ pub fn Q.java_new_expr_ty(mut q: Q, cx: Cx, i: u64) -> Ty {
             for j in 0..n_tp { if !binds[j].known() || binds[j].w == W_LOWER || binds[j].w == W_MIXED { missing = true; break } }
         }
         let target = Ty {}
-        if missing {
+        if missing && !alone {
             target = q.java_target(cx, s - 1)
             if target.k == TY_INST {
                 if target.r == ty.r && target.args.len() > 0 {
@@ -4573,7 +4659,7 @@ pub fn Q.java_new_expr_ty(mut q: Q, cx: Cx, i: u64) -> Ty {
         let target_is_raw = target.k == TY_INST && target.args.len() == 0 && target.r.file != NONE && q.w.x.sym(target.r).tparams.len > 0
         let is_var_init = s >= 4 && is_punct(cx.toks[s - 2], EQ) && cx.toks[s - 3].kind == T_IDENT && cx.toks[s - 4].kind == T_IDENT && cx.toks[s - 4].h == JV_VAR
         let n_args: u64 = if e < cx.toks.len && is_punct(cx.toks[e], LP) { argc(cx.toks, e).to_u64() } else { 0 }
-        let allow_fill = (is_var_init && n_args == 0) || (target_is_obj && n_args == 0) || (target.k == TY_INST && target.args.len() == 0 && !target_is_raw && !q.doubt && (n_args == 0 || !any_unk_arg)) || target_all_wild || (target_is_raw && n_args == 0) || (target_wild_or_unk && n_args == 0)
+        let allow_fill = ((is_var_init || alone) && n_args == 0) || (target_is_obj && n_args == 0) || (target.k == TY_INST && target.args.len() == 0 && !target_is_raw && !q.doubt && (n_args == 0 || !any_unk_arg)) || target_all_wild || (target_is_raw && n_args == 0) || (target_wild_or_unk && n_args == 0)
         let still_missing = allow_fill && binds.len() < n_tp
         if allow_fill && !still_missing {
             for j in 0..n_tp { if !binds[j].known() { still_missing = true; break } }
