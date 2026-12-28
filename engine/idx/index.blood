@@ -91,6 +91,9 @@ pub struct Index {
     stores: Table
     /// Go: directory, owner and name together, since a package is a directory.
     scoped: Table
+    /// Rust: associated items by their name and the type or kind of block that has them, see `assoc_in`.
+    assoc: Table = Table.new()
+    heads: Set<u32> = Set.new()
     dead: u64
     /// A file whose names are not to be found for now.
     pub hide: u32 = NONE
@@ -215,12 +218,13 @@ pub fn Index.subdir(x: Index, dir: str, h: u32) -> Option<str> {
 /// Whether `dir` or anything below it holds an indexed file.
 pub fn Index.has_dir(x: Index, dir: str) -> bool { x.dirs.contains_str(dir) || x.kids.contains_str(dir) }
 
-/// The tables, by number: names, members, Java types, bases, attributes from outside, Go.
-const TABLES: u64 = 6
+/// The tables, by number: names, members, Java types, bases, attributes from outside, Go,
+/// associated items of Rust.
+const TABLES: u64 = 7
 
 priv fn Index.swap_table(mut x: Index, k: u64, move t: Table) -> Table {
     if k == 0 { std.mem.replace(mut x.names, t) } else if k == 1 { std.mem.replace(mut x.members, t) } else if k == 2 { std.mem.replace(mut x.tops, t) }
-    else if k == 3 { std.mem.replace(mut x.subs, t) } else if k == 4 { std.mem.replace(mut x.stores, t) } else { std.mem.replace(mut x.scoped, t) }
+    else if k == 3 { std.mem.replace(mut x.subs, t) } else if k == 4 { std.mem.replace(mut x.stores, t) } else if k == 5 { std.mem.replace(mut x.scoped, t) } else { std.mem.replace(mut x.assoc, t) }
 }
 
 /// Adds what file `id` has for table `k`.
@@ -245,12 +249,7 @@ priv fn Index.fill(x: Index, k: u64, mut t: Table, id: u32) {
         // And what `const _: () = { impl X { .. } };` has for `X`.
         if k == 0 && f.lang is .Rust {
             for i in 0..n {
-                let s = f.syms[i]
-                if s.flags & S_LOCAL == 0 || s.parent == NONE { continue }
-                let p = f.syms[s.parent.to_u64()]
-                if p.kind != K_IMPL || p.ty.len > 0 || p.parent == NONE { continue }
-                let c = f.syms[p.parent.to_u64()]
-                if c.kind == K_CONST && c.flags & S_LOCAL == 0 { t.add(s.h, Ref { file: id, sym: i.to_u32() }, gen) }
+                if f.in_const_impl(i) { t.add(f.syms[i].h, Ref { file: id, sym: i.to_u32() }, gen) }
             }
         }
     } else if k == 2 {
@@ -261,6 +260,10 @@ priv fn Index.fill(x: Index, k: u64, mut t: Table, id: u32) {
         for i in 0..n { let s = f.syms[i]; if s.kind == K_CLASS && s.ty.len > 0 { for h in base_names(f.bytes(s.ty)) { t.add(h, Ref { file: id, sym: i.to_u32() }, gen) } } }
     } else if k == 4 {
         for h in f.stores { t.add(h, Ref { file: id, sym: 0 }, gen) }
+    } else if k == 6 {
+        if !(f.lang is .Rust) { return }
+        for i in 0..n { if f.syms[i].flags & S_LOCAL == 0 { add_assoc(f, mut t, id, i, gen) } }
+        for i in 0..n { if f.in_const_impl(i) { add_assoc(f, mut t, id, i, gen) } }
     } else {
         if !(f.lang is .Go) { return }
         for i in 0..n {
@@ -273,9 +276,20 @@ priv fn Index.fill(x: Index, k: u64, mut t: Table, id: u32) {
     }
 }
 
+/// Whether symbol `i` is in the `impl X { .. }` of a `const _: () = { .. };`.
+priv fn File.in_const_impl(f: File, i: u64) -> bool {
+    let s = f.syms[i]
+    if s.flags & S_LOCAL == 0 || s.parent == NONE { return false }
+    let p = f.syms[s.parent.to_u64()]
+    if p.kind != K_IMPL || p.ty.len > 0 || p.parent == NONE { return false }
+    let c = f.syms[p.parent.to_u64()]
+    c.kind == K_CONST && c.flags & S_LOCAL == 0
+}
+
 priv fn Index.add_rows(mut x: Index, id: u32) {
     x.files[id.to_u64()].by_name = name_order(x.files[id.to_u64()].file.syms)
     x.files[id.to_u64()].bits = name_bits(x.files[id.to_u64()].file.syms)
+    x.add_heads(id)
     for k in 0..TABLES {
         let t = x.swap_table(k, Table { heads: [], rows: [] })
         x.fill(k, mut t, id)
@@ -291,6 +305,7 @@ pub fn Index.put_all(mut x: Index, move ps: Vec<Parsed>) needs { std.tasks.Tasks
         let Parsed { path, file, key, stamp, raw, .. } = move p
         let id = x.enter(path, move file, false, .None, stamp, key)
         x.files[id.to_u64()].raw = raw
+        x.add_heads(id)
     }
     let ids: Vec<u32> = []
     for i in from..x.files.len() { ids.push(i.to_u32()) }
@@ -308,6 +323,71 @@ pub fn Index.put_all(mut x: Index, move ps: Vec<Parsed>) needs { std.tasks.Tasks
     for t in move ts { let _ = x.swap_table(k, t); k += 1 }
     x.dead = 0
 }
+
+/// Groups of associated items beside those of inherent impls, which go by the name of the type.
+pub const AS_TRAIT: u32 = 2
+/// In impls for something without a name, and for what the text does not tell.
+pub const AS_NAMELESS: u32 = 3
+pub const AS_ODD: u32 = 4
+/// Methods of inherent impls that say what type `self` has, a second time.
+pub const AS_TYPED: u32 = 5
+
+/// Items that some builds leave out, by the type they belong to.
+@inline pub fn as_off(own: u32) -> u32 { own ^ 0x5bd1e995 }
+
+@inline @overflow(wrap)
+fn assoc_key(h: u32, group: u32) -> u32 { (h * 16777619 ^ group) * 2654435761 }
+
+/// Files symbol `i` of Rust file `id` under the groups it belongs to.
+priv fn add_assoc(f: File, mut t: Table, id: u32, i: u64, gen: u32) {
+    let s = f.syms[i]
+    let r = Ref { file: id, sym: i.to_u32() }
+    if s.flags & S_OFF != 0 && s.own != 0 { t.add(assoc_key(s.h, as_off(s.own)), r, gen) }
+    if s.parent == NONE || !is_callable(s.kind) && s.kind != K_CONST { return }
+    let p = f.syms[s.parent.to_u64()]
+    if p.kind == K_INTERFACE { t.add(assoc_key(s.h, AS_TRAIT), r, gen); return }
+    if p.kind != K_IMPL || p.ty.len > 0 { return }
+    t.add(assoc_key(s.h, if p.pmin == RS_HEAD_NAME { p.h } else if p.pmin == RS_HEAD_NONE { AS_NAMELESS } else { AS_ODD }), r, gen)
+    if s.kind == K_METHOD && typed_self(f.side_text(s)) { t.add(assoc_key(s.h, AS_TYPED), r, gen) }
+}
+
+/// Notes the names of the types that file `id` has impls with items for.
+priv fn Index.add_heads(mut x: Index, id: u32) {
+    if !(x.files[id.to_u64()].file.lang is .Rust) { return }
+    for i in 0..x.files[id.to_u64()].file.syms.len() {
+        let s = x.files[id.to_u64()].file.syms[i]
+        if s.parent == NONE || !is_callable(s.kind) && s.kind != K_CONST || s.flags & S_LOCAL != 0 && !x.files[id.to_u64()].file.in_const_impl(i) { continue }
+        let p = x.files[id.to_u64()].file.syms[s.parent.to_u64()]
+        if p.kind == K_IMPL && p.ty.len == 0 && p.pmin == RS_HEAD_NAME { x.heads.insert(p.h) }
+    }
+}
+
+/// Whether `self:` may be in a signature.
+fn typed_self(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 4 < s.len() {
+        if s[i] != 's' || s[i + 1] != 'e' || s[i + 2] != 'l' || s[i + 3] != 'f' { i += 1; continue }
+        i += 4
+        while i < s.len() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r') { i += 1 }
+        if i < s.len() && s[i] == '/' { return true }
+        if i < s.len() && s[i] == ':' && !(i + 1 < s.len() && s[i + 1] == ':') { return true }
+    }
+    false
+}
+
+/// What is named `h` in `group`, with numbers to put it in the order of `named` by.
+pub fn Index.assoc_in(x: Index, h: u32, group: u32, mut out: Vec<(u32, Ref)>) {
+    let k = assoc_key(h, group)
+    let i = x.assoc.heads[slot(k, x.assoc.heads.len())]
+    while i != NONE {
+        let r = x.assoc.rows[i.to_u64()]
+        if r.h == k && r.r.file != x.hide && x.live[r.r.file.to_u64()] == r.gen && x.sym(r.r).h == h { out.push((i, r.r)) }
+        i = r.next
+    }
+}
+
+/// The names of the types that Rust impls without a trait are for, also some that no longer are.
+pub fn Index.impl_heads(x: Index) -> view Set<u32> { x.heads }
 
 fn name_order(syms: [Sym]) -> Vec<u32> {
     let keys: Vec<u64> = Vec.with_capacity(syms.len())
@@ -424,6 +504,7 @@ priv fn Index.compact(mut x: Index) {
     x.subs = Table.new()
     x.stores = Table.new()
     x.scoped = Table.new()
+    x.assoc = Table.new()
     x.dead = 0
     for i in 0..x.files.len() {
         x.add_rows(i.to_u32())
@@ -568,7 +649,7 @@ pub fn Index.weigh(x: Index) -> Vec<(str, u64)> {
         if e.text is .Some(t) { open += t.len() }
     }
     let out: Vec<(str, u64)> = [("symbols", syms * 72), ("name order", syms * 4), ("uses", uses * 4), ("texts", text), ("imports", imps * 40), ("paths", paths), ("open texts", open), ("entries", x.files.len() * 300)]
-    for t in [("names", x.names.weigh()), ("members", x.members.weigh()), ("scoped", x.scoped.weigh()), ("tops", x.tops.weigh()), ("subs", x.subs.weigh() + x.stores.weigh())] { out.push((t.0.clone(), t.1)) }
+    for t in [("names", x.names.weigh()), ("members", x.members.weigh()), ("scoped", x.scoped.weigh()), ("tops", x.tops.weigh()), ("assoc", x.assoc.weigh()), ("subs", x.subs.weigh() + x.stores.weigh())] { out.push((t.0.clone(), t.1)) }
     out
 }
 

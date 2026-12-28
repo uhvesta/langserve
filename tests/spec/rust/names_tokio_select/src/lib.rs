@@ -1,6 +1,12 @@
 pub mod tokio {
     #[macro_export]
-    macro_rules! select { ($($t:tt)*) => {}; }
+    macro_rules! select {
+        (@go) => { unreachable!() };
+        (@go $p:pat = $f:expr, if $c:expr => $b:block $($r:tt)*) => { if $c { let $p = $f.await; $b } else { $crate::select!(@go $($r)*) } };
+        (@go $p:pat = $f:expr => $b:block $($r:tt)*) => { if true { let $p = $f.await; $b } else { $crate::select!(@go $($r)*) } };
+        (@go $p:pat = $f:expr => $b:expr, $($r:tt)*) => { if true { let $p = $f.await; $b } else { $crate::select!(@go $($r)*) } };
+        ($($t:tt)*) => { $crate::select!(@go $($t)*) };
+    }
     pub use select;
 }
 
