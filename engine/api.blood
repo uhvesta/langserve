@@ -562,12 +562,23 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u16, program: u64 = 0, hold:
     ws.stats.walk_ns = t1 - t0
     let Found { sources, manifests } = move found
     ws.program = program
-    let snap = if program != 0 { open_snapshot(root, langs, program) } else { Snapshot.none() }
+    let kept = if program != 0 { snap_dir(root, program) } else { "" }
     ws.hold = hold
     let room = Hold.new(hold)
-    let ps = load_all(root, sources, snap, room)
+    // Most build files are read without knowing the sources, and so while those are parsed.
+    let builds = mode != .Index
+    let early = Project.new()
+    let ps = scope {
+        let parsed = fork {
+            let snap = if kept != "" { open_snapshot(kept, root, langs) } else { Snapshot.none() }
+            let ps = load_all(root, sources, snap, room)
+            Snapshot.close(move snap)
+            ps
+        }
+        if builds { scan_builds(root, manifests, langs, mut early) }
+        std.tasks.Task.join_ok(move parsed)
+    }
     ws.hold = room.rest()
-    Snapshot.close(move snap)
     let t2 = std.perf.now_ns()
     ws.stats.parse_ns = t2 - t1
     ws.stats.files = ps.len()
@@ -576,7 +587,7 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u16, program: u64 = 0, hold:
     ws.manifests = manifests
     let t3 = std.perf.now_ns()
     ws.stats.index_ns = t3 - t2
-    if mode != .Index { ws.rescan() }
+    if builds { ws.rescan_from(move early) }
     ws.stats.project_ns = std.perf.now_ns() - t3
     ws
 }
@@ -628,9 +639,16 @@ pub fn Workspace.sync(mut ws: Workspace) -> u64 needs { std.sys.Fs, std.sys.Env,
 
 /// Reads the build files again.
 pub fn Workspace.rescan(mut ws: Workspace) needs { std.sys.Fs, std.sys.Env } {
+    let p = Project.new()
+    scan_builds(ws.root, ws.manifests, ws.langs, mut p)
+    ws.rescan_from(move p)
+}
+
+/// The same with `p`, what `scan_builds` found.
+priv fn Workspace.rescan_from(mut ws: Workspace, move p: Project) needs { std.sys.Fs, std.sys.Env } {
     ws.stirred()
     ws.known = Map.new()
-    let p = scan_project(ws.root, ws.manifests, ws.w.x, ws.langs)
+    scan_sources(ws.root, ws.manifests, ws.w.x, ws.langs, mut p)
     ws.w.proj = p
     ws.w.lists = Map.new()
     ws.w.links = Map.new()
@@ -726,6 +744,9 @@ priv fn Workspace.load_many(mut ws: Workspace, wants: Vec<Want>) needs { std.sys
             _ => rest.push(n.clone())
         }
     }
+    let calls: Vec<(u32, u32)> = []
+    for n in rest { if n is .Made(f, i) { calls.push((f, i)) } }
+    if !calls.is_empty() { rest.retain({ n => !(n is .Made(_, _)) }) }
     let files = paths.len()
     for ps in std.tasks.par_map_dynamic(wants.view_of(), 1, { n => if n is .Dir(d) { go_sources(d) } else if n is .Tree(d) { rust_sources(d) } else { [] } }) {
         for p in ps { if ws.w.x.find(p) is .None { paths.push(p.clone()) } }
@@ -749,6 +770,7 @@ priv fn Workspace.load_many(mut ws: Workspace, wants: Vec<Want>) needs { std.sys
         if ws.w.x.find(p) is .None && (std.sys.Fs.exists(p) ?? false) { ws.w.here.insert(p.clone()) } else { let _ = ws.w.here.remove(p) }
     }
     ws.load(rest)
+    if !calls.is_empty() { ws.rust_make(calls) }
 }
 
 /// Loads what the imports of the Python files `ids` name, and what those import in turn, so
@@ -857,7 +879,8 @@ priv fn Workspace.rust_prepare(mut ws: Workspace, ids: Vec<u32>, bell: Option<vi
         if todo.len() == 0 || bell is .Some(b) && b.waits() { return }
         let w: World = ws.w
         let runs: Vec<Vec<u32>> = []
-        let size = todo.len() / 16 + 1
+        // Each run learns the common names anew, so many files go in few runs.
+        let size = todo.len() / (if todo.len() > 640 { 16 } else { 64 }) + 1
         for i in 0..todo.len() { if i % size == 0 { runs.push([]) }; runs[i / size].push(todo[i]) }
         let parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { r =>
             let q = Q.new(w)
@@ -881,7 +904,11 @@ priv fn Workspace.rust_prepare(mut ws: Workspace, ids: Vec<u32>, bell: Option<vi
             for n in ws2 { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
         }
         if want.len() == 0 { break }
+        // `libc` is a tree of globs under macro calls. Once a few files alone wait for the next of its
+        // files, what those call is written at once and not a round later.
+        let from = if bell is .None && next.len() < 64 { ws.w.x.files.len().to_u32() } else { NONE }
         ws.load_all(want, bell)
+        ws.rust_follow([], from, bell)
         if bell is .Some(b) && b.waits() { return }
         todo = move next
     }
@@ -943,65 +970,99 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
     let i: u64 = 0
     while i < types.len() { let e = if i + 16 < types.len() { i + 16 } else { types.len() }; ws.py_types(types[i..e].to_vec()); i = e }
     ws.py_spots(spots)
-    if calls.len() > 0 { ws.rust_make(calls) }
+    if calls.len() > 0 { provide { std.tasks.Tasks.Deterministic } { ws.rust_make(calls) } }
 }
 
+/// What some macro calls among items write, and what they lack.
+priv struct Written { got: Vec<(u32, u32, RsMade, Vec<u8>, Option<File>)> = [], left: Vec<(u32, u32)> = [], roots: Vec<(u32, u32)> = [], want: Vec<Want> = [] }
+
+/// Works out what `calls` write. Calls that lack something are left unless `last`.
+priv fn write_calls(w: World, calls: [(u32, u32)], last: bool) -> Written {
+    let out = Written {}
+    let q = Q.new(w)
+    for c in calls {
+        let missed = q.missed
+        q.fuel = 4000
+        q.depth = 0
+        let (m, text) = q.rsm_items(c.0, c.1)
+        m.sure = q.missed == missed
+        if q.missed > missed && !last { out.left.push(c); continue }
+        let file: Option<File> = .None
+        if !text.is_empty() && !made_same(w, made_path(c.0, c.1), text) {
+            let toks: Vec<Tok> = []
+            lex(.Rust, text, mut toks)
+            // Read again the text must give the same tokens.
+            let good = toks.len() == m.toks.len()
+            if good { for k in 0..toks.len() { if toks[k].at != m.toks[k] { good = false } } }
+            if good { let sc = Scratch.new(); file = .Some(parse(.Rust, text, false, mut sc)) }
+        }
+        out.got.push((c.0, c.1, move m, move text, move file))
+    }
+    for e in q.rs.macs.dollar.clone().into_entries() { out.roots.push((e.0, e.1)) }
+    out.want = q.want.clone()
+    out
+}
+
+priv fn made_path(f: u32, i: u32) -> str { "langserve:/made/$f/$i.rs" }
+
+/// Whether the file at `path` is there with that text.
+priv fn made_same(w: World, path: str, text: [u8]) -> bool { w.x.find(path) is .Some(o) && w.x.files[o.to_u64()].text is .Some(t) && std.bytes.eq(t, text) }
+
 /// Reads what macros called among items write, as files of their own.
-priv fn Workspace.rust_make(mut ws: Workspace, move calls: Vec<(u32, u32)>) needs { std.sys.Fs } {
+priv fn Workspace.rust_make(mut ws: Workspace, move calls: Vec<(u32, u32)>) needs { std.sys.Fs, std.tasks.Tasks } {
     let todo = move calls
     // Calls may need what others write to find their macros; when they wait for one another only,
     // what is there has to do.
     let last = false
     for round in 0..24 {
-        let want: Vec<Want> = []
-        let left: Vec<(u32, u32)> = []
-        let got: Vec<(u32, u32, RsMade, Vec<u8>)> = []
-        let roots: Vec<(u32, u32)> = []
-        let more: Vec<(u32, u32)> = []
-        let t0 = std.perf.now_ns()
-        {
-            let q = Q.new(ws.w)
-            for c in todo {
-                let missed = q.missed
-                q.fuel = 4000
-                q.depth = 0
-                let (m, text) = q.rsm_items(c.0, c.1)
-                m.sure = q.missed == missed
-                if q.missed > missed && !last && round < 23 { left.push(c) } else { got.push((c.0, c.1, move m, move text)) }
-            }
-            for e in q.rs.macs.dollar.clone().into_entries() { roots.push((e.0, e.1)) }
-            for n in q.want { if n is .Made(f, i) { if !todo.contains((f, i)) { more.push((f, i)) } } else { want.push(n.clone()) } }
+        // Calls of one file go together, since it is read once for all of them, unless there are very many.
+        let runs: Vec<Vec<(u32, u32)>> = []
+        for i in 0..todo.len() {
+            if runs.is_empty() || runs[runs.len() - 1].len() >= 16 && (todo[i].0 != todo[i - 1].0 || runs[runs.len() - 1].len() >= 48) { runs.push([]) }
+            let k = runs.len() - 1
+            runs[k].push(todo[i])
         }
-        for r in roots { ws.w.made.crates.insert(r.0, r.1) }
-        let got_none = got.is_empty()
-        for g in move got { let (f, i, m, text) = move g; ws.rust_place_made(f, i, move m, move text) }
+        let w: World = ws.w
+        let force = last || round >= 23
+        let parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { r => write_calls(w, r, force) })
+        let asked: Set<(u32, u32)> = Set.new()
+        for c in todo { asked.insert(c) }
+        let want: Vec<Want> = []
+        let seen: Set<Want> = Set.new()
+        let left: Vec<(u32, u32)> = []
+        let more: Vec<(u32, u32)> = []
+        let none = true
+        for p in move parts {
+            let Written { got, left: still, roots, want: lacks } = move p
+            left.append_move(move still)
+            for r in roots { ws.w.made.crates.insert(r.0, r.1) }
+            for n in lacks {
+                if n is .Made(f, i) { if !asked.contains((f, i)) { asked.insert((f, i)); more.push((f, i)) } } else if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) }
+            }
+            for g in move got { none = false; let (f, i, m, text, file) = move g; ws.rust_place_made(f, i, move m, move text, move file) }
+        }
         if left.is_empty() { return }
-        last = want.is_empty() && more.is_empty() && got_none
-        for c in more { left.push(c) }
-        ws.load(want)
+        last = want.is_empty() && more.is_empty() && none
+        left.append_move(more)
+        ws.load_many(want)
         todo = move left
     }
 }
 
-priv fn Workspace.rust_place_made(mut ws: Workspace, f: u32, i: u32, move m: RsMade, move text: Vec<u8>) {
-    let path = "langserve:/made/$f/$i.rs"
-    let old = ws.w.x.find(path)
+/// Puts what call `i` of file `f` writes in place; `file` is what it reads as, when that is new and good.
+priv fn Workspace.rust_place_made(mut ws: Workspace, f: u32, i: u32, move m: RsMade, move text: Vec<u8>, move file: Option<File>) {
+    let path = made_path(f, i)
     if text.is_empty() {
-        if old is .Some(_) { ws.w.x.remove(path) }
+        if ws.w.x.find(path) is .Some(_) { ws.w.x.remove(path) }
         ws.w.made.by_call.insert((f, i), move m)
         return
     }
-    let same = old is .Some(o) && ws.w.x.files[o.to_u64()].text is .Some(t) && std.bytes.eq(t, text)
-    if !same {
-        let toks: Vec<Tok> = []
-        lex(.Rust, text, mut toks)
-        // Read again the text must give the same tokens.
-        let good = toks.len() == m.toks.len()
-        if good { for k in 0..toks.len() { if toks[k].at != m.toks[k] { good = false } } }
-        if !good { if old is .Some(_) { ws.w.x.remove(path) }; ws.w.made.by_call.insert((f, i), RsMade { home: f, at: m.at, end: m.end, edits: m.edits, sure: m.sure, era: m.era, deps: m.deps.clone() }); return }
-        let sc = Scratch.new()
-        let p = parse(.Rust, text, false, mut sc)
-        let _ = ws.w.x.put(path, move p, true, .Some(text), 0, 0)
+    if !made_same(ws.w, path, text) {
+        if move file is .Some(p) { let _ = ws.w.x.put(path, move p, true, .Some(text), 0, 0) } else {
+            if ws.w.x.find(path) is .Some(_) { ws.w.x.remove(path) }
+            ws.w.made.by_call.insert((f, i), RsMade { home: f, at: m.at, end: m.end, edits: m.edits, sure: m.sure, era: m.era, deps: m.deps.clone() })
+            return
+        }
     }
     m.file = ws.w.x.find(path) ?? NONE
     ws.w.made.of.insert(m.file, (f, i))
@@ -1595,6 +1656,7 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         let want: Vec<Want> = []
         let seen: Set<Want> = Set.new()
         let names: Set<RsKey> = Set.new()
+        // Whoever asks for a file that was there all along gets no other answer the next time.
         for ps in move parts { for p in move ps {
             let (left, ds, missing, more) = move p
             let other = !(ws.w.x.files[left.file.to_u64()].file.lang is .Rust)
@@ -1603,7 +1665,7 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
             for d in move ds { found.push_entry(left.file, d) }
             if left.cut { left.cut = false; short.push(left); continue }
             if !left.left() { abroad.append_move(move more); continue }
-            for n in missing { if vain.contains(n) { continue }; if other || !seen.contains(n) { asks = true }; if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
+            for n in missing { if vain.contains(n) || n is .File(p) && ws.w.x.find(p) is .Some(_) { continue }; if other || !seen.contains(n) { asks = true }; if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
             if asks { todo.push(left) } else { held.push(left) }
         } }
         if todo.is_empty() && held.is_empty() && later.is_empty() && short.is_empty() { break }
@@ -1624,7 +1686,7 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         ws.load_all(want, bell)
         let cut: Vec<RsKey> = []
         for k in names.items_view() { cut.push(k) }
-        ws.rust_follow(cut, bell)
+        ws.rust_follow(cut, NONE, bell)
         // Asking for these again would change nothing.
         let has_now: Vec<u64> = [ws.w.x.decls, ws.w.x.edits, ws.w.tried.len(), ws.w.texts.len(), ws.w.here.len(), ws.w.x.files.len()]
         if names.len() == 0 && had == has_now { for n in want { vain.insert(n.clone()) } }
@@ -1800,7 +1862,8 @@ priv fn batches(x: Index, todo: Vec<Todo>, perf: Perf) -> Vec<(u64, u64)> {
     let rust: u64 = 0
     for t in todo { if x.files[t.file.to_u64()].file.lang is .Rust { rust += 1 } }
     let parts: u64 = if perf is .Efficient { 16 } else { 64 }
-    let most = if rust / parts > 24 { rust / parts } else { 24 }
+    // Of few files each worker takes only as many as leave some for the others.
+    let most = if rust / parts > 24 { rust / parts } else if perf is .Efficient || rust > 690 { 24 } else { rust / 30 + 1 }
     let big = perf.batch_bytes()
     let jbig: u64 = match perf { .Efficient => 1200000, .Balanced => 650000, .Instant => 1000000 }
     // A turn of few files is over when its last run is: enough runs for every core, or most wait for one.
@@ -1827,7 +1890,9 @@ priv fn Workspace.rust_look(mut ws: Workspace) needs { std.tasks.Tasks } {
     let runs: Vec<Vec<u32>> = []
     for i in 0..ws.w.x.files.len() { if i % 512 == 0 { runs.push([]) }; runs[i / 512].push(i.to_u32()) }
     let w: World = ws.w
-    let known = RsKnown { decls: ws.w.x.decls, edits: ws.w.x.edits }
+    let known = RsKnown { decls: ws.w.x.decls, edits: ws.w.x.edits, gone: ws.w.x.gone }
+    // Files only came since the last time: most of what was found holds.
+    let grown = !had.is_empty() && ws.w.rust_known.edits == ws.w.x.edits && ws.w.rust_known.gone == ws.w.x.gone
     let (a, b): (Vec<u32>, Vec<u32>) = ([], [])
     for p in move std.tasks.par_map_dynamic(runs.view_of(), 1, { r => let q = Q.new(w); q.rust_survey(r, had) }) {
         let (x, y, z) = move p
@@ -1836,41 +1901,112 @@ priv fn Workspace.rust_look(mut ws: Workspace) needs { std.tasks.Tasks } {
     for e in [(S_OPAQUE, a), (S_PROPERTY, b)] {
         let (what, all) = (e.0, e.1.clone())
         if makers.get_view(what) is .Some(v) { if all == v { if ws.w.rust_known.named.remove(what) is .Some(n) { known.named.insert(what, move n); known.makers.insert(what, move all); continue } } }
-        let v: Vec<u64> = []
-        for f in all { for h in ws.w.x.files[f.to_u64()].file.uses { v.push(h.to_u64() << 32 | f.to_u64()) } }
-        v.sort_unstable()
+        // Files that were there before mention what they did.
+        let old: Vec<u32> = if grown { makers.lookup(what) ?? [] } else { [] }
+        let was: Set<u32> = Set.new()
+        for f in old { was.insert(f) }
+        let fresh: Vec<u32> = []
+        for f in all { if !was.remove(f) { fresh.push(f) } }
+        let v = uses_in_order(ws.w.x, fresh)
+        if !old.is_empty() { v = merged(ws.w.rust_known.named.remove(what) ?? [], v, was) }
         known.named.insert(what, move v)
         known.makers.insert(what, move all)
     }
+    let odd = std.mem.take<Vec<u32>>(mut ws.w.rust_known.odd)
+    let items = std.mem.take<Vec<u64>>(mut ws.w.rust_known.odd_items)
     ws.w.rust_known = move known
     ws.w.rust_known.on = true
-    // Which names are plain rests on which files are in a crate.
+    // Which names are plain rests on what is declared by that name, and on which files are in a crate.
     let heads: Vec<Vec<u32>> = []
     let n: u64 = 0
-    for h in ws.w.x.impl_heads().items_view() { if n % 1024 == 0 { heads.push([]) }; heads[n / 1024].push(h); n += 1 }
+    let anew: Set<u32> = Set.new()
+    if grown {
+        let q = Q.new(ws.w)
+        let roots: view Vec<(u32, bool)> = ws.w.rust_known.roots
+        for i in 0..q.w.x.files.len() {
+            if i < had.len() {
+                if !(q.w.x.files[i].file.lang is .Rust) { continue }
+                let k = q.rust_writer(i.to_u32()).to_u64()
+                if q.w.x.files[k].external || k < had.len() && had[k] == roots[k] && had[k].0 != NONE { continue }
+            }
+            for y in q.w.x.files[i].file.syms { if q.w.x.impl_heads().contains(y.h) { anew.insert(y.h) } }
+        }
+        odd.retain({ h => !anew.contains(h) })
+        items.retain({ t => !anew.contains((t & 0xFFFFFFFF).to_u32()) })
+    } else { odd.clear(); items.clear() }
+    for h in (if grown { anew.items_view() } else { ws.w.x.impl_heads().items_view() }) { if n % 1024 == 0 { heads.push([]) }; heads[n / 1024].push(h); n += 1 }
     let w2: World = ws.w
-    let odd: Vec<u32> = []
-    let items: Vec<u64> = []
-    for p in move std.tasks.par_map_dynamic(heads.view_of(), 1, { r => let q = Q.new(w2); let v: Vec<u32> = []; let on: Vec<u64> = []; for h in r { if q.rs_plain_far(h) != 1 { v.push(h); w2.x.head_items(h, mut on) } }; (v, on) }) { let (v, on) = move p; odd.append_move(move v); items.append_move(move on) }
+    let more: Vec<u64> = []
+    for p in move std.tasks.par_map_dynamic(heads.view_of(), 1, { r => let q = Q.new(w2); let v: Vec<u32> = []; let on: Vec<u64> = []; for h in r { if q.rs_plain_far(h) != 1 { v.push(h); w2.x.head_items(h, mut on) } }; (v, on) }) { let (v, on) = move p; odd.append_move(move v); more.append_move(move on) }
     odd.sort_unstable()
-    items.sort_unstable()
-    items.dedup()
+    more.sort_unstable()
+    more.dedup()
     for g in odd { if ws.w.x.head_apart(g) { ws.w.rust_known.odd_apart.push(g) } }
-    ws.w.rust_known.odd_items = move items
+    ws.w.rust_known.odd_items = merged(move items, more, Set.new())
     ws.w.rust_known.odd = move odd
 }
 
+/// The names that `files` mention, each above the number of the file, in order.
+priv fn uses_in_order(x: Index, files: Vec<u32>) -> Vec<u64> needs { std.tasks.Tasks } {
+    let runs: Vec<Vec<u32>> = []
+    let size = files.len() / 64 + 1
+    for i in 0..files.len() { if i % size == 0 { runs.push([]) }; runs[i / size].push(files[i]) }
+    // By the first bits of the name, and then each part by itself.
+    let cut = std.tasks.par_map_dynamic(runs.view_of(), 1, { r =>
+        let v: Vec<Vec<u64>> = []
+        for _ in 0..32 { v.push([]) }
+        for f in r { for h in x.files[f.to_u64()].file.uses { v[(h >> 27).to_u64()].push(h.to_u64() << 32 | f.to_u64()) } }
+        v
+    })
+    let ks: Vec<u64> = []
+    for k in 0..32 { ks.push(k) }
+    let parts = std.tasks.par_map_dynamic(ks.view_of(), 1, { k => let v: Vec<u64> = []; for c in cut { v.append_copy(c[k]) }; v.sort_unstable(); v })
+    let out: Vec<u64> = []
+    for p in move parts { out.append_move(move p) }
+    out
+}
+
+/// `a` and `b`, both in order, as one, without those of `a` that are of a file in `gone`.
+priv fn merged(move a: Vec<u64>, b: Vec<u64>, gone: Set<u32>) -> Vec<u64> {
+    if b.is_empty() && gone.is_empty() { return a }
+    let out: Vec<u64> = Vec.with_capacity(a.len() + b.len())
+    let j: u64 = 0
+    for t in a {
+        if !gone.is_empty() && gone.contains((t & 0xFFFFFFFF).to_u32()) { continue }
+        while j < b.len() && b[j] < t { out.push(b[j]); j += 1 }
+        out.push(t)
+    }
+    while j < b.len() { out.push(b[j]); j += 1 }
+    out
+}
+
 /// Loads what the names `cut` lead to. A name may come through several files, each known once the
-/// one before is read: they are followed without checking everything anew for each.
-priv fn Workspace.rust_follow(mut ws: Workspace, move cut: Vec<RsKey>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+/// one before is read: they are followed without checking everything anew for each. So are the macro
+/// calls among the items of the files from number `from` on, since whoever looks into one asks for
+/// them all; `NONE` for none.
+priv fn Workspace.rust_follow(mut ws: Workspace, move cut: Vec<RsKey>, from: u32, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let next_file = from.to_u64()
     for _ in 0..24 {
-        if cut.is_empty() || bell is .Some(b) && b.waits() { return }
+        if bell is .Some(b) && b.waits() { return }
         let next: Vec<Want> = []
-        {
+        let seen: Set<Want> = Set.new()
+        let runs: Vec<Vec<u32>> = []
+        let n: u64 = 0
+        while next_file < ws.w.x.files.len() {
+            let e = ws.w.x.files[next_file]
+            if e.file.lang is .Rust && !e.shown && !e.file.imports.is_empty() { if n % 16 == 0 { runs.push([]) }; runs[n / 16].push(next_file.to_u32()); n += 1 }
+            next_file += 1
+        }
+        if cut.is_empty() && runs.is_empty() { return }
+        let w: World = ws.w
+        for ns in move std.tasks.par_map_dynamic(runs.view_of(), 1, { r => let q = Q.new(w); for f in r { q.fuel = 4000; q.rust_makes(f) }; q.want.clone() }) {
+            for k in ns { if !seen.contains(k) { seen.insert(k.clone()); next.push(k.clone()) } }
+        }
+        if !cut.is_empty() {
             let q = Q.new(ws.w)
             q.rs.bare = ws.rust_reports
             q.rust_again(cut)
-            for n in q.want { next.push(n.clone()) }
+            for k in q.want { if !seen.contains(k) { seen.insert(k.clone()); next.push(k.clone()) } }
             cut = std.mem.replace<Vec<RsKey>>(mut q.rs_cut, [])
         }
         if next.is_empty() { return }
