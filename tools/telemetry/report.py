@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """report.py [--since WHEN] [--until WHEN] [--compare A..B C..D] [--top N] [--dir DIR]
+report.py --profiles            the memory profiles kept
+report.py --diff ID ID          two of them side by side (an ID may be its start or its end, or `last`)
 
 WHEN is an age (90m, 6h, 3d) or a local date/time (2026-12-28, 2026-12-28T13:00). A range for
 --compare is FROM..TO; either side may be empty.
@@ -122,6 +124,56 @@ def reuse(runs):
             "test runs that executed nothing": sum(1 for r in tests if not r["blood.tests.executed"])}
 
 
+def peak_mb(r):
+    """Peak footprint; max RSS for runs recorded without it."""
+    return (r.get("blood.mem.peak_footprint_bytes") or r.get("blood.max_rss_bytes", 0)) // 1000000
+
+
+def memory_by(runs, key):
+    groups = defaultdict(list)
+    for r in runs:
+        if r.get("blood.mem.peak_footprint_bytes"):
+            groups[r.get(key, "?")].append(r)
+    rows = [[n, len(g), quantile([peak_mb(r) for r in g], 0.5), quantile([peak_mb(r) for r in g], 0.9),
+             max(peak_mb(r) for r in g), max(r.get("blood.mem.tree_peak_bytes", 0) for r in g) // 1000000]
+            for n, g in groups.items()]
+    return sorted(rows, key=lambda r: -r[4])
+
+
+MEMORY_HEAD = ["", "runs", "p50 MB", "p90 MB", "max MB", "max tree MB"]
+
+
+def profile_named(found, name):
+    if name == "last" and found:
+        return found[-1]
+    got = [p for p in found if p["id"].startswith(name) or p["id"].endswith(name)]
+    if len(got) != 1:
+        sys.exit("%s profiles match %r" % (len(got), name))
+    return got[0]
+
+
+def list_profiles(found):
+    table("Memory profiles", [[
+        p["id"], p.get("peak_footprint_bytes", 0) // 1000000, (p.get("snapshot_footprint_bytes") or 0) // 1000000,
+        p.get("live_bytes", 0) // 1000000, p.get("vmmap", {}).get("malloc_total", {}).get("frag_percent", "-"),
+        p.get("worktree", "?"), " ".join(p.get("args", []))[:50]] for p in found],
+        ["id", "peak MB", "snap MB", "live MB", "frag %", "worktree", "args"])
+    if found:
+        print("\nfiles in " + os.path.dirname(found[0]["dir"]))
+
+
+def diff_profiles(a, b):
+    print("A: %s (%s)\nB: %s (%s)" % (a["id"], " ".join(a.get("args", [])), b["id"], " ".join(b.get("args", []))))
+    rows = [[k, a.get(k, 0) / 1e6, b.get(k, 0) / 1e6, (b.get(k, 0) - a.get(k, 0)) / 1e6]
+            for k in ("peak_footprint_bytes", "live_bytes")]
+    table("Totals (MB)", rows, ["", "A", "B", "B - A"])
+    for title, key in (("Allocated by (MB)", "top_self"), ("Including callees (MB)", "top_total")):
+        x = {f["function"]: f["bytes"] / 1e6 for f in a.get(key, [])}
+        y = {f["function"]: f["bytes"] / 1e6 for f in b.get(key, [])}
+        rows = [[n[-90:], x.get(n, 0.0), y.get(n, 0.0), y.get(n, 0.0) - x.get(n, 0.0)] for n in set(x) | set(y)]
+        table(title, sorted(rows, key=lambda r: (-abs(r[3]), -r[1]))[:20], ["function", "A", "B", "B - A"])
+
+
 def report(runs, top):
     print("%d runs, %.1f s of wall time, %.1f s of CPU, %.1f s queued" % (
         len(runs), sum(r["blood.wall_s"] for r in runs), sum(r.get("blood.cpu_s", 0) for r in runs),
@@ -129,13 +181,15 @@ def report(runs, top):
     slow = sorted(runs, key=lambda r: -r["blood.wall_s"])[:top]
     table("Slowest runs", [[
         "%s %s" % (time.strftime("%m-%d %H:%M:%S", time.localtime(r["start"])), r.get("blood.worktree", "?")),
-        r["blood.wall_s"], r.get("blood.cpu_s", 0.0), r.get("blood.max_rss_bytes", 0) // 1000000, r.get("process.exit.code", 0),
+        r["blood.wall_s"], r.get("blood.cpu_s", 0.0), peak_mb(r), r.get("process.exit.code", 0),
         ",".join("%s=%.1f" % p for p in sorted(r["phases"].items(), key=lambda p: -p[1])[:3]) or "-",
         " ".join(r.get("blood.args", []))[:70]] for r in slow],
-        ["when, worktree", "wall s", "cpu s", "MB", "exit", "top stages", "args"])
+        ["when, worktree", "wall s", "cpu s", "peak MB", "exit", "top stages", "args"])
     table("By verb", grouped(runs, "blood.verb"), GROUP_HEAD)
     table("By worktree", grouped(runs, "blood.worktree"), GROUP_HEAD)
     table("By compiler", grouped(runs, "blood.compiler.sha256_16"), GROUP_HEAD)
+    table("Peak memory by verb", memory_by(runs, "blood.verb"), MEMORY_HEAD)
+    table("Peak memory by worktree", memory_by(runs, "blood.worktree"), MEMORY_HEAD)
     traced = [r for r in runs if r["phases"]]
     total = phase_totals(traced)
     whole = sum(r["blood.wall_s"] for r in traced)
@@ -160,6 +214,11 @@ def compare(a, b):
             rows.append([n, x[1] if x else 0, y[1] if y else 0, mx, my, x[3] if x else 0.0, y[3] if y else 0.0,
                          "%+.0f%%" % (100 * (my - mx) / mx) if x and y and mx else "-"])
         table(title, rows, ["", "runs A", "runs B", "mean A", "mean B", "p50 A", "p50 B", "mean B vs A"])
+    for title, key in (("Peak memory by verb (MB)", "blood.verb"), ("Peak memory by worktree (MB)", "blood.worktree")):
+        ma = {r[0]: r for r in memory_by(a, key)}
+        mb = {r[0]: r for r in memory_by(b, key)}
+        table(title, [[n, ma[n][2], mb[n][2], ma[n][4], mb[n][4], "%+.0f%%" % (100 * (mb[n][2] - ma[n][2]) / max(1, ma[n][2]))]
+                      for n in sorted(set(ma) & set(mb))], ["", "p50 A", "p50 B", "max A", "max B", "p50 B vs A"])
     ta, tb = [r for r in a if r["phases"]], [r for r in b if r["phases"]]
     pa, pb = phase_totals(ta), phase_totals(tb)
     rows = [[n, pa.get(n, 0.0) / max(1, len(ta)), pb.get(n, 0.0) / max(1, len(tb))] for n in set(pa) | set(pb)]
@@ -175,8 +234,20 @@ def main():
     p.add_argument("--compare", nargs=2, metavar="FROM..TO")
     p.add_argument("--top", type=int, default=15)
     p.add_argument("--dir", default=blood_telemetry.directory())
+    p.add_argument("--profiles", action="store_true")
+    p.add_argument("--diff", nargs=2, metavar="ID")
     o = p.parse_args()
-    runs = load(o.dir)
+    if o.profiles or o.diff:
+        os.environ["BLOOD_TELEMETRY_DIR"] = o.dir
+        import memprof
+        found = memprof.profiles()
+        if o.diff:
+            diff_profiles(*[profile_named(found, n) for n in o.diff])
+        else:
+            list_profiles(found)
+        return
+    every = load(o.dir)
+    runs = [r for r in every if not r.get("blood.memprofile")]  # profiled runs are slower and cold
     if o.compare:
         sides = []
         for r in o.compare:

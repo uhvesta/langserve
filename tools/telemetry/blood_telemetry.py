@@ -4,7 +4,8 @@
 Files only: nothing is sent anywhere. blood's stdout, stderr and exit status are passed through.
 Environment: BLOOD_BIN (compiler; default: `blood` on PATH), BLOOD_TELEMETRY=0 (off),
 BLOOD_TELEMETRY_DIR, BLOOD_TELEMETRY_MAX_MB (default 200), BLOOD_TELEMETRY_PHASES=0 (no per-stage spans),
-BLOOD_TELEMETRY_QUEUE_WAIT (seconds the caller waited before starting, recorded as is).
+BLOOD_TELEMETRY_QUEUE_WAIT (seconds the caller waited before starting, recorded as is),
+BLOOD_TELEMETRY_MEMORY=0 (no memory samples), BLOOD_MEMPROFILE=1 (allocation-stack profile, see memprof.py).
 """
 import os
 import re
@@ -131,18 +132,86 @@ def wants_phases(args):
     return not any(a in ("-h", "--help") or a.startswith("--self-profile") for a in before)
 
 
-def relay(pipes, child):
+class Sampler:
+    """The physical footprint of the child (and of what it starts) over time, on macOS: a system call or a few
+    per sample. The child's own peak is the kernel's figure, read before the child is reaped, so it is exact."""
+    MAX_POINTS = 600
+
+    def __init__(self, child, interval=0.1, listener=None):
+        import ctypes
+        import select
+        self.ctypes, self.child, self.interval, self.listener = ctypes, child, interval, listener
+        self.lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        self.usage = (ctypes.c_uint64 * 64)()
+        self.kids = (ctypes.c_int * 256)()
+        self.points, self.peak, self.tree_peak, self.due = [], 0, 0, 0.0
+        self.exit = select.kqueue()  # readable the moment the child ends
+        try:
+            self.exit.control([select.kevent(child, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
+        except OSError:
+            self.exit.close()
+            raise
+
+    def read(self, pid):
+        """(footprint, lifetime peak footprint) in bytes: rusage_info_v4 as 64-bit words."""
+        if self.lib.proc_pid_rusage(pid, 4, self.ctypes.byref(self.usage)):
+            return 0, 0
+        return self.usage[9], self.usage[30]
+
+    def descendants(self, pid, depth=0):
+        self.ctypes.memset(self.kids, 0, self.ctypes.sizeof(self.kids))
+        self.lib.proc_listchildpids(pid, self.kids, self.ctypes.sizeof(self.kids))
+        found = [k for k in self.kids if k > 0]
+        if depth < 4:
+            for k in list(found):
+                found += self.descendants(k, depth + 1)
+        return found
+
+    def tick(self):
+        now = time.monotonic()
+        if now < self.due:
+            return
+        self.due = now + self.interval
+        own, peak = self.read(self.child)
+        tree = own + sum(self.read(p)[0] for p in self.descendants(self.child))
+        self.peak, self.tree_peak = max(self.peak, peak, own), max(self.tree_peak, tree)
+        self.points.append((time.time_ns(), own, tree))
+        if len(self.points) > self.MAX_POINTS:
+            del self.points[1::2]
+            self.interval *= 2
+        if self.listener:
+            self.listener(self.child, own)
+
+    def last(self):
+        """At the child's end, while it can still be asked."""
+        self.peak = max(self.peak, self.read(self.child)[1])
+        self.exit.close()
+
+
+def relay(pipes, child, sampler=None):
     """Copies the child's output through as it comes. Returns (tail, wait4 result)."""
     import select
     tail, done = bytearray(), None
-    while pipes:
-        ready = select.select(list(pipes), [], [], 0 if done else 0.05)[0]
-        if not ready:
+    while pipes or (sampler and not done):
+        watched = list(pipes)
+        if sampler and not done:
+            sampler.tick()
+            watched.append(sampler.exit)
+            wait = max(0.005, min(sampler.interval, sampler.due - time.monotonic()))
+        else:
+            wait = 0 if done else 0.05
+        ready = select.select(watched, [], [], wait)[0]
+        if sampler and not done and sampler.exit in ready:
+            ready.remove(sampler.exit)
+            sampler.last()
+            done = os.wait4(child, 0)[1:]
+        elif not ready:
             if done:
                 break  # the child has ended and nothing is left; something it started may hold the pipe
-            pid, status, usage = os.wait4(child, os.WNOHANG)
-            if pid:
-                done = (status, usage)
+            if not sampler:
+                pid, status, usage = os.wait4(child, os.WNOHANG)
+                if pid:
+                    done = (status, usage)
             continue
         for r in ready:
             data = os.read(r, 65536)
@@ -223,15 +292,33 @@ def phase_spans(path, root, start):
     return spans, events, attrs
 
 
+SCOPE = {"name": "blood-telemetry", "version": "1"}
+
+
 def store(root_dir, spans):
     """One line of OTLP/JSON per run; the oldest files go when the directory outgrows its cap."""
-    import json
-    line = (json.dumps({"resourceSpans": [{
+    append(root_dir, "spans", {"resourceSpans": [{
         "resource": {"attributes": [attribute("service.name", "blood")]},
-        "scopeSpans": [{"scope": {"name": "blood-telemetry", "version": "1"}, "spans": spans}]}]},
-        separators=(",", ":")) + "\n").encode()
+        "scopeSpans": [{"scope": SCOPE, "spans": spans}]}]})
+
+
+def store_memory(root_dir, root, verb, points):
+    """The run's footprint over time as OTLP/JSON gauges, tied to its trace."""
+    metrics = []
+    for at, name in ((1, "blood.process.memory.footprint"), (2, "blood.process_tree.memory.footprint")):
+        metrics.append({"name": name, "unit": "By", "gauge": {"dataPoints": [
+            {"timeUnixNano": str(p[0]), "asInt": str(p[at])} for p in points]}})
+    append(root_dir, "metrics", {"resourceMetrics": [{
+        "resource": {"attributes": [attribute("service.name", "blood"), attribute("blood.trace_id", root["traceId"]),
+                                    attribute("blood.verb", verb)]},
+        "scopeMetrics": [{"scope": SCOPE, "metrics": metrics}]}]})
+
+
+def append(root_dir, stem, doc):
+    import json
+    line = (json.dumps(doc, separators=(",", ":")) + "\n").encode()
     os.makedirs(root_dir, mode=0o700, exist_ok=True)
-    current = os.path.join(root_dir, "spans.jsonl")
+    current = os.path.join(root_dir, stem + ".jsonl")
     fd = os.open(current, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         os.write(fd, line)
@@ -242,10 +329,10 @@ def store(root_dir, spans):
     if size <= cap / 8:
         return
     try:
-        os.rename(current, os.path.join(root_dir, "spans-%020d.jsonl" % time.time_ns()))
+        os.rename(current, os.path.join(root_dir, "%s-%020d.jsonl" % (stem, time.time_ns())))
     except OSError:
         return  # another run did it
-    old = sorted(n for n in os.listdir(root_dir) if n.startswith("spans-") and n.endswith(".jsonl"))
+    old = sorted(n for n in os.listdir(root_dir) if n.startswith(stem + "-") and n.endswith(".jsonl"))
     sizes = [os.path.getsize(os.path.join(root_dir, n)) for n in old]
     total = sum(sizes)
     for name, n in zip(old, sizes):
@@ -280,7 +367,7 @@ def in_background(work):
 def record(root_dir, exe, args, seen):
     verb = verb_of(args)
     status, usage, start, wall = seen["code"], seen["usage"], seen["start"], seen["wall"]
-    root = span(os.urandom(16).hex(), None, "blood " + redact(verb)[:40], start, start + wall, {})
+    root = span(seen["trace"], None, "blood " + redact(verb)[:40], start, start + wall, {})
     attrs = {
         "blood.verb": redact(verb)[:40], "blood.args": safe_args(args), "blood.worktree": worktree(),
         "process.exit.code": status if status >= 0 else 128 - status,
@@ -289,6 +376,12 @@ def record(root_dir, exe, args, seen):
         "system.load_1m.start": seen["load"][0], "system.load_1m.end": seen["load"][1],
         "system.cpu.count": os.cpu_count() or 0,
     }
+    sampler = seen["sampler"]
+    if sampler and sampler.peak:
+        attrs["blood.mem.peak_footprint_bytes"] = sampler.peak
+        attrs["blood.mem.tree_peak_bytes"] = max(sampler.peak, sampler.tree_peak)
+    if seen["profiled"]:
+        attrs["blood.memprofile"] = True
     queue_wait = seen["queue_wait"]
     if queue_wait is None:
         queue_wait = os.environ.get("BLOOD_TELEMETRY_QUEUE_WAIT") or None
@@ -316,6 +409,8 @@ def record(root_dir, exe, args, seen):
     if events:
         root["events"] = events
     store(root_dir, [root] + children)
+    if sampler and len(sampler.points) > 1:
+        store_memory(root_dir, root, redact(verb)[:40], sampler.points)
 
 
 def run(exe, args, queue_wait=None, on_spawn=None):
@@ -326,6 +421,14 @@ def run(exe, args, queue_wait=None, on_spawn=None):
     root_dir = directory()
     verb = verb_of(args)
     trace_file, argv = None, list(args)
+    trace, profile, env = os.urandom(16).hex(), None, os.environ
+    if os.environ.get("BLOOD_MEMPROFILE", "0") not in ("", "0") and verb in PHASE_VERBS + ("run",):
+        try:
+            import memprof
+            profile = memprof.Session(trace, args, worktree())
+            exe, env = profile.exe, profile.env
+        except Exception as e:
+            sys.stderr.write("(no memory profile: %s)\n" % e)
     try:
         if wants_phases(args):
             tmp = os.path.join(root_dir, "tmp")
@@ -349,7 +452,7 @@ def run(exe, args, queue_wait=None, on_spawn=None):
     load = os.getloadavg()[0]
     start, t0 = time.time_ns(), time.monotonic_ns()
     # Python ignores these; blood gets them as a shell would give them.
-    child = os.posix_spawn(exe, ["blood"] + argv, os.environ, file_actions=actions,
+    child = os.posix_spawn(exe, ["blood"] + argv, env, file_actions=actions,
                            setsigdef=[signal.SIGPIPE, getattr(signal, "SIGXFSZ", signal.SIGPIPE)])
     for fd in {a[1] for a in actions}:
         os.close(fd)
@@ -370,11 +473,22 @@ def run(exe, args, queue_wait=None, on_spawn=None):
             on_spawn(child)
         except Exception:
             pass
-    tail, (status, usage) = relay(pipes, child)
+    sampler = None
+    if os.environ.get("BLOOD_TELEMETRY_MEMORY") != "0" or profile:
+        try:
+            sampler = Sampler(child, 0.05 if profile else 0.1, profile and profile.sample)
+        except Exception:
+            pass  # not macOS, or the child is gone already
+    tail, (status, usage) = relay(pipes, child, sampler)
     wall = time.monotonic_ns() - t0
     code = os.waitstatus_to_exitcode(status)
+    if profile:
+        try:
+            profile.finish(code, sampler.peak if sampler else 0, wall / 1e9)
+        except Exception as e:
+            sys.stderr.write("(memory profile failed: %s)\n" % e)
     try:
-        seen = {"code": code, "usage": usage, "start": start, "wall": wall, "tail": tail, "trace_file": trace_file,
+        seen = {"trace": trace, "sampler": sampler, "profiled": profile is not None, "code": code, "usage": usage, "start": start, "wall": wall, "tail": tail, "trace_file": trace_file,
                 "queue_wait": queue_wait, "load": (load, os.getloadavg()[0])}
         in_background(lambda: record(root_dir, exe, args, seen))
     except Exception:
