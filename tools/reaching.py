@@ -35,7 +35,7 @@ def main(a):
     base = a[0] if a else git("merge-base", "HEAD", "work/landed").strip()
     files, why = plan(base)
     if files == []: print("no source changed since " + base[:8] + ": nothing to run"); return
-    cmd = ["test", "engine"] if files is None else ["test", *files, "--all-reaching"]
+    cmd = ["test", "engine", "--all-reaching"] if files is None else ["test", *files, "--all-reaching"]
     if "--timeout" not in rest: cmd += ["--timeout", "150"]
     here = os.path.dirname(os.path.realpath(__file__))
     b = os.environ.get("BLOOD") or (here + "/b" if os.path.exists(here + "/b") else here + "/b.py")

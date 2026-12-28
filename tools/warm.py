@@ -131,7 +131,7 @@ def refresh():
     here = os.path.dirname(os.path.realpath(__file__))
     b = here + ("/b" if os.path.exists(here + "/b") else "/b.py")
     env = {**os.environ, "B_LOW": "1", "B_NO_WARM": "1"}
-    for c in (["check"], ["test", "engine", "--timeout", "150"]):
+    for c in (["check"], ["test", "engine", "--all-reaching", "--timeout", "150"]):
         print(time.strftime("%m-%d %H:%M"), cid, *c, flush=True)
         r = subprocess.run([sys.executable, b, *c], cwd=wt, env=env)
         if r.returncode and c == ["check"]:  # a tree that does not check is not worth keeping

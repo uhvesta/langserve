@@ -204,6 +204,7 @@ def main(a):
     os.environ.setdefault("BLOOD_CACHE_MAX_GB", "80")  # the default, 10, throws away whole stores of our worktrees at each build
     os.environ.setdefault("BLOOD_CACHE_RUN_DEPENDENT", "1")
     os.environ.setdefault("BLOOD_CACHE_HERMETIC", "python/,starlark/")  # MemFs tests: keep their results
+    os.environ.setdefault("MallocLargeCache", "0")  # freed large blocks go back to the system: lower peaks
     if not a or a[0] in ("--version", "version", "help", "guide", "show", "doc") or "--help" in a: os.execv(exe, ["blood"] + a)
 
     slow = a[0] == "build" and ("--dev" not in a or "--symbols" in a) or "--release" in a
