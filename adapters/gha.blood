@@ -4,21 +4,6 @@ namespace adapters
 const GHA_TIMEOUT_NS: u64 = 8000000000
 const GHA_MISS_TTL_S: i64 = 300
 
-priv fn now_s(cache_root: str) -> i64 needs { std.sys.Fs, std.sys.Process } {
-    if cache_root != "" && (try std.sys.Fs.make_dir_all(cache_root)).is_ok() {
-        let probe = "$cache_root/.now.${std.sys.Process.pid()}.${std.sync.next_unique_id()}"
-        if (try std.sys.Fs.write(probe, std.bytes.of_str(""))).is_ok() {
-            let st: Option<std.sys.Stat> = try std.sys.Fs.stat(probe)
-            let _ = try std.sys.Fs.remove(probe)
-            if st is .Some(s) {
-                let ns = s.modified.ns
-                if ns > 0 { return ns / 1000000000 }
-            }
-        }
-    }
-    0
-}
-
 priv fn has_ctrl(s: str) -> bool {
     for c in std.bytes.of_str(s) {
         if c < 32 || c == 127 { return true }
@@ -26,50 +11,20 @@ priv fn has_ctrl(s: str) -> bool {
     false
 }
 
-priv fn gha_env() -> Vec<str> needs { std.sys.Env } {
-    let more: Vec<str> = [
-        "GIT_TERMINAL_PROMPT=0",
-        "GH_PROMPT_DISABLED=1",
-        "GCM_INTERACTIVE=never",
-    ]
-    let vars: Vec<str> = []
-    for v in std.sys.Env.vars() {
-        if !more.any({ m => m.starts_with("${v.0}=") }) { vars.push("${v.0}=${v.1}") }
-    }
-    for m in more { vars.push(m.clone()) }
-    vars
-}
+priv fn gha_env() -> Vec<str> needs { std.sys.Env } { env_with(["GIT_TERMINAL_PROMPT=0", "GH_PROMPT_DISABLED=1", "GCM_INTERACTIVE=never"]) }
 
+/// What a tool prints, when it does well.
 priv fn run_cmd(prog: str, args: Vec<str>, env: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    let c = std.sys.command(prog)
-    for a in args { c.args.push(a.clone()) }
-    c.stdout = .Capture
-    c.stderr = .Capture
-    c.timeout_ns = GHA_TIMEOUT_NS
-    c.env = .Some(env.clone())
-    let r: Option<Vec<std.sys.Output>> = try std.sys.run_batch([c], 1)
-    let outs = move r ?? return .None
-    if outs.try_pop() is .Some(o) {
-        if (o.status is std.sys.Exit.Code { code: 0 }) && !o.timed_out {
-            return .Some(o.stdout)
-        }
-    }
-    .None
+    let all: Vec<str> = [prog.clone()]
+    all.append_cloned(args)
+    let r = run_tool(all, "", GHA_TIMEOUT_NS, .Some(env.clone()))
+    if r.ok { .Some(r.out) } else { .None }
 }
 
 priv fn write_atomic_str(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let dir = langserve.dir_of(path)
     if dir != "" && (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
-    let tmp = "$path.tmp.${std.sys.Process.pid()}.${std.sync.next_unique_id()}"
-    if (try std.sys.Fs.write(tmp, std.bytes.of_str(text))).is_err() {
-        let _ = try std.sys.Fs.remove(tmp)
-        return false
-    }
-    if (try std.sys.Fs.rename(tmp, path)).is_err() {
-        let _ = try std.sys.Fs.remove(tmp)
-        return false
-    }
-    true
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))).is_ok()
 }
 
 /// Whether `root` has any GitHub Actions workflow or action manifest.
@@ -276,16 +231,16 @@ pub fn gha_fetch_from_base(u: langserve.GhaUses, cache_root: str, repo_url: str,
 }
 
 /// Fetches and caches a single GitHub Action/workflow from GitHub.
-pub fn gha_fetch_one(u: langserve.GhaUses, cache_root: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    gha_fetch_from_base(u, cache_root, "https://github.com/${u.owner}/${u.repo}.git", "https://raw.githubusercontent.com/${u.owner}/${u.repo}", true, now_s(cache_root))
+pub fn gha_fetch_one(u: langserve.GhaUses, cache_root: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    gha_fetch_from_base(u, cache_root, "https://github.com/${u.owner}/${u.repo}.git", "https://raw.githubusercontent.com/${u.owner}/${u.repo}", true, std.time.wall_ns() / 1000000000)
 }
 
 /// Fetches and caches `uses` in parallel. Returns `(ok_count, total_count)`.
-pub fn gha_fetch_many(uses: Vec<langserve.GhaUses>, cache_root: str) -> (u64, u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+pub fn gha_fetch_many(uses: Vec<langserve.GhaUses>, cache_root: str) -> (u64, u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
     let total = uses.len()
     if total == 0 || cache_root == "" { return (0, total) }
     let env = gha_env()
-    let ts = now_s(cache_root)
+    let ts = std.time.wall_ns() / 1000000000
     let results = std.tasks.par_map_dynamic(uses.view_of(), 1, { u =>
         gha_fetch_from_base_env(u, cache_root, "https://github.com/${u.owner}/${u.repo}.git", "https://raw.githubusercontent.com/${u.owner}/${u.repo}", true, ts, env.clone())
     })
@@ -296,7 +251,7 @@ pub fn gha_fetch_many(uses: Vec<langserve.GhaUses>, cache_root: str) -> (u64, u6
 
 /// Ensures the GitHub Action or reusable workflow referenced at `pos` in `path` is cached,
 /// forgetting its cache paths on `ws` so newly fetched files are picked up immediately.
-pub fn gha_ensure_at(mut ws: langserve.Workspace, path: str, pos: u32, conf: Config) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn gha_ensure_at(mut ws: langserve.Workspace, path: str, pos: u32, conf: Config) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !conf.gha_allowed() || !langserve.is_gha_path(path) || ws.w.gha_cache == "" { return false }
     let src = ws.text(path) ?? return false
     let u = langserve.gha_uses_at(path, src, pos) ?? return false
@@ -313,7 +268,7 @@ pub fn gha_ensure_at(mut ws: langserve.Workspace, path: str, pos: u32, conf: Con
 }
 
 /// Built-in `gha` adapter: fetches remote actions and reusable workflows into the cache.
-pub fn run_gha(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+pub fn run_gha(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
     let o = Outcome.of("gha", ask.root)
     if !ask.gha_allowed() { o.note("offline"); return o }
     let cache = if ask.gha_cache != "" { ask.gha_cache.clone() } else { "${langserve.cache_root()}/gha" }
