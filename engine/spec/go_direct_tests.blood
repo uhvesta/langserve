@@ -1,0 +1,116 @@
+/// Direct Go-only spec runner: bypasses Workspace.open, Q.check, MemFs, Env, Tasks, Clock.
+namespace langserve
+
+priv fn parse_go_only(src: [u8], deep: bool) -> File {
+    let toks: Vec<Tok> = []
+    lex(.Go, src, mut toks)
+    let f = File.new(.Go)
+    f.size = src.len().to_u32()
+    let table: Vec<u32> = []
+    collect_uses(toks, mut table, mut f.uses)
+    let p = P { src, toks: toks.view_of(), i: 0, deep, f: move f, scopes: [], block: 0, func: NONE, run: (0, 0, 0, 0) }
+    check_brackets(mut p)
+    go_file(mut p)
+    let P { f: done, .. } = move p
+    if !deep { sign(mut done, src); done.fit() }
+    done
+}
+
+priv fn go_direct_doc(fid: u32, text: str) -> Doc {
+    let bytes = std.bytes.of_str(text)
+    let deep = parse_go_only(bytes.view_of(), true)
+    let toks: Vec<Tok> = []
+    lex(.Go, bytes.view_of(), mut toks)
+    let n = toks.len()
+    let go = GoDoc.new(toks.view_of(), deep.blocks.clone())
+    Doc { file: fid, lang: .Go, src: move bytes, toks: move toks, main: n, f: move deep, order: [], decls: [], imports_end: 0, go }
+}
+
+/// Runs a Go spec case directly against Go's parser and typechecker in memory.
+fn go_direct_case(files: [(str, str)]) -> str { provide { Never } {
+    let root = "/w/p"
+    let want: Map<str, (str, bool)> = Map.new()
+    let asks: Vec<(u64, SpecAsk)> = []
+    for i in 0..files.len {
+        let code: (u64, u64) = (0, 0)
+        let at: u64 = 0
+        let n: u64 = 0
+        for l in std.text.split(files[i].1, "\n") {
+            n += 1
+            if spec_mark(l, "ERROR") is .Some(e) {
+                let sure = l[e..].starts_with("!")
+                want.insert("${files[i].0}:$n", (l[(if sure { e + 1 } else { e })..].trim().clone(), sure))
+            }
+            if spec_ask(l) is .Some(a) { asks.push((i, SpecAsk { at: code.0, line: code.1, col: a.0, def: a.1, want: a.2.clone() })) } else { code = (at, n) }
+            at += l.len() + 1
+        }
+    }
+    let w = World.new()
+    w.root = root.clone()
+    w.closed = true
+    w.perf = .Balanced
+    w.proj.goroot = "/goroot"
+    w.proj.go_minor = 24
+    w.proj.sure = 1u16 << Lang.Go.id()
+    for f in go_std() {
+        let path = "/goroot/src/${f.0}"
+        let bytes = std.bytes.of_str(f.1)
+        let parsed = parse_go_only(bytes.view_of(), false)
+        let _ = w.x.put(path, move parsed, true, .Some(move bytes), 0, 0)
+    }
+    for f in files {
+        let path = "$root/${f.0}"
+        if f.0.ends_with(".go") {
+            let bytes = std.bytes.of_str(f.1)
+            let parsed = parse_go_only(bytes.view_of(), false)
+            let _ = w.x.put(path, move parsed, false, .Some(move bytes), 0, 0)
+        } else if base_of(path) == "go.mod" {
+            let m = read_go_mod(f.1)
+            let dir = dir_of(path)
+            w.proj.mods.push(Module { lang: .Go, name: m.module.clone(), dir: dir.clone(), edition: if m.minor > 0 || m.module == "" { m.minor } else { 16 } })
+        }
+    }
+    let q = Q.new(w)
+    let got: Map<str, str> = Map.new()
+    for f in files {
+        if !f.0.ends_with(".go") { continue }
+        let path = "$root/${f.0}"
+        let fid = q.w.x.find(path) ?? continue
+        let d = go_direct_doc(fid, f.1)
+        let ds: Vec<Diag> = []
+        for x in d.f.diags { ds.push(Diag { at: x.at, end: x.end, sev: x.sev, code: x.code.clone(), msg: x.msg.clone() }) }
+        if ds.is_empty() { ds.append_move(q.go_types_check(d)) }
+        let src = std.bytes.of_str(f.1)
+        for diag in ds {
+            if diag.sev <= D_WARN { got.insert("${f.0}:${spec_line(src.view_of(), diag.at)}", diag.msg.clone()) }
+        }
+    }
+    let out: Vec<str> = []
+    for k in got.keys_view() { if !want.contains(k) { out.push("false $k ${got.lookup(k) ?? ""}") } }
+    for k in want.keys_view() { if !got.contains(k) && want.lookup(k) is .Some(w) { out.push("missed $k ${w.0}") } }
+    if asks.len() > 0 {
+        for (i, a) in asks {
+            let name = files[i].0.clone()
+            let path = "$root/$name"
+            let fid = q.w.x.find(path) ?? continue
+            let pos = spec_byte(files[i].1, a.at, a.col)
+            let where = "$name:${a.line}:${a.col + 1} want ${a.want}, got"
+            if !a.def {
+                let t = if q.hover(fid, pos) is .Some(h) { spec_shown(h) } else { "" }
+                if !spec_bare(t).contains(spec_bare(a.want)) { out.push("type $where ${if t == "" { "nothing" } else { std.text.join(std.text.split(t.trim(), "\n"), " ") }}") }
+                continue
+            }
+            let (f, line) = if (try std.text.rfind(a.want, ":")).ok() is .Some(c) { (a.want[..c].clone(), a.want[c + 1..].clone()) } else { ("", a.want.clone()) }
+            let to = if f == "" { path.clone() } else if q.w.x.find("$root/$f") is .Some(_) { normal("$root/$f") } else { normal("${dir_of(path)}/$f") }
+            let ls: Vec<str> = []
+            for l in q.definition(fid, pos) {
+                let lf = q.w.x.find(l.path)
+                let ln: u64 = if lf is .Some(id) { if q.w.x.files[id.to_u64()].text is .Some(b) { spec_line(b, l.at) } else { 1 } } else { 1 }
+                ls.push("${l.path}:$ln")
+            }
+            if !ls.contains("$to:$line") { out.push("def $where ${if ls.is_empty() { "nothing" } else { std.text.join(ls, " ").replace("$root/", "") }}") }
+        }
+    }
+    out.sort()
+    std.text.join(out, "\n")
+} }

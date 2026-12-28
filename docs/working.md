@@ -83,6 +83,13 @@ where your language needs it, with small local changes, since others edit them t
 it counts what the cases do most and builds again with that, 7 to 16% fewer cycles for `check` (macOS; not tried on Linux). `blood check` first: it is quick.
 When parser output or the snapshot layout changes, raise `SNAP_VERSION` in `engine/idx/cache.blood`.
 
+## Native spec tests
+In-memory spec tests live in `engine/spec/<lang>_*_tests.blood` and call `<lang>_case([(path, text), ...]) == ""` (or the explicit known-gap string).
+Each language's `*_case` bypasses `Workspace.open` and calls that language's parser/checker directly (`engine/spec/*_direct_tests.blood`).
+- Add a test: add `test "<lang>/<name>" { assert <lang>_case([...]) == "" }` in `engine/spec/<lang>_more_tests.blood` (or the matching group file).
+- Run one test: run `blood check` once to commit the store head, then `blood test engine -k "langserve.<lang>/<name>"`.
+- Cases needing a real JDK, crates, jars, or Bazel module graphs stay in `tests/spec/` and run with `python3 tests/errors/score.py build/langserve`.
+
 ## Who works on what
 Java: branch `java`. Everything else: the main line. Each side merges the other often.
 
