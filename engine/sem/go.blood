@@ -109,6 +109,13 @@ pub struct GoMemo {
     pub dirs: Map<(u32, u64), (str, bool)> = Map.new()
     /// The module and vendor directories of each directory.
     homes: Map<u32, GoHome> = Map.new()
+    /// By directory whether BUILD files group its files, and by import path whether it is of this workspace.
+    pub grouped: Map<u32, bool> = Map.new()
+    pub owned: Map<u64, bool> = Map.new()
+    /// The files of a directory that only a build with a tag of its own has.
+    tagged: Map<u32, Vec<u32>> = Map.new()
+    /// Whether only the declaration is asked for, not its type.
+    bare: bool = false
     /// Members of declared types and of packages, and the operands of open documents by first token
     /// and limit.
     pub sels: Map<(u64, u32), Hit> = Map.new()
@@ -334,11 +341,17 @@ pub fn go_tagged(path: str, cond: str, on: Vec<str>, minor: u64) -> bool {
 
 /// Whether a file of directory `dir` that this build lacks for such a tag declares `h`.
 pub fn Q.go_left_out(mut q: Q, dir: u32, h: u32) -> bool {
-    for r in q.w.x.named(h) {
-        if q.w.x.files[r.file.to_u64()].dir != dir || !(q.w.x.files[r.file.to_u64()].file.lang is .Go) || q.w.x.files[r.file.to_u64()].file.cond.len == 0 || q.go_live(r.file) { continue }
-        let e = q.w.x.files[r.file.to_u64()]
-        if go_tagged(e.path, e.file.str_of(e.file.cond), q.w.proj.go_tags, q.w.proj.go_minor) { return true }
+    if !q.go.tagged.contains(dir) {
+        // Few directories have such files.
+        let fs: Vec<u32> = []
+        if dir.to_u64() < q.w.x.dir_list.len() { for f in q.w.x.dir_list[dir.to_u64()] {
+            let e = q.w.x.files[f.to_u64()]
+            if e.file.lang is .Go && e.file.cond.len > 0 && go_tagged(e.path, e.file.str_of(e.file.cond), q.w.proj.go_tags, q.w.proj.go_minor) { fs.push(f) }
+        } }
+        q.go.tagged.insert(dir, fs)
     }
+    let fs = q.go.tagged.lookup(dir) ?? return false
+    for f in fs { if !q.go_live(f) && !q.w.x.named_in(f, h).is_empty() { return true } }
     false
 }
 
@@ -517,14 +530,32 @@ priv fn go_std_name(path: str) -> str {
 
 /// Whether a package at `path` is likely to go by one of `names`.
 priv fn go_calls(path: str, names: Set<u32>) -> bool {
-    let parts = std.text.split(path, "/")
-    let n = parts.len()
-    let last = parts[n - 1].clone()
-    if n > 1 && last.len() > 1 && last.byte(0) == 'v' && last.byte(1) >= '0' && last.byte(1) <= '9' { last = parts[n - 2].clone() }
-    let cut = std.text.find(last, ".") ?? last.len()
-    let short = last[0..cut].clone()
-    for w in [last.replace("-", ""), last.replace("-", "_"), short.clone(), last] { if names.contains(hash(std.bytes.of_str(w))) { return true } }
-    for w in std.text.split(short, "-") { if names.contains(hash(std.bytes.of_str(w))) { return true } }
+    let b = std.bytes.of_str(path)
+    let e = b.len()
+    let s = e
+    while s > 0 && b[s - 1] != '/' { s -= 1 }
+    if s > 0 && e - s > 1 && b[s] == 'v' && b[s + 1] >= '0' && b[s + 1] <= '9' {
+        e = s - 1
+        s = e
+        while s > 0 && b[s - 1] != '/' { s -= 1 }
+    }
+    // The last part as it is, with its dashes gone or as underscores, up to its first point, and what
+    // is between dashes there.
+    let none = hash(b"")
+    let whole = none
+    let glued = none
+    let under = none
+    let piece = none
+    let dot = false
+    for i in s..e {
+        let c = b[i]
+        if c == '.' && !dot { dot = true; if names.contains(whole) || names.contains(piece) { return true } }
+        if c == '-' && !dot { if names.contains(piece) { return true }; piece = none } else { piece = hash_more(piece, c) }
+        whole = hash_more(whole, c)
+        under = hash_more(under, if c == '-' { '_' } else { c })
+        if c != '-' { glued = hash_more(glued, c) }
+    }
+    if names.contains(whole) || names.contains(glued) || names.contains(under) || !dot && names.contains(piece) { return true }
     false
 }
 
@@ -636,7 +667,46 @@ pub fn Q.go_name(mut q: Q, file: u32, h: u32) -> Hit {
     x
 }
 
+/// As `go_name` and `go_pkg_member`, but without the type.
+pub fn Q.go_name_ref(mut q: Q, file: u32, h: u32) -> Hit {
+    let _ = q.go_live(file)
+    q.go.bare = true
+    let x = q.go_name_at(file, h)
+    q.go.bare = false
+    if x.def == DEF_ABSENT { x = q.bazel_go(file, h) }
+    x
+}
+pub fn Q.go_pkg_ref(mut q: Q, dir: str, h: u32) -> Hit {
+    q.go.bare = true
+    let x = q.go_pkg_member(dir, h)
+    q.go.bare = false
+    x
+}
+priv fn Q.go_found(mut q: Q, r: Ref) -> Hit { if q.go.bare { Hit { def: DEF_SYM, r, ty: Ty {} } } else { q.sym_hit(r, []) } }
+
 fn pkg_hit(dir: str) -> Hit { Hit { def: DEF_FILE, path: dir.clone(), ty: Ty { k: TY_PKG, name: "go:$dir" } } }
+
+/// The names imports bring into `file`, a bit for each by its hash, and one that is always set.
+pub fn Q.go_brings(mut q: Q, file: u32) -> u64 {
+    let _ = q.go_live(file)
+    // Bazel may make several packages of one directory.
+    if q.go_grouped(file) { return ~0u64 }
+    let (from, n, missing) = q.go_imps(file)
+    if missing { return ~0u64 }
+    let out: u64 = 1u64 << 63
+    for i in from..from + n { let m = q.go.imps[i.to_u64()]; if m.how == GI_STAR || m.how == GI_MAYBE { return ~0u64 }; out |= 1u64 << (m.h % 63).to_u64() }
+    out
+}
+
+/// Whether no import of `file` can be what `h` is there, so that it means what it does in the whole package.
+pub fn Q.go_own_name(mut q: Q, file: u32, h: u32) -> bool {
+    let _ = q.go_live(file)
+    let (from, n, missing) = q.go_imps(file)
+    if missing || q.go_grouped(file) { return false }
+    for i in from..from + n { let m = q.go.imps[i.to_u64()]; if m.h == h || m.how == GI_STAR || m.how == GI_MAYBE { return false } }
+    true
+}
+pub fn go_predeclared(h: u32) -> bool { has(GO_TYPES, h) || has(GO_FUNCS, h) }
 
 priv fn Q.go_name_at(mut q: Q, file: u32, h: u32) -> Hit {
     // Imports first: by explicit or guessed name, or by the real package clause.
@@ -671,7 +741,7 @@ priv fn Q.go_name_at(mut q: Q, file: u32, h: u32) -> Hit {
         if q.w.x.dir_id(d) is .Some(di) {
             let own = dir_of(q.w.x.path(file)) == d
             let s = q.go_pick(di, 0, h, q.go_pkg_name(d), own, file)
-            if s.0.file != NONE && is_upper(q.w.x.name(s.0)) { return q.sym_hit(s.0, []) }
+            if s.0.file != NONE && is_upper(q.w.x.name(s.0)) { return q.go_found(s.0) }
         }
     } }
     let pkg = q.w.x.str_of(file, q.w.x.files[file.to_u64()].file.pkg)
@@ -681,7 +751,7 @@ priv fn Q.go_name_at(mut q: Q, file: u32, h: u32) -> Hit {
     // Where tests or another platform declare `new`, the rest of the package still has Go's.
     if r.0.file != NONE && (has(GO_TYPES, h) || has(GO_FUNCS, h)) && !(q.go_live(r.0.file) && (file == r.0.file || q.w.x.path(file).ends_with("_test.go") || !q.w.x.path(r.0.file).ends_with("_test.go"))) { r.0.file = NONE }
     if r.0.file != NONE {
-        let hit = q.sym_hit(r.0, [])
+        let hit = q.go_found(r.0)
         hit.more = r.1
         return hit
     }
@@ -713,7 +783,7 @@ pub fn Q.go_pkg_member(mut q: Q, dir: str, h: u32) -> Hit {
     // `package x_test` sees what x's own test files declare.
     let r = q.go_pick(d, 0, h, q.go_pkg_name(dir), own, NONE)
     if r.0.file != NONE {
-        let hit = q.sym_hit(r.0, [])
+        let hit = q.go_found(r.0)
         hit.more = r.1
         return hit
     }
