@@ -185,7 +185,7 @@ about checking again and about `serve`. "Answers" says whether the change could 
 | 5 | Rust: a scan of all files per type in `rs_impl_doubt` | 20% of ruff; `mentions` 18% of aws-emulator | +40x to +80x | duplicated work | should not |
 | 6 | Rust: growing and copying vectors and strings | 14-22% of Rust checks | +30x (ruff) | allocation, arenas | no |
 | 7 | Java: `Vec<Ty>` cloned and dropped | 36% of guava is allocator and refcount | +10x | allocation, interning | no |
-| 8 | data files: `$ref` checks walk up and search | 30% of the kubernetes check | +3x | duplicated work | no |
+| 8 | data files: `$ref` checks walk up and search | mended: 3% of kubernetes (not 30%, see below) | small | duplicated work | no |
 | 9 | kept results never written on macOS | 8x to 40x CPU on a re-check | re-check of ruff: 220x as shipped, 5x with them | duplicated work | they go live |
 | 10 | Go in `serve`: follows imports step by step | 39% of `serve` on kubernetes | `serve` only | duplicated work | no |
 | 11 | `serve` checks on one core | 3x the wall time of `check` | `serve` wall only | parallelism | no |
@@ -256,14 +256,12 @@ about checking again and about `serve`. "Answers" says whether the change could 
 - Change: hand out views from `psigs` and friends, or keep parameter lists as the interned `JTy` ids that
   `sem/java_ty.blood` already has. Answers: no.
 
-### 8. Data files: `$ref` targets
-- `engine/plain/data_known.blood:81` computes `has_inner_id` (`:101`) for every local `$ref`, although it is only
-  used when the target is missing. It walks all ancestors and searches each map for `$id` and `id` with
-  `DtTree.get_in` (`data_tree.blood:118`, a linear search).
-- kubernetes `check` (with GOROOT): `get_in` 42% of samples, 63% of those from `has_inner_id`, 36% from `pointer`
-  (`data_schema.blood:140`). Its large OpenAPI files make it quadratic.
-- Change: `let sure = to is .None && known && !odd && !has_inner_id(..)`; later a key index for large maps.
-- Answers: no.
+### 8. Data files: `$ref` targets (mended; the first figure was wrong)
+- `engine/plain/data_known.blood` computed `has_inner_id` for every local `$ref`. It is now asked only about one
+  that leads nowhere: kubernetes 76.9 -> 74.5 G instructions, gorm -16%, rules_go -12%, skylib -14%.
+- The "30% of the kubernetes check" came from a profile that had caught only the data phase (1,008 samples).
+  A whole profile: the check is 2.5x of parsing (30.8 / 12.6 G cycles), `Gc.check_doc` 55%, reading files from
+  disk again about 25% (`GoRun.file`/`ws_read` -> `std.os.read_file`), `go_scan`/`lex` again 7%.
 
 ### 9. On macOS nothing that checking found is ever kept
 - `engine/idx/kept.blood:21` `own_stamp`. There is no `/proc/self/exe`, so it takes `std.os.args()[0]` for the
