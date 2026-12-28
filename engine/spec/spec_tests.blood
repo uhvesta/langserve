@@ -1,0 +1,180 @@
+/// Cases as tests. A test spells out a small project, with what is right about it in comments, as the language's own compiler says:
+///
+///     test "go/unused_import" {
+///         assert go_case([("go.mod", "module m\n\ngo 1.24\n"), ("a.go", r#"package m
+///
+///     import "fmt" // ERROR imported and not used
+///
+///     var x = len("a")
+///     //  ^ type: int
+///     var y = x
+///     //      ^ def: 5
+///     "#)]) == ""
+///     }
+///
+/// - `// ERROR why` (`#` or `<!--` where comments look so) at the end of a line: something is reported there, and nothing on lines without it.
+/// - `//^ type: T` below a line: the type shown for what the caret points at. `//^ def: 12` or `//^ def: other.go:12`: where it is defined.
+/// - Python: `# ERROR` is what type checkers find with `--checks all`; `# ERROR!` is reported by default too, and nothing else is.
+/// The answer lists what is not so, a line for each: `false`, `missed`, `type` and `def` with wanted and got. A gap that is known is written
+/// down in the test instead of "", so that it is seen, and so that the test tells when it is mended.
+/// Everything is in memory: no toolchain, no packages, no network. What needs those belongs to tests/spec.
+namespace langserve
+
+priv struct SpecAsk { at: u64, line: u64, col: u64, def: bool, want: str }
+
+priv fn spec_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+/// Where a comment begins that says `word` right after it.
+priv fn spec_mark(l: str, word: str) -> Option<u64> {
+    for open in ["// ", "# ", "<!-- "] {
+        let m = "$open$word"
+        let from: u64 = 0
+        while (try std.text.find_from(l, m, from)).ok() is .Some(i) {
+            let e = i + m.len()
+            if e == l.len() || !ident_byte(l.byte(e)) { return .Some(e) }
+            from = e
+        }
+    }
+    .None
+}
+
+/// `//   ^ type: T`: the column of the caret, whether it is a definition, and what is wanted.
+priv fn spec_ask(l: str) -> Option<(u64, bool, str)> {
+    let i: u64 = 0
+    while i < l.len() && spec_blank(l.byte(i)) { i += 1 }
+    if l[i..].starts_with("//") { i += 2 } else if l[i..].starts_with("#") { i += 1 } else if l[i..].starts_with("<!--") { i += 4 } else { return .None }
+    while i < l.len() && spec_blank(l.byte(i)) { i += 1 }
+    let caret = i
+    while i < l.len() && l.byte(i) == '^' { i += 1 }
+    if i == caret { return .None }
+    while i < l.len() && l.byte(i) == ' ' { i += 1 }
+    let def = l[i..].starts_with("def:")
+    if !def && !l[i..].starts_with("type:") { return .None }
+    let w = l[i + (if def { 4 } else { 5 })..].trim()
+    if w.ends_with("-->") { w = w[..w.len() - 3].trim() }
+    // Editors count columns in UTF-16.
+    let col: u64 = 0
+    for k in 0..caret { let b = l.byte(k); if b < 128 || b >= 192 { col += if b >= 240 { 2 } else { 1 } } }
+    if w.len() == 0 { .None } else { .Some((col, def, w.clone())) }
+}
+
+/// The byte of a column on the line that begins at `at`.
+priv fn spec_byte(s: str, at: u64, col: u64) -> u32 {
+    let i = at
+    let n: u64 = 0
+    while i < s.len() && n < col && s.byte(i) != '\n' {
+        let b = s.byte(i)
+        n += if b >= 240 { 2 } else { 1 }
+        i += if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+    }
+    i.to_u32()
+}
+
+priv fn spec_line(s: [u8], at: u32) -> u64 { let n: u64 = 1; for i in 0..at.to_u64() { if i < s.len() && s[i] == '\n' { n += 1 } }; n }
+priv fn spec_bare(s: str) -> str { let o = ""; for w in std.text.split_whitespace(s) { o.push(w) }; o }
+
+/// What an editor shows for `h`.
+priv fn spec_shown(h: Hover) -> str { "${h.code}\n${if h.ty != "" && !h.code.contains(h.ty) { "type ${h.ty}" } else { "" }}\n${h.fails}\n${h.doc}" }
+
+/// `path:line` and message of what is reported, first of a line only.
+priv fn spec_errors(root: str, all: bool) -> Map<str, str> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+    let ws = spec_open(root, all)
+    let paths: Vec<str> = []
+    for f in ws.w.x.files { if !f.external && !ws.w.proj.copied(f.path) { paths.push(f.path.clone()) } }
+    for p in ws.told_of() { paths.push(p.clone()) }
+    let out: Map<str, str> = Map.new()
+    for r in ws.check_all(paths) {
+        let src = ws.text(r.0) ?? []
+        for d in r.1 { if d.sev <= D_WARN { out.insert("${r.0[root.len() + 1..]}:${spec_line(src, d.at)}", d.msg.clone()) } }
+    }
+    out
+}
+
+priv fn spec_open(root: str, all: bool) -> Workspace needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+    let ws = Workspace.open(root, .Source, ALL_LANGS)
+    ws.w.perf = .Balanced
+    ws.rust_reports = true
+    ws.w.py_all = all
+    ws
+}
+
+/// Compares with the marks in `files`; `python`: with and without `--checks all`.
+priv fn spec_judge(root: str, files: [(str, str)], python: bool) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+    let want: Map<str, (str, bool)> = Map.new()
+    let asks: Vec<(u64, SpecAsk)> = []
+    for i in 0..files.len {
+        let code: (u64, u64) = (0, 0)
+        let at: u64 = 0
+        let n: u64 = 0
+        for l in std.text.split(files[i].1, "\n") {
+            n += 1
+            if spec_mark(l, "ERROR") is .Some(e) {
+                let sure = l[e..].starts_with("!")
+                want.insert("${files[i].0}:$n", (l[(if sure { e + 1 } else { e })..].trim().clone(), sure))
+            }
+            if spec_ask(l) is .Some(a) { asks.push((i, SpecAsk { at: code.0, line: code.1, col: a.0, def: a.1, want: a.2.clone() })) } else { code = (at, n) }
+            at += l.len() + 1
+        }
+    }
+    let out: Vec<str> = []
+    if python {
+        let plain = spec_errors(root, false)
+        for k in plain.keys_view() { if !want.contains(k) { out.push("false $k ${plain.lookup(k) ?? ""} (by default)") } }
+        for k in want.keys_view() { if want.lookup(k) is .Some(w) && w.1 && !plain.contains(k) { out.push("missed $k ${w.0} (by default)") } }
+    }
+    let got = spec_errors(root, python)
+    for k in got.keys_view() { if !want.contains(k) { out.push("false $k ${got.lookup(k) ?? ""}") } }
+    for k in want.keys_view() { if !got.contains(k) && want.lookup(k) is .Some(w) { out.push("missed $k ${w.0}") } }
+    if asks.len() > 0 {
+        let ws = spec_open(root, false)
+        for (i, a) in asks {
+            let name = files[i].0.clone()
+            let path = "$root/$name"
+            let pos = spec_byte(files[i].1, a.at, a.col)
+            let where = "$name:${a.line}:${a.col + 1} want ${a.want}, got"
+            if !a.def {
+                let t = if ws.hover(path, pos) is .Some(h) { spec_shown(h) } else { "" }
+                if !spec_bare(t).contains(spec_bare(a.want)) { out.push("type $where ${if t == "" { "nothing" } else { std.text.join(std.text.split(t.trim(), "\n"), " ") }}") }
+                continue
+            }
+            let (f, line) = if (try std.text.rfind(a.want, ":")).ok() is .Some(c) { (a.want[..c].clone(), a.want[c + 1..].clone()) } else { ("", a.want.clone()) }
+            let to = if f == "" { path.clone() } else if std.sys.Fs.exists("$root/$f") ?? false { normal("$root/$f") } else { normal("${dir_of(path)}/$f") }
+            let ls: Vec<str> = []
+            for l in ws.definition(path, pos) { ls.push("${l.path}:${spec_line(ws.text(l.path) ?? [], l.at)}") }
+            if !ls.contains("$to:$line") { out.push("def $where ${if ls.is_empty() { "nothing" } else { std.text.join(ls, " ").replace("$root/", "") }}") }
+        }
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// Puts the files in memory and compares. `kept`: what the cache holds, such as `registry/...` of the Bazel Central Registry.
+fn spec_run(files: [(str, str)], kept: [(str, str)], python: bool) -> str {
+    let vars = std.sys.EnvMap.from_in(.Exact, [("LANGSERVE_CACHE", "/kept"), ("HOME", "/home/me")]) ?? return "no environment"
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move vars), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        for (top, fs) in [("/w/p", files), ("/kept", kept)] {
+            for f in fs {
+                let _ = try std.sys.Fs.make_dir_all(dir_of("$top/${f.0}"))
+                let _ = try std.sys.Fs.write("$top/${f.0}", std.bytes.of_str(f.1))
+            }
+        }
+        spec_judge("/w/p", files, python)
+    }
+}
+
+// The entry of a language, `X_case(files) -> str`, is what its tests call. Those of the other languages stand in files of their own, beside
+// their tests. An entry
+// - calls `spec_run(files, kept, python)` and gives back its answer as it is: nothing filtered, "" only when every mark holds;
+// - passes `python: true` for Python alone (both `ERROR` and `ERROR!` are looked at then);
+// - puts what the language needs from outside (declarations of a library, a registry) into `files` or `kept` as text. Nothing is read from
+//   the disk: the test's result is kept by Blood, which would not see such a file change. A case that needs a real JDK, crate, header or
+//   toolchain stays under tests/spec with score.py.
+fn go_case(files: [(str, str)]) -> str { spec_run(files, [], false) }
+fn star_case(files: [(str, str)], kept: [(str, str)] = []) -> str { spec_run(files, kept, false) }
+
+test "the marks of a case are read" {
+    assert go_case([("go.mod", "module m\n\ngo 1.24\n"), ("a.go", "package m\n\nfunc f(a int) int { return a }\n\nvar x = f(1)\n//  ^ type: int\n//      ^ def: 3\nvar y = zz // ERROR undefined\n")]) == ""
+    // Wrong on purpose: each kind of finding is told with wanted and got.
+    let s = go_case([("go.mod", "module m\n\ngo 1.24\n"), ("a.go", "package m\n\nvar x = 1 // ERROR nothing is\n//  ^ type: string\n//  ^ def: 9\nvar y = zz\n")])
+    assert s.contains("missed a.go:3 nothing is") && s.contains("false a.go:6 ") && s.contains("type a.go:3:5 want string, got var x int") && s.contains("def a.go:3:5 want 9, got a.go:3")
+}
