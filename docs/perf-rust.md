@@ -5,15 +5,17 @@ giant aws-emulator (32.6M lines, 91,456 files, 474 crates) is done in 10 s on 8+
 `hot.py` in cycles and with retired instructions, since wall time follows the machine's load.
 
 ## Where it stands
-In G cycles, base being `work/rust-src` at 0a46911; the output is the same byte for byte.
+In G instructions, `work/rust-src` at 0a46911 before and b4a228be now; the output is the same but for false
+errors mended.
 
 | | parse | check before | check now | x parse now |
 |---|---|---|---|---|
-| tokio | 0.5 | 15.9 | 10.3 | 21 |
-| diesel | 0.9 | 39.7 | 25.7 | 29 |
-| ruff | 3.0 | 146.3 | 45.4 | 15 |
+| tokio | 1.0 | 34.0 | 27.9 | 28 |
+| diesel | 1.6 | 73.3 | 66.8 | 42 |
+| ruff | 5.6 | 213.7 | 94.1 | 17 |
 
-These are of the build before memos kept over a load were cut down to the library's own (see 5).
+In cycles the factors are lower, since checking has more instructions per cycle than reading files: 21, 29
+and 15 when last measured with `hot.py`.
 
 Growth, in CPU seconds for sets of crates of aws-emulator (n1, n2: after causes 1, and 1 to 3):
 
@@ -23,9 +25,12 @@ Growth, in CPU seconds for sets of crates of aws-emulator (n1, n2: after causes 
 | 2.30M | 49 | 21 | 26 | 11 |
 | 7.39M | 248 | 34 | 85 | 11 |
 
-There was no hang: cost had a part that grew with the square of the size, about 3,400 CPU s for all of it
-if carried on. Now it is a line, about 75k instructions per line of source. The whole repository has not
-been run since; carried on, that is about 2,450 G instructions or 360 CPU s.
+There was no hang: cost had a part that grew with the square of the size. Up to 7.4M lines it is a line now.
+
+The whole of aws-emulator (130,359 files with what it leads to) finishes since: 230 s, 974 CPU s, 2.86 GiB,
+on a machine with a load of 28; before, it was stopped after 900 s and 2,116 CPU s without an end. That is 30
+CPU s per million lines and not the 11 of the sets above, so either something still grows or the load of
+the machine tells; no profile of the whole has been taken. Opening takes 7.6 s of it.
 
 ## What was wrong
 1. `Type::new` went through every function called `new` anywhere (`Index.chain`, 28% of the time at 7.4M
@@ -44,21 +49,79 @@ been run since; carried on, that is about 2,450 G instructions or 360 CPU s.
 | stage | now | budget | how |
 |---|---|---|---|
 | read, lex, parse, index | 118 G (63 per byte) | 80 G | SIMD for spaces, comments and names |
-| everything after | about 2,300 G | 270 G | below |
+| everything after | 950 CPU s, measured whole | 270 G | below |
 
 Reading alone takes 4.8 CPU s of the 90, reading and hashing each word 7.4.
 
 What does not help: sharing work between alike generated crates. In 7.4M lines 1.1% are in functions that
 occur twice, and 5.1% in functions of the same shape once names and strings are left out.
 
-## Steps, by gain
-1. Which impls a trait has is worked out by every worker, in every round, for every trait (`rs_impls`, 15%
-   of tokio, diesel and ruff with what it calls). To be found once per round for all.
-2. Rounds: every load throws away what was worked out. Load what imports, the module tree and macro calls
-   lead to before the first body is looked at, so one round does.
-3. Lowered declarations of the library, the same in every worker and every run: worked out once and shared
-   read-only.
-4. Then layout: `RsKey` maps (`std.seek` is the largest single function) by dense numbers per file.
+## What a check is made of
+Measured on 28 December in G instructions, which the load of the machine does not change. A build that
+checks everything twice in one process shows what one pass costs once every file is there; with
+`BLOOD_THREADS=1` nothing is worked out twice by two workers. The output is the same in each.
 
-Step 1 to 3 are worth perhaps a factor of two together. The rest of the way to 2.5 is inference itself: it
-is 40 to 50% of the time, and no single part of it stands out.
+| | parse | check | with one worker | one loaded pass, one worker |
+|---|---|---|---|---|
+| tokio | 1.0 | 27.0 | 24.0 | 8.1 |
+| diesel | 1.6 | 65.1 | 54.3 | 17.6 |
+| 8 crates of aws-emulator | | 42.3 | 36.7 | 20.4 |
+
+The pass itself is 8 to 11 times the parse, and 11 to 17% is what several workers work out each for itself.
+The clock on one thread says where the rest goes, in seconds (first visits are the three rounds in which
+files are seen for the first time, repeats the 17 to 22 others):
+
+| | first visits | repeats | loading | survey, following names |
+|---|---|---|---|---|
+| tokio | 1.65 | 0.80 (26%) | 0.44 | 0.21 |
+| diesel | 2.01 | 3.03 (44%) | 1.30 | 0.52 |
+| rust-analyzer | 3.19 | 1.94 (32%) | 0.55 | 0.41 |
+
+A late round with a single file still costs 10 to 35 ms, since the memos begin anew after each load.
+
+One loaded pass over diesel, by the innermost stage:
+
+| | |
+|---|---|
+| resolving names (`rs_hit` 15.5%, macros in bodies 10.3%, checks of paths 9.6%, "is it what a macro makes" 4%) | 41% |
+| choosing impls | 14% |
+| unifying | 12% |
+| reading bodies' tokens and trees again | 9% |
+| finding methods | 8% |
+| lowering declarations | 7% |
+| walking the expressions | 6% |
+| checks of declarations | 3% |
+
+By machine work: hash maps 13%, allocation and copying 14%, thread-local access 5%. No function has more
+than 5%.
+
+## The redesign
+What each part can give at most, as a share of a whole check; estimates from the tables above, nothing of
+it is built.
+
+1. **Repeats, 26 to 44%.** Not by loading more before the first body: that was tried (below). A body that
+   lacks something should go on from the expression that lacked it, or at least keep the types found before
+   it; and memos should be dropped by what a load can change (a name declared in the new files, a glob that
+   leads there) and not all at once. The second needs, per answer, the names it looked for: an answer with
+   nothing missing may still change, which is how serde got false errors.
+2. **Names, up to 25%.** Files, modules and scopes get dense numbers, and the names of each module, with
+   what imports and globs bring, one sorted table made after loading and shared read-only. `rs_hit`, the
+   check of paths and "is it what a macro makes" become a search in an array. Most of what workers do twice
+   goes as well.
+3. **Bodies, up to 10%.** Tokens kept from the parse in place of lexing again; the tree and the types of a
+   body in one arena that is reset and not freed.
+4. **Impls, up to 5%.** Heads of impls lowered once and shared.
+
+If each gave all of it, tokio would come from 27 times the parse to about 9, and diesel from 41 to about 10.
+**2.5 is not in reach of these four.** What is left then is the inference of every expression, unifying and
+choosing impls, about 4 times the parse with nothing wasted; getting below that needs less work per
+expression, for which there is no measured plan.
+
+## Tried, and not worth it
+- Following the files that macros write, and those of crates, to their end before the first body. The
+  output stays the same; tokio 27.8 G with none of it, 31.2 with what macros in the workspace write, 109
+  with everything, 32.8 with macro calls alone. Diesel 66.6, 66.0, 165, 74.9. The rounds stay: what is
+  missing comes from types that inference finds, not from imports.
+- One round for all files without a sample first: tokio 35.9 G, diesel 85.3, rust-analyzer 89.4 (from 63.7).
+- A table of the impls of all traits, made once per round and shared: it saved 1 to 3%, cost 0.6% on
+  aws-emulator, and as a second way to the same answer gave rust-analyzer 18 false errors.
