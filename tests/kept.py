@@ -135,6 +135,7 @@ c = Case("java", JV, je)
 c.step("a body", {"src/main/java/p/C.java": "package p;\n\nclass C { int c; }\n"}, reuse=True)
 c.step("a method returns something else", {"src/main/java/p/B.java": "package p;\n\nclass B { C b() { return null; } }\n"}, differs="A.java")
 c.step("other JAVA_HOME", env={"JAVA_HOME": work + "/j2"})
+c.step("the JDK gets an image that cannot be read", {work + "/j2/lib/modules": "x"}, reuse=False)
 c.step("a module of the JDK comes", {work + "/j2/jmods/java.base.jmod": ""}, reuse=False)
 
 # ---- The program: found from anywhere, and another build of it never takes over.
