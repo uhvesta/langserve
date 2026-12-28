@@ -83,6 +83,16 @@ where your language needs it, with small local changes, since others edit them t
 it counts what the cases do most and builds again with that, 7 to 16% fewer cycles for `check` (macOS; not tried on Linux). `blood check` first: it is quick.
 When parser output or the snapshot layout changes, raise `SNAP_VERSION` in `engine/idx/cache.blood`.
 
+## Native spec tests
+In-memory spec tests live in `engine/spec/<lang>_*_tests.blood` and call `<lang>_case([(path, text), ...]) == ""`. A gap that is known is written as the string the runner gives; when it closes, the test fails and the string becomes `""`.
+Each language's `*_case` calls that language's parser and checker directly (`engine/spec/*_direct_tests.blood`), without `Workspace.open`.
+- Add a test: `test "<lang>/<name>" { assert <lang>_case([...]) == "" }` in `engine/spec/<lang>_more_tests.blood` (or the matching group file).
+- Run one: `blood test engine -k "langserve.<lang>/<name>"`. All of a language: `-k "langserve.<lang>/"`.
+- Use the compiler that keeps the results of these tests: Blood 0.0.25 with the patch of `uhvesta/fast-testing-cache`, and `BLOOD_CACHE_RUN_DEPENDENT=1`. After an edit in the code a test reaches: about 3 s; when it does not reach it: 0.3 s. A plain 0.0.25 runs them too, but every time anew.
+- Below the entry points code asks `Stop.rung()` and says `needs { Stop }`; it never reads `q.bell`. A `Q.*` function never provides `Stop`: a `Never` inside would undo the caller's `BellStop`. Only `Workspace.*`, worker functions and tests provide it.
+- Cases that need a real JDK, crates, jars or Bazel module graphs stay in `tests/spec/` and run with `python3 tests/errors/score.py build/langserve`.
+- Only under `tests/spec` so far, since the direct runners set up a project otherwise than the tool does: `go/build_tags_future_version`, `go/testpkg_external_test_package`, `java/03_keywords_as_names`, `java/08_ctor_call_not_first`, `python/hover_class_replaced_by_decorator_call`, `python/hover_partly_unknown_alias`, `python/import_name_beside_in_package/pkg`, `python/import_package_that_others_extend`, `python/import_plain_directory_may_be_elsewhere`, `python/loop_apart_foreign_language`, `python/names_inst_attr_unknown_base`, `python/narrow_isinstance_of_unknown`.
+
 ## Who works on what
 Java: branch `java`. Everything else: the main line. Each side merges the other often.
 
