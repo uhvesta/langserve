@@ -1,20 +1,23 @@
 """Kept results must equal checking everything again.
 
-    python3 tests/same_after_edits.py build/langserve PROJECT [ROUNDS [SEED]]
+    python3 tests/same_after_edits.py build/langserve PROJECT [ROUNDS [SEED [values]]]
 
 Works on a copy of PROJECT: edits a random source file, then compares `check` with the cache to
-`check` without it. Stops at the first difference and says where the copy is."""
+`check` without it. With `values` half of the edits give a name at the top level or an attribute another value,
+which others may only see through a third file. Stops at the first difference and says where the copy is."""
 import os, random, re, shutil, subprocess, sys, tempfile, time
 
 tool, src = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 40
 seed = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+values = sys.argv[5:6] == ["values"]
 rnd = random.Random(seed)
 work = tempfile.mkdtemp(prefix="langserve-edits-")
 root = os.path.join(work, "p")
 shutil.copytree(src, root, symlinks=True, ignore=shutil.ignore_patterns(".git"))
 files = [os.path.join(b, f) for b, _, fs in os.walk(root) for f in fs if f.endswith((".go", ".py", ".rs", ".java", ".bzl"))]
 if not files: files = [os.path.join(b, f) for b, _, fs in os.walk(root) for f in fs if f.endswith((".yaml", ".yml", ".tpl", ".json", ".jsonc", ".toml"))]
+VALUE = re.compile(r"^((?:var |const |pub const |\s+static final \w+ |\s+self\.)?[A-Za-z_]\w*(?: *: *[\w&' ]+)? *= *)[^=\n].*$", re.M)
 WORD = re.compile(r"[A-Za-z_]\w{2,}")
 
 
@@ -30,6 +33,11 @@ def edit(p):
     t = open(p, encoding="utf-8", errors="surrogateescape").read()
     ls = t.split("\n")
     kind = rnd.randrange(7)
+    if values and rnd.random() < .5 and (at := list(VALUE.finditer(t))):
+        m = rnd.choice(at)
+        new = m[1] + rnd.choice(("1", '"x"', "None", "nope")) + (";" if m[0].endswith(";") else "")
+        open(p, "w", encoding="utf-8", errors="surrogateescape").write(t[:m.start()] + new + t[m.end():])
+        return "value of " + m[1].strip()
     if kind == 0:  # a line goes
         del ls[rnd.randrange(len(ls))]
     elif kind == 1:  # a line twice

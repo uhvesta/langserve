@@ -346,6 +346,28 @@ taken (`blood profile --alloc` was not tried).
 - Other reports on repositories that build, not examined (some trees hold deliberately broken fixtures):
   ruff 7391 errors, cpython 334, kubernetes 55 (without GOROOT), guava 53, hugo 5 and prometheus 5 (with).
 
+## Design: what a kept answer rests on
+What checking a file found is kept, in `serve` and from one `check` to the next. It holds as long as the file's text
+and everything it asked for are the same. That is told by names, not by files (`engine/api.blood`, `outline_of`, `reach`,
+`passes_on`; `engine/syn/file.blood`, `sign`):
+
+- **What others can see of a file** is its outline: for each declared name a digest of its declaration (`Sym.sig`) and how
+  far a change of it goes. A changed body is not in it, so it reaches the file itself and nobody else.
+- **Who is reached** by a changed name: files that mention it. A method also reaches everything if an interface, a
+  Python protocol or an abstract class asks for that name, since a conversion names neither. A type that is made
+  differently reaches everything.
+- **What has no type of its own passes a change on**: `var W = V` changes with `V`, though its text is the same, and
+  whoever uses `W` names only `W`. `passes_on` adds such names until there are no more.
+- **Python**: a check takes the result of a function without annotations as unknown (`Ck.guess` is off), so its body is
+  not in the digest. What does show of a body: the attributes it sets (with the whole function, if they are made of its
+  names), whether it is a generator (`async`), and whether it only ever raises. With `checks = "all"` results are
+  inferred, and any edit of a Python file checks everything again.
+- **Outside the workspace**: each file, listing or tree that was looked at, by its stamp.
+
+A new check that looks at something else of another file has to add it here, with a case in `engine/reach_tests.blood`:
+otherwise it is a stale answer. `python3 tests/same_after_edits.py` looks for these; `python3 tests/perf/again.py`
+measures.
+
 ## Design: answers before the project is read
 What `serve` does today: `initialize` is answered, then everything is found, parsed and entered into the index, and
 only then does the next message get its turn. On kubernetes that is about two seconds.
