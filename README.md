@@ -179,7 +179,7 @@ let ws = langserve.Workspace.new()                       // in memory, no disk
 ws.put("/m/app.py", source)
 let hover = ws.hover("/m/app.py", offset)                // .code, .ty, .fails, .doc
 
-let repo = langserve.Workspace.open(root, .Source, 31, true)   // a tree, with the cache
+let repo = langserve.Workspace.open(root, .Source, 31, id)     // a tree, with the cache; `id` tells builds of your program apart, as `langserve.program_id()` does
 for u in repo.references(path, offset) { ... }
 ```
 
