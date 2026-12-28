@@ -1,0 +1,861 @@
+/// Inlay hints for an editor: inferred types of variables, parameter names at calls, return types
+/// of closures and types along a chain of method calls. A hint that might be wrong is left out.
+namespace langserve
+
+/// `kind` of an inlay hint.
+pub const HINT_TYPE: u8 = 1
+pub const HINT_PARAM: u8 = 2
+pub const HINT_CLOSURE: u8 = 3
+pub const HINT_CHAIN: u8 = 4
+
+pub struct Inlay {
+    /// Byte offset where the hint is inserted.
+    pub at: u32
+    pub kind: u8
+    pub label: str
+}
+
+pub struct HintSet { pub types: bool, pub params: bool, pub closures: bool, pub chains: bool }
+
+pub fn HintSet.any(w: HintSet) -> bool { w.types || w.params || w.closures || w.chains }
+
+/// The most hints of one sort in one answer.
+const MOST: u64 = 2000
+
+/// The parameters of a declaration.
+priv struct HintParams {
+    names: Vec<str> = []
+    /// The name a Swift call writes before the argument, "" when it writes none.
+    labels: Vec<str> = []
+    /// The first parameter is the receiver (`self`, `cls`).
+    receiver: bool = false
+    /// The position of the parameter that takes any number of arguments.
+    rest: u32 = NONE
+    /// How many may be passed by position.
+    most: u32 = 0
+    /// How many have no default.
+    need: u32 = 0
+}
+
+/// The hints of `file` within bytes `[a, b)`.
+pub fn Q.inlay_hints(mut q: Q, file: u32, a: u32, b: u32, want: HintSet) -> Vec<Inlay> {
+    if !want.any() || q.w.x.files[file.to_u64()].file.lang.plain() { return [] }
+    let d = q.doc_out(file) ?? return []
+    let out: Vec<Inlay> = []
+    if want.types { q.type_hints(d, a, b, mut out) }
+    if want.params { q.param_hints(d, a, b, mut out) }
+    if want.closures && d.lang is .Rust { q.closure_hints(d, a, b, mut out) }
+    if want.chains { q.chain_hints(d, a, b, mut out) }
+    q.doc_back(move d)
+    out
+}
+
+// ---- Types of variables
+
+/// Whether `s` says the whole type.
+priv fn inlay_whole(s: str, lang: Lang) -> bool {
+    if s == "" || s == "?" || s == "()" || s == "void" || s == "None" || s == "Any" || s.len() > 80 { return false }
+    if s.contains("closure ") || s.contains("Unknown") || s.contains("{integer}") || s.contains("{float}") || s.contains("{closure") || s.contains("{unknown") || s.contains("invalid type") || s.contains("..") && !(lang is .Go) && !(lang is .Java) && !(lang is .Python) { return false }
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        let prev: u8 = if i == 0 { ' ' } else { b[i - 1] }
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { ' ' }
+        // `_` alone is a hole.
+        if b[i] == '_' && !ident_byte(prev) && !ident_byte(next) { return false }
+        // Swift writes optionals with `?`; elsewhere it marks what is not known.
+        if b[i] == '?' && (!(lang is .Swift) || !ident_byte(prev) && prev != ']' && prev != ')' && prev != '>' && prev != '?') { return false }
+        if b[i] == 'A' && s[i..b.len()].starts_with("Any") && !ident_byte(prev) && (i + 3 >= b.len() || !ident_byte(b[i + 3])) && lang is .Python { return false }
+        // Rust: a slice stands behind a reference or a box; bare, the length of an array was lost.
+        if lang is .Rust && b[i] == '[' && (i == 0 || prev == '(' || prev == ' ') && !rs_array_at(b, i) { return false }
+    }
+    true
+}
+
+/// Whether the `[` at `i` opens an array type, which says its length.
+priv fn rs_array_at(b: [u8], i: u64) -> bool {
+    let depth: u32 = 0
+    for k in i..b.len() {
+        if b[k] == '[' { depth += 1 }
+        else if b[k] == ']' { depth -= 1; if depth == 0 { return false } }
+        else if b[k] == ';' && depth == 1 { return true }
+    }
+    false
+}
+
+/// The type of the variable named by token `i`, or "".
+priv fn Q.inlay_type(mut q: Q, d: Doc, i: u64) -> str {
+    let t = d.toks[i]
+    if d.lang is .Rust { q.rs_keep(d, t.at) }
+    let h = q.at(d, i)
+    if d.lang is .Starlark { return q.star_type(d, i) }
+    if d.lang is .Go {
+        let s = q.go_type_at(d, i)
+        if s != "" { return s }
+    }
+    // Rust: only what the type checker said, which keeps references.
+    if d.lang is .Rust { return h.shown.clone() }
+    if h.def == DEF_LOCAL || h.def == DEF_AT {
+        if h.shown != "" { return h.shown.clone() }
+        if h.ty.k == TY_FUNC || h.ty.k == TY_TYPE || !h.ty.known() { return "" }
+        return q.show(h.ty, d.lang)
+    }
+    if h.def != DEF_SYM || h.r.file != d.file { return "" }
+    if h.shown != "" { return h.shown.clone() }
+    if q.hover_in(d, t.at) is .Some(hv) { return hv.ty.clone() }
+    ""
+}
+
+/// `ty` as a hint on the variable named by token `i` writes it, or "" when none belongs there.
+priv fn inlay_shape(d: Doc, i: u64, ty: str) -> str {
+    let s = ty.trim()
+    if d.lang is .Rust && s.starts_with("closure fn(") { return "impl Fn(${s[11..s.len()]}" }
+    // `sum` of integers: the start it is added to is one of them.
+    if d.lang is .Python && s.starts_with("int | Literal[") && s.ends_with("]") { return "int" }
+    // Swift: `if let x = y`, `guard let` and `while let` bind what is inside the optional.
+    if d.lang is .Swift && i > 1 && (d.tok_text(i - 1) == "let" || d.tok_text(i - 1) == "var") {
+        let w = d.tok_text(i - 2)
+        if w == "if" || w == "guard" || w == "while" || w == "," { return if s.ends_with("?") { s[0..s.len() - 1].clone() } else { "" } }
+    }
+    s.clone()
+}
+
+/// The tokens `[a, z)` written together.
+priv fn inlay_joined(d: Doc, a: u64, z: u64) -> str {
+    let o = ""
+    for k in a..z { if o.len() > 200 { break }; o = "${o}${d.tok_text(k)}" }
+    o
+}
+
+/// Whether `[a, z)` is a list, map or tuple of literals, which shows what it holds.
+priv fn inlay_literals(d: Doc, a: u64, z: u64) -> bool {
+    if !(d.lang is .Python || d.lang is .Starlark || d.lang is .Swift || d.lang is .Rust) { return false }
+    if !is_open(d.toks[a]) { return false }
+    let e = past_group(d.toks, a)
+    if !(e >= z || e + 1 == z && is_punct(d.toks[e], 59)) { return false }
+    let any = false
+    for k in a..e {
+        let t = d.toks[k]
+        if t.kind == T_NUM || t.kind == T_STR || t.kind == T_CHAR { any = true; continue }
+        if t.kind == T_IDENT {
+            let w = d.tok_text(k)
+            if w == "true" || w == "false" || w == "True" || w == "False" { any = true; continue }
+            return false
+        }
+    }
+    any
+}
+
+/// Whether the initializer writes the type out: `[]int{…}`, `make(map[K]V)`, `new int[n]`,
+/// `(T) x`, `x as T`, `static_cast<T>(x)`, a function literal with its signature.
+priv fn inlay_spelled(d: Doc, a: u64, z: u64, ty: str) -> bool {
+    let want = ty.replace(" ", "")
+    let x = a
+    let taken = false
+    while x < z && (is_punct(d.toks[x], AMP) || d.tok_text(x) == "new") { if is_punct(d.toks[x], AMP) { taken = true }; x += 1 }
+    if x >= z { return false }
+    if taken && want.starts_with("*") { want = want[1..want.len()].clone() }
+    let got = inlay_joined(d, x, z)
+    if got.starts_with("$want{") || got.starts_with("$want(") { return true }
+    if d.lang is .Java && want.ends_with("[]") && got.starts_with(want[0..want.len() - 1]) { return true }
+    if d.lang is .Java && got.starts_with("($want)") { return true }
+    if d.lang is .Go && (got.starts_with("make($want,") || got.starts_with("make($want)")) { return true }
+    if d.lang is .Go && want.starts_with("*") && got.starts_with("new(${want[1..want.len()]})") { return true }
+    if d.lang.cfamily() && (got.starts_with("static_cast<$want>(") || got.starts_with("dynamic_cast<$want>(") || got.starts_with("reinterpret_cast<$want>(")) { return true }
+    if d.lang is .Rust || d.lang is .Swift {
+        let k = z
+        while k > x + 1 {
+            k -= 1
+            if d.tok_text(k) == "as" { let got = inlay_joined(d, k + 1, z); return got == want || got == "$want;" }
+        }
+    }
+    false
+}
+
+/// Python: `T = TypeVar("T")` and its like make a type, not a value of one.
+priv fn inlay_declares_type(d: Doc, a: u64, z: u64) -> bool {
+    if !(d.lang is .Python) { return false }
+    let i = a
+    while i + 2 < z && d.toks[i].kind == T_IDENT && is_punct(d.toks[i + 1], DOT) { i += 2 }
+    i + 1 < z && inlay_type_maker(d.tok_text(i)) && is_punct(d.toks[i + 1], LP)
+}
+
+priv fn inlay_type_maker(w: str) -> bool { w == "TypeVar" || w == "ParamSpec" || w == "TypeVarTuple" || w == "NewType" }
+
+/// Whether the initializer `[a, z)` already says that the value is a `ty`.
+priv fn inlay_obvious(d: Doc, a: u64, z: u64, ty: str) -> bool {
+    if a >= z { return false }
+    let i = a
+    while i < z && (is_punct(d.toks[i], AMP) || is_punct(d.toks[i], STAR) || is_punct(d.toks[i], 45) || d.toks[i].kind == T_IDENT && (d.tok_text(i) == "mut" || d.tok_text(i) == "await" || d.tok_text(i) == "try")) { i += 1 }
+    if i >= z { return false }
+    let t = d.toks[i]
+    let one = i + 1 >= z || is_punct(d.toks[i + 1], 59)
+    if (t.kind == T_NUM || t.kind == T_STR || t.kind == T_CHAR) && one { return true }
+    if inlay_literals(d, i, z) || inlay_spelled(d, a, z, ty) { return true }
+    if t.kind != T_IDENT { return false }
+    let w = d.tok_text(i)
+    if one && (w == "true" || w == "false" || w == "True" || w == "False" || w == "None" || w == "nil" || w == "null" || w == "nullptr") { return true }
+    if w == "new" { i += 1 }
+    let cut = std.text.find(ty, "<") ?? ty.len()
+    let g = std.text.find(ty, "[") ?? ty.len()
+    if g > 0 && g < cut { cut = g }
+    let base = ty[0..cut].trim().clone()
+    while base.starts_with("*") || base.starts_with("&") { base = base[1..].trim().clone() }
+    let dot = base.len()
+    while dot > 0 && base.byte(dot - 1) != '.' && base.byte(dot - 1) != ':' { dot -= 1 }
+    base = base[dot..base.len()].clone()
+    // A path, then one group of brackets that ends the initializer.
+    let named = false
+    while i < z && d.toks[i].kind == T_IDENT {
+        if d.tok_text(i) == base { named = true }
+        i += 1
+        if i < z && is_punct(d.toks[i], LT) { i = past_angles(d.toks, i) }
+        if i < z && (is_punct(d.toks[i], DOT) || is_punct(d.toks[i], PATHSEP)) {
+            i += 1
+            if i < z && is_punct(d.toks[i], LT) { i = past_angles(d.toks, i); if i < z && is_punct(d.toks[i], PATHSEP) { i += 1 } }
+            continue
+        }
+        break
+    }
+    if !named { return false }
+    // `E::A`, a unit struct.
+    if i >= z || is_punct(d.toks[i], 59) { return true }
+    if !is_open(d.toks[i]) { return false }
+    let e = past_group(d.toks, i)
+    e >= z || is_punct(d.toks[e], 59) || is_punct(d.toks[e], QUES)
+}
+
+/// Whether the type written at the declaration is one that asks for inference.
+priv fn inlay_inferred(d: Doc, l: Local) -> bool {
+    let auto = false
+    for k in l.ty_a..l.ty_b {
+        let w = d.tok_text(k.to_u64())
+        if d.lang is .Java && w == "var" { return true }
+        if d.lang.cfamily() && w == "auto" { auto = true }
+        else if d.lang.cfamily() && !(w == "const" || w == "&" || w == "&&" || w == "*" || w == "constexpr" || w == "static" || w == "volatile") { return false }
+    }
+    auto
+}
+
+priv fn Q.type_hints(mut q: Q, d: Doc, a: u32, b: u32, mut out: Vec<Inlay>) {
+    let n: u64 = 0
+    let seen: Set<u32> = Set.new()
+    // Python: what each scope has bound, by the scope and the name.
+    let bound: Set<u64> = Set.new()
+    let py = d.lang is .Python || d.lang is .Starlark
+    for l in d.f.locals {
+        if n >= MOST { break }
+        if l.at >= b || l.nend <= l.at { continue }
+        let key = if py { ((enclosing(d.f, l.at).to_u64()) << 32) | l.h.to_u64() } else { 0 }
+        let again = py && bound.contains(key)
+        if py { bound.insert(key) }
+        if again || l.at < a || seen.contains(l.at) { continue }
+        if l.how == L_TPARAM || l.how == L_SELF || l.how == L_TYPESWITCH || py && l.how == L_OPAQUE { continue }
+        if d.lang is .Rust && (l.how == L_ITEM || l.how == L_USE) { continue }
+        if d.lang is .Go && (l.how == L_TYPE || l.how == L_CONST) { continue }
+        // Of parameters only those of closures take their type from around them.
+        if l.param && !(d.lang is .Rust && l.how == L_CLOSURE) && !(d.lang is .Java && l.how == L_LAMBDA) { continue }
+        if l.ty_b > l.ty_a && !inlay_inferred(d, l) { continue }
+        let ti = d.tok_at(l.at)
+        if ti >= d.toks.len() || d.toks[ti].kind != T_IDENT || d.toks[ti].at != l.at { continue }
+        let nm = d.tok_text(ti)
+        if nm.starts_with("_") && (nm == "_" || d.lang is .Rust) || nm == "self" || nm == "this" || nm == "cls" || nm == "super" { continue }
+        // Rust: a capitalized name in a pattern is a variant or a constant, `None =>`.
+        if d.lang is .Rust && nm.byte(0) >= 'A' && nm.byte(0) <= 'Z' { continue }
+        seen.insert(l.at)
+        let ty = inlay_shape(d, ti, q.inlay_type(d, ti))
+        if !inlay_whole(ty, d.lang) { continue }
+        if l.how == L_PLAIN && !l.param && l.in_b > l.in_a && l.in_b.to_u64() <= d.toks.len() {
+            let x = l.in_a.to_u64()
+            let z = l.in_b.to_u64()
+            if l.of > 1 {
+                // `a, b := 1, "s"`
+                let parts = split_commas(d.toks, x, z)
+                if parts.len() == l.of.to_u64() + 1 { x = parts[l.nth.to_u64()]; z = parts[l.nth.to_u64() + 1] - 1 }
+            }
+            if inlay_obvious(d, x, z, ty) || inlay_declares_type(d, x, z) { continue }
+        }
+        out.push(Inlay { at: l.nend, kind: HINT_TYPE, label: if d.lang is .Go { " $ty" } else { ": $ty" } })
+        n += 1
+    }
+    q.declared_hints(d, a, b, seen, mut out)
+}
+
+/// Module variables and attributes, which are declarations rather than locals: those given a value
+/// with no type written.
+priv fn Q.declared_hints(mut q: Q, d: Doc, a: u32, b: u32, seen: Set<u32>, mut out: Vec<Inlay>) {
+    if d.lang is .Rust || d.lang is .Java || d.lang is .Starlark || d.lang is .C { return }
+    let bound: Set<u64> = Set.new()
+    for k in 0..d.f.syms.len() {
+        if out.len() >= MOST { break }
+        let y = d.f.syms[k]
+        if y.kind != K_VAR && y.kind != K_FIELD && y.kind != K_CONST { continue }
+        let key = (y.parent.to_u64() << 32) | y.h.to_u64()
+        let again = bound.contains(key)
+        bound.insert(key)
+        if again || y.at < a || y.at >= b || seen.contains(y.at) { continue }
+        // Constants of Go may be untyped.
+        if d.lang is .Go && y.kind != K_VAR { continue }
+        let i = d.tok_at(y.at)
+        if i >= d.main || d.toks[i].at != y.at || d.toks[i].kind != T_IDENT { continue }
+        let nm = d.tok_text(i)
+        if nm == "_" || nm == "__all__" || nm == "__slots__" { continue }
+        // `a, b = …`: the value comes after all the names.
+        let e = i + 1
+        while e + 1 < d.main && is_punct(d.toks[e], COMMA) && d.toks[e + 1].kind == T_IDENT { e += 2 }
+        if e >= d.main || !(is_punct(d.toks[e], EQ) || d.lang is .Go && d.tok_text(e) == ":=") { continue }
+        // C++: only where `auto` stands for it.
+        if d.lang.cfamily() && !(d.lang is .Swift) && !(i > 0 && (d.tok_text(i - 1) == "auto" || i > 1 && d.tok_text(i - 2) == "auto")) { continue }
+        let ty = inlay_shape(d, i, q.inlay_type(d, i))
+        if !inlay_whole(ty, d.lang) { continue }
+        if e == i + 1 && (inlay_obvious(d, e + 1, inlay_line_end(d, e + 1), ty) || inlay_declares_type(d, e + 1, inlay_line_end(d, e + 1))) { continue }
+        out.push(Inlay { at: d.toks[i].end, kind: HINT_TYPE, label: if d.lang is .Go { " $ty" } else { ": $ty" } })
+    }
+}
+
+/// The first token from `i` that starts a later line, brackets passed over.
+priv fn inlay_line_end(d: Doc, i: u64) -> u64 {
+    let k = i
+    while k < d.main {
+        if is_open(d.toks[k]) { k = past_group(d.toks, k) } else { k += 1 }
+        if k < d.main && inlay_newline(d, k) { break }
+    }
+    k
+}
+
+/// Whether token `k` is on a later line than the one before it.
+priv fn inlay_newline(d: Doc, k: u64) -> bool {
+    if k == 0 { return false }
+    let at = d.toks[k - 1].end.to_u64()
+    let to = d.toks[k].at.to_u64()
+    while at < to && at < d.src.len() { if d.src[at] == '\n' { return true }; at += 1 }
+    false
+}
+
+// ---- Parameter names
+
+priv fn Q.param_hints(mut q: Q, d: Doc, a: u32, b: u32, mut out: Vec<Inlay>) {
+    let decls: Set<u32> = Set.new()
+    for y in d.f.syms { if is_callable(y.kind) { decls.insert(y.at) } }
+    // A call may open well before the first line asked for.
+    let first = d.tok_at(a)
+    let i: u64 = if first > 4000 { first - 4000 } else { 1 }
+    let n: u64 = 0
+    while i < d.main && n < MOST {
+        let t = d.toks[i]
+        if t.at >= b { break }
+        if is_punct(t, LP) {
+            let end = past_group(d.toks, i)
+            if end > i + 2 && end <= d.main && d.toks[end - 1].end >= a {
+                let j = inlay_callee(d, i)
+                if j != 0 && !decls.contains(d.toks[j].at) { n += q.call_hints(d, j, i, end, a, b, mut out) }
+            }
+        }
+        i += 1
+    }
+}
+
+/// The token that names what the `(` at `i` calls, or 0.
+priv fn inlay_callee(d: Doc, i: u64) -> u64 {
+    let j = i - 1
+    // `f::<T>(`, `f<T>(`, `new Foo<>(`, Go `f[int](`.
+    if is_punct(d.toks[j], GT) {
+        let o = angles_back(d.toks, j)
+        if o == j || o == 0 { return 0 }
+        j = o - 1
+        if j > 0 && is_punct(d.toks[j], PATHSEP) { j -= 1 }
+    } else if d.lang is .Go && is_punct(d.toks[j], RB) {
+        let depth: u32 = 0
+        while j > 0 {
+            if is_punct(d.toks[j], RB) { depth += 1 }
+            else if is_punct(d.toks[j], LB) { depth -= 1; if depth == 0 { break } }
+            j -= 1
+        }
+        if j == 0 { return 0 }
+        j -= 1
+    }
+    let t = d.toks[j]
+    if t.kind != T_IDENT { return 0 }
+    // `self(…)`, `super(…)`, `Self(…)` call constructors by another name.
+    if is_keyword(d.lang, t.h) { return 0 }
+    j
+}
+
+/// Names the arguments of the call whose callee is token `j` and whose brackets are `[lp, end)`.
+priv fn Q.call_hints(mut q: Q, d: Doc, j: u64, lp: u64, end: u64, a: u32, b: u32, mut out: Vec<Inlay>) -> u64 {
+    let parts = split_commas(d.toks, lp + 1, end - 1)
+    let args: Vec<(u64, u64)> = []
+    for k in 0..parts.len() - 1 {
+        let x = parts[k]
+        let z = parts[k + 1] - 1
+        if x < z { args.push((x, z)) }
+    }
+    if args.len() == 0 { return 0 }
+    if d.lang is .Python && inlay_type_maker(d.tok_text(j)) { return 0 }
+    if d.lang is .Rust { q.rs_keep(d, d.toks[j].at) }
+    let h = q.at(d, j)
+    if h.def != DEF_SYM || h.r.file == NONE || h.r.sym == NONE { return 0 }
+    let r = h.r
+    let y = q.w.x.sym(r)
+    let lang = q.w.x.files[r.file.to_u64()].file.lang
+    let dotted = j > 0 && (is_punct(d.toks[j - 1], DOT) || d.tok_text(j - 1) == "?." || d.tok_text(j - 1) == "->")
+    // A class called is its constructor.
+    let built = false
+    if y.kind == K_CLASS || y.kind == K_STRUCT {
+        built = true
+        let made = q.inlay_ctor(d, r, args.len())
+        if made == NONE { return 0 }
+        r = Ref { file: r.file, sym: made }
+        y = q.w.x.sym(r)
+    }
+    if !is_callable(y.kind) { return 0 }
+    let ps = q.inlay_params(r) ?? return 0
+    // What else it may be has to agree.
+    for other in h.more {
+        if other.file == NONE || other.sym == NONE || other == r { continue }
+        let o = q.inlay_params(other) ?? return 0
+        if !inlay_same(o.names, ps.names) { return 0 }
+    }
+    if lang is .Python && !q.py_plain(r) { return 0 }
+    // Which parameter the first argument goes to.
+    let skip: u64 = 0
+    if ps.receiver {
+        if lang is .Rust { if dotted { skip = 1 } }
+        else if lang is .Python {
+            if built { skip = 1 }
+            else if dotted {
+                // `Class.method(obj)` passes the receiver itself; a class method has it bound.
+                let on_class = y.flags & S_CLSM == 0 && j > 1 && q.names_type(d, j - 2)
+                if !on_class { skip = 1 }
+            }
+        }
+    }
+    // Go: `T.Method(recv, a)`.
+    let lead: u64 = if lang is .Go && y.kind == K_METHOD && j > 1 && q.names_type(d, j - 2) { 1 } else { 0 }
+    let count: u64 = 0
+    let spread = false
+    for x in args {
+        let t = d.toks[x.0]
+        if lang is .Python && (is_punct(t, STAR) || d.tok_text(x.0) == "**") { spread = true; break }
+        if inlay_named_arg(d, x.0, x.1) { break }
+        count += 1
+    }
+    if count < lead { return 0 }
+    let passed = count - lead
+    let most: u64 = ps.most.to_u64()
+    let need: u64 = ps.need.to_u64()
+    most = if most >= skip { most - skip } else { 0 }
+    need = if need >= skip { need - skip } else { 0 }
+    let rest: u64 = if ps.rest == NONE { NONE.to_u64() } else { ps.rest.to_u64() - skip }
+    // A count that does not fit means this is not the one called.
+    if rest == NONE.to_u64() && passed > most { return 0 }
+    let exact = lang is .Rust || lang is .Go || lang is .Java
+    if exact && (rest == NONE.to_u64() && passed != need || rest != NONE.to_u64() && passed < rest) { return 0 }
+    if !exact && !(lang is .Python) && !(lang is .Swift) && !spread && passed < need { return 0 }
+    let n: u64 = 0
+    let single = ps.names.len() == skip + 1
+    for k in 0..count {
+        if k < lead { continue }
+        let p = k - lead + skip
+        let v = if rest == NONE.to_u64() { false } else { k - lead >= rest }
+        if v && k - lead > rest { break }
+        if p >= ps.names.len() { break }
+        let pn = ps.names[p].clone()
+        // A compiled class keeps no names: `arg0`.
+        if lang is .Java && inlay_numbered(pn) { continue }
+        // What is done with a lone function argument is the callee's name.
+        if args.len() == 1 && inlay_function(d, args[0].0) { continue }
+        if pn == "" || pn == "_" || pn == "self" || pn == "this" || pn == "cls" { continue }
+        if single && inlay_dull(pn) { continue }
+        let x = args[k]
+        // Swift: a labelled argument says it already, and so does the label it must not have.
+        if lang is .Swift && ps.labels[p] != "" { continue }
+        if inlay_says(d, x.0, x.1, pn) { continue }
+        let at = d.toks[x.0].at
+        if at < a || at >= b { continue }
+        // `_context` is `context` that the body does not use.
+        let c: u64 = 0
+        while c < pn.len() && pn.byte(c) == '_' { c += 1 }
+        if c > 0 && c < pn.len() && lang is .Rust { pn = pn[c..pn.len()].clone() }
+        let mark = if !v { "" } else if lang is .Python { "*" } else { "..." }
+        let label = if lang is .Python { "$mark$pn:" } else { "$pn$mark:" }
+        out.push(Inlay { at, kind: HINT_PARAM, label })
+        n += 1
+    }
+    n
+}
+
+priv fn inlay_same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Whether token `i` names a type, so that what is called on it takes its receiver as an argument.
+priv fn Q.names_type(mut q: Q, d: Doc, i: u64) -> bool {
+    if d.toks[i].kind != T_IDENT { return false }
+    let h = q.at(d, i)
+    h.def == DEF_SYM && h.r.file != NONE && h.r.sym != NONE && is_type_kind(q.w.x.sym(h.r).kind)
+}
+
+/// The constructor of class `r` that `n` arguments go to, or `NONE` when there is no one answer.
+priv fn Q.inlay_ctor(mut q: Q, d: Doc, r: Ref, n: u64) -> u32 {
+    let lang = q.w.x.files[r.file.to_u64()].file.lang
+    let init = hash(b"__init__")
+    let found = NONE
+    let names: Vec<str> = []
+    let len = q.w.x.files[r.file.to_u64()].file.syms.len()
+    for k in 0..len {
+        let y = q.w.x.files[r.file.to_u64()].file.syms[k]
+        if y.parent != r.sym || !(y.kind == K_CTOR || lang is .Python && y.h == init && is_callable(y.kind)) { continue }
+        let p = q.inlay_params(Ref { file: r.file, sym: k.to_u32() }) ?? return NONE
+        let most: u64 = p.most.to_u64()
+        let need: u64 = p.need.to_u64()
+        if p.receiver { most = if most > 0 { most - 1 } else { 0 }; need = if need > 0 { need - 1 } else { 0 } }
+        // One that cannot take this many is not the one.
+        if p.rest == NONE && (n > most || n < need && (lang is .Java || lang is .Cpp)) { continue }
+        if found != NONE && !inlay_same(names, p.names) { return NONE }
+        found = k.to_u32()
+        names = p.names.clone()
+    }
+    found
+}
+
+/// Whether nothing around a Python function changes what it takes.
+priv fn Q.py_plain(mut q: Q, r: Ref) -> bool {
+    let y = q.w.x.sym(r)
+    let src = q.text(r.file) ?? return false
+    let end = y.at.to_u64()
+    if end > src.len() { return false }
+    // The lines above the name that are decorators.
+    let k = end
+    while k > 0 && src[k - 1] != '\n' { k -= 1 }
+    let seen: u32 = 0
+    while k > 0 && seen < 20 {
+        let e = k - 1
+        let s = e
+        while s > 0 && src[s - 1] != '\n' { s -= 1 }
+        let line = std.text.from_utf8_lossy(src[s..e]).trim()
+        if line == "" || line.starts_with("def ") || line.starts_with("class ") || line.ends_with(":") { break }
+        if line.starts_with("@") {
+            let ok = false
+            for w in ["@staticmethod", "@classmethod", "@property", "@override", "@abstractmethod", "@abc.abstractmethod", "@typing.override", "@functools.cache", "@cache", "@functools.lru_cache", "@lru_cache", "@contextmanager", "@contextlib.contextmanager", "@functools.wraps", "@wraps", "@final"] { if line == w || line.starts_with("$w(") { ok = true } }
+            if !ok { return false }
+        }
+        k = s
+        seen += 1
+    }
+    true
+}
+
+/// Whether an argument carries its own name: `name=`, or Swift's `label:`.
+priv fn inlay_named_arg(d: Doc, x: u64, z: u64) -> bool {
+    x + 1 < z && d.toks[x].kind == T_IDENT && (d.lang is .Python && is_punct(d.toks[x + 1], EQ) || d.lang is .Starlark && is_punct(d.toks[x + 1], EQ) || d.lang is .Swift && is_punct(d.toks[x + 1], COLON))
+}
+
+/// A name that says nothing about a lone argument.
+priv fn inlay_dull(s: str) -> bool {
+    s.len() <= 1 || s == "value" || s == "val" || s == "arg" || s == "args" || s == "input" || s == "data" || s == "obj" || s == "other" || s == "it" || s == "item" || s == "self_"
+}
+
+/// `user_id` and `userId` are the same word.
+priv fn inlay_word(s: str) -> str {
+    let o: Vec<u8> = []
+    for c in std.bytes.of_str(s) { if c != '_' { o.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) } }
+    std.text.from_utf8_lossy(o)
+}
+
+/// `arg0`, `arg1`.
+priv fn inlay_numbered(s: str) -> bool {
+    if s.len() < 4 || !s.starts_with("arg") { return false }
+    for i in 3..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+/// Whether the argument that starts at token `x` is a closure, lambda or function literal.
+priv fn inlay_function(d: Doc, x: u64) -> bool {
+    let w = d.tok_text(x)
+    if d.lang is .Rust { return w == "|" || w == "||" || w == "move" }
+    if d.lang is .Python || d.lang is .Starlark { return w == "lambda" }
+    if d.lang is .Go { return w == "func" }
+    if d.lang is .Java {
+        if d.toks[x].kind == T_IDENT { return d.tok_text(x + 1) == "->" }
+        return w == "(" && d.tok_text(past_group(d.toks, x)) == "->"
+    }
+    if d.lang is .Swift { return w == "{" }
+    d.lang is .Cpp && w == "["
+}
+
+/// Whether the argument `[x, z)` is a name, or ends in one, that is the parameter's.
+priv fn inlay_says(d: Doc, x: u64, z: u64, name: str) -> bool {
+    let e = z
+    // `options.getOption(c)` for `option`.
+    if e > x + 2 && is_punct(d.toks[e - 1], RP) {
+        let k = e - 1
+        let depth: u32 = 0
+        while k > x {
+            if is_close(d.toks[k]) { depth += 1 }
+            else if is_open(d.toks[k]) { depth -= 1; if depth == 0 { break } }
+            k -= 1
+        }
+        if k > x && d.toks[k - 1].kind == T_IDENT && inlay_names(d, x, k) {
+            let w = inlay_word(d.tok_text(k - 1))
+            let n = inlay_word(name)
+            if w == n || w == "get$n" { return true }
+        }
+    }
+    loop {
+        // `name()`, `name.clone()`, `name.to_string()`
+        if e >= x + 3 && is_punct(d.toks[e - 1], RP) && is_punct(d.toks[e - 2], LP) {
+            let w = d.tok_text(e - 3)
+            if e >= x + 5 && (w == "clone" || w == "to_string" || w == "to_owned" || w == "into") && is_punct(d.toks[e - 4], DOT) { e -= 4; continue }
+            e -= 2
+        }
+        break
+    }
+    if e <= x || d.toks[e - 1].kind != T_IDENT { return false }
+    // Only a chain of names before it.
+    inlay_names(d, x, e) && inlay_word(d.tok_text(e - 1)) == inlay_word(name)
+}
+
+/// Whether `[x, e)` is a chain of names.
+priv fn inlay_names(d: Doc, x: u64, e: u64) -> bool {
+    for k in x..e {
+        let t = d.toks[k]
+        if !(t.kind == T_IDENT || is_punct(t, DOT) || is_punct(t, PATHSEP) || is_punct(t, AMP) || is_punct(t, STAR) || d.tok_text(k) == "->" || is_punct(t, LP) || is_punct(t, RP)) { return false }
+    }
+    true
+}
+
+/// The parameters that the declaration `r` writes.
+priv fn Q.inlay_params(mut q: Q, r: Ref) -> Option<HintParams> {
+    let y = q.w.x.sym(r)
+    let lang = q.w.x.files[r.file.to_u64()].file.lang
+    let src = q.text(r.file) ?? return .None
+    let from = y.at.to_u64()
+    let to = y.end.to_u64()
+    if y.head > y.at && y.head.to_u64() < to { to = y.head.to_u64() }
+    // A header is short; a declaration without one is cut off.
+    if to > from + 4000 { to = from + 4000 }
+    if to > src.len() { to = src.len() }
+    if from >= to { return .None }
+    let text = src[from..to].to_vec()
+    let toks: Vec<Tok> = []
+    lex(lang, text, mut toks)
+    let n = toks.len()
+    // Past the name and its type parameters.
+    let i: u64 = 1
+    if i < n && is_punct(toks[i], LT) { i = past_angles(toks, i) }
+    else if i < n && is_punct(toks[i], LB) && (lang is .Go || lang is .Python) { i = past_group(toks, i) }
+    if i >= n || !is_punct(toks[i], LP) { return .None }
+    let end = past_group(toks, i)
+    if end < i + 2 || !is_punct(toks[end - 1], RP) { return .None }
+    let angles = !(lang is .Python) && !(lang is .Starlark)
+    let parts: Vec<(u64, u64)> = []
+    let s = i + 1
+    let k = i + 1
+    let depth: i32 = 0
+    while k < end - 1 {
+        let t = toks[k]
+        if is_open(t) { k = past_group(toks, k); continue }
+        if angles && is_punct(t, LT) { depth += 1 }
+        else if angles && is_punct(t, GT) && depth > 0 { depth -= 1 }
+        else if angles && depth > 0 && std.text.from_utf8_lossy(text[t.at.to_u64()..t.end.to_u64()]) == ">>" { depth = if depth > 2 { depth - 2 } else { 0 } }
+        else if is_punct(t, COMMA) && depth == 0 { parts.push((s, k)); s = k + 1 }
+        k += 1
+    }
+    if s < end - 1 { parts.push((s, end - 1)) }
+    let p = HintParams {}
+    let positional = true
+    // Go: `a, b int` names both; `int, string` names none.
+    let go_named = false
+    if lang is .Go {
+        for part in parts {
+            if part.1 > part.0 + 1 && toks[part.0].kind == T_IDENT && !is_punct(toks[part.0 + 1], DOT) && !is_punct(toks[part.0 + 1], LB) { go_named = true }
+        }
+    }
+    for part in parts {
+        let x = part.0
+        let z = part.1
+        if x >= z { continue }
+        // Annotations and attributes.
+        while x < z && (is_punct(toks[x], AT) || is_punct(toks[x], HASH)) {
+            x += 1
+            if x < z && toks[x].kind == T_IDENT { x += 1; while x + 1 < z && is_punct(toks[x], DOT) { x += 2 } }
+            if x < z && is_open(toks[x]) { x = past_group(toks, x) }
+        }
+        // The default.
+        let e = x
+        let dflt = false
+        let deep: i32 = 0
+        while e < z {
+            if is_open(toks[e]) { e = past_group(toks, e); continue }
+            if angles && is_punct(toks[e], LT) { deep += 1 }
+            else if angles && is_punct(toks[e], GT) { deep -= 1 }
+            else if is_punct(toks[e], EQ) && deep <= 0 { dflt = true; break }
+            e += 1
+        }
+        if x >= e { continue }
+        let name = ""
+        let label = ""
+        let rest = false
+        if lang is .Python || lang is .Starlark {
+            let w = tok_word(text, toks, x)
+            if w == "/" { continue }
+            if w == "*" && x + 1 == e { positional = false; continue }
+            if w == "**" || w == "*" && x + 1 < e && tok_word(text, toks, x + 1) == "*" { continue }
+            if w == "*" { rest = true; x += 1 }
+            if x < e && toks[x].kind == T_IDENT { name = tok_word(text, toks, x) }
+            if !positional { continue }
+            if p.names.len() == 0 && y.kind != K_FUNC && (name == "self" || name == "cls" || (y.kind == K_METHOD && y.flags & S_STATIC == 0)) { p.receiver = true }
+        } else if lang is .Rust {
+            let selfish = false
+            for w in x..e { if tok_word(text, toks, w) == "self" && (w + 1 >= e || !is_punct(toks[w + 1], PATHSEP)) { selfish = true }; if is_punct(toks[w], COLON) { break } }
+            if selfish && p.names.len() == 0 { p.receiver = true; name = "self" }
+            else {
+                while x < e && (tok_word(text, toks, x) == "mut" || tok_word(text, toks, x) == "ref") { x += 1 }
+                if x + 1 < e && toks[x].kind == T_IDENT && is_punct(toks[x + 1], COLON) { name = tok_word(text, toks, x) }
+            }
+        } else if lang is .Go {
+            for w in x..e { if tok_word(text, toks, w) == "..." { rest = true } }
+            if go_named && toks[x].kind == T_IDENT { name = tok_word(text, toks, x) }
+        } else if lang is .Swift {
+            let c = x
+            while c < e && !is_punct(toks[c], COLON) { c += 1 }
+            if c < e && c > x && toks[c - 1].kind == T_IDENT {
+                name = tok_word(text, toks, c - 1)
+                let outer = if c >= x + 2 { tok_word(text, toks, c - 2) } else { name.clone() }
+                label = if outer == "_" { "" } else { outer }
+            }
+            for w in c..e { if tok_word(text, toks, w) == "..." { rest = true } }
+        } else {
+            // Java, C, C++: `Type name`, `Type name[]`, `void (*name)(int)`.
+            for w in x..e { if tok_word(text, toks, w) == "..." { rest = true } }
+            if lang is .Java && tok_word(text, toks, x) == "final" { x += 1 }
+            if x < e && tok_word(text, toks, x) == "void" && x + 1 == e { continue }
+            let w = x
+            while w < e && !is_punct(toks[w], LP) { w += 1 }
+            if w < e {
+                if w + 3 < e && is_punct(toks[w + 1], STAR) && toks[w + 2].kind == T_IDENT && is_punct(toks[w + 3], RP) { name = tok_word(text, toks, w + 2) }
+            } else {
+                let last = e
+                while last > x && is_punct(toks[last - 1], RB) {
+                    let o = last - 1
+                    while o > x && !is_punct(toks[o], LB) { o -= 1 }
+                    last = o
+                }
+                // Something of a type has to stand before the name: `const Foo` names nothing.
+                let typed: u32 = 0
+                if last > x + 1 {
+                    for m in x..last - 1 {
+                        let s = tok_word(text, toks, m)
+                        if toks[m].kind == T_IDENT && !(s == "const" || s == "volatile" || s == "struct" || s == "class" || s == "enum" || s == "union" || s == "typename" || s == "restrict" || s == "register") { typed += 1 }
+                    }
+                    if typed > 0 && toks[last - 1].kind == T_IDENT && !is_punct(toks[last - 2], PATHSEP) && !is_punct(toks[last - 2], DOT) && !is_keyword(lang, toks[last - 1].h) { name = tok_word(text, toks, last - 1) }
+                }
+            }
+        }
+        // Go: `a, b ...int` and grouped names count one each.
+        if rest { p.rest = p.names.len().to_u32() }
+        else if positional && !dflt { p.need = p.names.len().to_u32() + 1 }
+        p.names.push(name)
+        p.labels.push(label)
+        if rest && (lang is .Python || lang is .Starlark) { positional = false }
+    }
+    p.most = p.names.len().to_u32()
+    .Some(p)
+}
+
+/// The text of token `w` of a header lexed apart from its file.
+priv fn tok_word(text: Vec<u8>, toks: Vec<Tok>, w: u64) -> str { std.text.from_utf8_lossy(text[toks[w].at.to_u64()..toks[w].end.to_u64()]) }
+
+// ---- Closures and chains
+
+/// Rust: what a closure without `-> T` returns.
+priv fn Q.closure_hints(mut q: Q, d: Doc, a: u32, b: u32, mut out: Vec<Inlay>) {
+    let n: u64 = 0
+    let i = d.tok_at(a)
+    while i < d.main && n < MOST {
+        let t = d.toks[i]
+        if t.at >= b { break }
+        let w = if t.kind == T_PUNCT || t.kind == T_IDENT { d.tok_text(i) } else { "" }
+        if t.at >= a && (w == "|" || w == "||" || w == "move") {
+            q.rs_keep(d, t.at)
+            if q.rs_seen(d.file, i) is .Some(s) && s.local == NONE && inlay_whole(s.ty, d.lang) && s.ty != "!" {
+                let e = i
+                if w == "move" { e = i + 1 }
+                if e < d.main && d.tok_text(e) == "|" {
+                    e += 1
+                    while e < d.main && d.tok_text(e) != "|" { e = if is_open(d.toks[e]) { past_group(d.toks, e) } else { e + 1 } }
+                }
+                if e + 1 < d.main && !is_punct(d.toks[e + 1], ARROW) {
+                    out.push(Inlay { at: d.toks[e].end, kind: HINT_CLOSURE, label: "-> ${s.ty}" })
+                    n += 1
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Where the expression that ends before token `i` begins.
+priv fn inlay_chain_start(d: Doc, i: u64) -> u64 {
+    let k = i
+    while k > 0 {
+        let p = d.toks[k - 1]
+        if is_close(p) {
+            let depth: u32 = 0
+            while k > 0 {
+                k -= 1
+                if is_close(d.toks[k]) { depth += 1 }
+                else if is_open(d.toks[k]) { depth -= 1; if depth == 0 { break } }
+            }
+            continue
+        }
+        if p.kind == T_IDENT && !is_keyword(d.lang, p.h) || p.kind == T_STR || p.kind == T_IDENT && (d.tok_text(k - 1) == "self" || d.tok_text(k - 1) == "this" || d.tok_text(k - 1) == "new" || d.tok_text(k - 1) == "super") { k -= 1; continue }
+        if is_punct(p, DOT) || is_punct(p, PATHSEP) || d.tok_text(k - 1) == "?." || d.lang is .Rust && is_punct(p, QUES) { k -= 1; continue }
+        // `::<T>`
+        if d.lang is .Rust && is_punct(p, GT) {
+            let o = angles_back(d.toks, k - 1)
+            if o < k - 1 && o > 0 && is_punct(d.toks[o - 1], PATHSEP) { k = o - 1; continue }
+        }
+        break
+    }
+    k
+}
+
+/// The type after each call of a chain that goes on over several lines, at the end of its line.
+priv fn Q.chain_hints(mut q: Q, d: Doc, a: u32, b: u32, mut out: Vec<Inlay>) {
+    let n: u64 = 0
+    let i = d.tok_at(a)
+    while i + 2 < d.main && n < MOST {
+        let t = d.toks[i]
+        if t.at >= b { break }
+        // `)` last on its line with the next starting `.`, or `).` as Go writes it.
+        let breaks = is_punct(t, RP) && (is_punct(d.toks[i + 1], DOT) && inlay_newline(d, i + 1) || d.lang is .Go && is_punct(d.toks[i + 1], DOT) && inlay_newline(d, i + 2))
+        if t.at >= a && breaks {
+            // Back to the `(`, then the method's name.
+            let k = i
+            let depth: u32 = 0
+            while k > 0 {
+                if is_close(d.toks[k]) { depth += 1 }
+                else if is_open(d.toks[k]) { depth -= 1; if depth == 0 { break } }
+                k -= 1
+            }
+            let j = if k > 1 { inlay_callee(d, k) } else { 0 }
+            if j > 1 && is_punct(d.toks[j - 1], DOT) {
+                let ty = if d.lang is .Rust {
+                    q.rs_keep(d, d.toks[j].at)
+                    if q.rs_seen(d.file, j) is .Some(s) { s.ty.clone() } else { "" }
+                } else {
+                    let v = q.expr(d.cx(), inlay_chain_start(d, k), i + 1)
+                    if v.known() && v.k != TY_FUNC && v.k != TY_TYPE { q.show(v, d.lang) } else { "" }
+                }
+                if inlay_whole(ty, d.lang) {
+                    out.push(Inlay { at: t.end, kind: HINT_CHAIN, label: ty })
+                    n += 1
+                }
+            }
+        }
+        i += 1
+    }
+}
