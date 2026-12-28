@@ -22,7 +22,7 @@ tool = os.path.abspath(o.tool)
 print("%-11s %-10s %8s %7s %7s %7s %7s  %s" % ("", "", "Mcycles", "s", "of 1st", "before", "again", "rounds"))
 for name, (stmt, fn, method, leaf, sig) in CASES.items():
     if o.only and name not in o.only.split(","): continue
-    work = tempfile.mkdtemp(prefix="langserve-again-"); root = work + "/a/b/p"; os.makedirs(work + "/a/b")
+    work = tempfile.mkdtemp(prefix="langserve-again-"); root = work + "/a/b/c/d/e/f/p"; os.makedirs(os.path.dirname(root))  # ruff's fixtures look several levels above it
     if subprocess.run(["cp", "-Rc", os.path.join(o.oss, name), root], stderr=subprocess.DEVNULL).returncode: shutil.copytree(os.path.join(o.oss, name), root, symlinks=True, dirs_exist_ok=True)
 
     def run(cache):
