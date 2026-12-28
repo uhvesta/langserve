@@ -1,8 +1,8 @@
 mod tokio {
     #[macro_export]
-    macro_rules! join { ($($t:tt)*) => { () } }
+    macro_rules! join { ($($e:expr),+) => { ($($e.await,)+) } }
     #[macro_export]
-    macro_rules! try_join { ($($t:tt)*) => { Ok::<(), ()>(()) } }
+    macro_rules! try_join { ($($e:expr),+) => { async { Ok::<_, &'static str>(($($e.await?,)+)) }.await } }
     pub use crate::{join, try_join};
 }
 
