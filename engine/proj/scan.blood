@@ -763,7 +763,8 @@ priv fn pom_parents(m2: str, s: str) -> str needs { std.sys.Fs } {
 
 /// Adds what the jars on the classpath need themselves. Of those in `of`, by module, the module
 /// stops being sure when something in that chain is not at hand: a class it cannot find may be there.
-fn scan_transitive_poms(m2: str, gradle_cache: str, of: Vec<(u64, str)>, mut p: Project) needs { std.sys.Fs } {
+/// Another version of what the project names itself, `lacks`, is not taken for it.
+fn scan_transitive_poms(m2: str, gradle_cache: str, of: Vec<(u64, str)>, lacks: Set<str>, mut p: Project) needs { std.sys.Fs } {
     let gap: Vec<bool> = []
     let needs: Vec<(u64, u64)> = []
     let i: u64 = 0
@@ -804,7 +805,7 @@ fn scan_transitive_poms(m2: str, gradle_cache: str, of: Vec<(u64, str)>, mut p: 
                 if v == "$${project.version}" || v == "$${pom.version}" { v = ver.clone() }
                 else if v.starts_with("$${") && v.ends_with("}") { v = xml_tag(all, v[2..v.len() - 1]) }
             }
-            let to = put_java_jar(mut p, m2, gradle_cache, g, a, v)
+            let to = if lacks.contains_str("$g:$a") { "" } else { put_java_jar(mut p, m2, gradle_cache, g, a, v) }
             if to == "" { gap[me] = true; continue }
             for k in 0..p.classpath.len() { if p.classpath[k] == to { needs.push((me, k)); break } }
         }
@@ -932,10 +933,107 @@ struct PomDoc {
     miss: u64 = 0
     /// The jars it depends on, its parents' included.
     jars: Vec<str> = []
+    /// The poms imported into its `dependencyManagement`, in `Boms.all`, its parents' last.
+    boms: Vec<u64> = []
+    /// The poms above it that are not of the project, and whether one of them is not at hand.
+    outer: Vec<str> = []
+    cut: bool = false
+}
+
+/// What the poms outside the project say about versions.
+struct Boms {
+    m2: str
+    /// `group:name` of the project's own poms: their text, group and version.
+    own: Map<str, (str, str, str)>
+    /// Which of `all` a `group:name:version` is.
+    at: Map<str, u64> = Map.new()
+    /// Versions by `group:name`, and what each imports itself.
+    all: Vec<Map<str, str>> = []
+    more: Vec<Vec<u64>> = []
+}
+
+/// The text, group and version of the pom `g:a:v`, of the project or of the local repository.
+priv fn Boms.pom(b: Boms, g: str, a: str, v: str) -> Option<(str, str, str)> needs { std.sys.Fs } {
+    if b.own.get_view_str("$g:$a") is .Some(o) && (o.2 == v || v == "") { return .Some((o.0.clone(), o.1.clone(), o.2.clone())) }
+    if g == "" || a == "" || v == "" || v.contains("$$") { return .None }
+    .Some((xml_strip_comments(slurp("${b.m2}/${g.replace(".", "/")}/$a/$v/$a-$v.pom")?), g.clone(), v.clone()))
+}
+
+/// The pom `text` and those above it, as far as they are at hand.
+priv fn Boms.chain(b: Boms, text: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [text.clone()]
+    for _ in 0..8 {
+        let up = xml_tag(out[out.len() - 1], "parent")
+        if up == "" { break }
+        let t = b.pom(xml_tag(up, "groupId"), xml_tag(up, "artifactId"), xml_tag(up, "version")) ?? break
+        out.push(t.0)
+    }
+    out
+}
+
+/// The part of the pom `s` that holds the dependencies every build of it has, and that of its profiles.
+priv fn pom_deps(s: str) -> (str, str) {
+    let kept = s.clone()
+    for tag in ["dependencyManagement", "pluginManagement", "plugins"] { kept = xml_strip_tag(kept, tag) }
+    (xml_strip_tag(kept, "profiles"), xml_tag(kept, "profiles"))
+}
+
+/// Adds to `props` and `mgmt` what the pom `text` and those above it say and nobody nearer has said, and gives
+/// what they import (Maven puts the parents together first, then looks at the imports).
+priv fn Boms.above(mut b: Boms, text: str, g: str, v: str, mut props: Map<str, str>, mut mgmt: Map<str, str>, deep: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let chain = b.chain(text)
+    let imports: Vec<u64> = []
+    for t in chain { for (k, x) in xml_props(xml_strip_tag(t, "profiles")).entries() { if !props.contains_str(k) { props.insert(k.clone(), x.clone()) } } }
+    for t in chain {
+        let dm = xml_tag(xml_strip_tag(t, "profiles"), "dependencyManagement")
+        if dm == "" { continue }
+        for raw in std.text.split(dm, "<dependency>")[1..] {
+            let end = std.text.find(raw, "</dependency>") ?? raw.len()
+            let part = xml_strip_tag(raw[0..end].clone(), "exclusions")
+            let dg = xml_resolve(xml_tag(part, "groupId"), props, g, v)
+            let da = xml_resolve(xml_tag(part, "artifactId"), props, g, v)
+            let dv = xml_resolve(xml_tag(part, "version"), props, g, v)
+            if dg == "" || da == "" || dv == "" { continue }
+            if xml_tag(part, "scope") == "import" {
+                if deep < 6 { let at = b.import(dg, da, dv, deep + 1); if at != NO_BOM && !imports.contains(at) { imports.push(at) } }
+            } else if !mgmt.contains_str("$dg:$da") { mgmt.insert("$dg:$da", dv) }
+        }
+    }
+    imports
+}
+
+const NO_BOM: u64 = 999999
+
+/// Where in `all` the versions of the imported pom `g:a:v` are, read the first time it is asked for.
+priv fn Boms.import(mut b: Boms, g: str, a: str, v: str, deep: u64) -> u64 needs { std.sys.Fs } {
+    let key = "$g:$a:$v"
+    if b.at.lookup_str(key) is .Some(i) { return i }
+    // One that imports itself gives nothing the second time.
+    b.at.insert(key.clone(), NO_BOM)
+    let t = b.pom(g, a, v) ?? return NO_BOM
+    let props: Map<str, str> = Map.new()
+    let mgmt: Map<str, str> = Map.new()
+    let more = b.above(t.0, t.1, t.2, mut props, mut mgmt, deep)
+    let i = b.all.len()
+    b.all.push(mgmt)
+    b.more.push(more)
+    b.at.insert(key, i)
+    i
+}
+
+/// The version the first of `from` that knows `ga` gives it.
+priv fn Boms.version(b: Boms, from: Vec<u64>, ga: str) -> str {
+    for i in from {
+        if b.all[i].lookup_str(ga) is .Some(v) { return v }
+        let v = b.version(b.more[i], ga)
+        if v != "" { return v }
+    }
+    ""
 }
 
 /// Parses Maven `pom.xml` manifests into `Project.mods` and `Project.classpath`.
-fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64, str)>, mut p: Project) -> (u64, u64) needs { std.sys.Fs } {
+/// `lacks` gets each `group:name` the project names whose jar is not at hand for any of its modules.
+fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64, str)>, mut lacks: Set<str>, mut p: Project) -> (u64, u64) needs { std.sys.Fs } {
     let docs: Vec<PomDoc> = []
     for f in manifests {
         if base_of(f) != "pom.xml" { continue }
@@ -969,10 +1067,6 @@ fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64,
         })
     }
     if docs.len() == 0 { return (0, 0) }
-    // Process shallowest POMs first so parents populate before children.
-    let order: Vec<u64> = []
-    for i in 0..docs.len() { order.push(i) }
-    order.sort_by { a, b => docs[a].dir.len().cmp(docs[b].dir.len()) }
     let by_dir: Map<str, u64> = Map.new()
     let by_ga: Map<str, Vec<u64>> = Map.new()
     for i in 0..docs.len() {
@@ -981,15 +1075,36 @@ fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64,
             by_ga.push_entry("${docs[i].g}:${docs[i].a}", i)
         }
     }
-    // Inherit properties and dependencyManagement from parent POMs.
-    for oi in 0..order.len() {
-        let i = order[oi]
+    for i in 0..docs.len() {
         let par: Option<u64> = if docs[i].parent_dir != "" { by_dir.lookup_str(docs[i].parent_dir) } else { .None }
+        // `../pom.xml` is only what Maven looks at first: it has to be the one that is named.
+        if par is .Some(pi) && docs[i].parent_ga != "" && "${docs[pi].g}:${docs[pi].a}" != docs[i].parent_ga { par = .None }
         if par is .None && docs[i].parent_ga != "" {
             if by_ga.get_view_str(docs[i].parent_ga) is .Some(v) && v.len() > 0 { par = .Some(v[0]) }
         }
-        if par is .Some(pi) && pi != i {
-            docs[i].parent_idx = pi
+        if par is .Some(pi) && pi != i { docs[i].parent_idx = pi }
+    }
+    // Parents before their children, wherever they are.
+    let order: Vec<u64> = []
+    let depth: Vec<u64> = []
+    for i in 0..docs.len() {
+        order.push(i)
+        let at = i
+        let n: u64 = 0
+        while docs[at].parent_idx < docs.len() && n < 32 { at = docs[at].parent_idx; n += 1 }
+        depth.push(n)
+    }
+    order.sort_by { a, b => depth[a].cmp(depth[b]) }
+    let boms = Boms { m2: m2.clone(), own: Map.new() }
+    for d in docs {
+        if d.g == "" || d.a == "" || boms.own.contains_str("${d.g}:${d.a}") { continue }
+        boms.own.insert("${d.g}:${d.a}", (d.raw.clone(), d.g.clone(), xml_resolve(d.v, d.props, d.g, d.v)))
+    }
+    // Inherit properties and dependencyManagement from parent POMs.
+    for oi in 0..order.len() {
+        let i = order[oi]
+        let pi = docs[i].parent_idx
+        if pi < docs.len() {
             let p_props: Vec<(str, str)> = []
             for (k, v) in docs[pi].props.entries() { p_props.push((k.clone(), v.clone())) }
             for kv in p_props { if !docs[i].props.contains_str(kv.0) { docs[i].props.insert(kv.0.clone(), kv.1.clone()) } }
@@ -997,6 +1112,21 @@ fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64,
             for (k, v) in docs[pi].dep_mgmt.entries() { p_dm.push((k.clone(), v.clone())) }
             for kv in p_dm { if !docs[i].dep_mgmt.contains_str(kv.0) { docs[i].dep_mgmt.insert(kv.0.clone(), kv.1.clone()) } }
         }
+        let outside: Option<(str, str, str)> = .None
+        if pi >= docs.len() && docs[i].parent_ga != "" {
+            let up = xml_tag(docs[i].raw, "parent")
+            outside = boms.pom(xml_tag(up, "groupId"), xml_tag(up, "artifactId"), xml_tag(up, "version"))
+        }
+        let above: Map<str, str> = Map.new()
+        let theirs: Vec<u64> = []
+        if outside is .Some(o) { 
+            let (g, v) = (docs[i].g.clone(), docs[i].v.clone())
+            let mine = std.mem.replace(mut docs[i].props, Map.new())
+            theirs = boms.above(o.0, g, v, mut mine, mut above, 0)
+            docs[i].props = mine
+            docs[i].outer = boms.chain(o.0)
+            docs[i].cut = xml_tag(docs[i].outer[docs[i].outer.len() - 1], "parent") != ""
+        } else if pi >= docs.len() && docs[i].parent_ga != "" { docs[i].cut = true }
         let dm = xml_tag(xml_strip_tag(docs[i].raw, "profiles"), "dependencyManagement")
         if dm != "" {
             for raw_dep in std.text.split(dm, "<dependency>")[1..] {
@@ -1005,9 +1135,14 @@ fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64,
                 let dg = xml_resolve(xml_tag(part, "groupId"), docs[i].props, docs[i].g, docs[i].v)
                 let da = xml_resolve(xml_tag(part, "artifactId"), docs[i].props, docs[i].g, docs[i].v)
                 let dv = xml_resolve(xml_tag(part, "version"), docs[i].props, docs[i].g, docs[i].v)
-                if dg != "" && da != "" && dv != "" { docs[i].dep_mgmt.insert("$dg:$da", dv) }
+                if dg == "" || da == "" || dv == "" { continue }
+                if xml_tag(part, "scope") == "import" { let at = boms.import(dg, da, dv, 1); if at != NO_BOM && !docs[i].boms.contains(at) { docs[i].boms.push(at) } }
+                else { docs[i].dep_mgmt.insert("$dg:$da", dv) }
             }
         }
+        for (k, x) in above.entries() { if !docs[i].dep_mgmt.contains_str(k) { docs[i].dep_mgmt.insert(k.clone(), x.clone()) } }
+        if docs[i].parent_idx < docs.len() { theirs = docs[docs[i].parent_idx].boms.clone() }
+        for x in theirs { if !docs[i].boms.contains(x) { docs[i].boms.push(x) } }
     }
     // Collect non-aggregator Maven modules (those with source code or non-pom packaging).
     let ws_mods: Vec<(str, str)> = []
@@ -1018,10 +1153,13 @@ fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64,
         }
     }
     let total_miss: u64 = 0
+    let has: Set<str> = Set.new()
     for oi in 0..order.len() {
         let i = order[oi]
         let is_agg = docs[i].packaging == "pom" && !is_there("${docs[i].dir}/src")
-        let dep_body = xml_strip_tag(xml_strip_tag(xml_strip_tag(xml_strip_tag(docs[i].raw, "dependencyManagement"), "pluginManagement"), "plugins"), "profiles")
+        let (dep_body, by_profile) = pom_deps(docs[i].raw)
+        for o in docs[i].outer { let (x, y) = pom_deps(o); dep_body.push(x); by_profile.push(y) }
+        let always = std.text.split(dep_body, "<dependency>").len() - 1
         let build_body = xml_strip_tag(xml_strip_tag(docs[i].raw, "pluginManagement"), "profiles")
         let has_codegen = build_body.contains("generate-sources") || build_body.contains("antlr") || build_body.contains("protobuf") || build_body.contains("avro") || build_body.contains("thrift") || build_body.contains("jaxb") || build_body.contains("jooq") || build_body.contains("openapi") || build_body.contains("immutables") || build_body.contains("auto-value") || build_body.contains("annotationProcessorPaths")
         // Classes written in another language of the JVM are not read, so a name that is not found may be one.
@@ -1035,17 +1173,25 @@ fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64,
         let mod_deps: Vec<Alias> = []
         let mod_miss: u64 = if docs[i].parent_idx < docs.len() { docs[docs[i].parent_idx].miss } else { 0 }
         let jars: Vec<str> = if docs[i].parent_idx < docs.len() { docs[docs[i].parent_idx].jars.clone() } else { [] }
-        for raw_dep in std.text.split(dep_body, "<dependency>")[1..] {
+        // What Maven says about a dependency nearer to the project holds.
+        let named: Set<str> = Set.new()
+        // One of a profile may be there or not: its classes are read, and without its jar the module is not known in full.
+        let deps = std.text.split(dep_body, "<dependency>")[1..].to_vec()
+        for x in std.text.split(by_profile, "<dependency>")[1..] { deps.push(x.clone()) }
+        if docs[i].cut { mod_miss += 1; total_miss += 1 }
+        for di in 0..deps.len() {
+            let raw_dep = deps[di].clone()
             let end = std.text.find(raw_dep, "</dependency>") ?? raw_dep.len()
             let part = xml_strip_tag(raw_dep[0..end].clone(), "exclusions")
             let dg = xml_resolve(xml_tag(part, "groupId"), docs[i].props, docs[i].g, docs[i].v)
             let da = xml_resolve(xml_tag(part, "artifactId"), docs[i].props, docs[i].g, docs[i].v)
             let dv = xml_resolve(xml_tag(part, "version"), docs[i].props, docs[i].g, docs[i].v)
-            if dv == "" && dg != "" && da != "" { dv = docs[i].dep_mgmt.lookup_str("$dg:$da") ?? "" }
+            if dv == "" && dg != "" && da != "" { dv = docs[i].dep_mgmt.lookup_str("$dg:$da") ?? boms.version(docs[i].boms, "$dg:$da") }
             let scope = xml_tag(part, "scope")
             let dtype = xml_tag(part, "type")
             if dg == "" || da == "" { continue }
             let key = "$dg:$da"
+            if di >= always && named.contains_str("$key:$dtype") || di < always && !named.insert("$key:$dtype") && dtype == "" { continue }
             // Prefer a sibling workspace module when one matches this coordinate.
             let best_dir = ""
             let best_shared: u64 = 0
@@ -1065,7 +1211,8 @@ fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64,
             }
             if scope == "runtime" || dtype == "pom" || dtype == "test-jar" { continue }
             let jar = put_java_jar(mut p, m2, gradle_cache, dg, da, dv)
-            if jar != "" { jars.push(jar) } else {
+            if jar != "" { jars.push(jar); has.insert(key) } else {
+                lacks.insert(key)
                 mod_miss += 1
                 total_miss += 1
             }
@@ -1088,6 +1235,7 @@ fn scan_maven(manifests: Vec<str>, m2: str, gradle_cache: str, mut of: Vec<(u64,
             p.has_maven = true
         }
     }
+    for k in has.items_view() { lacks.remove(k) }
     // Isolate Gradle-only subprojects inside a Maven repo so they don't inherit the root POM's sure=true.
     for f in manifests {
         let b = base_of(f)
@@ -1177,7 +1325,8 @@ fn scan_java(root: str, manifests: Vec<str>, x: Index, mut p: Project) needs { s
         }
     }
     let of: Vec<(u64, str)> = []
-    let (poms, miss) = scan_maven(manifests, m2, gradle_cache, mut of, mut p)
+    let lacks: Set<str> = Set.new()
+    let (poms, miss) = scan_maven(manifests, m2, gradle_cache, mut of, mut lacks, mut p)
     let gfound: u64 = 0
     let gmiss: u64 = 0
     for c in cats {
@@ -1192,7 +1341,7 @@ fn scan_java(root: str, manifests: Vec<str>, x: Index, mut p: Project) needs { s
         gfound += r.0
         gmiss += r.1
     }
-    scan_transitive_poms(m2, gradle_cache, of, mut p)
+    scan_transitive_poms(m2, gradle_cache, of, lacks, mut p)
     p.java_ver = scan_java_version(root, manifests)
     if poms > 0 { p.status.push(Status { adapter: "maven", dir: root.clone(), ok: miss == 0, detail: if miss == 0 { "$poms modules" } else { "$miss dependencies are not in $m2" } }) }
     if gfound + gmiss > 0 { p.status.push(Status { adapter: "gradle", dir: root.clone(), ok: gmiss == 0, detail: "$gfound jars from version catalogs and build files ($gmiss not cached)" }) }

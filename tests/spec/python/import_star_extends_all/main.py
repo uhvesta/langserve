@@ -3,4 +3,4 @@ from agg import *
 
 one()
 two()
-three()  # ERROR not in __all__
+three()  # ERROR! not in __all__
