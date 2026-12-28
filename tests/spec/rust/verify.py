@@ -60,8 +60,9 @@ def rustc(d, edition, extra):
 
 def diagnostics(d):
     workspace, edition = config(d)
-    if workspace:
-        p = run(['cargo', 'check', '--offline', '--quiet', '--message-format=json'], d,
+    more = any(os.path.exists(os.path.join(d, x)) for x in ('src/main.rs', 'tests'))
+    if workspace or more:
+        p = run(['cargo', 'check', '--offline', '--quiet', '--keep-going', '--message-format=json'] + ['--all-targets'] * more, d,
                 {'CARGO_TARGET_DIR': os.path.join(d, '.target')})
         out = []
         for line in p.stdout.splitlines():
