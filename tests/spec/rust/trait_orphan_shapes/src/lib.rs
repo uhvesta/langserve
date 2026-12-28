@@ -28,9 +28,14 @@ impl dyn Local {
 }
 impl<T: Local> Local for Vec<T> {}
 impl<T> Local for (T, u8) {}
-impl<T> From<Mine> for Option<T> { // ERROR only traits defined in the current crate
-    fn from(_: Mine) -> Option<T> {
-        None
+impl<T> From<Mine> for std::rc::Weak<T> {
+    fn from(_: Mine) -> std::rc::Weak<T> {
+        std::rc::Weak::new()
+    }
+}
+impl<T> From<Mine> for Box<T> { // ERROR type parameter `T` must be covered
+    fn from(_: Mine) -> Box<T> {
+        loop {}
     }
 }
 impl Vec<Mine> { // ERROR cannot define inherent impl for a type outside of the crate
