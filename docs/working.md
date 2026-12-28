@@ -79,7 +79,8 @@ where your language needs it, with small local changes, since others edit them t
 
 
 ## Building
-`blood build app.main --dev -o build/langserve` while working, without `--dev` for timings. `blood check` first: it is quick.
+`blood build app.main --dev -o build/langserve` while working, without `--dev` for timings. `sh tests/perf/release.sh OUT` makes the fastest one:
+it counts what the cases do most and builds again with that, 7 to 16% fewer cycles for `check` (macOS; not tried on Linux). `blood check` first: it is quick.
 When parser output or the snapshot layout changes, raise `SNAP_VERSION` in `engine/idx/cache.blood`.
 
 ## Who works on what
