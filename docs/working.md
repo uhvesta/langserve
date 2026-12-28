@@ -38,6 +38,9 @@ memory with OLD, and exits 1 when anything got worse. `blood check` and `blood t
 - `python3 tests/parity/parity.py compare build/langserve -v`: real repositories against saved answers of the compilers. `names`
   snapshots hold the definition and type of every name, the others planted mistakes. The compiler runs once, to record; never to compare.
 - `python3 tests/same_after_edits.py build/langserve PROJECT`: kept results equal checking everything again.
+- `python3 tests/latency.py PROJECT FILE:LINE:COLUMN BINARY...`: how long hover takes while the project is read and checked,
+  and that the binaries say the same.
+- `python3 tests/kept.py build/langserve [OTHER-BUILD]`: they are dropped when a library, a build file, a setting, the environment or the program changes.
 Report both sides always: what is right, and what is wrong or unknown. Everything found on a real repository becomes the smallest
 project that shows it, in `tests/spec/<lang>/<rule>/`; a fix without a case is not finished.
 
