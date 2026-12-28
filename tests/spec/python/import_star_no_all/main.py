@@ -3,4 +3,4 @@ from lib import *
 
 public()
 os.getcwd()
-_private()  # ERROR underscore names are not imported
+_private()  # ERROR! underscore names are not imported
