@@ -36,7 +36,9 @@ score.py, parity, sweep, good and builds belong before a submission, not after e
 ## What makes a test fast
 A result is kept until code that the test reaches changes. So a test should reach little, and nothing outside the program.
 - **Call the layer that has the bug.** A parser bug: the parser. A type relation: the relation. Only what needs a project uses `*_case`. Never `Workspace.open`.
-- **No outside world**: no files on disk, processes, clock, environment, network, random numbers or threads. Files are texts in the test (`std.sys.MemFs` when code wants a file system).
+- **No outside world**: no files on disk, processes, clock, environment, network, random numbers or threads. Files are texts in the test, passed as values. `std.sys.MemFs` does not help: a test that can reach it is never kept.
+
+Why a result is not kept, and the other traps: `.claude/skills/fast-iteration/SKILL.md`.
 - **Library parts are stubs** of the few declarations used (`go_std`, `java_std`), not a JDK or GOROOT.
 - **One thing each.** Ten small tests beat one large: only what an edit touches runs again, and a failure names its cause.
 - **Expect a value**: `== ""` or `== "..."`, so that a failure prints both sides.

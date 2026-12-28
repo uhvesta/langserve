@@ -21,7 +21,7 @@ before = set(re.findall(r'^[^:]*:[^:]*:test "([^"]+)"', subprocess.run(["git", "
 for f in sorted(set(files)):
     for n, t in tests(open(f).read()).items():
         if n not in before: new[n] = (f, t)
-OUT = [(r"Workspace\.open", "opens a workspace; call a `*_case` or the function itself"), (r"System(Fs|Process|Env|Clock|Random|Net)\b|std\.sys\.Command|\btmp_?dir\b|/tmp/", "touches the system; give files as texts (`std.sys.MemFs`)"), (r"\bsleep\(|monotonic", "depends on time")]
+OUT = [(r"Workspace\.open", "opens a workspace; call a `*_case` or the function itself"), (r"System(Fs|Process|Env|Clock|Random|Net)\b|std\.sys\.Command|\btmp_?dir\b|/tmp/", "touches the system; pass file texts as values (a `std.sys.MemFs` test is never kept)"), (r"\bsleep\(|monotonic", "depends on time")]
 for n, (f, t) in new.items():
     m = re.search(r"// slow: (\S.*)", "\n".join(t.split("\n")[:2])); c = code(t)
     if m: slow.append("%s: %s" % (n, m[1])); continue
