@@ -13,6 +13,10 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+# Before what the compiler has no answer to, as against what it answers otherwise.
+UNASKED = 'not asked: '
+
+
 def run(cmd, cwd, env=None):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=300,
                           env=dict(os.environ, **(env or {})))
@@ -47,7 +51,8 @@ def externs(d):
 
 
 def rustc(d, edition, extra):
-    return run(['rustc', '--edition', edition, '--crate-type', 'lib', '--crate-name', 'case'] + externs(d) + extra +
+    tests = any('#[cfg(test)]' in open(os.path.join(d, f)).read() for f in sources(d))
+    return run(['rustc', '--edition', edition, '--crate-type', 'lib', '--crate-name', 'case'] + ['--test'] * tests + externs(d) + extra +
                ['src/lib.rs'], d)
 
 
@@ -115,6 +120,9 @@ def plain(ty):
     """A type without paths and lifetimes, as the markers spell it."""
     ty = re.sub(r"\b(?:\w+::)+(?=\w)", '', ty)
     ty = re.sub(r"'\w+,\s*|'\w+\s+|<'\w+>", '', ty)
+    # `{f::<u8>}` is the function `f`, and a closure has no name but its place.
+    ty = re.sub(r"\{(\w+)::<.*?>\}", r'{\1}', ty)
+    ty = re.sub(r"\{closure@[^}]*\}|closure fn\([^()]*\)(?: -> [\w&]+)?", 'closure', ty)
     return ty.replace(' + \'static', '')
 
 
@@ -184,7 +192,10 @@ def check_types(d, edition, types):
             bf, bline = local[(f, line, col)]
             seen = [t for (g, l, _, n), ts in got.items() if (g, l, n) == (bf, bline, name) for t in ts]
         if not seen:
-            bad.append('%s:%d: no compiler type for `%s`' % (f, line, name))
+            # The compiler lists types of bindings only, not of a type's name, a variant or a field.
+            bad.append(UNASKED + '%s:%d: no compiler type for `%s`' % (f, line, name))
+        elif want.startswith('impl ') and not any(t.startswith('impl ') for t in seen):
+            bad.append(UNASKED + '%s:%d: MIR shows what is behind the `impl` of `%s`: %s' % (f, line, name, seen))
         elif plain(want) not in [plain(t) for t in seen]:
             bad.append('%s:%d: `%s` is %s, marker says %s' % (f, line, name, seen, want))
     return bad
@@ -211,7 +222,8 @@ def check_defs(d, edition, defs):
     local = {} if config(d)[0] else hir_locals(d, edition)
     for f, line, col, name, want in defs:
         wf, _, wl = want.rpartition(':')
-        wf = os.path.normpath(os.path.join(os.path.dirname(f), wf)) if wf else f
+        # As score.py reads it: from the case's directory, else from the file's own.
+        wf = f if not wf else os.path.normpath(wf) if os.path.isfile(os.path.join(d, wf)) else os.path.normpath(os.path.join(os.path.dirname(f), wf))
         wl = int(wl)
         if not os.path.isfile(os.path.join(d, wf)):
             bad.append('%s:%d: marker for `%s` names %s, which is not there' % (f, line, name, wf))
@@ -236,8 +248,10 @@ def check_defs(d, edition, defs):
                 lines[wl - 1] = probe + lines[wl - 1].lstrip() if probe else re.sub(r'\b%s\b' % re.escape(name), name + '_probe', lines[wl - 1], count=1)
                 open(path, 'w').write('\n'.join(lines))
                 diags, _, _ = diagnostics(c)
+                # What the probe puts before the use on the same line moves it.
+                moved = len(lines[wl - 1]) - len(open(os.path.join(d, wf)).read().split('\n')[wl - 1]) if (wf, wl) == (f, line) else 0
                 hit = any(s['is_primary'] and s['line_start'] == line and os.path.normpath(s['file_name']) == f
-                          and s['column_start'] <= col < max(s['column_end'], s['column_start'] + 1)
+                          and s['column_start'] <= col + moved < max(s['column_end'], s['column_start'] + 1)
                           for m, _ in diags if ((m.get('code') or {}).get('code') or '').startswith(code) for s in m['spans'])
             if hit:
                 break
@@ -251,6 +265,9 @@ def verify(name):
         d = os.path.join(t, name)
         shutil.copytree(os.path.join(HERE, name), d)
         errors, types, defs = markers(d)
+        target = re.search(r'^// target: (\w+)', ''.join(open(os.path.join(d, f)).read() for f in sources(d)), re.M)
+        if target and not sys.platform.startswith(target.group(1)):
+            return [UNASKED + 'it is for %s, whose library is not here' % target.group(1)], (len(errors), len(types), len(defs))
         found, bad = error_lines(d)
         for f, line in sorted(set(found) - errors):
             bad.append('%s:%d: compiler error without marker: %s' % (f, line, found[(f, line)]))
@@ -262,11 +279,14 @@ def verify(name):
                 # Markers are checked on what is left once the code with expected errors is blanked.
                 strip_errors(d, errors)
                 left, _ = error_lines(d)
+                if left:  # What used the blanked code.
+                    strip_errors(d, set(left))
+                    left, _ = error_lines(d)
             if found and left:
                 bad.append('type/def markers: errors remain after blanking: %s' % sorted(left))
             elif workspace:
                 if types:
-                    bad.append('type markers in a workspace cannot be verified')
+                    bad.append(UNASKED + 'type markers in a workspace cannot be verified')
                 bad += check_defs(d, edition, defs)
             else:
                 bad += check_types(d, edition, types) if types else []
@@ -276,16 +296,17 @@ def verify(name):
 
 def main():
     names = sys.argv[1:] or sorted(n for n in os.listdir(HERE) if os.path.isfile(os.path.join(HERE, n, 'Cargo.toml')))
-    failed, total = 0, [0, 0, 0]
+    failed, unasked, total = 0, 0, [0, 0, 0]
     for n in names:
         bad, counts = verify(n)
         total = [a + b for a, b in zip(total, counts)]
         if bad:
-            failed += 1
-            print('FAIL', n)
+            wrong = any(not b.startswith(UNASKED) for b in bad)
+            failed, unasked = failed + wrong, unasked + (not wrong)
+            print('FAIL' if wrong else 'part', n)
             for b in bad:
                 print('    ' + b)
-    print('%d projects, %d failed; %d error lines, %d type markers, %d def markers' % (len(names), failed, *total))
+    print('%d projects, %d failed, %d confirmed in part; %d error lines, %d type markers, %d def markers' % (len(names), failed, unasked, *total))
     sys.exit(1 if failed else 0)
 
 
