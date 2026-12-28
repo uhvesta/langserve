@@ -46,7 +46,14 @@ const PY_COMPOUND: [u32; 13] = py_compound()
 
 /// An open `class` or `def`. `sym` is `NONE` for a function nested in a function.
 @derive(Copy)
-priv struct Frame { indent: u32, sym: u32, func: bool, scoped: bool, self_h: u32, cls: u32, body: u32 = 0, bind0: u64 = 0, glob0: u64 = 0 }
+priv struct Frame { indent: u32, sym: u32, func: bool, scoped: bool, self_h: u32, cls: u32, body: u32 = 0, bind0: u64 = 0, glob0: u64 = 0
+    /// Whether it only ever raises, by the statements of its body so far: those stand at `col`.
+    fate: u8 = 0, col: u32 = NONE, raised: bool = false }
+const FATE_OPEN: u8 = 0
+const FATE_RAISES: u8 = 1
+const FATE_NOT: u8 = 2
+/// An `else` that may end it was seen: the text has to tell.
+const FATE_TEXT: u8 = 3
 
 /// Names bound by the expressions inside f-strings, whose tokens start at `from`.
 pub fn py_fields(mut p: P, from: u64) {
@@ -90,6 +97,8 @@ priv struct Bind { h: u32, a: u32, b: u32 }
 
 priv struct Py {
     frames: Vec<Frame>, deco: u16, star: bool, soft: u32
+    /// Where the decorators of what comes next start.
+    deco_at: u32 = NONE
     binds: Vec<Bind>
     /// Names the open functions declared `global`, and `nonlocal`.
     globs: Vec<Bind>
@@ -123,6 +132,59 @@ priv fn py_file(mut p: P, star: bool) {
         k += 1
     }
     p.f.stores.truncate(k)
+    p.f.handed.sort_unstable()
+    p.f.handed.dedup()
+}
+
+/// Follows whether the open function only ever raises, as `Ck.never_back` has it.
+priv fn py_fate(p: P, mut y: Py, col: u32) {
+    let n = y.frames.len()
+    if n == 0 || !y.frames[n - 1].func || y.frames[n - 1].fate != FATE_OPEN && y.frames[n - 1].fate != FATE_TEXT || p.tok().kind != T_IDENT { return }
+    let h = p.tok().h
+    if h == PY_MATCH && !py_is_match(p, past_line(p)) { return }
+    if y.frames[n - 1].col == NONE { y.frames[n - 1].col = col }
+    let top = col == y.frames[n - 1].col
+    if y.frames[n - 1].fate == FATE_TEXT { return }
+    if has(PY_NOT_FATE, h) || h == PY_ASYNC && p.peek(1).h != PY_DEF { y.frames[n - 1].fate = FATE_NOT }
+    else if h == hash(b"raise") { if top { y.frames[n - 1].fate = FATE_RAISES } else { y.frames[n - 1].raised = true } }
+    else if top && h == hash(b"else") && y.frames[n - 1].raised { y.frames[n - 1].fate = FATE_TEXT }
+}
+priv fn past_line(p: P) -> u64 { let e = p.i + 1; while e < p.toks.len() && p.toks[e].flags & F_BOL == 0 && p.toks[e].kind != T_EOF { e += 1 }; e }
+/// What a function that only raises does not have before it does.
+const PY_NOT_FATE: [u32; 6] = [hash(b"return"), PY_WITH, hash(b"try"), PY_FOR, hash(b"while"), hash(b"match")]
+
+/// Notes that tokens `ia..ib` go into symbol `s`, and which function's names they use.
+priv fn py_fed(mut p: P, y: Py, s: u32, ia0: u64, ib0: u64) {
+    let ia = ia0
+    let ib = ib0
+    if p.deep || y.star { return }
+    // Without a value of its own: whatever the statement says.
+    if ib <= ia { ia = p.i; ib = past_line(p) }
+    let f = NONE
+    for g in y.frames { if g.func { f = g.sym; break } }
+    let uses = false
+    if f != NONE {
+        for i in ia..ib {
+            let t = p.toks[i]
+            if t.kind != T_IDENT || i > 0 && is_punct(p.toks[i - 1], DOT) || is_keyword(.Python, t.h) { continue }
+            if y.bound(t.h) is .None && (y.tops.contains(t.h) || p.f.imports.any({ m => m.alias_h == t.h })) { continue }
+            uses = true
+            break
+        }
+    }
+    p.fed.push(Fed { sym: s, at: p.toks[ia].at, end: p.toks[ib - 1].end, fn_: if uses { f } else { NONE } })
+}
+
+/// The decorators above belong to `s`, which starts at `at`.
+priv fn py_decos(mut p: P, mut y: Py, s: u32, at: u32) {
+    if !p.deep && !y.star && y.deco_at < at { p.fed.push(Fed { sym: s, at: y.deco_at, end: at }) }
+    y.deco_at = NONE
+}
+
+/// Notes what tokens `ia..ib` hand over as it is.
+priv fn py_hands(mut p: P, ia: u64, ib: u64) {
+    if p.deep || ib > p.toks.len() { return }
+    for i in ia..ib { let t = p.toks[i]; if t.kind == T_IDENT && !is_punct(p.toks[i + 1], LP) && !is_punct(p.toks[i + 1], DOT) && !is_keyword(.Python, t.h) { p.f.handed.push(t.h) } }
 }
 
 /// In `File.stores`: the module makes names that reading it does not show.
@@ -185,6 +247,10 @@ priv fn py_pop(mut p: P, mut y: Py) {
     y.frames.truncate(n - 1)
     let e = p.prev_end()
     if f.sym != NONE { p.f.syms[f.sym.to_u64()].end = e }
+    if f.func && f.sym != NONE && (f.fate == FATE_RAISES || f.fate == FATE_TEXT) {
+        p.f.syms[f.sym.to_u64()].flags |= S_NEVER
+        p.fed.push(Fed { sym: f.sym, at: 0, end: 0, fn_: f.sym })
+    }
     if f.scoped { p.close_scope(p.pos()) }
     if f.func {
         y.binds.truncate(f.bind0)
@@ -228,6 +294,7 @@ priv fn py_semi(toks: [Tok], from: u64, end: u64) -> u64 {
 
 priv fn py_stmt(mut p: P, mut y: Py, col: u32, end: u64) {
     let t = p.tok()
+    if !p.deep && !y.star { py_fate(p, mut y, col) }
     if is_punct(t, AT) {
         let last: u32 = 0
         let j = p.i + 1
@@ -240,7 +307,9 @@ priv fn py_stmt(mut p: P, mut y: Py, col: u32, end: u64) {
         else if last == PY_CLASSM { y.deco |= S_CLSM }
         else if has(PY_CTXS, last) { y.deco |= S_CTX }
         py_exprs(mut p, p.i + 1, end, y.walrus())
+        if y.deco_at == NONE { y.deco_at = t.at }
         if !has(PY_TAME, last) { y.deco |= S_OPAQUE }
+        if last == hash(b"abstractmethod") || last == hash(b"abstractproperty") || last == hash(b"overload") { y.deco |= S_ASKED }
         return
     }
     if t.kind == T_IDENT {
@@ -276,6 +345,7 @@ priv fn py_stmt(mut p: P, mut y: Py, col: u32, end: u64) {
         if y.star && is_punct(n, DOT) && col == 0 && is_punct(p.peek(3), LP) { py_target(mut p, t, end) }
     }
     y.deco = 0
+    y.deco_at = NONE
     py_assign(mut p, mut y, p.i, end)
 }
 
@@ -480,6 +550,9 @@ priv fn py_class(mut p: P, mut y: Py, col: u32) {
     p.f.syms[si].flags = y.deco | (if y.in_func() { S_LOCAL } else { 0 })
     if y.in_func() { py_bind(mut p, y, t) }
     y.deco = 0
+    if y.deco_at != NONE { p.f.syms[si].flags |= S_ASKED }
+    let at = p.f.syms[si].start
+    py_decos(mut p, mut y, s, at)
     let generic = p.at_p(LB)
     if generic {
         p.open_scope()
@@ -531,7 +604,8 @@ priv fn py_def(mut p: P, mut y: Py, col: u32, start: u32) {
     let si = s.to_u64()
     let deco = y.deco
     y.deco = 0
-    p.f.syms[si].flags = deco | (if nested { S_LOCAL } else { 0 })
+    py_decos(mut p, mut y, s, start)
+    p.f.syms[si].flags = deco | (if nested { S_LOCAL } else { 0 }) | (if !y.star && p.i > 2 && p.toks[p.i - 3].h == PY_ASYNC { S_CORO } else { 0 })
     if nested { py_bind(mut p, y, t); y.binds.push(Bind { h: t.h, a: 0, b: 0 }) }
     if cls == NONE && !nested { y.first(t.h, s, mut p) }
     // Defaults are evaluated in the scope around the function.
@@ -745,12 +819,14 @@ priv fn py_init(mut p: P, y: Py, ia: u64, ib: u64) -> Txt {
 }
 
 priv fn py_field(mut p: P, y: Py, cls: u32, t: Tok, ta: u64, tb: u64, ia: u64, ib: u64, plain: bool) {
+    py_hands(mut p, ia, ib)
     let none = plain && ib == ia + 1 && p.toks[ia].h == hash(b"None") && tb <= ta
     let ty = if tb > ta { p.span(ta, tb) } else if plain { py_init(mut p, y, ia, ib) } else { Txt {} }
     let i = cls.to_u64() + 1
     while i < p.f.syms.len() {
         let o = p.f.syms[i]
         if o.h == t.h && o.parent == cls {
+            py_fed(mut p, y, i.to_u32(), if tb > ta { ta } else { ia }, if tb > ta { tb } else { ib })
             // A real value says more than `self.x = None`; an annotation settles it.
             if none || o.flags & S_ANN != 0 { return }
             if tb > ta && o.kind == K_FIELD { p.f.syms[i].ty = ty; p.f.syms[i].flags |= S_ANN; return }
@@ -763,6 +839,7 @@ priv fn py_field(mut p: P, y: Py, cls: u32, t: Tok, ta: u64, tb: u64, ia: u64, i
     let s = p.sym(t, K_FIELD, cls, t.at)
     p.f.syms[s.to_u64()].ty = ty
     if tb > ta { p.f.syms[s.to_u64()].flags |= S_ANN }
+    py_fed(mut p, y, s, if tb > ta { ta } else { ia }, if tb > ta { tb } else { ib })
 }
 
 /// Remembers a module-level name, or marks the one it rebinds.
@@ -774,6 +851,7 @@ priv fn py_is_none(f: File, y: Sym) -> bool { y.ty.len == 5 && std.bytes.eq(f.by
 
 priv fn py_declare(mut p: P, mut y: Py, t: Tok, ta: u64, tb: u64, ia: u64, ib: u64, how: u8, nth: u8, of: u8) {
     let out = y.outer(t.h)
+    if !y.star { py_hands(mut p, ia, ib) }
     if out == 0 { return }
     if y.in_func() && out == 2 {
         let from: u32 = if y.top() is .Some(f) { f.body } else { t.end }
@@ -791,6 +869,7 @@ priv fn py_declare(mut p: P, mut y: Py, t: Tok, ta: u64, tb: u64, ia: u64, ib: u
     let ty = if tb > ta { p.span(ta, tb) } else if how == L_PLAIN && of == 1 { if out == 1 { py_init(mut p, y, ia, ib) } else { p.init_span(ia, ib) } } else { Txt {} }
     if seen != NONE {
         let o = seen.to_u64()
+        py_fed(mut p, y, seen, if tb > ta { ta } else { ia }, if tb > ta { tb } else { ib })
         if p.f.syms[o].flags & S_ANN != 0 { return }
         if p.f.syms[o].kind >= K_FIELD && p.f.syms[o].kind <= K_VAR && py_is_none(p.f, p.f.syms[o]) && ty.len > 0 { p.f.syms[o].ty = ty } else { p.f.syms[o].flags |= S_MANY }
         return
@@ -805,6 +884,7 @@ priv fn py_declare(mut p: P, mut y: Py, t: Tok, ta: u64, tb: u64, ia: u64, ib: u
     let e = if ib > ia { p.toks[ib - 1].end } else if tb > ta { p.toks[tb - 1].end } else { t.end }
     p.f.syms[si].end = e
     p.f.syms[si].head = e
+    if y.in_func() { py_fed(mut p, y, s, ia, ib) }
     // Visible nowhere: keeps where the value comes from for whoever finds the symbol.
     if cls == NONE && tb <= ta && ib > ia { p.local(Local { h: t.h, at: t.at, nend: t.end, from: t.at, to: t.at, in_a: ia.to_u32(), in_b: ib.to_u32(), nth, of, how }) }
 }

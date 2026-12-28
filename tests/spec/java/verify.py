@@ -154,7 +154,7 @@ def markers(case, files):
         above = None
         with open(os.path.join(case, f), encoding="utf-8") as fh:
             for number, line in enumerate(fh.read().split("\n"), 1):
-                m = re.match(r"\s*//\^ (type|def): (.*?)\s*$", line)
+                m = re.match(r"\s*//\s*\^ (type|def): (.*?)\s*$", line)
                 if m:
                     col = line.index("^")
                     (types if m[1] == "type" else defs).append((f, above, col, m[2]))
