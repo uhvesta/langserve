@@ -647,6 +647,20 @@ def _rust_strip_futures(s, anywhere=False):
     return "".join(out)
 
 
+def _rust_strip_owners(s):
+    """`a::<impl Tr for X>::f::Field` and `<X as Tr>::f::Field`, an item in a method's body, as `f::Field`. `<X as Tr>::Out` stays."""
+    out, i = [], 0
+    while i < len(s):
+        if s[i] == "<" and (i == 0 or not s[i - 1].isalnum() and s[i - 1] != "_"):
+            j, d = i + 1, 1
+            while j < len(s) and d > 0:
+                if s.startswith("->", j): j += 2; continue
+                d += (s[j] == "<") - (s[j] == ">"); j += 1
+            if s.startswith("::", j) and (s.startswith("<impl ", i) or re.match(r"::\w+::\w", s[j:])): i = j + 2; continue
+        out.append(s[i]); i += 1
+    return "".join(out)
+
+
 def plain(lang, t, collapse_async=False):
     """A type as both sides write it: no package paths, no spaces, one spelling for each thing."""
     if lang == "python": return plain_python(t)
@@ -655,7 +669,7 @@ def plain(lang, t, collapse_async=False):
         t = re.sub(r"capture#\d+ of ", "capture of ", t)
         t = re.sub(r"\.\s+", ".", t)
     if lang == "rust":
-        t = re.sub(r"\{closure#\d+\}::", "", t)
+        t = _rust_strip_owners(re.sub(r"\{closure#\d+\}::", "", t))
     t = re.sub(r"\b(?:\w+(?:\.|::))+(?=\w)", "", t)
     if lang == "rust":
         t = _rust_strip_for(t)
