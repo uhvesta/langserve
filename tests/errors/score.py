@@ -6,6 +6,7 @@ A DIR is one project or a tree of them (default: every one next to this file and
 - `// ERROR reason` at the end of a line: it must be reported, and lines without it must not be.
 - Python: what only a type checker finds fault with is asked for with `--checks all`. By default only
   what cannot work is reported: the lines marked `# ERROR!`, and no line without a mark.
+  `# ERROR~` marks what checkers find fault with and Python runs: never reported by default.
 - `//^ type: T` below a line: the type shown for what the caret points at.
 In Markdown the comments are `<!-- ERROR reason -->` and `<!-- ^ type: T -->`.
 - `expected_graph.json`: the Bazel module graph, counted as a definition.
@@ -114,7 +115,7 @@ def squash(t): return re.sub(r"\s+", "", t)
 
 
 def judge(d):
-    want, asks, sure = {}, [], set()
+    want, asks, sure, runs = {}, [], set(), set()
     python = False
     for base, _, files in os.walk(d):
         for f in files:
@@ -124,9 +125,9 @@ def judge(d):
             lines = open(p, encoding="utf-8", errors="replace").read().split("\n")
             code = 0
             for i, l in enumerate(lines):
-                if m := re.search(r"(?://|#|<!--) ERROR\b(!?) *(.*)", l):
+                if m := re.search(r"(?://|#|<!--) ERROR\b([!~]?) *(.*)", l):
                     want[(os.path.relpath(p, d), i + 1)] = m[2]
-                    if m[1]: sure.add((os.path.relpath(p, d), i + 1))
+                    if m[1]: (sure if m[1] == "!" else runs).add((os.path.relpath(p, d), i + 1))
                 m = re.match(r"\s*(?://|#|<!--)\s*\^+ *(type|def): *(.+?)\s*(?:-->)?$", l)
                 if m: asks.append((p, code, l.index("^"), m[1], m[2]))
                 else: code = i
@@ -141,9 +142,10 @@ def judge(d):
         if python:
             plain = lines_of(check())
             r["sure"], r["sure_ok"] = len(sure), len(sure & plain.keys())
-            r["false"] += len(plain.keys() - want.keys())
-            for k in sorted(plain.keys() - want.keys()): notes.append("false   %s:%d %s (by default)" % (*k, plain[k]))
-            for k in sorted((plain.keys() & want.keys()) - sure): notes.append("unmarked %s:%d %s" % (*k, plain[k]))
+            wrong = plain.keys() - (want.keys() - runs)
+            r["false"] += len(wrong)
+            for k in sorted(wrong): notes.append("false   %s:%d %s (by default)" % (*k, plain[k]))
+            for k in sorted((plain.keys() & want.keys()) - sure - runs): notes.append("unmarked %s:%d %s" % (*k, plain[k]))
             for k in sorted(sure - plain.keys()): notes.append("missed  %s:%d %s (by default)" % (*k, want[k]))
     except subprocess.TimeoutExpired:
         return d, collections.Counter(projects=1, want=len(want), crashed=1), ["timed out"]

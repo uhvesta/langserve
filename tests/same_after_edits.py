@@ -29,7 +29,7 @@ def check(cache):
 def edit(p):
     t = open(p, encoding="utf-8", errors="surrogateescape").read()
     ls = t.split("\n")
-    kind = rnd.randrange(6)
+    kind = rnd.randrange(7)
     if kind == 0:  # a line goes
         del ls[rnd.randrange(len(ls))]
     elif kind == 1:  # a line twice
@@ -42,6 +42,13 @@ def edit(p):
             ls = t.split("\n")
     elif kind == 4:  # the file goes
         os.remove(p); return "removed"
+    elif kind == 5:  # a file comes, much like this one
+        ws = WORD.findall(t)
+        new = os.path.join(os.path.dirname(p), "new%d_%s" % (rnd.randrange(1000), os.path.basename(p)))
+        if ws: t = re.sub(r"\b%s\b" % (w := rnd.choice(ws)), w + "Q", t)
+        open(new, "w", encoding="utf-8", errors="surrogateescape").write(t)
+        files.append(new)
+        return "new file"
     else:  # a whole block goes
         i = rnd.randrange(len(ls)); del ls[i:i + rnd.randrange(2, 30)]
     open(p, "w", encoding="utf-8", errors="surrogateescape").write("\n".join(ls))
