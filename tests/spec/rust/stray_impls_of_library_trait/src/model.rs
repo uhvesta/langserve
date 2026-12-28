@@ -1,0 +1,5 @@
+pub trait Step {}
+macro_rules! impl_step {
+    ( $( $ty:ty ),* ) => { $( impl Step for $ty {} )* };
+}
+impl_step!(u8, u32);
