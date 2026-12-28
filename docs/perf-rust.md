@@ -117,6 +117,41 @@ One loaded pass over diesel, by the innermost stage:
 By machine work: hash maps 13%, allocation and copying 14%, thread-local access 5%. No function has more
 than 5%.
 
+## Work per expression
+Counted on 28 December in one more pass with every file loaded and one worker. "31 crates" is 2.3M lines of
+aws-emulator. A node is one of the syntax tree of a body.
+
+| | diesel | per node | 31 crates | per node |
+|---|---|---|---|---|
+| nodes | 483k | | 3783k | |
+| method lookups | 30k | 0.06 | 322k | 0.09 |
+| functions of impls tried for them | 292k | 0.60 | 5098k | 1.35 |
+| `Type::f` lookups | 9.9k | 0.02 | 52k | 0.01 |
+| candidates seen for them | 514k | 1.06 | 4114k | 1.09 |
+| bounds to settle | 82k | 0.17 | 537k | 0.14 |
+| "does this type have this trait" asked | 973k | 2.01 | 4003k | 1.06 |
+| of these worked out | 344k | 0.71 | 1997k | 0.53 |
+| impls tried for them | 552k | 1.14 | 2141k | 0.57 |
+| types normalized | 2783k | 5.76 | 12465k | 3.29 |
+| types unified | 1951k | 4.04 | 10139k | 2.68 |
+| types made | 2924k | 6.05 | 16618k | 4.39 |
+| paths resolved, asked | 519k | 1.07 | 1983k | 0.52 |
+| paths resolved, worked out | 98k | 0.20 | 364k | 0.10 |
+
+Three counts are out of proportion:
+
+- **Candidates of a name.** A `Type::f` looks at 79 functions (diesel: 52) and a method call tries 16
+  (diesel: 10) to find one. In the 31 crates trying them is 13% of the time and `Type::f` 7%.
+- **Questions about traits in diesel**: 973k for 112k methods and bounds, since each impl tried asks for its
+  own bounds. Of the questions put to the solver 35% (31 crates: 50%) are not found kept.
+- **Paths**, few but dear: one that is worked out costs about 39 thousand instructions.
+
+Allocations were not counted: nothing at hand counts them, and by time they were 14% with copying.
+
+What sharing between workers could give is at most what one worker saves: 143 -> 126 G in the 31 crates, 12%,
+for all that is kept and not for names alone. Resuming bodies and keeping more over a load gives nothing in
+aws-emulator, where 2,187 of 139,020 files are checked again; it is for repositories such as diesel (44%).
+
 ## The redesign
 What each part can give at most, as a share of a whole check; estimates from the tables above, nothing of
 it is built.
@@ -145,5 +180,7 @@ expression, for which there is no measured plan.
   with everything, 32.8 with macro calls alone. Diesel 66.6, 66.0, 165, 74.9. The rounds stay: what is
   missing comes from types that inference finds, not from imports.
 - One round for all files without a sample first: tokio 35.9 G, diesel 85.3, rust-analyzer 89.4 (from 63.7).
+- Passing by files made for macro calls that plainly lack a name, without a lookup of their own: 1 to 2%. It
+  is in, but they are not what makes a path dear.
 - A table of the impls of all traits, made once per round and shared: it saved 1 to 3%, cost 0.6% on
   aws-emulator, and as a second way to the same answer gave rust-analyzer 18 false errors.
