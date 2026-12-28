@@ -14,6 +14,7 @@ Exits 1 when one does not. `DIFF_KEEP=1` leaves what is kept on, so that `diff` 
 `DIFF_HALF=N` puts a random half of the files that the last N commits up to each one changed into the checkout of the commit
 before those, which leaves uses without what they use: real errors, which finished commits hardly have. `DIFF_HINTS=1`
 compares hints too.
+`DIFF_FULL=1` asks for `full`; without it a diff that says so may leave out errors that are gone, and how many is told.
 `DIFF_RANGE=1` asks for `PARENT..COMMIT` from a third checkout, which stands at the oldest of the commits."""
 import collections, os, random, re, shutil, subprocess, sys, tempfile, time
 
@@ -23,6 +24,7 @@ exts = tuple("." + e.lstrip(".") for e in sys.argv[4:]) or (".go", ".java", ".py
 work = os.path.realpath(tempfile.mkdtemp(prefix="langserve-truth-", dir=os.environ.get("DIFF_WORK")))
 LINE = re.compile(r"^\s*(\S.*?):(\d+):(\d+): (error|warning|info|hint): (.*) \[([^\]]*)\]$")
 half, hints = int(os.environ.get("DIFF_HALF", 0)), os.environ.get("DIFF_HINTS") == "1"
+full = os.environ.get("DIFF_FULL") == "1"
 keep, ranged = os.environ.get("DIFF_KEEP") == "1", os.environ.get("DIFF_RANGE") == "1"
 
 
@@ -40,7 +42,7 @@ def run(root, *a, cache=False):
 
 
 def check(root): return run(root, *(("ask", "diagnostics", "hints=true", "limit=1000000") if hints else ("check",)))
-def diff(root, base, **o): return run(root, *(("ask", "diff", "hints=true", "limit=1000000", "base=" + base) if hints else ("diff", base)), **o)
+def diff(root, base, **o): return run(root, *(("ask", "diff", "what=errors", *(["hints=true"] if hints else []), *(["full=true"] if full else []), "limit=1000000", "base=" + base) if hints or full else ("ask", "diff", "what=errors", "limit=1000000", "base=" + base)), **o)
 
 
 def errors(text): return [(m[1], int(m[2]), int(m[3]), m[6], m[5]) for l in text.split("\n") if (m := LINE.match(l))]
@@ -69,7 +71,7 @@ def main():
         if any(p.endswith(exts) for p in git("diff", "--name-only", c + "^", c).split("\n")): todo.append(c)
     for d in ("a", "b") + (("r",) if ranged else ()): git("worktree", "prune"); subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", repo, work + "/" + d], check=True)
     if ranged: git("checkout", "-q", "--detach", todo[-1], at=work + "/r")
-    bad = said = there = 0; cpu = [0.0, 0.0]; walls = [0.0, 0.0]; last = (None, None)
+    bad = said = there = open_ = parts = 0; cpu = [0.0, 0.0]; walls = [0.0, 0.0]; last = (None, None)
     for c in todo:
         p = git("rev-parse", c + ("~%d" % half if half else "^")).strip()
         why = []; to = [] if half else [c]
@@ -111,7 +113,10 @@ def main():
         for k, v in xa.items(): ma[k[1:]] += v
         for k, v in xb.items(): mb[k[1:]] += v
         for k in (mb - ma): why.append("new, but not told: %s" % ([x for x in xb if x[1:] == k][:3],))
-        for k in (ma - mb): why.append("gone, but not told: %s" % ([x for x in xa if x[1:] == k][:3],))
+        part = rest.startswith("the change reaches everything"); parts += part
+        if part: open_ += sum((ma - mb).values())
+        else:
+          for k in (ma - mb): why.append("gone, but not told: %s" % ([x for x in xa if x[1:] == k][:3],))
         there += sum(kb.values()); said += len(fresh) + len(gone)
         by = collections.defaultdict(list)
         for e in fresh: by[key(e, {})].append(e)
@@ -123,8 +128,8 @@ def main():
             print("%s %s" % (c[:12], git("log", "-1", "--format=%s", c).strip()[:80])); [print("   " + x) for x in why[:8]]
         elif os.environ.get("DIFF_SHOW"): print("%s ok  %s" % (c[:12], head))
         sys.stdout.flush()
-    print("%s: %d commits, %d not as the truth; %d errors told as new or gone, %d there before; CPU of one check %.2f s, of a diff %.2f s; wall %.2f, %.2f" % (
-        os.path.basename(repo), len(todo), bad, said, there, cpu[0] / (len(todo) + 1), cpu[1] / max(1, len(todo)), walls[0] / (len(todo) + 1), walls[1] / max(1, len(todo))))
+    print("%s: %d commits, %d not as the truth; %d errors told as new or gone, %d there before, %d gone and not told in %d that reach everything; CPU of one check %.2f s, of a diff %.2f s; wall %.2f, %.2f" % (
+        os.path.basename(repo), len(todo), bad, said, there, open_, parts, cpu[0] / (len(todo) + 1), cpu[1] / max(1, len(todo)), walls[0] / (len(todo) + 1), walls[1] / max(1, len(todo))))
     return bad
 
 
