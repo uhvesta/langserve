@@ -381,6 +381,8 @@ state, and nobody has to stop: that is what lets the check use all cores. The ru
   it takes until all have stopped, and who types should not feel that. For the same reason a file gets 10 ms instead
   of 30 after a ring while all work, and Rust is always checked on one core.
 
-Five runs each, one core with a stop for each hover against this (median, slowest twentieth, all checked): cpython 5.7
-to 0.5 ms, 36 to 23 ms, 13.4 to 6.3 s; guava 5.3 to 0.4 ms, 42 to 28 ms, 10.5 to 5.3 s; hugo 1.8 to 0.9 ms, 81 to 12 ms,
-1.7 s both. `tests/latency.py --edits` asks after an edit each time, which always rings.
+One core with a stop for each hover against this (median, slowest twentieth, all checked): cpython 3.2 to 0.6 ms, 17 to
+19 ms, 8.8 to 3.6 s; guava 4.6 to 0.3 ms, 36 to 22 ms, 10.8 to 5.3 s; hugo 3.3 to 1.0 ms, 42 to 19 ms, 1.7 to 1.5 s.
+Typing without a pause is as before. The first edit after a pause waits longer, 8 to 16 ms in the median on a busy
+machine, since all have to stop. Most memory of `serve`: cpython 140 to 277 MiB, guava 108 to 138, hugo 74 to 81.
+`tests/latency.py --edits` asks after an edit each time, which always rings.
