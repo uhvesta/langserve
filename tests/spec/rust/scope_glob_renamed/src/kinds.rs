@@ -17,7 +17,12 @@ impl<T> Spin for T {}
 
 pub mod prelude {
     pub use super::Toll as _;
+    pub use super::extra::*;
     // Seen in here only.
     #[allow(unused_imports)]
     use super::Spin as _;
+}
+
+pub mod extra {
+    pub use super::super::Bell as Gong;
 }

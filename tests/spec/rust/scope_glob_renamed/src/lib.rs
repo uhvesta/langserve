@@ -1,5 +1,6 @@
 // A trait imported by another name, or by none, is in scope wherever a glob opens the module.
 pub mod kinds;
+pub mod small;
 use kinds::{Ring as KindRing, Turn as _};
 
 /// Has the name that the other goes by at home.
