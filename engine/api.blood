@@ -555,7 +555,11 @@ fn rust_sources(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn Workspace.external(ws: Workspace, path: str) -> bool { !under(path, ws.root) }
+/// Whether `path` is of somebody else: outside the workspace, or a crate that is vendored in it.
+priv fn Workspace.external(ws: Workspace, path: str) -> bool {
+    if !under(path, ws.root) { return true }
+    path.ends_with(".rs") && ws.w.proj.owner(.Rust, path) is .Some(m) && ws.w.proj.mods[m].external
+}
 
 /// Reads one file into the index if it exists and is not there yet.
 pub fn Workspace.load_file(mut ws: Workspace, path: str) -> bool needs { std.sys.Fs } {
@@ -637,19 +641,30 @@ priv fn Workspace.py_prepare(mut ws: Workspace, ids: Vec<u32>, bell: Option<view
     for _round in 0..24 {
         if todo.len() == 0 { return }
         let w: World = ws.w
-        let parts = std.tasks.par_map_dynamic(todo.view_of(), 16, { f =>
-            let q = Q.new(w)
-            for m in w.x.files[f.to_u64()].file.imports { q.fuel = 4000; let _ = q.py_import(f, m) }
-            (f, q.want.clone())
+        // Files of a run share where modules are.
+        let runs: Vec<Vec<u32>> = []
+        let size = todo.len() / 64 + 1
+        for i in 0..todo.len() { if i % size == 0 { runs.push([]) }; runs[i / size].push(todo[i]) }
+        let parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { r =>
+            let memo = Memo.new()
+            let done: Vec<(u32, Vec<Want>)> = []
+            for f in r {
+                let q = Q.new(w)
+                q.memo.carry(mut memo)
+                for m in w.x.files[f.to_u64()].file.imports { q.fuel = 4000; let _ = q.py_import(f, m) }
+                memo.carry(mut q.memo)
+                done.push((f, q.want.clone()))
+            }
+            done
         })
         let next: Vec<u32> = []
         let want: Vec<Want> = []
         let seen: Set<Want> = Set.new()
-        for p in move parts {
+        for run in move parts { for p in move run {
             let (f, ws2) = move p
             if ws2.len() > 0 { next.push(f) }
             for n in ws2 { if !seen.contains(n) { seen.insert(n.clone()); want.push(n.clone()) } }
-        }
+        } }
         let before = ws.w.x.files.len()
         ws.load_parts(want, bell)
         if bell is .Some(b) && b.waits() { return }
@@ -779,6 +794,8 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
             .List(d) => {
                 let names: Vec<str> = []
                 for e in std.sys.Fs.list(d) ?? [] { names.push(e.name.clone()) }
+                let dh = hash(std.bytes.of_str(d))
+                for n in names { ws.w.heads.insert(below(dh, head_of(n))) }
                 ws.w.lists.insert(d.clone(), names)
             }
             .Text(f) => {
@@ -969,7 +986,7 @@ priv fn Workspace.load_parts(mut ws: Workspace, wants: Vec<Want>, bell: Option<v
 fn jar_paths(p: Project) -> Vec<str> {
     let paths = p.classpath.clone()
     if p.java_home.len() > 0 {
-        for m in ["java.base", "java.logging", "java.sql", "java.xml", "java.net.http", "java.desktop", "java.compiler", "java.management", "java.naming", "java.instrument", "java.prefs", "java.rmi", "java.scripting", "java.security.jgss", "java.security.sasl", "java.sql.rowset", "java.transaction.xa", "java.xml.crypto", "java.datatransfer", "jdk.unsupported", "jdk.compiler", "jdk.httpserver", "jdk.management", "jdk.net", "jdk.jfr", "jdk.javadoc", "jdk.jartool", "jdk.attach", "jdk.jdi"] { paths.push("${p.java_home}/jmods/$m.jmod") }
+        for m in ["java.base", "java.logging", "java.sql", "java.xml", "java.net.http", "java.desktop", "java.compiler", "java.management", "java.naming", "java.instrument", "java.prefs", "java.rmi", "java.scripting", "java.security.jgss", "java.security.sasl", "java.sql.rowset", "java.transaction.xa", "java.xml.crypto", "java.datatransfer", "jdk.unsupported", "jdk.compiler", "jdk.httpserver", "jdk.management", "jdk.net", "jdk.jfr", "jdk.javadoc", "jdk.jartool", "jdk.attach", "jdk.jdi", "jdk.sctp"] { paths.push("${p.java_home}/jmods/$m.jmod") }
     }
     paths
 }
@@ -977,6 +994,7 @@ fn jar_paths(p: Project) -> Vec<str> {
 priv fn Workspace.add_jar(mut ws: Workspace, move j: Option<Jar>) {
     if move j is .Some(x) {
         let n = ws.jars.len()
+        if x.path.ends_with(".jmod") && (n == 0 || !ws.jars[n - 1].path.ends_with(".jmod")) { ws.w.jmods = n }
         for t in x.tops { if !ws.w.jar_classes.contains(t.0) { ws.w.jar_classes.insert(t.0, (n << 32) | t.1.to_u64()) } }
         ws.jars.push(x)
     }
@@ -1355,6 +1373,7 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
     // wait here.
     let held: Vec<Todo> = []
     let holds: std.sync.Mutex<Vec<RustHold>> = std.sync.Mutex.new([])
+    let open = OpenDocs.new(if bell is .None { ws.w.perf.doc_bytes() * 8 } else { 0 })
     let last = false
     let vain: Set<Want> = Set.new()
     for turn in 0..64 {
@@ -1363,18 +1382,20 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         let again = !last && turn < 63
         ws.stats.rounds.push(todo.len())
         let whole_turn = held.is_empty() && later.is_empty()
-        if rust > 64 { ws.rust_look() }
+        // In a small workspace it costs next to nothing, and the cases of tests/spec go the same way as
+        // large ones.
+        if rust > 64 || rust > 0 && bell is .None && ws.w.x.files.len() < 1024 { ws.rust_look() }
         let w: World = ws.w
         // Neighbours use the same declarations, so one after the other they cost less.
         let runs = batches(w.x, todo, w.perf)
         let parts: Vec<Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)>> = []
         if bell is .Some(_) && runs.len() == 1 {
             let k = std.mem.replace<StepKept>(mut ws.step_kept, StepKept {})
-            parts.push(check_run(w, todo, runs[0], again, whole, bell, mut k, holds))
+            parts.push(check_run(w, todo, runs[0], again, whole, bell, mut k, holds, open))
             ws.step_kept = k
         } else { parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { b =>
             let k = StepKept {}
-            check_run(w, todo, b, again, whole, bell, mut k, holds)
+            check_run(w, todo, b, again, whole, bell, mut k, holds, open)
         }) }
         ws.w.rust_known.on = false
         todo = []
@@ -1417,6 +1438,7 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         if names.len() == 0 && had == has_now { for n in want { vain.insert(n.clone()) } }
     }
     let _ = std.sync.Mutex.into_inner(move holds)
+    OpenDocs.close(move open)
     ws.w.rust_known = RsKnown {}
     for x in move abroad {
         let (f, d) = move x
@@ -1436,7 +1458,11 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         for i in 0..py.len() { if i % size == 0 { runs.push([]) }; runs[i / size].push(py[i]) }
         let w: World = ws.w
         let tries: Map<u32, u32> = ws.tries
-        let parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { r => py_check(w, r, bell, tries) })
+        // What all of them read first is there when they start.
+        let trees = PyTrees.new(if runs.len() > 1 { ws.w.perf.doc_bytes() * 4 } else { 0 })
+        if runs.len() > 1 { let _ = std.tasks.par_map_dynamic(PY_FIRST.view_of(), 1, { p => trees.warm(p) }) }
+        let parts = std.tasks.par_map_dynamic(runs.view_of(), 1, { r => py_check(w, r, bell, tries, .Some(trees)) })
+        PyTrees.close(move trees)
         let seen: Set<u32> = Set.new()
         for p in move parts { for e in move p { let (f, ds) = move e; seen.insert(f); for d in move ds { found.push_entry(f, d) } } }
         if bell is .Some(b) && b.waits() {
@@ -1481,19 +1507,67 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
 
 /// Checks what `left` says, and leaves in it what has to be looked at again when what is missing
 /// was loaded. `more` is false when it will not be.
-priv fn Q.check_one(mut q: Q, mut left: Todo, more: bool) -> Vec<Diag> needs { std.sys.Fs } {
+priv fn Q.check_one(mut q: Q, mut left: Todo, more: bool, open: OpenDocs) -> Vec<Diag> needs { std.sys.Fs } {
     let ds: Vec<Diag> = []
-    let src = ws_read(q.w, left.file) ?? { left = Todo { file: left.file, all: false, deep_all: false, imports: false }; return ds }
     let lang = q.w.x.files[left.file.to_u64()].file.lang
-    if lang is .Java { return q.check_part(Doc.open(left.file, lang, move src), mut left) }
-    if lang is .Rust { return q.rust_check_part(Doc.open(left.file, lang, move src), mut left, more) }
+    if !lang.plain() {
+        let gen = q.w.x.files[left.file.to_u64()].gen
+        let d: Option<Doc> = open.take(left.file)
+        if d is .Some(o) { if o.gen != gen { d = .None } }
+        if d is .None {
+            let src = ws_read(q.w, left.file) ?? { left = Todo { file: left.file, all: false, deep_all: false, imports: false }; return ds }
+            let n = Doc.open(left.file, lang, move src)
+            n.gen = gen
+            d = .Some(n)
+        }
+        if move d is .Some(o) {
+            ds = q.check_open(o, mut left, more)
+            if more && left.left() { open.give(move o) }
+        }
+        return ds
+    }
+    let src = ws_read(q.w, left.file) ?? { left = Todo { file: left.file, all: false, deep_all: false, imports: false }; return ds }
+    ds = q.plain_check_in(left.file, src)
+    q.all_or_nothing(mut left, mut ds, more)
+    ds
+}
+
+priv fn Q.check_open(mut q: Q, d: Doc, mut left: Todo, more: bool) -> Vec<Diag> {
+    if d.lang is .Java { return q.check_part(d, mut left) }
+    if d.lang is .Rust { return q.rust_check_part(d, mut left, more) }
+    let ds = q.check(d)
+    q.all_or_nothing(mut left, mut ds, more)
+    ds
+}
+
+/// Anything missing means the whole file again.
+priv fn Q.all_or_nothing(q: Q, mut left: Todo, mut ds: Vec<Diag>, more: bool) {
     left.all = false
     left.deep_all = false
-    // Anything missing means the whole file again.
-    ds = if lang.plain() { q.plain_check_in(left.file, src) } else { q.check(Doc.open(left.file, lang, move src)) }
     left.imports = q.want.len() > 0 && more
     if left.imports { ds.clear() }
-    ds
+}
+
+/// Documents of files that a later round looks at again, up to so many bytes of source.
+priv struct OpenDocs { most: u64, docs: std.sync.Mutex<Map<u32, Doc>>, held: std.sync.Atomic<u64> }
+
+priv fn OpenDocs.new(most: u64) -> OpenDocs { OpenDocs { most, docs: std.sync.Mutex.new(Map.new()), held: std.sync.Atomic.new<u64>(0) } }
+
+priv fn OpenDocs.close(move o: OpenDocs) { let OpenDocs { docs, .. } = move o; let _ = std.sync.Mutex.into_inner(move docs) }
+
+priv fn OpenDocs.take(o: OpenDocs, f: u32) -> Option<Doc> {
+    if std.sync.Atomic.load<u64>(o.held, std.sync.Ordering.Relaxed) == 0 { return .None }
+    let d: Option<Doc> = o.docs.with({ m => m.remove(f) })
+    if d is .Some(x) { let _ = std.sync.Atomic.fetch_sub<u64>(o.held, x.src.len() + 1, std.sync.Ordering.Relaxed) }
+    d
+}
+
+priv fn OpenDocs.give(o: OpenDocs, move d: Doc) {
+    let n = d.src.len() + 1
+    if std.sync.Atomic.load<u64>(o.held, std.sync.Ordering.Relaxed) + n > o.most { return }
+    let _ = std.sync.Atomic.fetch_add<u64>(o.held, n, std.sync.Ordering.Relaxed)
+    let f = d.file
+    o.docs.with({ m => m.insert(f, move d) })
 }
 
 /// Leaves an even sample of a long list and returns the rest in larger parts, last part first.
@@ -1590,11 +1664,13 @@ priv fn Workspace.rust_follow(mut ws: Workspace, move cut: Vec<RsKey>, bell: Opt
 
 /// Checks some of the files of `todo` one after the other, starting with what `k` holds and leaving
 /// there what they worked out.
-priv fn check_run(w: World, todo: [Todo], b: (u64, u64), again: bool, whole: bool, bell: Option<view Bell>, mut k: StepKept, holds: std.sync.Mutex<Vec<RustHold>>) -> Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)> needs { std.sys.Fs } {
+priv fn check_run(w: World, todo: [Todo], b: (u64, u64), again: bool, whole: bool, bell: Option<view Bell>, mut k: StepKept, holds: std.sync.Mutex<Vec<RustHold>>, open: OpenDocs) -> Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)> needs { std.sys.Fs } {
     let out: Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)> = []
     let last = k.resume(w)
     let hold = !(w.perf is .Efficient) && bell is .None && b.0 < b.1 && w.x.files[todo[b.0].file.to_u64()].file.lang is .Rust
     if hold { if holds.with({ v => (try v.pop()).ok() }) is .Some(h) { RustHold.give(move h, mut last) } }
+    // What was found in the world before this turn may have changed since.
+    last.memo = Memo.new()
     let last_java = true
     let first_java = true
     for i in b.0..b.1 {
@@ -1603,7 +1679,7 @@ priv fn check_run(w: World, todo: [Todo], b: (u64, u64), again: bool, whole: boo
             last.bell = bell
             last.star.whole = whole
             let left = todo[i].clone()
-            let ds = last.check_one(mut left, again)
+            let ds = last.check_one(mut left, again, open)
             out.push((left, ds, last.want.clone(), []))
             continue
         }
@@ -1613,11 +1689,12 @@ priv fn check_run(w: World, todo: [Todo], b: (u64, u64), again: bool, whole: boo
         if bell is .Some(b2) && !b2.begin(todo[i].cuts) { let left = todo[i].clone(); left.cut = true; out.push((left, [], [], [])); continue }
         let q = Q.new(w)
         q.inherit(mut last)
+        q.memo.carry(mut last.memo)
         q.near = w.x.path(todo[i].file)
         q.bell = bell
         q.star.whole = whole
         let left = todo[i].clone()
-        let ds = q.check_one(mut left, again)
+        let ds = q.check_one(mut left, again, open)
         if q.rung() {
             // Of a Java file what was done counts.
             if !left.cut { left = todo[i].clone(); left.cut = true; ds.clear() }
