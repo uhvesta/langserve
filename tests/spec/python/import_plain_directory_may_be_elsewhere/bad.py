@@ -1,5 +1,5 @@
 import google.other
 from google.ours import Z  # ERROR!
-import google.ours.missing  # ERROR!
+from google.ours.missing import W  # ERROR!
 
-print(Z)
+print(Z, W)
