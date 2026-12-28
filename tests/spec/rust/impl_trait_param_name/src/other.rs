@@ -1,0 +1,12 @@
+pub fn f0(_: impl Into<u16>) {}
+pub fn f1(_: impl Into<u16>) {}
+pub fn f2(_: impl Into<u16>) {}
+pub fn f3(_: impl Into<u16>) {}
+pub fn f4(_: impl Into<u16>) {}
+pub fn f5(_: impl Into<u16>) {}
+pub fn f6(_: impl Into<u16>) {}
+pub fn f7(_: impl Into<u16>) {}
+pub fn f8(_: impl Into<u16>) {}
+pub fn f9(_: impl Into<u16>) {}
+pub fn f10(_: impl Into<u16>) {}
+pub fn f11(_: impl Into<u16>) {}
