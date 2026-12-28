@@ -27,6 +27,7 @@ pub fn lend(u: &mut U) -> &mut u32 {
     &mut u.a // ERROR access to union field is unsafe
 }
 pub fn constant<const N: usize, T: Default>() -> (usize, T) {
+    let _ = format!("{}", stringify!(T));
     (N, T::default())
 }
 pub fn parameter<const N: usize, T>() -> usize {
