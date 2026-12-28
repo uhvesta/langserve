@@ -383,7 +383,7 @@ django's signature got dearer because the old answer could be stale: the functio
 made of it changes too. With nothing changed, what is left is mostly the system: each directory is opened and listed
 and each file is looked at once.
 
-In `serve`, after a save (processor seconds): a body costs at most 0.11 s on all six in source mode. Before, it cost
+In `serve`, after a save (processor seconds): a body costs at most 0.12 s on all six in source mode. Before, it cost
 cpython 3.2-7.2 s and django up to 2.7 s. A signature still costs cpython 6.7 s and django 2.9 s, about an open. In
 auto mode a body costs django up to 0.1 s and ruff 0.6-2.3 s.
 
