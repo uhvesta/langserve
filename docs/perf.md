@@ -1,11 +1,10 @@
 # Performance: where it stands and what is worth mending
 
-Measured 2026-12-27 on the branch point (`0f53bc9`, release build `build/old`), Apple arm64, 10 cores, 16 GB,
-Blood 0.0.25. Other agents were using the machine: **wall times are provisional** and have to be repeated on
-a quiet one; CPU seconds and peak RSS are the numbers to trust. **No sampling profile has been taken yet**:
-the release binary is stripped, and the build with `--symbols` waited behind the shared build gate. So the
-order below rests on measurements of whole runs, on file sizes and on reading the code, and every item
-says which of these it has. Nothing under `engine/`, `adapters/` or `cli/` was changed.
+Measured 2026-12-27 on the branch point (`0f53bc9`), Apple arm64, 10 cores, 16 GB, Blood 0.0.25. Other agents
+were using the machine (load 4 to 139): **wall times are provisional**; CPU seconds, peak RSS and samples are
+what to trust, and CPU seconds too rise under load. Times come from the release build `build/old`, profiles
+from the same sources built with `--symbols` and `sample`d. Nothing under `engine/`, `adapters/` or `cli/`
+was changed.
 
 ## Repeat it
 
@@ -17,6 +16,9 @@ python3 tests/perf/bench.py build/langserve REPO... --against OLD        # alter
 python3 tests/perf/bench.py build/langserve REPO... --kept-shim --phases warm,edit   # see item 1
 python3 tests/perf/bench.py --table a.json b.json
 ```
+
+Profiles: `blood build app.main --symbols -o build/sym`, start `check`, then `sample <pid> 400 1 -mayDie -file out`;
+`blood` allocates through its own runtime, so read allocation cost from the samples, not from a `malloc` count.
 
 `tests/perf/positions.json` holds the hover position of each repository. One process is measured at a
 time and stopped above 5 GiB RSS or when the machine runs short. `serve` is asked for mode `source`
@@ -53,134 +55,203 @@ was almost always under 3%.
 guava with the JDK (from the log of a run that did not finish): check 1.89 s wall, 7.9 s CPU, 117 MB;
 all checked through `serve` 7.4 s wall, 7.5 s CPU, 96 MB.
 
-No run crashed, hung, passed 5 GiB or ran out of memory. The largest peak was 575 MB (cpython). No hover
+Of these repositories no run crashed, hung, passed 5 GiB or ran out of memory. The largest peak was 575 MB (cpython). No hover
 answer was taken back, and in every cold and warm hover the first answer was already the final one. That
 is one position per repository, so it says little about answers in general.
 
+## The giant repositories
+
+Shallow clones, `check` with nothing cached on the baseline (`scratchpad/mega/run.py`, GOROOT, JDK 24 and a venv
+set; load 50-140, so wall times say little). Lines are newline counts of the main language, tests and generated
+code included.
+
+| repository | files | M lines | CPU s | peak RSS GiB | CPU s per M lines |
+|---|---|---|---|---|---|
+| azure-sdk-for-go | 16.9k | 6.7 | 11 | 0.44 | 1.6 |
+| google-cloud-go | 23.8k | 9.6 | 17 | 1.69 | 1.8 |
+| scion (Go) | 14.6k | 6.5 | 25 | 0.51 | 3.8 |
+| netbeans (Java) | 39.1k | 7.9 | 409 (363 again) | 0.47-0.50 | 52 |
+| pytorch (Python) | 5.1k | 3.3 | 51 | 1.64 | 15 |
+| aws-emulator (Rust) | 91.5k | 32.6 | over 2,116, stopped at 900 s | 1.66 | over 65 |
+@@MORE@@
+For comparison: kubernetes 1.6 CPU s per M lines, guava 9, commons-lang 5, tokio 19, ruff 25.
+
+- **Grows faster than the repository**: Java (item 2: netbeans costs 5-10x more per line than guava or
+  commons-lang) and Rust (items 3 and 4: aws-emulator at least 2.6x more per line than ruff).
+- Go grows about linearly in time. google-cloud-go takes 4x the memory of repositories of a like size (1.69 GiB;
+  kubernetes 0.44): not diagnosed.
+- openjdk-jdk is left out: the baseline crashes on it (exit 101).
+- Reports on these trees, not examined, and likely many of them wrong: pytorch 3,930 (3,337 `unknown-member`),
+  netbeans 1,009.
+
+First hover in a project never opened, nothing cached (two runs, load about 100):
+
+| repository | first answer s (also the right one as far as asked) | CPU s | RSS MB |
+|---|---|---|---|
+| scion | 1.7, 1.5 | 2.6 | 220 |
+| netbeans | 3.7, 3.5 | 5.7 | 370 |
+| google-cloud-go | 2.9, 2.4 | 4.0 | 500 |
+
+The server was stopped after the first answer here, so whether a later one would differ is not known.
+
 ## What is worth mending, in order
 
+Shares are of busy samples (idle threads left out) in a `check` with nothing cached, unless said otherwise.
 "Answers" says whether the change could change what is reported.
 
-### 1. On macOS nothing that checking found is ever kept (measured)
+| # | what | measured | category | answers |
+|---|---|---|---|---|
+| 1 | kept results never written on macOS | 8x to 40x CPU on a re-check | duplicated work | they go live |
+| 2 | Java: a scan of all files for every JDK import | 86% of netbeans | duplicated work, allocation | no |
+| 3 | Rust: every declaration of a name collected again | 63% of aws-emulator, 19% of ruff | duplicated work, allocation | no, if order is kept |
+| 4 | Rust: a scan of all files per type in `rs_impl_doubt` | 20% of ruff; `mentions` 18% of aws-emulator | duplicated work | should not |
+| 5 | Python: `Ck.nm` searches the whole AST | 38% of cpython | duplicated work | no |
+| 6 | data files: `$ref` checks walk up and search | 30% of the kubernetes check | duplicated work | no |
+| 7 | Java: `Vec<Ty>` cloned and dropped | 36% of guava is allocator and refcount | allocation, interning | no |
+| 8 | Go in `serve`: follows imports step by step | 39% of `serve` on kubernetes | duplicated work | no |
+| 9 | `serve` checks on one core | 3x the wall time of `check` | parallelism | no |
+| 10 | Rust: growing and copying vectors and strings | 14-22% of Rust checks | allocation, arenas | no |
+
+### 1. On macOS nothing that checking found is ever kept
 - `engine/idx/kept.blood:21` `own_stamp`. There is no `/proc/self/exe`, so it takes `std.os.args()[0]` for the
-  program. That list has no program name (`cli/app/main.blood:4`): it starts with `check`, `--time`, `serve`...
+  program. That list has no program name (`cli/app/main.blood:4`): it starts with `check`, `--time`, `serve`.
   The stamp is 0, `world_base` (`:35`) returns 0, and `keep` (`:134`) writes nothing.
-- Proof: on the same binary, putting an empty executable named `--time` on `PATH` makes a `.kept` file appear
-  and the second run report "N files as before" (`--kept-shim` does this).
+- Proof: with an empty executable named `--time` on `PATH`, the same binary writes a `.kept` file and the second
+  run reports "N files as before" (`bench.py --kept-shim`).
 - Worth, check after one edit, CPU: ruff 24.3 -> 0.59 s, tokio 3.66 -> 0.10, django 3.68 -> 0.46, prometheus
-  0.89 -> 0.08, commons-lang 1.17 -> 0.04; wall 14x on ruff. RSS 517 -> 108 MB (ruff). Also every
-  second start of an editor.
-- Change: get the path of the running program from the system (`_NSGetExecutablePath` by FFI, or what std
-  offers), not from the arguments. Category: removing duplicated work.
-- Answers: yes, in the sense that kept results become live on macOS. `tests/same_after_edits.py` must pass there
-  first (it exits at once today with "nothing is kept"). A file that happens to have the name of the first
-  argument is stamped today in place of the program, so results would survive an upgrade.
-- **Still open**: cpython reuses nothing even with the shim, although `.kept` is written and its `base` and
-  declared names are the same from run to run. Either a stamp among its 620 outside files or `reach` (`:91`)
-  gives up. Not diagnosed.
+  0.89 -> 0.08, commons-lang 1.17 -> 0.04. RSS 517 -> 108 MB (ruff).
+- Change: ask the system for the path of the running program.
+- Answers: kept results become live on macOS, so `tests/same_after_edits.py` must pass there first (today it exits
+  at once). A file named like the first argument is stamped in place of the program.
+- Open: cpython reuses nothing even with the shim, though `.kept` is written and its `base` and names are stable.
 
-### 2. `serve` checks the workspace on one core (measured)
-- `cli/app/lsp.blood:453` `sweep`: `share` is 1 unless `performance = instant` (`:476`), and one run goes through
-  `check_run` on the main thread.
-- All checked, `serve` against `check`, wall: ruff 17.3 / 5.5 s, rust-analyzer 13.0 / 4.5, kubernetes 11.1 /
-  3.1, diesel 9.1 / 4.6, cpython 6.3 / 1.5, guava 4.9 / 1.5.
-- But it costs less CPU where workers repeat each other's work (ruff 17.8 against 24.0, cpython 6.8 against
-  7.9) and much less memory (cpython 147 against 566 MB), and it keeps the editor responsive. kubernetes is
-  the other way round: 20.3 against 9.4 CPU s with GOROOT, 15.1 against 8.9 without. **Why the sweep costs
-  twice as much there is the first thing to profile.**
-- Change: in `balanced`, a `share` of 2 to 4. Category: parallelism; answers: should not change, but order of
-  checking does, which `tests/same_answers.py` and `same_alone.py` are for.
+### 2. Java: every JDK import walks all files of the project
+- `engine/sem/java_decl.blood:3715` `check_java_module_read`, called for each import (`engine/sem/check.blood:423`).
+  For `java.awt`, `javax.swing`, `java.sql`, `javax.xml` and a few more it loops over **all files** (`:3732`) and
+  takes `base_of` of each, which clones a string (`engine/idx/index.blood:111`), to find `module-info.java`.
+- netbeans (44k files, one `module-info.java`): `base_of` alone 61% of samples, the function 86%. It is O(imports
+  x files): commons-lang and guava never show it.
+- Change: list the `module-info.java` files once. The same loop is at `:3624` and `:3772`. Lint has nothing here.
+- Answers: no.
 
-### 3. Rust checking is most of a Rust check, and costs most per file (measured, not profiled)
-- Time outside `open` in `check`: ruff 5.1 of 5.5 s, diesel 4.4 of 4.6, rust-analyzer 4.4 of 4.5, tokio 1.7 of
-  1.8. CPU: ruff 24 s, rust-analyzer 12.5, diesel 10.6.
-- Where to look, from the code only: each batch in `engine/api.blood:1462` `batches` and each run of
-  `rust_prepare` (`:687`) starts its own `Q`, so what the library declares is worked out again by every
-  worker (`check_run`, `:1504`); files that miss something are checked again (`--time` says how many).
-- No suggestion before a profile. Candidates: removing duplicated work (share the lowered std and dependency
-  declarations between workers), then arenas for per-body inference tables. Answers: a shared table can, if
-  what is in it depends on who asked first.
+### 3. Rust: `rs_all_named` collects every declaration of a name each time
+- `engine/sem/rust_low.blood:152` over `Index.chain` (`index.blood:357`): a linked list walked into a new `Vec`,
+  reversed, filtered through `rs_stray` into a second `Vec`.
+- Self time of `chain`: ruff 14.5%, diesel 9.3%, tokio 9.0%. `rs_all_named` inclusive on ruff: 19%. Callers:
+  `rs_assoc_fn` 45% (names like `new`), `rs_method` 29%, `rs_plain_name` 27%. A call per use and a list per
+  declaration of the name: quadratic in the size of a tree.
+- **At scale it is the largest cost**: on aws-emulator (91k files, 33M lines of Rust, over 2,100 CPU s, not finished),
+  a 150 s window of samples has `chain` 31% self and `rs_all_named` 63% inclusive (`rs_assoc_fn` 51%), most of the
+  rest under it being `rs_stray` -> `rust_rooted_at` for each candidate (35% inclusive).
+- Change: index associated functions by (head of the impl's type, name), or keep the filtered list per name in the
+  worker and hand out a view. Interning is not the point: names are already 32-bit hashes.
+- Answers: no, as long as the order (oldest file first) stays.
 
-### 4. Opening a large project parses everything before the first answer (measured)
-- `engine/api.blood:411` `Workspace.open`: walk, parse all, index, `rescan`; `engine/idx/load.blood:46`.
-- `open` in `check`: kubernetes 1.9 s (first cold hover 2.0 s), django 0.47 (0.65), ruff 0.40 (0.53). With the
-  parse snapshot it is 0.32, 0.07 and 0.10 s. So parsing is about 80% of kubernetes' cold first hover.
-- Change: answer a first request from the opened file and what it imports before the rest is parsed (README
-  says "first answers before the project is read"). Category: removing work from the path to the first answer.
-  Answers: yes, early answers can differ; `bench.py` reports one taken back.
-- For the parse itself: std has SIMD scanning (`std.bytes.find_byte`, `find_stop_nibble*`, `std.simd`), and the
-  lexer already uses `find_byte` for comments (`engine/syn/lex.blood:373,494,684`). `quoted`, `triple` and
-  identifier runs are byte loops (`lex.blood` near `:190`). How much lexing takes of `open` is not measured.
+### 4. Rust: who may implement a trait is searched in all files, per type
+- `engine/sem/rust_solve.blood:697`, in `rs_impl_doubt`: `Index.mentioning` (`index.blood:475`) walks all files,
+  externals included, and binary-searches each for the name, then asks which of those have generating macros.
+- ruff: `File.mentions` is the largest self time (16%); 70% of it comes through `mentioning` from here and 27% from
+  `rust_written` (`rust_check.blood:570`) under the same function.
+  `rs_impl_doubt` inclusive: ruff 20%, tokio 9%, diesel 8%. It grows with files x types.
+- On aws-emulator `File.mentions` is 18% self.
+- `made_near` caches the result per type, but in each worker's own tables.
+- Change: walk the files that have generating macros (`facts.makers`, as `rust_written` already does) and test
+  those for the name. Answers: should not; what gets asked for while loading could differ, so run
+  `tests/same_answers.py`.
+- Two more loops over all files to look at: `rust_no_crate` (`rust_check.blood:385`, not cached), `rs_also`
+  (`rust_solve.blood:72`, once per worker).
 
-### 5. A large part of `open` for Go workspaces may be `go.work` (not measured apart)
-- `engine/proj/scan.blood:125` `go_kin`, called for every `go.mod` (`:191`), reads `go.work` and then the
-  `go.mod` of every module it uses: O(M*U) file reads and parses.
-- kubernetes: 41 `go.mod` files, 35 `use` lines, 115 KB of `go.mod` in all. So about 1,400 reads and roughly 4 MB
-  parsed per open. This is an estimate of milliseconds to tens of milliseconds: **likely small** beside 1.9 s.
-- Change: read `go.work` and the used modules once per workspace file. Category: duplicated work. Answers: no.
+### 5. Python: the text of a name is found by searching every module
+- `engine/pyt/ck.blood:368` `Ck.nm`: a map lookup, else all symbols, else **all AST nodes of all modules**
+  (`:377-400`). A name that is not found returns "?" and is not remembered.
+- cpython: 34% self, 38% inclusive; 89% of it from `Ck.special` (`pyt/class.blood:905`), which `inst_member`
+  calls for a missing attribute only to see whether the name is `__x__`.
+- Change: remember which hashes are dunder names where texts are known, or cache the miss until a module is added.
+- Answers: no, if the cache is dropped when a module is added.
 
-### 6. `check` in parallel repeats work (measured, weakly)
-- CPU of parallel `check` over the one-thread sweep: ruff +35%, cpython +16%, tokio +14%; rust-analyzer -7%,
-  django -4%. The sweep also polls hovers, and its batches differ, so this is a hint and not a number to
-  build on. Compare `--performance efficient` with `balanced` on a quiet machine.
-- `engine/pyt/run.blood:5`: every Python batch makes a new `Ck`. Same remedy and caution as item 3.
+### 6. Data files: `$ref` targets
+- `engine/plain/data_known.blood:81` computes `has_inner_id` (`:101`) for every local `$ref`, although it is only
+  used when the target is missing. It walks all ancestors and searches each map for `$id` and `id` with
+  `DtTree.get_in` (`data_tree.blood:118`, a linear search).
+- kubernetes `check` (with GOROOT): `get_in` 42% of samples, 63% of those from `has_inner_id`, 36% from `pointer`
+  (`data_schema.blood:140`). Its large OpenAPI files make it quadratic.
+- Change: `let sure = to is .None && known && !odd && !has_inner_id(..)`; later a key index for large maps.
+- Answers: no.
 
-### 7. `go_config` tries up to some thousands of build configurations (read, not measured)
-- `engine/sem/go.blood:317`: five nested loops (odd x tag sets x cgo x OS x arch), each building a `GoCfg`
-  with a fresh `tags.clone()` and running `go_builds` over the condition. It returns at once for files with
-  neither a `//go:build` line nor a platform suffix, and at the first fit otherwise, so the full product is
-  only paid for files that no configuration builds.
-- Change: build the `GoCfg` once and overwrite os/arch; keep the result per (suffix, condition). Categories:
-  allocations, duplicated work. Answers: no. Worth: unknown, expect little.
+### 7. Java: types are copied wherever they go
+- guava: `_tlv_get_addr` (the runtime's per-thread allocator) 15% self; allocator, copy, drop and refcount 36%
+  in all (drops 17%, clones 14%, growth 5%). Own functions above them: `java_choose` 3.8%, `java_params_of`
+  3.7% (`sem/java.blood:1450`, `out.clone()` from its cache), `java_binds`, `java_result`, `java_bounds`.
+- Change: hand out views from `psigs` and friends, or keep parameter lists as the interned `JTy` ids that
+  `sem/java_ty.blood` already has. Answers: no.
 
-### 8. A copy of source and tokens for every Go file checked (read, not measured)
-- `engine/goc/decl.blood:375`: `d.src.clone()` and `d.toks[0..d.main].to_vec()` into a `Unit`. It is one
-  `memcpy` of each per file, linear in the file, beside a parse of the same file. Likely under 1%.
-- Change: let `Unit` hold views, if Blood's regions allow it. Category: allocations. Answers: no.
+### 8. Go in `serve`: the imports are followed again in small steps
+- `engine/api.blood:638` `follow` makes a new `Q` for each run of 64 files, and `serve` calls it for each step of at
+  most 24. What `go_dir` found (`engine/sem/go.blood:465`, `go.dirs`) is lost with the `Q`.
+- `serve` on kubernetes, sampled until all was checked (24 CPU s against 9-10 for `check`): `go_follow` 39%
+  inclusive, 8% self; `go_dir` 18%. In the profile of `check` it does not show.
+- Change: keep `go_dir`'s answers in the workspace until files or modules change. Category: duplicated work.
+  Answers: no, if dropped on changes.
+- Seen on the way: `follow` marks a file it only skimmed (`all` false) as followed, so a later step that checks it
+  does not follow it in full. `check` asks for all at once. Worth a case in `tests/same_alone.py`.
 
-### 9. Looked at and not worth it
-- `Gc.init_cycles` (`engine/goc/decl.blood:757`) is quadratic in package-level variables and constants that
-  depend on each other (a search from each, then a scan of all tokens per error). It returns at once without
-  such dependencies. Only a generated file with thousands of chained initialisers would feel it.
-- Cloning `c.diags` in `Gc.forget` (`decl.blood:532`) happens only when a type is part of a cycle.
+### 9. `serve` checks the workspace on one core
+- `cli/app/lsp.blood:453` `sweep`: `share` is 1 unless `performance = instant` (`:476`).
+- All checked, `serve` against `check`, wall: ruff 17.3 / 5.5 s, rust-analyzer 13.0 / 4.5, kubernetes 11.1 / 3.1,
+  diesel 9.1 / 4.6, cpython 6.3 / 1.5. It uses less memory (cpython 147 against 566 MB).
+- Change: a `share` of 2 to 4 in `balanced`, after items 3, 4 and 8. Answers: should not; the order of checking
+  changes, which `tests/same_answers.py` is for.
+
+### 10. Rust: allocation and hashing
+- Allocator, copy, drop: ruff 14%, diesel 20%, tokio 22%; of it growth 7-11%, mostly under `rs_try_impl`,
+  `RTab.sub_in`, `rs_impls`, `chain` (item 4), `rust_in_now` and `rust_parent_now` (string copies, `Vec<u32>`
+  copies). Map probes (`std.seek`) 11-14% more.
+- Change: `with_capacity` or a reused buffer in `sub_in` and `rs_try_impl`; `region` arenas for the tables of one
+  body would at most save the drop and free share (4-6%). Do 3 and 4 first. Answers: no.
+
+### Arenas, interning, SIMD: the judgement
+- **SIMD**: not now. Lexing and parsing are under 1% of a Rust or Java check, 3% of kubernetes', 4% of its `serve`.
+  `std.bytes.find_byte` (SIMD) is already used for comments and `go_follow`.
+- **Interning**: names are hashes already (`syn/lex.blood:154`), Java types are interned per worker. The one place
+  where it pays is item 7.
+- **Arenas**: only for the drop and free share of items 7 and 10; std has `region` and `std.arena.Arena`.
+- **Duplicated work** is where nearly everything is: items 1 to 6 and 8.
+
+### Smaller, or not seen in any profile
+- **Opening** parses all before the first answer (`api.blood:411`): 1.9 s of kubernetes' 2.0 s first cold hover,
+  0.32 s with the parse snapshot. On giant trees it is 1.5 to 3.7 s (above).
+- `go_kin` O(M*U) (`proj/scan.blood:125`), about 1,400 `go.mod` reads on kubernetes: not in any sample of note.
+- `go_config`'s five loops (`sem/go.blood:317`), the `Unit` copy (`goc/decl.blood:375`), `Gc.init_cycles`
+  (`:757`), the `c.diags` clone (`:532`): none shows among the top functions of any profile.
+
+## `blood lint` against the profiles
+
+136 findings are about speed (`clone_in_loop` 41, `needless_clone` 60, `while_push_grow` 30, the rest 5). 18 are
+in a function with 0.3% of self samples or more in one of the profiles, all of them `while_push_grow` in Java:
+
+| function (`engine/sem/java.blood`) | lines | guava self / inclusive |
+|---|---|---|
+| `java_binds` | 2018, 2046, 2093, 2106, 2171, 2211, 2214, 2225, 2228 | 1.3% / 41% |
+| `java_type_at` | 3834 | 0.9% / 7% |
+| `java_want` | 2419-2520 (6 places) | 0.6% / 37% |
+| `java_file_has_lombok`, `java_imports` (`java_ty.blood:764`) | 898, 764 | 0.3% |
+
+They are inside item 7's growth share (5% of guava in all), so worth little alone. The other 118 are in functions
+that do not show (many in the C, Objective-C and Swift code, which was not profiled). No `clone_in_loop` or
+`needless_clone` is in a hot function: **the expensive copies are ones lint does not see** (`Vec<Ty>` out of a
+cache, `base_of`, `chain`).
 
 ## Allocations
 
-Counted with a `malloc` interposer (`DYLD_INSERT_LIBRARIES`) over `check`; the binary uses the system
-`malloc`. Bytes are the sum of what was asked for, `realloc` included, without GOROOT or a JDK.
+A first count with a `malloc` interposer showed few calls, under a million per repository. **That count was
+misleading**: Blood's runtime has its own allocator on top of `malloc` (`std.rt.cache_take`, `slab_holds`), so most
+allocations never reach it. The profile shares above are the measure. No count of Blood's own allocations was
+taken (`blood profile --alloc` was not tried).
 
-| repository | allocations | of them realloc | bytes asked |
-|---|---|---|---|
-| requests | 18,701 | 4,811 | 93 MB |
-| lo | 8,545 | 2,872 | 105 MB |
-| skylib | 58,092 | 5,443 | 67 MB |
-| commons-lang | 73,295 | 10,898 | 247 MB |
-| hugo | 48,113 | 15,196 | 337 MB |
-| prometheus | 51,304 | 15,774 | 675 MB |
-| ripgrep | 125,217 | 68,125 | 618 MB |
-| guava | 504,416 | 58,047 | 1.1 GB |
-| tokio | 467,137 | 292,989 | 2.5 GB |
-
-These are few calls: under a million in runs of seconds of CPU, so the **number** of allocations does not
-look like the cost, and arenas or interning should not be started on that ground. tokio and ripgrep stand
-out: over half their calls are `realloc`, and tokio asks for 2.5 GB with a peak of 225 MB. Growing vectors
-without `with_capacity` (std has it) in Rust checking is the thing to find in a profile.
-
-What is there already: names are 32-bit hashes (`engine/syn/lex.blood:154`, FNV-1a), per-worker `Scratch` for
-parsing (`engine/syn/parser.blood:320`), Java types are interned per worker (`engine/sem/java_ty.blood:151`), and
-std has `std.arena.Arena`, `region`, SIMD and `memchr`-like scans.
-
-## `blood lint`
-
-No result was available when this was written, so no finding is matched against hot code. To do: run it
-once, list what falls in the functions a profile shows, count the rest.
-
-## Next, when the machine is free
-
-1. `blood build app.main --symbols -o build/sym`, then `sample <pid>` on: `check` of ruff, diesel, tokio
-   (item 3), `serve` of kubernetes to the end (item 2), `check` of cpython and guava. None has been sampled.
-2. Allocation sites of tokio (the interposer can record backtraces; it needs the symbols).
-3. Repeat the table with wall times on a quiet machine, all with toolchains set, and guava with the JDK.
+## Still to do
+- Repeat the wall times on a quiet machine.
+- cpython's missing reuse (item 1), and why kubernetes' `serve` costs twice `check` beyond `follow`.
+- openjdk-jdk, once it no longer crashes; the giant trees that were not reached.
 
 ## Seen on the way (correctness, not speed)
 
