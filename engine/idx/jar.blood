@@ -9,6 +9,8 @@ pub struct Jar {
     /// Its top-level classes: `class_key`, and the position in `dir`.
     pub tops: Vec<(u64, u32)>
     base: u64
+    /// The runtime image its classes are in, for a module that is no file of its own.
+    image: str = ""
 }
 
 @derive(Copy)
@@ -59,6 +61,106 @@ pub fn Jar.open(path: str) -> Option<Jar> needs { std.sys.Fs } {
     .Some(j)
 }
 
+/// `lib/modules` of a JDK, one file with the resources of all its modules: a header, two tables with an entry for each
+/// resource (the first is for looking one up by its hash, which is not needed to read all), the attributes of each, the
+/// strings these name, and the contents. Since JDK 24 a JDK may come without `jmods/`, and then this is all there is.
+pub struct Image {
+    path: str
+    /// The attributes and the strings.
+    b: Vec<u8>
+    /// Where in `b` the strings begin, and where in the file the contents.
+    strings: u64
+    data: u64
+    /// For each module where in `b` the attributes of its resources are.
+    mods: Map<str, Vec<u32>>
+}
+
+/// Where a resource is: strings of module, directory, name and extension, then offset, size when packed, and size.
+@derive(Copy)
+struct ImageAt { module: u64 = 0, dir: u64 = 0, base: u64 = 0, ext: u64 = 0, off: u64 = 0, packed: u64 = 0, size: u64 = 0 }
+
+/// Reads attributes: a byte with the kind above three bits of length less one, and the value, highest byte first.
+fn ImageAt.read(b: [u8], at: u64) -> ImageAt {
+    let o = ImageAt {}
+    let i = at
+    while i < b.len {
+        let kind = b[i] >> 3
+        let n = (b[i] & 7).to_u64() + 1
+        if kind == 0 || i + n >= b.len { break }
+        let v: u64 = 0
+        for k in i + 1..=i + n { v = v << 8 | b[k].to_u64() }
+        match kind { 1 => o.module = v, 2 => o.dir = v, 3 => o.base = v, 4 => o.ext = v, 5 => o.off = v, 6 => o.packed = v, 7 => o.size = v, _ => {} }
+        i += n + 1
+    }
+    o
+}
+
+fn Image.text(m: Image, at: u64) -> [u8] {
+    let a = m.strings + at
+    let e = a
+    while e < m.b.len() && m.b[e] != 0 { e += 1 }
+    if a >= e { m.b[0..0] } else { m.b[a..e] }
+}
+
+pub fn Image.open(path: str) -> Option<Image> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? return .None
+    let st = std.sys.Fs.stat(real) ?? return .None
+    let h = read_at(path, 0, 28)
+    // Major version 1; the numbers are in the order of the machine the JDK is for.
+    if h.len() < 28 || le32(h, 0) != 0xCAFEDADA || le32(h, 4) >> 16 != 1 { return .None }
+    let n = le32(h, 16)
+    let (attrs, strings) = (le32(h, 20), le32(h, 24))
+    let data = 28 + 8 * n + attrs + strings
+    if data > st.len || data > 256000000 { return .None }
+    let all = read_at(path, 28 + 4 * n, data - 28 - 4 * n)
+    if all.len() + 28 + 4 * n != data { return .None }
+    let m = Image { path: path.clone(), b: all, strings: 4 * n + attrs, data, mods: Map.new() }
+    let of: Map<u64, u64> = Map.new()
+    let by: Vec<(u64, Vec<u32>)> = []
+    let end = m.strings
+    for i in 0..n {
+        let at = 4 * n + le32(m.b, 4 * i)
+        if at >= end { return .None }
+        let k = ImageAt.read(m.b[0..end], at).module
+        if of.lookup(k) is .Some(w) { by[w].1.push(at.to_u32()) } else { of.insert(k, by.len()); by.push((k, [at.to_u32()])) }
+    }
+    for e in move by { let (k, v) = move e; let name = std.text.from_utf8_lossy(m.text(k)); m.mods.insert(name, v) }
+    .Some(m)
+}
+
+/// The classes of module `name` as a jar, whose path is what the module's own file would be called.
+pub fn Image.jar(m: Image, name: str) -> Option<Jar> {
+    let at = m.mods.lookup_str(name) ?? return .None
+    let j = Jar { path: "${m.path}/$name.jmod", dir: Map.new(), tops: [], base: 0, image: m.path.clone() }
+    for a in at {
+        let l = ImageAt.read(m.b[0..m.strings], a.to_u64())
+        if !std.bytes.eq(m.text(l.ext), b"class") { continue }
+        let nm = std.text.from_utf8_lossy(m.text(l.base))
+        if l.dir != 0 { let d = std.text.from_utf8_lossy(m.text(l.dir)); nm = "$d/$nm" }
+        let i = j.dir.len()
+        if top_class(std.bytes.of_str(nm)) is .Some(k) { j.tops.push((k, i.to_u32())) }
+        j.dir.insert(nm, JarEntry { off: m.data + l.off, csize: l.packed.to_u32(), size: l.size.to_u32(), method: 0 })
+    }
+    .Some(j)
+}
+
+/// Why the classes of this image cannot be used, "" when they can. A program's own runtime may lack modules, and what is
+/// not in it is not wrong for that.
+pub fn Image.lacks(m: Image, mods: [str]) -> str needs { std.sys.Fs } {
+    for n in mods { if n.starts_with("java.") && !m.mods.contains(n) { return "it is a runtime without $n" } }
+    let j = m.jar("java.base") ?? return "it has no java.base"
+    let b = j.bytes("java/lang/Object")
+    if b.len() < 4 || b[0] != 0xCA || b[1] != 0xFE { "its classes are packed in a way that is not read here (jlink --compress)" } else { "" }
+}
+
+/// A resource of an image as it was: packed ones have a header of 29 bytes, with a mark, both sizes and the packer.
+priv fn unpack(b: Vec<u8>, size: u64) -> Vec<u8> {
+    // zlib: two bytes of its own, then a deflate stream.
+    if b.len() < 31 || le32(b, 0) != 0xCAFEFAFA || le32(b, 12) != size || b[28] != 1 || b[29] & 15 != 8 { return [] }
+    let r = try std.compress.deflate.inflate_consumed(b[31..], std.compress.deflate.Options { max_out: size, size_hint: size }, std.compress.deflate.WINDOW)
+    if move r is .Ok(x) { x.bytes } else { [] }
+}
+
 /// The key of the top-level class at `/`-separated `path`; none for a nested class or an info file.
 fn top_class(path: [u8]) -> Option<u64> {
     let c = path.len
@@ -84,6 +186,10 @@ fn read_at(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
 fn Jar.bytes(j: Jar, name: str) -> Vec<u8> needs { std.sys.Fs } {
     let e = j.dir.lookup_str(name) ?? return []
     if e.csize > 16000000 || e.size > 64000000 { return [] }
+    if j.image != "" {
+        let raw = read_at(j.image, e.off, if e.csize > 0 { e.csize } else { e.size }.to_u64())
+        return if e.csize > 0 { unpack(raw, e.size.to_u64()) } else { raw }
+    }
     // The local header repeats the name with its own extra length.
     let raw = read_at(j.path, e.off, 30)
     if raw.len() < 30 { return [] }
