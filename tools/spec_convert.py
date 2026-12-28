@@ -1,14 +1,26 @@
 """Throwaway, to be deleted when all languages are converted. spec_convert.py LANG OUTDIR, from the top of the repository: once: spec directories to tests (engine/spec/LANG_*_tests.blood), grouped by the first word of the rule. Says what it leaves."""
 import collections, json, os, re, sys
 lang, out = sys.argv[1], sys.argv[2]; top = "tests/spec/" + lang
-FN = {"go": "go_case", "starlark": "star_case", "rust": "rust_case", "java": "java_case", "python": "py_case"}[lang]
+FN = {
+    "go": "go_case", "starlark": "star_case", "rust": "rust_case",
+    "java": "java_case", "python": "py_case",
+    "c": "c_case", "cpp": "cpp_case", "objc": "objc_case", "swift": "swift_case",
+}[lang]
 BCR = {}
 for part in ("\n" + open("tests/spec/bcr.txt").read()).split("\n== ")[1:]:
     n, _, t = part.partition("\n"); BCR[n] = t
 ENDS = (".go", ".py", ".pyi", ".rs", ".java", ".c", ".h", ".cpp", ".hpp", ".m", ".mm", ".swift", ".bzl", ".scl", ".bazel", ".tf", ".tofu", ".tfvars", ".hcl", ".md", ".yaml", ".yml", ".tpl", ".json", ".jsonc", ".toml", ".sh", ".bash", ".bats", "BUILD", "WORKSPACE")
+def java_package(top, d):
+    for base, _, files in os.walk(d):
+        for f in files:
+            if f.endswith(".java"):
+                m = re.search(r"^package ([\w.]+);", open(os.path.join(base, f), encoding="utf-8", errors="replace").read(), re.M)
+                return bool(m) and os.path.relpath(base, top).replace(os.sep, ".") == m[1]
+    return False
 def projects(t):
     names = sorted(os.listdir(t))
     if any(n.endswith(ENDS) or n in ("Cargo.toml", "go.mod", "src") for n in names if n != "verify.py"): return [t]
+    if any(java_package(t, os.path.join(t, n)) for n in names if os.path.isdir(os.path.join(t, n))): return [t]
     return [p for n in names if os.path.isdir(os.path.join(t, n)) for p in projects(os.path.join(t, n))]
 def lit(s):
     if "\n" not in s and '"' not in s and "\\" not in s and "$" not in s: return '"%s"' % s
