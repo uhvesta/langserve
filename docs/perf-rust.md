@@ -39,8 +39,15 @@ instructions do not.
 | 9 | 2494 | 1148 | 396 | 147 | 45 to 49 | 2.55 GiB |
 | 10 | 2160 | 1155 | 409 | 201 | 37 to 42 | 2.18 GiB |
 
-The profiler ran for 150 s of the last row and only for some seconds of the others, so its CPU and wall time
-are too high. That is 12 CPU s per million lines, as in the smaller sets: nothing is known to grow any more.
+Without a profiler, on a machine with a load of about 20, and with the rules of 2427b043 (96 errors) in both:
+
+| | G instructions | G cycles | CPU s | wall s | memory |
+|---|---|---|---|---|---|
+| without 6 to 10 and what came after | 7754 | 3451 | 1195 | 188 | 4.66 GiB |
+| with | 2152 | 1022 | 355 | 88 | 2.63 GiB |
+
+The profiler ran for 150 s of the last row of the first table and only for some seconds of the others, so its CPU and wall time
+are too high. That is 11 CPU s per million lines, as in the smaller sets: nothing is known to grow any more.
 The main thread is in the parallel check for 88% of the time, in loading and the survey after it for 8%.
 
 ## What was wrong
