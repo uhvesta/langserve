@@ -345,3 +345,32 @@ taken (`blood profile --alloc` was not tried).
   (`hugo/cache/dynacache/dynacache_test.go:173`, `prometheus/promql/engine.go:1183`) end in `panic(...)`.
 - Other reports on repositories that build, not examined (some trees hold deliberately broken fixtures):
   ruff 7391 errors, cpython 334, kubernetes 55 (without GOROOT), guava 53, hugo 5 and prometheus 5 (with).
+
+## Design: answers before the project is read
+What `serve` does today: `initialize` is answered, then everything is found, parsed and entered into the index, and
+only then does the next message get its turn. On kubernetes that is about two seconds.
+
+The rule (docs/working.md): never an answer that is taken back; "not known yet" is allowed. So an answer may be given
+early only if nothing that is still unread can change it.
+
+1. **What follows from the text of one file** (done, `cli/app/early.blood`): outline, folding, selection. The project
+   is read on the side by one task, and a second, empty server that knows only the open files answers these. All other
+   messages wait in their order and are handled as before.
+2. **The index is made in parallel** (done, `Index.put_all`): files are entered one after the other, which gives them
+   their numbers, and then each table is filled by a task of its own, over all files in order. Rows and chains come
+   out as they did one by one.
+3. **Hover and definition inside of one file** (not done). A local variable, a parameter, a name that the file itself
+   declares: right as soon as the file is parsed in some languages, but not in all. In Go a file of the same package
+   can declare the type, in Rust a macro or a glob import from elsewhere can come first, in Python a base class can
+   have the attribute. It needs a query that knows what it relied on: every look at the whole index
+   (`Index.named`, `mentioning`, loops over all files) would have to count as a gap while files are missing, as
+   `Q.want` does for files that can be loaded, and an answer with a gap would wait. About a hundred places do such a look;
+   one that is forgotten gives a wrong answer that is later taken back. Until each of them goes through one function
+   that notes the gap, hover waits for the project.
+4. **Order of reading** (only worth it after 3): the open file, its directory and what it imports first.
+
+**The background check on all cores** is not in (branch work/perf-fix-serve). Three runs each on a machine that was busy
+otherwise, one core against all: everything is checked in about half the time (cpython 13.0 to 5.7 s, guava 28.1 to 15.2 s,
+hugo 4.2 to 2.5 s) with no more processor time, but hover waits longer meanwhile: the median goes from 5 to 14, 10 to 14
+and 9 to 15 ms, the slowest twentieth from 51 to 100, 108 to 156 and 83 to 131 ms. Letting a message cut in after 10 ms of
+a file instead of 30 did not help. It needs a core that is kept free for whoever asks.
