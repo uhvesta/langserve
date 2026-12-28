@@ -58,3 +58,13 @@ pub fn many(_: Short<u8, u8>) {} // ERROR takes 1 generic argument
 pub fn in_bound<T: Into<Def<u8>>>(t: T) -> Def<u8> {
     t.into()
 }
+// A constant parameter may have a default as a type may.
+pub struct Arena<const ALIGN: usize = 1>;
+pub struct Both<T = u8, const N: usize = { 1 + 1 }>(pub [T; N]);
+pub struct Half<const N: usize, const M: usize = 2>(pub [[u8; N]; M]);
+pub struct Need<const N: usize>(pub [u8; N]);
+pub fn left_out(_: &Arena, _: &Both, _: &Both<u16>, _: Half<3>, _: &Arena<8>) -> Option<Arena> {
+    None
+}
+pub fn not_left_out(_: &Need) {} // ERROR missing generics
+pub fn nor_this(_: &Half) {} // ERROR missing generics
