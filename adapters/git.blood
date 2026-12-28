@@ -1,0 +1,182 @@
+/// What git says about two states of a checkout. Nothing is written to it, and nothing fetched.
+namespace adapters
+
+/// A change to look at: laid over the working tree, `now` gives the state that is asked about, and laid
+/// over that, `base` the one it is compared with.
+pub struct Against {
+    pub base: langserve.Asof = langserve.Asof.new()
+    pub now: langserve.Asof = langserve.Asof.new()
+    /// The paths of `base` that have another one now, base first.
+    pub moved: Vec<(str, str)> = []
+    /// The commit of the base, and the one asked about; empty for the working tree.
+    pub commit: str = "", pub head: str = ""
+    /// Paths whose contents this clone does not have.
+    pub missing: Vec<str> = []
+}
+
+/// Runs git in `root`, with the file `from` as its input when there is one.
+priv fn git(root: str, args: [str], from: str = "") -> Result<Vec<u8>, str> needs { std.sys.Process, std.sys.Env } {
+    let c = std.sys.command(if from == "" { "git" } else { "/bin/sh" })
+    if from != "" { for a in ["-c", "exec git \"$@\" < \"$0\"", from.clone()] { c.args.push(a.clone()) } }
+    for a in ["--no-optional-locks", "-C", root.clone(), "-c", "core.quotepath=off", "-c", "core.fsmonitor=false"] { c.args.push(a.clone()) }
+    for a in args { c.args.push(a.clone()) }
+    c.env = .Some(env_with(["GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]))
+    c.timeout_ns = 120000000000
+    let got: Option<Vec<std.sys.BytesOutput>> = try std.sys.run_capture_batch([c], 1)
+    for o in got ?? [] {
+        if o.status is std.sys.Exit.Code { code: 0 } && !o.timed_out { return if o.truncated { .Err("git ${args[0]} said more than can be taken in") } else { .Ok(o.stdout.clone()) } }
+        let e = one_line(std.text.from_utf8_lossy(o.stderr))
+        return .Err(if e == "" { "git ${args[0]} failed" } else { e })
+    }
+    .Err("git could not be started")
+}
+
+/// The pieces of `b` between bytes 0.
+priv fn pieces(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len { let e = std.bytes.find_byte(b, i, b.len, 0); out.push(std.text.from_utf8_lossy(b[i..e])); i = e + 1 }
+    out
+}
+
+/// One file of `git diff --raw`: mode and contents before and after, and its paths.
+priv struct RawDiff { mode: str, old: str, now_mode: str, new: str, was: str, path: str }
+
+/// What `args`, commits or nothing, make `git diff` say. Paths are absolute.
+priv fn raw_diff(root: str, args: [str], renames: bool) -> Result<Vec<RawDiff>, str> needs { std.sys.Process, std.sys.Env } {
+    let all: Vec<str> = ["diff", "--raw", "-z", "--no-abbrev", "--relative", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", if renames { "-M50%" } else { "--no-renames" }]
+    for a in args { all.push(a.clone()) }
+    all.push("--")
+    let ps = match git(root, all) { .Ok(b) => pieces(b), .Err(e) => return .Err(e) }
+    let out: Vec<RawDiff> = []
+    let i: u64 = 0
+    while i + 1 < ps.len() {
+        // `:100644 100644 <old> <new> M`, a path, and for a rename another.
+        let w = std.text.split(ps[i], " ")
+        if w.len() < 5 || !w[0].starts_with(":") { return .Err("git diff --raw said '${ps[i]}'") }
+        let two = w[4].starts_with("R") || w[4].starts_with("C")
+        let was = "$root/${ps[i + 1]}"
+        let path = if two && i + 2 < ps.len() { "$root/${ps[i + 2]}" } else { was.clone() }
+        i += if two { 3 } else { 2 }
+        if w[0] == ":160000" || w[1] == "160000" { continue }
+        out.push(RawDiff { mode: w[0][1..].clone(), now_mode: w[1].clone(), old: w[2].clone(), new: w[3].clone(), was, path })
+    }
+    .Ok(out)
+}
+
+/// Contents that nothing here reads: only that they are there matters.
+priv fn media(path: str) -> bool {
+    for e in [".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".xz", ".bz2", ".7z", ".woff", ".woff2", ".ttf", ".otf", ".mp4", ".mp3", ".wav", ".webp", ".so", ".dylib", ".exe", ".dll", ".wasm", ".bin", ".onnx"] { if path.ends_with(e) { return true } }
+    false
+}
+
+priv const LINK: str = "120000"
+
+/// A file that is laid over: its path, mode and contents by git's name for them, `""` when it is not there.
+priv struct Laid { path: str, mode: str, oid: str }
+
+/// Puts the contents of `all` where they can be read, and lays them into `at`.
+priv fn lay(root: str, all: Vec<Laid>, mut at: langserve.Asof, mut missing: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let store = "${langserve.cache_root()}/blobs"
+    let ask = ""
+    let asked: Set<str> = Set.new()
+    for l in all {
+        if l.oid == "" || media(l.path) || asked.contains(l.oid) { continue }
+        if std.sys.Fs.exists(blob_at(store, l.oid)) ?? false { continue }
+        asked.insert(l.oid.clone())
+        ask.push("${l.oid}\n")
+    }
+    if ask != "" {
+        if (try std.sys.Fs.make_dir_all(store)).is_err() { return .Some("cannot write to $store") }
+        let list = "$store/ask-${std.sys.Process.pid()}"
+        if (try std.sys.Fs.write_atomic(list, std.bytes.of_str(ask))).is_err() { return .Some("cannot write to $store") }
+        let got = git(root, ["cat-file", "--batch"], list)
+        let _ = try std.sys.Fs.remove(list)
+        let b = match move got { .Ok(b) => b, .Err(e) => return .Some(e) }
+        let made: Set<str> = Set.new()
+        let i: u64 = 0
+        while i < b.len() {
+            // `<oid> blob <size>`, a line end, the contents, a line end; or `<oid> missing`.
+            let e = std.bytes.find_byte(b, i, b.len(), '\n')
+            let w = std.text.split(std.text.from_utf8_lossy(b[i..e]), " ")
+            i = e + 1
+            if w.len() < 3 { continue }
+            let n = std.text.parse_u64(w[2]) ?? return .Some("git cat-file said something else than expected")
+            if i + n > b.len() { return .Some("git cat-file ended too soon") }
+            let to = blob_at(store, w[0])
+            let d = langserve.dir_of(to)
+            if made.insert(d.clone()) { let _ = try std.sys.Fs.make_dir_all(d) }
+            if (try std.sys.Fs.write_atomic(to, b[i..i + n])).is_err() { return .Some("cannot write to $store") }
+            i += n + 1
+        }
+    }
+    let blank = "$store/blank"
+    for l in all {
+        if l.oid == "" { at.lacks(l.path); continue }
+        let to = blob_at(store, l.oid)
+        if media(l.path) {
+            if !(std.sys.Fs.exists(blank) ?? false) { let _ = try std.sys.Fs.make_dir_all(store); let _ = try std.sys.Fs.write_atomic(blank, std.bytes.of_str("")) }
+            at.has(l.path, blank)
+        } else if !(std.sys.Fs.exists(to) ?? false) { missing.push(l.path.clone()); at.lacks(l.path) }
+        else if l.mode == LINK { at.leads(l.path, std.sys.Fs.read_text(to) ?? "") }
+        else { at.has(l.path, to) }
+    }
+    .None
+}
+
+priv fn blob_at(store: str, oid: str) -> str { "$store/${oid[0..2]}/$oid" }
+
+priv fn none(oid: str) -> bool { for i in 0..oid.len() { if oid.byte(i) != '0' { return false } }; true }
+
+priv fn commit_of(root: str, name: str) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    if name.starts_with("-") { return .Err("no such commit: $name") }
+    match git(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$name^{commit}"]) { .Ok(b) => .Ok(std.text.from_utf8_lossy(b).trim()), .Err(_) => .Err("no such commit: $name") }
+}
+
+/// The state that `ask` names, and its base: `X` is the working tree against the commit where it
+/// left X, `A..B` commit B against A, `A...B` against where it left A; `A..` the working tree against A itself.
+pub fn against(root: str, ask: str) -> Result<Against, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let out = Against {}
+    let from = if ask.trim() == "" { "HEAD" } else { ask.trim() }
+    let to = ""
+    let fork = true
+    let three: Option<u64> = try std.text.find(from, "...")
+    let two: Option<u64> = try std.text.find(from, "..")
+    if three is .Some(i) { to = from[i + 3..].clone(); from = from[..i].clone() }
+    else if two is .Some(i) { to = from[i + 2..].clone(); from = from[..i].clone(); fork = false }
+    if from == "" { from = "HEAD" }
+    let a = match commit_of(root, from) { .Ok(c) => c, .Err(e) => return .Err(if git(root, ["rev-parse", "--git-dir"]) is .Err(_) { "$root is not in a git repository" } else { e }) }
+    let b = ""
+    if to != "" { b = match commit_of(root, to) { .Ok(c) => c, .Err(e) => return .Err(e) } }
+    if fork && from != "HEAD" {
+        // Histories without a common commit are compared as they are.
+        if git(root, ["merge-base", a.clone(), if b == "" { "HEAD" } else { b.clone() }]) is .Ok(m) { let t = std.text.from_utf8_lossy(m).trim(); if t != "" { a = t } }
+    }
+    out.commit = a.clone()
+    out.head = b.clone()
+    let under: Vec<Laid> = []
+    let wild: Vec<str> = []
+    let here = match git(root, ["ls-files", "-z", "--others", "--exclude-standard"]) { .Ok(x) => pieces(x), .Err(e) => return .Err(e) }
+    for p in here { if !p.ends_with("/") { wild.push("$root/$p") } }
+    if b != "" {
+        // The commit asked about, over the working tree.
+        let had: Set<str> = Set.new()
+        for d in match raw_diff(root, [b.clone()], false) { .Ok(v) => v, .Err(e) => return .Err(e) } { had.insert(d.path.clone()); under.push(Laid { path: d.path.clone(), mode: d.mode.clone(), oid: if none(d.old) { "" } else { d.old.clone() } }) }
+        for p in wild { if !had.contains(p) { under.push(Laid { path: p.clone(), mode: "", oid: "" }) } }
+        if lay(root, under, mut out.now, mut out.missing) is .Some(e) { return .Err(e) }
+    }
+    let over: Vec<Laid> = []
+    let had: Set<str> = Set.new()
+    let args: Vec<str> = if b == "" { [a.clone()] } else { [a.clone(), b.clone()] }
+    for d in match raw_diff(root, args, true) { .Ok(v) => v, .Err(e) => return .Err(e) } {
+        had.insert(d.was.clone())
+        over.push(Laid { path: d.was.clone(), mode: d.mode.clone(), oid: if none(d.old) { "" } else { d.old.clone() } })
+        if d.path == d.was { continue }
+        had.insert(d.path.clone())
+        over.push(Laid { path: d.path.clone(), mode: "", oid: "" })
+        out.moved.push((d.was.clone(), d.path.clone()))
+    }
+    if b == "" { for p in wild { if !had.contains(p) { over.push(Laid { path: p.clone(), mode: "", oid: "" }) } } }
+    if lay(root, over, mut out.base, mut out.missing) is .Some(e) { return .Err(e) }
+    .Ok(out)
+}
