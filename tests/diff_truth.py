@@ -11,14 +11,18 @@ renames that git tells:
    partner in the base, by file, code and message, and the other way round;
  3 nothing is told twice: no pair of a new and a gone error with the same code and message on a line that git calls unchanged.
 Exits 1 when one does not. `DIFF_KEEP=1` leaves what is kept on, so that `diff` starts from the results of the check before.
+`DIFF_HALF=N` puts a random half of the files that the last N commits up to each one changed into the checkout of the commit
+before those, which leaves uses without what they use: real errors, which finished commits hardly have. `DIFF_HINTS=1`
+compares hints too.
 `DIFF_RANGE=1` asks for `PARENT..COMMIT` from a third checkout, which stands at the oldest of the commits."""
-import collections, json, os, re, shutil, subprocess, sys, tempfile, time
+import collections, os, random, re, shutil, subprocess, sys, tempfile, time
 
 tool, repo = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 most = int(sys.argv[3]) if len(sys.argv) > 3 else 25
 exts = tuple("." + e.lstrip(".") for e in sys.argv[4:]) or (".go", ".java", ".py", ".pyi", ".rs", ".bzl", ".bazel")
 work = os.path.realpath(tempfile.mkdtemp(prefix="langserve-truth-", dir=os.environ.get("DIFF_WORK")))
 LINE = re.compile(r"^\s*(\S.*?):(\d+):(\d+): (error|warning|info|hint): (.*) \[([^\]]*)\]$")
+half, hints = int(os.environ.get("DIFF_HALF", 0)), os.environ.get("DIFF_HINTS") == "1"
 keep, ranged = os.environ.get("DIFF_KEEP") == "1", os.environ.get("DIFF_RANGE") == "1"
 
 
@@ -31,17 +35,20 @@ def run(root, *a, cache=False):
     t = os.times(); w = time.time()
     r = subprocess.run([tool, *a, "--root", root], capture_output=True, text=True, errors="replace", env=env)
     u = os.times()
-    if r.returncode not in (0, 1) or r.returncode and a[0] == "diff": sys.exit("exit %d of %s in %s: %s %s" % (r.returncode, a, root, r.stdout[-500:], r.stderr[-2000:]))
+    if r.returncode not in (0, 1) or r.returncode and "diff" in a: sys.exit("exit %d of %s in %s: %s %s" % (r.returncode, a, root, r.stdout[-500:], r.stderr[-2000:]))
     return r.stdout, (u.children_user + u.children_system) - (t.children_user + t.children_system), time.time() - w
+
+
+def check(root): return run(root, *(("ask", "diagnostics", "hints=true", "limit=1000000") if hints else ("check",)))
+def diff(root, base, **o): return run(root, *(("ask", "diff", "hints=true", "limit=1000000", "base=" + base) if hints else ("diff", base)), **o)
 
 
 def errors(text): return [(m[1], int(m[2]), int(m[3]), m[6], m[5]) for l in text.split("\n") if (m := LINE.match(l))]
 
 
-def lines_of(a, b, was, now):
+def lines_of(a, b, was, now, at):
     """Which line of `was` in commit a is which of `now` in b, for lines git calls the same."""
-    if was == now and not git("diff", "--no-ext-diff", "--name-only", a, b, "--", now): return lambda l: l
-    hunks = [tuple(int(x) if x else 1 for x in m) for m in re.findall(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", git("diff", "--no-ext-diff", "-U0", "-M50%", a, b, "--", was, now), re.M)]
+    hunks = [tuple(int(x) if x else 1 for x in m) for m in re.findall(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", git("diff", "--no-ext-diff", "-U0", "-M50%", a, *b, "--", was, now, at=at), re.M)]
     def to(l):
         off = 0
         for (o, n, p, m) in hunks:
@@ -64,20 +71,27 @@ def main():
     if ranged: git("checkout", "-q", "--detach", todo[-1], at=work + "/r")
     bad = said = there = 0; cpu = [0.0, 0.0]; walls = [0.0, 0.0]; last = (None, None)
     for c in todo:
-        p = git("rev-parse", c + "^").strip()
-        why = []
-        git("checkout", "-q", "--detach", "-f", c, at=work + "/b"); git("clean", "-qfdx", at=work + "/b")
+        p = git("rev-parse", c + ("~%d" % half if half else "^")).strip()
+        why = []; to = [] if half else [c]
+        git("checkout", "-q", "--detach", "-f", p if half else c, at=work + "/b"); git("clean", "-qfdx", at=work + "/b")
+        if half:
+            rnd = random.Random(c)
+            for l in git("diff", "--name-status", "--no-renames", p, c).split("\n"):
+                f = l.split("\t")
+                if len(f) < 2 or rnd.random() < .5: continue
+                if f[0] == "D": os.remove(work + "/b/" + f[1])
+                else: git("checkout", c, "--", f[1], at=work + "/b"); rnd.random() < .5 and git("reset", "-q", "--", f[1], at=work + "/b")
         if last[0] == c: now = last[1]
         else:
-            o, t, w = run(work + "/b", "check"); cpu[0] += t; walls[0] += w; now = errors(o)
+            o, t, w = check(work + "/b"); cpu[0] += t; walls[0] += w; now = errors(o)
         git("checkout", "-q", "--detach", "-f", p, at=work + "/a"); git("clean", "-qfdx", at=work + "/a")
-        o, t, w = run(work + "/a", "check"); cpu[0] += t; walls[0] += w; was = errors(o); last = (p, was)
-        o, t, w = run(work + "/r", "diff", p + ".." + c) if ranged else run(work + "/b", "diff", p, cache=keep); cpu[1] += t; walls[1] += w
+        o, t, w = check(work + "/a"); cpu[0] += t; walls[0] += w; was = errors(o); last = (None if half else p, was)
+        o, t, w = diff(work + "/r", p + ".." + c) if ranged else diff(work + "/b", p, cache=keep); cpu[1] += t; walls[1] += w
         head, _, rest = o.partition("\n")
         new, _, gone = rest.partition("\ngone\n") if not rest.startswith("gone\n") else ("", "", rest)
         fresh, gone = errors(new), errors(gone)
         names = {}
-        for l in git("diff", "--name-status", "-M50%", p, c).split("\n"):
+        for l in git("diff", "--name-status", "-M50%", p, *to, at=work + "/b").split("\n"):
             f = l.split("\t")
             if f[0].startswith("R"): names[f[1]] = f[2]
         n, a = collections.Counter(now), collections.Counter(was)
@@ -103,7 +117,7 @@ def main():
         for e in fresh: by[key(e, {})].append(e)
         for e in gone:
             for f in by.get(key(e, names), []):
-                if lines_of(p, c, e[0], f[0])(e[1]) == f[1]: why.append("told as new and as gone: %s %s" % (e, f))
+                if lines_of(p, to, e[0], f[0], work + "/b")(e[1]) == f[1]: why.append("told as new and as gone: %s %s" % (e, f))
         if why:
             bad += 1
             print("%s %s" % (c[:12], git("log", "-1", "--format=%s", c).strip()[:80])); [print("   " + x) for x in why[:8]]

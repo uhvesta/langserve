@@ -1,0 +1,353 @@
+/// Which declarations of two states of the files are the same ones, and how they differ: by tokens,
+/// so that layout and comments are told apart from code.
+namespace langserve
+
+@derive(Copy, Eq)
+pub enum DeclHow { Added, Removed, Moved, Renamed, Signature, Body, Layout }
+
+pub fn DeclHow.name(h: DeclHow) -> str {
+    match h { .Added => "added", .Removed => "removed", .Moved => "moved", .Renamed => "renamed", .Signature => "signature changed", .Body => "body changed", .Layout => "only layout or comments" }
+}
+
+pub struct DeclChange {
+    pub what: DeclHow
+    pub kind: str, pub name: str
+    /// What it was called, when it was renamed.
+    pub old_name: str = ""
+    pub was: Option<Whereabouts> = .None, pub now: Option<Whereabouts> = .None
+    /// For a signature: what of it, as `parameter added: b int`.
+    pub how: Vec<str> = []
+    /// How many declarations inside it came or went with it.
+    pub members: u32 = 0
+    pub in_tests: bool = false
+    h: u32 = 0, old_h: u32 = 0
+    /// Its number in each state's file, `NONE` when it is not there, and which of the changed files that is.
+    a: u32 = NONE, b: u32 = NONE, fa: u32 = NONE, fb: u32 = NONE
+}
+
+/// One declaration while it looks for its partner.
+priv struct DeclMark {
+    sym: u32, key: u64
+    /// Hashes of its own tokens: all, those of its header, all but its name.
+    all: u64 = 0, head: u64 = 0, bare: u64 = 0, params: u64 = 0
+    /// Its text as it is written.
+    raw: u64 = 0
+    met: bool = false
+}
+
+priv struct DeclMarks { ds: Vec<DeclMark>, toks: Vec<Tok>, imports: u64 = 0 }
+
+/// The text of `at..end` with each run of blanks as one.
+fn squeezed(src: [u8], at: u32, end: u32) -> str {
+    let o: Vec<u8> = []
+    let e = if end.to_u64() < src.len { end.to_u64() } else { src.len }
+    for i in at.to_u64()..e { let c = src[i]; if c > ' ' { o.push(c) } else if o.len() > 0 && o[o.len() - 1] != ' ' { o.push(' ') } }
+    let s = std.text.from_utf8_lossy(o).trim()
+    if s.len() > 200 { "${s[0..std.text.floor_char_boundary(s, 200)]}..." } else { s }
+}
+
+priv fn kind_class(k: u8) -> u64 { if is_callable(k) { 1 } else if is_type_kind(k) { 2 } else if k == K_FIELD || k == K_VAR || k == K_CONST { 3 } else { k.to_u64() } }
+
+/// Whether a token is a comment to a reader: a string that is a statement, as Python's documentation.
+priv fn says(lang: Lang, toks: [Tok], i: u64) -> bool {
+    (lang is .Python || lang is .Starlark) && toks[i].kind == T_STR && toks[i].flags & F_BOL != 0 && (i + 1 >= toks.len || toks[i + 1].flags & F_BOL != 0 || toks[i + 1].kind == T_EOF)
+}
+
+@overflow(wrap)
+priv fn stir(h: u64, x: u64) -> u64 { std.hash.mix64(h * 31 + x) }
+
+priv fn decls_of(f: File, src: [u8], lang: Lang) -> DeclMarks {
+    let toks: Vec<Tok> = []
+    if src.len == 0 { return DeclMarks { ds: [], toks } }
+    lex(lang, src, mut toks)
+    let inner = inner_syms(f)
+    // Outer ones first, so that each token ends up with the innermost.
+    let order: Vec<u32> = []
+    for i in 0..f.syms.len() { let y = f.syms[i]; if !inner[i] && y.flags & S_LOCAL == 0 && y.name.len > 0 && y.end > y.start { order.push(i.to_u32()) } }
+    let syms: Vec<Sym> = f.syms
+    order.sort_by { a, b => let x = syms[a.to_u64()]; let y = syms[b.to_u64()]; if x.start != y.start { x.start.cmp(y.start) } else if x.end != y.end { y.end.cmp(x.end) } else { a.cmp(b) } }
+    let owner: Vec<u32> = Vec.filled<u32>(toks.len(), NONE)
+    let out: Vec<DeclMark> = []
+    // Names that share a declaration, as `var a, b int`, have the same tokens.
+    let twin: Vec<u32> = []
+    for i in order {
+        let y = f.syms[i.to_u64()]
+        let n = out.len()
+        let last = twin.len()
+        let same = NONE
+        if last > 0 { let z = f.syms[out[last - 1].sym.to_u64()]; if z.start == y.start && z.end == y.end { same = twin[last - 1] } }
+        if same == NONE {
+            let k = tok_from(toks, y.start)
+            while k < toks.len() && toks[k].at < y.end { owner[k] = n.to_u32(); k += 1 }
+            same = n.to_u32()
+        }
+        twin.push(same)
+        let up = if y.own != 0 { y.own.to_u64() } else if y.parent != NONE { f.syms[y.parent.to_u64()].h.to_u64() } else { 0 }
+        // Rust has several blocks for one type.
+        let key = stir(stir(kind_class(y.kind), up), y.h.to_u64())
+        if y.kind == K_IMPL { key = stir(key, std.hash.wyhash(std.bytes.of_str(squeezed(src, y.start, y.head)), 3)) }
+        out.push(DeclMark { sym: i, key })
+    }
+    let gaps: u64 = 0
+    for k in 0..toks.len() {
+        let t = toks[k]
+        if t.kind == T_EOF || says(lang, toks, k) { continue }
+        let th = if t.kind == T_IDENT { t.h.to_u64() } else { std.hash.wyhash(src[t.at.to_u64()..t.end.to_u64()], 4) }
+        if owner[k] == NONE { gaps = stir(gaps, th); continue }
+        let o = owner[k].to_u64()
+        let y = f.syms[out[o].sym.to_u64()]
+        out[o].all = stir(out[o].all, th)
+        if t.at != y.at { out[o].bare = stir(out[o].bare, th) }
+        if t.at < y.head { out[o].head = stir(out[o].head, th) }
+        if t.at > y.at && t.at < y.head { out[o].params = stir(out[o].params, th) }
+    }
+    for i in 0..out.len() {
+        let y = f.syms[out[i].sym.to_u64()]
+        let o = twin[i].to_u64()
+        if o != i { out[i].all = out[o].all; out[i].bare = out[o].bare; out[i].head = out[o].head; out[i].params = out[o].params }
+        let e = if y.end.to_u64() < src.len { y.end.to_u64() } else { src.len }
+        out[i].raw = std.hash.wyhash(src[y.start.to_u64()..if e > y.start.to_u64() { e } else { y.start.to_u64() }], 5)
+    }
+    DeclMarks { ds: out, toks, imports: gaps }
+}
+
+priv fn DiffFile.spot(d: DiffFile, now: bool, sym: u32) -> Whereabouts {
+    let src: [u8] = if now { d.b_src.view_of() } else { d.a_src.view_of() }
+    let at = if now { d.b.syms[sym.to_u64()].at } else { d.a.syms[sym.to_u64()].at }
+    let ls = line_start(src, at.to_u64())
+    let n: u32 = 0
+    for i in 0..ls { if src[i] == '\n' { n += 1 } }
+    Whereabouts { path: if now { d.now.clone() } else { d.was.clone() }, at, line: n, col: at - ls.to_u32() }
+}
+
+priv fn DiffFile.change(d: DiffFile, i: u32, what: DeclHow, a: u32, b: u32) -> DeclChange {
+    let f: File = if b != NONE { d.b } else { d.a }
+    let y = f.syms[(if b != NONE { b } else { a }).to_u64()]
+    let c = DeclChange { what, kind: kind_name(y.kind), name: titled(f, if b != NONE { b } else { a }), h: y.h, old_h: if a != NONE { d.a.syms[a.to_u64()].h } else { 0 }, a, b, fa: if a != NONE { i } else { NONE }, fb: if b != NONE { i } else { NONE } }
+    c.in_tests = is_test_file(f.lang, if b != NONE { d.now } else { d.was }) || y.flags & S_TEST != 0 && !(f.lang is .Java)
+    if a != NONE { c.was = .Some(d.spot(false, a)) }
+    if b != NONE { c.now = .Some(d.spot(true, b)) }
+    c
+}
+
+/// As a person would write it: with the type a method belongs to.
+fn titled(f: File, i: u32) -> str {
+    let y = f.syms[i.to_u64()]
+    let n = f.qualified(i)
+    if f.lang is .Go && y.kind == K_METHOD && y.parent == NONE { for s in f.syms { if s.h == y.own && is_type_kind(s.kind) { return "${f.str_of(s.name)}.$n" } } }
+    n
+}
+
+/// How the declarations of the changed files differ.
+fn decl_changes(fs: Vec<DiffFile>) -> Vec<DeclChange> {
+    let out: Vec<DeclChange> = []
+    // Those of one state only: file, number, hashes.
+    let (left, fresh): (Vec<(u32, DeclMark)>, Vec<(u32, DeclMark)>) = ([], [])
+    for i in 0..fs.len() {
+        let d = fs[i]
+        let lang = d.lang ?? continue
+        if lang.plain() || lang is .Starlark && !d.now.ends_with(".bzl") && !d.was.ends_with(".bzl") { continue }
+        let a = decls_of(d.a, d.a_src, lang)
+        let b = decls_of(d.b, d.b_src, lang)
+        let by: Map<u64, Vec<u32>> = Map.new()
+        for k in 0..b.ds.len() { by.push_entry(b.ds[k].key, k.to_u32()) }
+        for way in 0..4u32 {
+            for k in 0..a.ds.len() {
+                if a.ds[k].met { continue }
+                for j in by.get_view(a.ds[k].key) ?? continue {
+                    let (x, y) = (a.ds[k].sym, j.to_u64())
+                    if b.ds[y].met { continue }
+                    let fit = match way { 0 => a.ds[k].raw == b.ds[y].raw, 1 => a.ds[k].all == b.ds[y].all, 2 => a.ds[k].params == b.ds[y].params, _ => true }
+                    if !fit { continue }
+                    a.ds[k].met = true
+                    b.ds[y].met = true
+                    if a.ds[k].raw == b.ds[y].raw { break }
+                    let what = if a.ds[k].all == b.ds[y].all { DeclHow.Layout } else { DeclHow.Body }
+                    let parts: Vec<str> = []
+                    if what is .Body { parts = header_changes(lang, d, a.toks, b.toks, x, b.ds[y].sym); if a.ds[k].head != b.ds[y].head && parts.is_empty() && has_body(d.b.syms[b.ds[y].sym.to_u64()].kind) { parts.push("header") } }
+                    if !parts.is_empty() { what = .Signature }
+                    // Text that only a declaration inside it has different is told there.
+                    if what is .Layout && own_raw(d.a, d.a_src, x) == own_raw(d.b, d.b_src, b.ds[y].sym) { break }
+                    let c = d.change(i.to_u32(), what, x, b.ds[y].sym)
+                    c.how = parts
+                    out.push(c)
+                    break
+                }
+            }
+        }
+        let DeclMarks { ds: da, .. } = move a
+        let DeclMarks { ds: db, .. } = move b
+        for x in move da { if !x.met { left.push((i.to_u32(), x)) } }
+        for x in move db { if !x.met { fresh.push((i.to_u32(), x)) } }
+    }
+    // The same text in another place, or under another name.
+    for way in 0..2u32 {
+        let by: Map<u64, Vec<u32>> = Map.new()
+        for k in 0..fresh.len() { if !fresh[k].1.met { by.push_entry(if way == 0 { stir(fresh[k].1.key, fresh[k].1.all) } else { fresh[k].1.bare }, k.to_u32()) } }
+        for k in 0..left.len() {
+            if left[k].1.met { continue }
+            let (fa, sa) = (left[k].0, left[k].1.sym)
+            for j in by.get_view(if way == 0 { stir(left[k].1.key, left[k].1.all) } else { left[k].1.bare }) ?? continue {
+                let j = j.to_u64()
+                if fresh[j].1.met { continue }
+                let (fb, sb) = (fresh[j].0, fresh[j].1.sym)
+                let x = fs[fa.to_u64()].a.syms[sa.to_u64()]
+                let y = fs[fb.to_u64()].b.syms[sb.to_u64()]
+                if way == 1 && (fa != fb || kind_class(x.kind) != kind_class(y.kind) || !has_body(x.kind) || x.own != y.own && !(x.kind == K_CTOR) || !worth(x)) { continue }
+                left[k].1.met = true
+                fresh[j].1.met = true
+                let c = fs[fb.to_u64()].change(fb, if way == 0 { .Moved } else { .Renamed }, NONE, sb)
+                c.a = sa
+                c.fa = fa
+                c.old_h = x.h
+                c.was = .Some(fs[fa.to_u64()].spot(false, sa))
+                if way == 1 { c.old_name = titled(fs[fa.to_u64()].a, sa) }
+                out.push(c)
+                break
+            }
+        }
+    }
+    for part in [true, false] {
+        // Of what came or went whole only the outermost is told.
+        let gone: Map<(u32, u32), u32> = Map.new()
+        for e in if part { left.view_of() } else { fresh.view_of() } {
+            if e.1.met { continue }
+            let f: File = if part { fs[e.0.to_u64()].a } else { fs[e.0.to_u64()].b }
+            let up = f.syms[e.1.sym.to_u64()].parent
+            let top = NONE
+            while up != NONE { if gone.lookup((e.0, up)) is .Some(t) { top = t; break }; up = f.syms[up.to_u64()].parent }
+            if top != NONE { out[top.to_u64()].members += 1; continue }
+            gone.insert((e.0, e.1.sym), out.len().to_u32())
+            out.push(if part { fs[e.0.to_u64()].change(e.0, .Removed, e.1.sym, NONE) } else { fs[e.0.to_u64()].change(e.0, .Added, NONE, e.1.sym) })
+        }
+    }
+    out
+}
+
+/// Short declarations are alike without being the same.
+priv fn worth(y: Sym) -> bool { y.end - y.start > 40 }
+
+fn has_body(k: u8) -> bool { is_callable(k) || is_type_kind(k) }
+
+/// The text of a declaration without what is declared inside it.
+priv fn own_raw(f: File, src: [u8], sym: u32) -> u64 {
+    let y = f.syms[sym.to_u64()]
+    let h: u64 = 7
+    let at = y.start.to_u64()
+    let end = if y.end.to_u64() < src.len { y.end.to_u64() } else { src.len }
+    for i in 0..f.syms.len() {
+        let z = f.syms[i]
+        if z.parent != sym || z.flags & S_LOCAL != 0 || z.start.to_u64() < at || z.end.to_u64() > end { continue }
+        h = stir(h, std.hash.wyhash(src[at..z.start.to_u64()], 6))
+        at = z.end.to_u64()
+    }
+    stir(h, std.hash.wyhash(src[at..end], 6))
+}
+
+/// A header in parts: what comes before the name, its parameters, and what follows them.
+priv struct HeadParts { before: Vec<str>, tparams: str = "", params: Vec<str>, called: bool = false, after: str = "", value: str = "" }
+
+priv fn opens(c: u8) -> bool { c == '(' || c == '[' || c == '{' }
+priv fn shuts(c: u8) -> bool { c == ')' || c == ']' || c == '}' }
+
+priv fn head_of_decl(lang: Lang, src: [u8], toks: Vec<Tok>, y: Sym) -> HeadParts {
+    let h = HeadParts { before: [], params: [] }
+    let to = if has_body(y.kind) && y.kind != K_ALIAS { y.head } else { y.end }
+    let i = tok_from(toks, y.start)
+    while i < toks.len() && toks[i].at < y.at {
+        // Annotations have words that are no modifiers.
+        if toks[i].kind == T_IDENT { h.before.push(std.text.from_utf8_lossy(src[toks[i].at.to_u64()..toks[i].end.to_u64()])) }
+        i += 1
+    }
+    i += 1
+    // `<T>` or `[T any]` before the parameters.
+    let from = if i < toks.len() { toks[i].at } else { to }
+    if is_callable(y.kind) {
+        let d: u64 = 0
+        while i < toks.len() && toks[i].at < to {
+            let c = src[toks[i].at.to_u64()]
+            if toks[i].kind == T_PUNCT && c == '(' && d == 0 { break }
+            if toks[i].kind == T_PUNCT && (opens(c) || c == '<') { d += 1 } else if toks[i].kind == T_PUNCT && (shuts(c) || c == '>') && d > 0 { d -= 1 }
+            i += 1
+        }
+        if i < toks.len() && toks[i].at < to {
+            h.called = true
+            h.tparams = squeezed(src, from, toks[i].at)
+            i += 1
+            let a = if i < toks.len() { toks[i].at } else { to }
+            let d: u64 = 0
+            let angle: u64 = 0
+            while i < toks.len() && toks[i].at < to {
+                let c = src[toks[i].at.to_u64()]
+                if toks[i].kind == T_PUNCT {
+                    if d == 0 && shuts(c) { break }
+                    if opens(c) { d += 1 } else if shuts(c) { d -= 1 }
+                    else if c == '<' && !(lang is .Python) { angle += 1 } else if c == '>' && angle > 0 && src[toks[i].at.to_u64() - 1] != '-' { angle -= 1 }
+                    else if c == ',' && d == 0 && angle == 0 { h.params.push(squeezed(src, a, toks[i].at)); a = toks[i].end }
+                }
+                i += 1
+            }
+            if i < toks.len() { let last = squeezed(src, a, toks[i].at); if last != "" { h.params.push(last) }; from = toks[i].end; i += 1 }
+        }
+    }
+    // Go: `a, b int` is `a int, b int`.
+    if lang is .Go {
+        let ty = ""
+        let k = h.params.len()
+        while k > 0 {
+            k -= 1
+            let p: str = h.params[k].clone()
+            if std.text.find(p, " ") is .Some(i) { ty = p[i..].clone() } else if ty != "" { h.params[k].push(ty) }
+        }
+    }
+    if !has_body(y.kind) {
+        // The value is not of the type.
+        let d: u64 = 0
+        let k = i
+        while k < toks.len() && toks[k].at < to {
+            let c = src[toks[k].at.to_u64()]
+            if toks[k].kind == T_PUNCT { if opens(c) { d += 1 } else if shuts(c) { if d == 0 { break }; d -= 1 } else if c == '=' && d == 0 && toks[k].end - toks[k].at == 1 { break } }
+            k += 1
+        }
+        let mid = if k < toks.len() && toks[k].at < to { toks[k].at } else { to }
+        h.after = squeezed(src, from, mid)
+        h.value = squeezed(src, mid, to)
+        return h
+    }
+    h.after = squeezed(src, from, to)
+    if h.after.ends_with("{") || h.after.ends_with(":") { h.after = h.after[0..h.after.len() - 1].trim() }
+    h
+}
+
+priv const VISIBLE: str = "public protected private pub"
+
+/// What of the header of `x` is another in `y`, in words. Empty when only the body differs.
+priv fn header_changes(lang: Lang, d: DiffFile, ta: Vec<Tok>, tb: Vec<Tok>, x: u32, y: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let (sa, sb) = (d.a.syms[x.to_u64()], d.b.syms[y.to_u64()])
+    let a = head_of_decl(lang, d.a_src, ta, sa)
+    let b = head_of_decl(lang, d.b_src, tb, sb)
+    let see = std.text.split(VISIBLE, " ")
+    let (va, vb) = ([w.clone() for w in a.before if see.contains(w)], [w.clone() for w in b.before if see.contains(w)])
+    if va != vb { out.push("visibility: ${if va.is_empty() { "none" } else { std.text.join(va, " ") }} -> ${if vb.is_empty() { "none" } else { std.text.join(vb, " ") }}") }
+    else if (sa.flags & (S_CRATE | S_VIS_MOD)) != (sb.flags & (S_CRATE | S_VIS_MOD)) && lang is .Rust { out.push("visibility") }
+    for w in a.before { if !b.before.contains(w) && !see.contains(w) { out.push("no longer $w") } }
+    for w in b.before { if !a.before.contains(w) && !see.contains(w) { out.push("now $w") } }
+    if a.tparams != b.tparams { out.push("type parameters: ${a.tparams} -> ${b.tparams}") }
+    // Parameters: those that both have, in order, stay; the rest came, went or changed.
+    if a.params != b.params {
+        let i: u64 = 0
+        let e: u64 = 0
+        while i < a.params.len() && i < b.params.len() && a.params[i] == b.params[i] { i += 1 }
+        while a.params.len() - e > i && b.params.len() - e > i && a.params[a.params.len() - 1 - e] == b.params[b.params.len() - 1 - e] { e += 1 }
+        let (na, nb) = (a.params.len() - e - i, b.params.len() - e - i)
+        if na == nb { for k in i..i + na { if a.params[k] != b.params[k] { out.push("parameter ${k + 1}: ${a.params[k]} -> ${b.params[k]}") } } }
+        else {
+            for k in i..i + na { if !b.params[i..i + nb].to_vec().contains(a.params[k]) { out.push("parameter removed: ${a.params[k]}") } }
+            for k in i..i + nb { if !a.params[i..i + na].to_vec().contains(b.params[k]) { out.push("parameter added: ${b.params[k]}") } }
+        }
+        if out.is_empty() { out.push("parameters in another order") }
+    }
+    if a.after != b.after { out.push("${if is_callable(sa.kind) { "result" } else if is_type_kind(sa.kind) { "what it is made of" } else { "type" }}: ${if a.after == "" { "none" } else { a.after }} -> ${if b.after == "" { "none" } else { b.after }}") }
+    out
+}
