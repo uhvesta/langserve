@@ -18,7 +18,6 @@ pub fn a(list: &mut Vec<W>, out: &mut Vec<u8>) {
                         unsafe { waiter.waker.with_mut(|waker| (*waker).take()) }
                     {
                         out.push(waker);
-                        //       ^ type: u8
                     }
                     if let Some(_) =
                         unsafe { waiter.waker.with_mut(|waker| (*waker).take()) }

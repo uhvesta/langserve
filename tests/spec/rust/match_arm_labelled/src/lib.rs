@@ -33,3 +33,7 @@ pub fn arms(k: K, n: u8) -> u8 {
         }
     }
 }
+#[rustfmt::skip]
+pub fn one_line(k: K) -> u8 {
+    match k { K::A(a) => { a } K::B(b) => unsafe { std::ptr::read(&b) } K::C { x } => { x }.max(1), K::D(d) => { d } K::E(e) => e }
+}
