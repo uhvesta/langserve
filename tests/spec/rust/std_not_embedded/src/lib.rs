@@ -1,4 +1,5 @@
 // The library's less common modules: names that a short description of it leaves out are still there.
+// target: linux
 #![cfg(unix)]
 #![allow(dead_code)]
 use std::os::linux::fs::MetadataExt as _;
