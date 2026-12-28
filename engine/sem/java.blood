@@ -96,6 +96,34 @@ priv fn Q.java_mod_ok(mut q: Q, nm: u32, cm: u32) -> bool {
     ok
 }
 
+/// Whether `file` declares a package that is the JDK's by its name.
+priv fn Q.java_jdk_pkg(q: Q, file: u32) -> bool {
+    let e = q.w.x.files[file.to_u64()]
+    let p = e.file.str_of(e.file.pkg)
+    p.starts_with("java.") || p.starts_with("javax.") || p.starts_with("org.w3c.") || p.starts_with("org.xml.") || p == "com.sun.nio.sctp" || p == "com.sun.net.httpserver" || p == "com.sun.jdi" || p.starts_with("com.sun.source.")
+}
+
+/// Whether `r` is of a JDK newer than the release this project is compiled for, so that it may not be there at all.
+pub fn Q.java_newer(q: Q, r: Ref) -> bool {
+    if r.file == NONE || q.w.proj.java_ver == 0 || q.w.proj.java_ver >= q.w.proj.jdk_ver { return false }
+    let e = q.w.x.files[r.file.to_u64()]
+    e.external && e.path.contains(".jmod/")
+}
+
+/// Whether top-level class `r` of the project can be used by its own package only and is not in a file of its name.
+priv fn Q.java_aux(q: Q, r: Ref) -> bool {
+    let y = q.w.x.sym(r)
+    if y.flags & S_PUBLIC != 0 { return false }
+    let e = q.w.x.files[r.file.to_u64()]
+    !e.external && base_of(e.path) != "${q.w.x.name(r)}.java"
+}
+
+/// Whether the project is the JDK: it has the module `java.base`.
+priv fn Q.java_is_jdk(q: Q) -> bool {
+    for f in q.w.x.module_infos { if q.w.x.files[f.to_u64()].path.contains("/java.base/") { return true } }
+    false
+}
+
 /// A top-level type of a package, both by hash. Several source trees may declare it; the one
 /// nearest to file `near`, which mentions it, is meant.
 priv fn Q.java_top(mut q: Q, pkg_h: u32, h: u32, near: u32) -> Ref {
@@ -116,6 +144,36 @@ priv fn Q.java_top(mut q: Q, pkg_h: u32, h: u32, near: u32) -> Ref {
         }
         return NOWHERE
     }
+    // A class that is not public and stands in a file of another name can only be used by its own package. When the
+    // project lacks libraries, another package that names it means one of those; test data is full of such stubs.
+    let aux = false
+    for r in rs0 { if q.java_aux(r) { aux = true; break } }
+    if aux && near != NONE && q.w.x.files[near.to_u64()].pkg_h != pkg_h && !q.java_sure(near) {
+        let keep: Vec<Ref> = []
+        for r in rs0 { if !q.java_aux(r) { keep.push(r) } }
+        rs0 = keep
+        if rs0.len() == 0 { return NOWHERE }
+    }
+    let ours = false
+    for r in rs0 { if !q.w.x.files[r.file.to_u64()].external { ours = true; break } }
+    if ours && q.java_jdk_pkg(rs0[0].file) && !q.java_is_jdk() {
+        aux = true
+        // The stubs of one package see each other.
+        let fellow = near != NONE && !q.w.x.files[near.to_u64()].external && q.w.x.files[near.to_u64()].pkg_h == pkg_h
+        // A package of the JDK's modules cannot be declared outside of them: a stub of such a class beside the project
+        // does not take its place (JLS 7.4.3).
+        if !fellow && !q.w.jars_known && !q.w.closed { q.need(.Jars); return NOWHERE }
+        if !fellow && (q.w.jar_classes.lookup(class_key(pkg_h, h)) ?? 0) >> 32 >= q.w.jmods {
+            // One below a `module-info.java` is that module's own source.
+            let keep: Vec<Ref> = []
+            for r in rs0 {
+                let e = q.w.x.files[r.file.to_u64()]
+                if e.external || q.java_module_above(e.path.clone()) != NONE { keep.push(r) }
+            }
+            rs0 = keep
+            if rs0.len() == 0 { return NOWHERE }
+        }
+    }
     let rs: Vec<Ref> = []
     if nm != NONE {
         for i in 0..rs0.len() {
@@ -132,7 +190,8 @@ priv fn Q.java_top(mut q: Q, pkg_h: u32, h: u32, near: u32) -> Ref {
         return NOWHERE
     }
     if rs.len() == 1 {
-        q.jt.find_memo.insert(mod_key, rs[0])
+        // What it means depends on who asks when there are such classes.
+        if !aux { q.jt.find_memo.insert(mod_key, rs[0]) } else if near != NONE { q.jt.find_memo.insert(FindKey { pkg_h, h, near }, rs[0]) }
         return rs[0]
     }
     let best = rs[0]
@@ -296,6 +355,21 @@ priv fn has_var(t: Ty, of: Ref) -> bool {
     if t.k == TY_VAR && t.r == of { return true }
     for a in t.args { if has_var(a, of) { return true } }
     false
+}
+
+/// Whether type parameter `v` has a bound whose type is not known, so that nobody can say what `v` erases to.
+pub fn Q.java_bound_open(mut q: Q, v0: Ty) -> bool {
+    let v = v0.clone()
+    while v.is_b("array") { v = v.arg(0) }
+    if v.k != TY_VAR { return !v.known() }
+    if v.r.file == NONE || v.r.sym == NONE { return true }
+    let bs = q.java_bounds(v)
+    if bs.len() > 0 && bs[0].known() { return bs[0].k == TY_VAR && q.nesting < 14 && bs[0].r == v.r && bs[0].name != v.name && q.java_bound_open(bs[0]) }
+    let b = q.w.x.files[v.r.file.to_u64()].file.bytes(q.w.x.sym(v.r).tparams)
+    let p = tparam_at(b, hash(std.bytes.of_str(v.name))) ?? return true
+    let i = p.2
+    while i < b.len && b[i] == ' ' { i += 1 }
+    i + 8 < b.len && std.bytes.eq(b[i..i + 7], b"extends")
 }
 
 /// The bounds of a type parameter; `Object` when it has none.
@@ -727,12 +801,13 @@ priv fn Q.java_here(mut q: Q, r: Ref, h: u32, want: u32, inherited: bool) -> Pic
     let p = Pick { best: NOWHERE, rank: 0, vague: false, more: [] }
     let (start, len) = q.java_here_range(r, h)
     if len == 0 { return p }
-    let e = q.w.x.files[r.file.to_u64()]
     for k in start.to_u64()..(start + len).to_u64() {
         let me = q.jt.refs[k]
-        let y = e.file.syms[me.sym.to_u64()]
+        let y = q.w.x.sym(me)
         let fit = java_rank(want, y, inherited)
         if inherited && fit < 9 && fit > 0 && q.at_file != NONE && !q.java_open(q.at_file, r, y, true) { fit = 0 }
+        // A field that may not be used here does not hide a member type of the same name (JLS 6.5.2 after 6.6).
+        if want == NONE && len > 1 && y.kind == K_FIELD && fit > 0 && fit < 9 && q.at_file != NONE && (!q.java_open(q.at_file, r, y, inherited) || !q.java_prot_ok(q.at_file, r, y)) { fit = 0 }
         if fit == 9 { continue }
         if p.best.file == NONE || fit > p.rank {
             if p.best.file != NONE { p.more.push(p.best) }
@@ -1717,6 +1792,8 @@ priv fn Q.java_unify(mut q: Q, p: Ty, a: Ty, of: Ref, mut binds: Vec<Ty>, depth:
         // `List<T>` against `List<X>` says what T is; `? super T` and a value only bound it.
         if p.w == W_SUPER { u.w = W_MIXED } else if u.w == 0 && (depth == 0 || p.w != 0) || u.w == W_EXTENDS && p.w == W_EXTENDS { u.w = W_LOWER }
         let o = binds[p.ptr.to_u64()].clone()
+        // Two values whose least common type is not known: a third one says no more.
+        if !o.known() && o.w == W_MIXED && u.w != 0 { return }
         if !o.known() || o.w == W_MIXED && u.w != W_MIXED || o.w == W_LOWER && (u.w == 0 || (depth > 0 && p.w == 0 && (u.w == W_SUPER || u.w == W_EXTENDS))) { binds[p.ptr.to_u64()] = u; return }
         if o.w != W_LOWER || u.w != W_LOWER || o.k == u.k && o.r == u.r && o.name == u.name && o.args.len() == 0 { return }
         // Two values: the wider of their types, or their least common superclass.
@@ -1727,7 +1804,7 @@ priv fn Q.java_unify(mut q: Q, p: Ty, a: Ty, of: Ref, mut binds: Vec<Ty>, depth:
             lub.w = W_LOWER
             binds[p.ptr.to_u64()] = lub
         } else {
-            binds[p.ptr.to_u64()].w = W_MIXED
+            binds[p.ptr.to_u64()] = Ty { w: W_MIXED }
         }
         return
     }
@@ -4422,11 +4499,12 @@ priv fn Q.java_lub_obj_d(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty {
                 let sub = q.java_lub_obj_d(a.args[i], b.args[i], depth + 1)
                 if sub.k == TY_INST { out_args.push(sub) }
                 else if obj.k == TY_INST { out_args.push(Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_EXTENDS }) }
-                else { out_args.push(Ty {}) }
+                else { return Ty {} }
             } else if obj.k == TY_INST {
                 out_args.push(Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_EXTENDS })
             } else {
-                out_args.push(Ty {})
+                // Without the JDK there is no `? extends Object` to say that they differ.
+                return Ty {}
             }
         }
         return Ty { k: TY_INST, r: a.r, args: out_args }

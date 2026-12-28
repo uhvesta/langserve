@@ -132,6 +132,7 @@ def judge(d):
                 if m: asks.append((p, code, l.index("^"), m[1], m[2]))
                 else: code = i
     env = {**os.environ, "LANGSERVE_NO_CACHE": "1", "LANGSERVE_CACHE": CACHE}
+    if os.path.exists(os.path.join(d, "no-jdk.txt")): env.pop("JAVA_HOME", None); env["PATH"] = "/usr/bin:/bin"
     r = collections.Counter(projects=1, want=len(want))
     notes = []
     def check(*more): return subprocess.run([tool, "check", "--root", d, *more], capture_output=True, text=True, env=env, timeout=60)

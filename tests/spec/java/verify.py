@@ -144,7 +144,7 @@ def absent(case, to):
 
 def release(case):
     path = os.path.join(case, "pom.xml")
-    m = os.path.exists(path) and re.search(r"<maven.compiler.release>(\d+)<", open(path, encoding="utf-8").read())
+    m = os.path.exists(path) and re.search(r"<maven.compiler.(?:release|source)>(?:1\.)?(\d+)<", open(path, encoding="utf-8").read())
     return m[1] if m else ""
 
 
