@@ -6,6 +6,7 @@ A DIR is one project or a tree of them (default: every one next to this file and
 - `// ERROR reason` at the end of a line: it must be reported, and lines without it must not be.
 - Python: what only a type checker finds fault with is asked for with `--checks all`. By default only
   what cannot work is reported: the lines marked `# ERROR!`, and no line without a mark.
+  `# ERROR~` marks what checkers find fault with and Python runs: never reported by default.
 - `//^ type: T` below a line: the type shown for what the caret points at.
 In Markdown the comments are `<!-- ERROR reason -->` and `<!-- ^ type: T -->`.
 - `expected_graph.json`: the Bazel module graph, counted as a definition.
@@ -35,10 +36,21 @@ if os.path.exists(registry):
         with open(f, "w") as out: out.write(text)
 
 
+def java_package(top, d):
+    """Whether the directory `d` is a Java package counted from `top`, which is then one project of several packages."""
+    for base, _, files in os.walk(d):
+        for f in files:
+            if f.endswith(".java"):
+                m = re.search(r"^package ([\w.]+);", open(os.path.join(base, f), encoding="utf-8", errors="replace").read(), re.M)
+                return bool(m) and os.path.relpath(base, top).replace(os.sep, ".") == m[1]
+    return False
+
+
 def projects(top):
     names = sorted(os.listdir(top))
     if any(n.endswith(ENDS) or n in ("Cargo.toml", "go.mod", "src") for n in names if n != "score.py" and n != "verify.py"):
         return [top]
+    if any(java_package(top, os.path.join(top, n)) for n in names if os.path.isdir(os.path.join(top, n))): return [top]
     return [p for n in names if os.path.isdir(os.path.join(top, n)) for p in projects(os.path.join(top, n))]
 
 
@@ -103,7 +115,7 @@ def squash(t): return re.sub(r"\s+", "", t)
 
 
 def judge(d):
-    want, asks, sure = {}, [], set()
+    want, asks, sure, runs = {}, [], set(), set()
     python = False
     for base, _, files in os.walk(d):
         for f in files:
@@ -113,9 +125,9 @@ def judge(d):
             lines = open(p, encoding="utf-8", errors="replace").read().split("\n")
             code = 0
             for i, l in enumerate(lines):
-                if m := re.search(r"(?://|#|<!--) ERROR\b(!?) *(.*)", l):
+                if m := re.search(r"(?://|#|<!--) ERROR\b([!~]?) *(.*)", l):
                     want[(os.path.relpath(p, d), i + 1)] = m[2]
-                    if m[1]: sure.add((os.path.relpath(p, d), i + 1))
+                    if m[1]: (sure if m[1] == "!" else runs).add((os.path.relpath(p, d), i + 1))
                 m = re.match(r"\s*(?://|#|<!--)\s*\^+ *(type|def): *(.+?)\s*(?:-->)?$", l)
                 if m: asks.append((p, code, l.index("^"), m[1], m[2]))
                 else: code = i
@@ -129,9 +141,10 @@ def judge(d):
         if python:
             plain = lines_of(check())
             r["sure"], r["sure_ok"] = len(sure), len(sure & plain.keys())
-            r["false"] += len(plain.keys() - want.keys())
-            for k in sorted(plain.keys() - want.keys()): notes.append("false   %s:%d %s (by default)" % (*k, plain[k]))
-            for k in sorted((plain.keys() & want.keys()) - sure): notes.append("unmarked %s:%d %s" % (*k, plain[k]))
+            wrong = plain.keys() - (want.keys() - runs)
+            r["false"] += len(wrong)
+            for k in sorted(wrong): notes.append("false   %s:%d %s (by default)" % (*k, plain[k]))
+            for k in sorted((plain.keys() & want.keys()) - sure - runs): notes.append("unmarked %s:%d %s" % (*k, plain[k]))
             for k in sorted(sure - plain.keys()): notes.append("missed  %s:%d %s (by default)" % (*k, want[k]))
     except subprocess.TimeoutExpired:
         return d, collections.Counter(projects=1, want=len(want), crashed=1), ["timed out"]
