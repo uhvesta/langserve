@@ -21,6 +21,7 @@ pub struct Visit<'db, T: Has<'db>> {
     pub item: T,
     pub id: Option<T::Id>,
 }
+pub struct Calls<O, F: FnOnce() -> O>(pub F);
 pub struct Turned<T: Into<U>, U>(pub T); // ERROR never used
 #[repr(i8)]
 pub enum Signed {
