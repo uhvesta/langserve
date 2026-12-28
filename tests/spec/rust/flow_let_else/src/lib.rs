@@ -15,3 +15,47 @@ pub fn bad(o: Option<u8>) {
         0;
     };
 }
+fn stop() -> ! {
+    std::process::exit(1)
+}
+macro_rules! leave {
+    () => {
+        return
+    };
+}
+pub fn ways(o: Option<u8>, b: bool) {
+    let Some(_) = o else {
+        if b {
+            return;
+        } else {
+            panic!("no")
+        }
+    };
+    let Some(_) = o else { stop() };
+    let Some(_) = o else {
+        stop();
+    };
+    let Some(_) = o else {
+        leave!();
+    };
+    let Some(_) = o else {
+        match b {
+            true => return,
+            false => std::process::abort(),
+        }
+    };
+    loop {
+        let Some(_) = o else {
+            let _ = b;
+            break;
+        };
+        let Some(_) = o else { loop {} };
+    }
+}
+pub fn half(o: Option<u8>, b: bool) {
+    let Some(_) = o else { // ERROR else block does not diverge
+        if b {
+            return;
+        }
+    };
+}
