@@ -661,6 +661,39 @@ def _rust_strip_owners(s):
     return "".join(out)
 
 
+def _rust_item_names(s):
+    """`fn(i32) -> Option<i32> {Option::<i32>::Some}` with the item by its own name: `{Some}`. What it takes and gives stays."""
+    out, i = [], 0
+    while i < len(s):
+        if s[i] != "{" or s.startswith(("{closure", "{async"), i): out.append(s[i]); i += 1; continue
+        j, d = i + 1, 1
+        while j < len(s) and d > 0: d += (s[j] == "{") - (s[j] == "}"); j += 1
+        if d: out.append(s[i:]); break
+        inner, name, d, k = s[i + 1:j - 1], "", 0, 0
+        while k < len(inner):
+            if inner.startswith("->", k): k += 2; continue
+            d += (inner[k] == "<") - (inner[k] == ">")
+            if d == 0 and inner[k] != ">": name += inner[k]
+            k += 1
+        name = name.rstrip(": ").rsplit("::", 1)[-1].strip()
+        out.append("{%s}" % name if re.fullmatch(r"(r#)?\w+", name) else s[i:j]); i = j
+    return "".join(out)
+
+
+def _rust_dyn_parens(s):
+    """`Box<(dyn A + B)>` is `Box<dyn A + B>`; a tuple of one has a comma."""
+    at = s.find("(dyn ")
+    while at >= 0:
+        j, d, sep = at + 1, 1, False
+        while j < len(s) and d > 0:
+            if s[j] == ">" and s[j - 1] == "-": j += 1; continue
+            d += (s[j] in "([<") - (s[j] in ")]>"); sep |= d == 1 and s[j] == ","; j += 1
+        # Not the arguments of a function.
+        if d == 0 and not sep and not (at and (s[at - 1].isalnum() or s[at - 1] == "_")): s = s[:at] + s[at + 1:j - 1] + s[j:]; at -= 1
+        at = s.find("(dyn ", at + 1)
+    return s
+
+
 def plain(lang, t, collapse_async=False):
     """A type as both sides write it: no package paths, no spaces, one spelling for each thing."""
     if lang == "python": return plain_python(t)
@@ -669,6 +702,7 @@ def plain(lang, t, collapse_async=False):
         t = re.sub(r"capture#\d+ of ", "capture of ", t)
         t = re.sub(r"\.\s+", ".", t)
     if lang == "rust":
+        t = _rust_item_names(t)
         t = _rust_strip_owners(re.sub(r"\{closure#\d+\}::", "", t))
     t = re.sub(r"\b(?:\w+(?:\.|::))+(?=\w)", "", t)
     if lang == "rust":
@@ -677,7 +711,7 @@ def plain(lang, t, collapse_async=False):
         t = _rust_strip_futures(_rust_strip_closures(t), collapse_async)
         t = re.sub(r"\+\s*'(?:\w+|\{[^}]*\})\s*", "", t)
         t = re.sub(r"'(?:\w+|\{[^}]*\})\s*", "", t)
-        t = re.sub(r"\(dyn ([^()+]+)\)", r"dyn \1", t)
+        t = _rust_dyn_parens(t)
         t = re.sub(r"\s*\{[^{}]*\}$", "", t)
         t = re.sub(r",\s*(?=[,>])", "", re.sub(r"<[\s,]+", "<", t)).replace("<>", "")
     if lang == "go": t = re.sub(r"\binterface ?\{\}", "any", re.sub(r"^untyped ", "", t))
