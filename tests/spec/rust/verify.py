@@ -207,7 +207,8 @@ def hir_locals(d, edition):
 
 def check_defs(d, edition, defs):
     bad = []
-    local = hir_locals(d, edition)
+    # In a workspace only the probe answers.
+    local = {} if config(d)[0] else hir_locals(d, edition)
     for f, line, col, name, want in defs:
         wf, _, wl = want.rpartition(':')
         wf = os.path.normpath(os.path.join(os.path.dirname(f), wf)) if wf else f
@@ -256,7 +257,9 @@ def verify(name):
             if found and left:
                 bad.append('type/def markers: errors remain after blanking: %s' % sorted(left))
             elif workspace:
-                bad.append('type/def markers in a workspace cannot be verified')
+                if types:
+                    bad.append('type markers in a workspace cannot be verified')
+                bad += check_defs(d, edition, defs)
             else:
                 bad += check_types(d, edition, types) if types else []
                 bad += check_defs(d, edition, defs) if defs else []
