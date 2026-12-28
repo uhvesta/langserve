@@ -361,7 +361,7 @@ and everything it asked for are the same. That is told by names, not by files (`
 - **Python**: a check takes the result of a function without annotations as unknown (`Ck.guess` is off), so its body is
   not in the digest. What does show of a body: the attributes it sets (with the whole function, if they are made of its
   names), whether it is a generator (`async`), and whether it only ever raises. With `checks = "all"` results are
-  inferred, and any edit of a Python file checks everything again.
+  inferred: there an edit counts as one of every such function in the file, and it passes on (`bodies_of`).
 - **Outside the workspace**: each file, listing or tree that was looked at, by its stamp.
 
 A new check that looks at something else of another file has to add it here, with a case in `engine/reach_tests.blood`:
