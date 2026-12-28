@@ -14,6 +14,13 @@ pub enum Deep<'a, T> {
 }
 pub struct Bounded<T: Iterator<Item = U>, U>(pub T, pub PhantomData<U>);
 pub struct OnlyBound<T: Iterator<Item = U>, U>(pub T);
+pub trait Has<'db> {
+    type Id;
+}
+pub struct Visit<'db, T: Has<'db>> {
+    pub item: T,
+    pub id: Option<T::Id>,
+}
 pub struct Turned<T: Into<U>, U>(pub T); // ERROR never used
 #[repr(i8)]
 pub enum Signed {
