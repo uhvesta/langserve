@@ -20,6 +20,8 @@ pub struct Server {
     renews: bool = false
     /// Background steps in a row that finished nothing.
     stuck: u32 = 0
+    /// When a message last came in that the checks had to stop for.
+    heard: u64 = 0
     /// How many files the next step takes: fewer when messages cut the last one short.
     step: u64 = STEP_FILES
     pub t: Tools
@@ -83,9 +85,11 @@ priv fn real_path(ws: langserve.Workspace, path: str) -> str needs { std.sys.Fs,
 
 struct Texts { by: Map<str, (Vec<u8>, Lines)> }
 
-fn Server.span(s: Server, src: [u8], ls: Lines, a: u32, b: u32) -> str {
-    let p = ls.point(src, a, s.utf8)
-    let q = ls.point(src, b, s.utf8)
+fn Server.span(s: Server, src: [u8], ls: Lines, a: u32, b: u32) -> str { span_json(src, ls, a, b, s.utf8) }
+
+fn span_json(src: [u8], ls: Lines, a: u32, b: u32, utf8: bool) -> str {
+    let p = ls.point(src, a, utf8)
+    let q = ls.point(src, b, utf8)
     "{\"start\":{\"line\":${p.0},\"character\":${p.1}},\"end\":{\"line\":${q.0},\"character\":${q.1}}}"
 }
 
@@ -190,10 +194,7 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
             let r = "null"
             if s.where_at(p) is .Some(w) {
                 let _ = adapters.gha_ensure_at(mut s.t.ws, w.0, w.1, s.t.conf)
-                if s.t.ws.hover(w.0, w.1) is .Some(h) {
-                    let src = s.t.ws.text(w.0) ?? []
-                    r = "{\"contents\":{\"kind\":\"${if s.markdown { "markdown" } else { "plaintext" }}\",\"value\":${std.json.encode(hover_text(h, s.markdown))}},\"range\":${s.span(src, Lines.new(src), h.at, h.end)}}"
-                }
+                r = hover_json(s.t.ws.hover(w.0, w.1), s.t.ws.text(w.0) ?? [], s.markdown, s.utf8)
             }
             s.reply(id, r)
         }
@@ -460,6 +461,11 @@ fn Server.ahead(mut s: Server, all: bool, bell: Option<view langserve.Bell>) -> 
 /// declarations, and as many as one worker gets.
 const STEP_FILES: u64 = 24
 const STEP_BYTES: u64 = 150000
+/// How many of those each worker gets when all work: what one worked out ends with the step.
+const STEP_TURNS: u64 = 4
+/// How long no message may have stopped the checks before all work again. The more files are under
+/// way, the longer it takes until all have stopped, and who types should not feel that.
+const STEP_QUIET: u64 = 500000000
 /// After how many steps without a finished file one is checked to its end.
 const STEP_STUCK: u32 = 12
 
@@ -488,7 +494,7 @@ pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) ->
     let size: u64 = 0
     let lang: Option<langserve.Lang> = .None
     // One worker's share, or enough for all.
-    let share = if s.t.ws.w.perf is .Instant { std.tasks.Tasks.width() * 4 } else { 1 }
+    let share = if s.t.ws.w.perf is .Instant || !(s.t.ws.w.perf is .Efficient) && std.perf.now_ns() - s.heard > STEP_QUIET { std.tasks.Tasks.width() * STEP_TURNS } else { 1 }
     while !s.queue.is_empty() && paths.len() < s.step * share && size < STEP_BYTES * share {
         let p = s.queue.pop() ?? break
         if s.open.contains(p) { continue }
@@ -497,6 +503,8 @@ pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) ->
             // Languages differ in what they share.
             if lang is .Some(l) && l != e.lang { s.queue.push(p); break }
             lang = .Some(e.lang)
+            // Questions about Rust have to wait until all have stopped.
+            if e.lang is .Rust && !(s.t.ws.w.perf is .Instant) { share = 1 }
             size += e.size.to_u64()
         }
         paths.push(p)
@@ -507,7 +515,9 @@ pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) ->
         while paths.len() > 1 { s.queue.push(paths.pop() ?? "") }
         ears = .None
     }
+    if bell is .Some(b) { b.many(share > 1) }
     let found = s.t.ws.check_all(paths, ears)
+    if bell is .Some(b) { b.many(false) }
     if s.t.ws.undone.len() == paths.len() { s.stuck += 1 } else { s.stuck = 0 }
     // Files looked at twice because of what they lack would start over each time.
     if !s.t.ws.undone.is_empty() { s.step = (s.step + 1) / 2 } else if s.step < STEP_FILES { s.step += 1 }
@@ -841,9 +851,10 @@ fn Server.take_hint_bools(mut s: Server, h: std.json.Value) {
 }
 
 /// The path the editor means by `uri`, and how the editor writes a path.
-fn Server.path_in(s: Server, uri: str) -> str {
+fn Server.path_in(s: Server, uri: str) -> str { path_within(s.root, s.linked, uri) }
+fn path_within(root: str, linked: str, uri: str) -> str {
     let p = path_of(uri)
-    if s.linked != "" && p.starts_with(s.linked) && (p.len() == s.linked.len() || p.byte(s.linked.len()) == '/') { "${s.root}${p[s.linked.len()..]}" } else { p }
+    if linked != "" && p.starts_with(linked) && (p.len() == linked.len() || p.byte(linked.len()) == '/') { "$root${p[linked.len()..]}" } else { p }
 }
 fn Server.uri_out(s: Server, path: str) -> str {
     if s.linked != "" && path.starts_with(s.root) && (path.len() == s.root.len() || path.byte(s.root.len()) == '/') { uri_of("${s.linked}${path[s.root.len()..]}") } else { uri_of(path) }
@@ -936,6 +947,7 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "") 
     let ch: std.sync.Channel<adapters.News> = std.sync.Channel.new(0)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let bell = langserve.Bell.new()
+    let manner: std.sync.Mutex<Option<Manner>> = std.sync.Mutex.new(.None)
     let vars = std.sys.Env.snapshot()
     let code: u8 = 0
     scope {
@@ -949,7 +961,12 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "") 
                 buf.push_bytes(chunk.view_of())
                 let got: Vec<str> = []
                 let fine = take_frames(mut buf, mut got)
-                for g in move got { bell.ring(); ch.send(.In(g)) }
+                for g in move got {
+                    // Those before it come first.
+                    if !bell.waits() && manner.with({ m => m.clone() }) is .Some(how) && beside(bell.desk, how, g) { continue }
+                    bell.ring()
+                    ch.send(.In(g))
+                }
                 if !fine { std.sys.Stdio.eprintln("langserve: input is not the language server protocol"); break }
             }
             ch.send(.Eof)
@@ -984,7 +1001,10 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "") 
             }
             if m is .None {
                 s.settle()
+                // What an edit left to do belongs to it, however long it takes.
+                let typed = !s.dirty.is_empty() || s.touched
                 s.idle(.Some(bell))
+                if typed { s.heard = std.perf.now_ns() }
                 flush(mut s)
                 if !building && s.want_build && s.ready && !s.down {
                     s.want_build = false
@@ -1003,6 +1023,7 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "") 
                 match move x {
                     .In(text) => {
                         bell.heard()
+                        s.heard = std.perf.now_ns()
                         let v: Option<std.json.Value> = try std.json.Value.parse(text)
                         if v is .Some(j) {
                             s.handle(j)
@@ -1011,6 +1032,8 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "") 
                             if s.pending {
                                 later = s.open_beside(ch, bell)
                                 flush(mut s)
+                                let how = s.manner()
+                                manner.with({ m => m = .Some(how.clone()) })
                                 if s.t.cache { let _ = s.t.ws.save() }
                             }
                         } else { s.out.push("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not valid JSON\"}}") }
@@ -1032,6 +1055,8 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "") 
     }
     std.sync.Channel.release(move ch)
     std.sync.Channel.release(move jobs)
+    langserve.Bell.close(move bell)
+    let _ = std.sync.Mutex.into_inner(move manner)
     code
 }
 
