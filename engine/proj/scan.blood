@@ -341,6 +341,102 @@ fn crate_dir(d: str) -> Option<(str, str)> {
     .None
 }
 
+/// What a manifest asks of one dependency, `key` in its table.
+pub struct CrateAsk { pub key: str, pub optional: bool, pub default: bool, pub feats: Vec<str> }
+
+/// What decides on the features of a package: its own table, what it asks of each of `deps`, and whether
+/// it is of the workspace, so that it is built with its default features.
+pub struct CrateWants { pub name: str, pub feats: Map<str, Vec<str>>, pub asks: Vec<CrateAsk>, pub deps: Vec<Alias>, pub first: bool }
+
+fn toml_strs(v: Option<toml.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Some(x) && x is .Array(xs) { for y in xs { if y is .Str(s) { out.push(s.clone()) } } }
+    out
+}
+
+fn crate_feats(v: toml.Value) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for e in table_entries(v) { out.insert(e.key.clone(), toml_strs(.Some(e.value.clone()))) }
+    out
+}
+
+/// `own` is what the package writes, `spec` that or what its workspace has for the name.
+fn crate_ask(key: str, own: toml.Value, spec: toml.Value) -> CrateAsk {
+    let a = CrateAsk { key: key.clone(), optional: own.get_bool("optional") ?? false, default: true, feats: toml_strs(own.get("features")) }
+    for k in ["default-features", "default_features"] { if spec.get_bool(k) is .Some(b) { a.default = b } }
+    // A member can only add to what its workspace asks for.
+    if !a.default && own.get_bool("default-features") is .Some(b) && b { a.default = true }
+    for f in toml_strs(spec.get("features")) { if !a.feats.contains(f) { a.feats.push(f.clone()) } }
+    a
+}
+
+/// The features that are on in each package when a workspace is built as it stands: sorted hashes. All
+/// that ask for a crate get one and the same, as cargo has it for a single target.
+pub fn crate_features(names: Vec<str>, wants: Vec<CrateWants>) -> Vec<Vec<u32>> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..names.len() { if !at.contains_str(names[i]) { at.insert(names[i].clone(), i) } }
+    let on: Vec<Set<str>> = []
+    let used: Vec<Set<u64>> = []
+    let built: Vec<bool> = []
+    for _i in 0..names.len() { on.push(Set.new()); used.push(Set.new()); built.push(false) }
+    // A package with a feature of it, or with none: that it is built at all.
+    let todo: Vec<(u64, str)> = []
+    // `dep?/feature`: only where something else brings in the dependency.
+    let weak: Vec<(u64, u64, str)> = []
+    for i in 0..wants.len() { if wants[i].first { todo.push((i, "")); todo.push((i, "default")) } }
+    while true {
+        if todo.len() == 0 {
+            for w in weak { if used[w.0].contains(w.1) && w.1 < wants[w.0].deps.len() && at.lookup_str(wants[w.0].deps[w.1].to) is .Some(to) && to < wants.len() && !on[to].contains(w.2) { todo.push((to, w.2.clone())) } }
+        }
+        let (i, f) = todo.pop() ?? break
+        // The dependencies this brings in.
+        let more: Vec<u64> = []
+        if f == "" {
+            if built[i] { continue }
+            built[i] = true
+            for k in 0..wants[i].asks.len() { if !wants[i].asks[k].optional { more.push(k) } }
+        } else {
+            if on[i].contains(f) { continue }
+            on[i].insert(f.clone())
+            todo.push((i, ""))
+            if wants[i].feats.lookup_str(f) is .Some(vs) {
+                for v in vs {
+                    let cut = std.bytes.find_byte(std.bytes.of_str(v), 0, v.len(), '/')
+                    if cut < v.len() {
+                        let key = v[0..cut].clone()
+                        let soft = key.ends_with("?")
+                        if soft { key = key[0..key.len() - 1].clone() }
+                        for k in 0..wants[i].asks.len() {
+                            if wants[i].asks[k].key != key { continue }
+                            weak.push((i, k, v[cut + 1..].clone()))
+                            if !soft { more.push(k); if wants[i].asks[k].optional && !wants[i].feats.contains_str(key) { todo.push((i, key.clone())) } }
+                        }
+                    } else if v.starts_with("dep:") {
+                        for k in 0..wants[i].asks.len() { if wants[i].asks[k].key == v[4..] { more.push(k) } }
+                    } else { todo.push((i, v.clone())) }
+                }
+            } else { for k in 0..wants[i].asks.len() { if wants[i].asks[k].key == f && wants[i].asks[k].optional { more.push(k) } } }
+        }
+        for k in more {
+            if used[i].contains(k) || k >= wants[i].deps.len() { continue }
+            used[i].insert(k)
+            let to = at.lookup_str(wants[i].deps[k].to) ?? continue
+            if to >= wants.len() { continue }
+            todo.push((to, ""))
+            if wants[i].asks[k].default { todo.push((to, "default")) }
+            for g in wants[i].asks[k].feats { todo.push((to, g.clone())) }
+        }
+    }
+    let out: Vec<Vec<u32>> = []
+    for s in on {
+        let v: Vec<u32> = []
+        for f in s.items_view() { v.push(hash(std.bytes.of_str(f))) }
+        v.sort()
+        out.push(v)
+    }
+    out
+}
+
 fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
     // Name to locked versions, from the nearest lock file.
     let locks: Vec<(str, Map<str, Vec<str>>)> = []
@@ -423,6 +519,8 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
     let base = p.mods.len()
     let i: u64 = 0
     let first = docs.len()
+    // What decides on features, for each of the modules from `base` on.
+    let wants: Vec<CrateWants> = []
     while i < docs.len() && i < 5000 {
         let dir = docs[i].0.clone()
         let v = docs[i].1.clone()
@@ -434,6 +532,7 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
         let name = mods.lookup_str(dir) ?? ts(pk, "name")
         let deps: Vec<Alias> = []
         let tables: Vec<toml.Value> = []
+        let asks: Vec<CrateAsk> = []
         for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
             if k != "dependencies" && outside { continue }
             if v.get(k) is .Some(t) { tables.push(t) }
@@ -452,6 +551,7 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
                     ver = ts(spec, "version")
                 }
                 let alias = e.key.replace("-", "_")
+                asks.push(crate_ask(e.key, e.value, spec))
                 let lv = versions.lookup_str(real) ?? ""
                 if path != "" && mods.lookup_str(normal("$dir/$path")) is .Some(m) { deps.push(Alias { name: alias, to: m }); continue }
                 let swap: (str, str) = ("", "")
@@ -476,7 +576,8 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
                 let best = swap.1.clone()
                 if at == "" && path == "" && ts(spec, "git") == "" && !patched.contains(real) {
                     let locked: Vec<str> = []
-                    if lock_at is .Some(li) { for x in locks[li].1.lookup_str(real) ?? [] { if crate_allows(ver, x) { locked.push(x.clone()) } } }
+                    // A copy in the repository may have a version of its own there: only what comes from outside counts.
+                    if lock_at is .Some(li) { for x in locks[li].1.lookup_str("$real registry") ?? locks[li].1.lookup_str(real) ?? [] { if crate_allows(ver, x) { locked.push(x.clone()) } } }
                     for x in here.lookup_str(real) ?? [] {
                         if !crate_allows(ver, x.0) || locked.len() > 0 && !locked.contains(x.0) { continue }
                         if best == "" || cmp_version(best, x.0) == .Less { best = x.0.clone(); at = x.1.clone() }
@@ -504,8 +605,13 @@ fn scan_rust(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs,
         if called != "" && called != ts(pk, "name").replace("-", "_") { libs.insert(name.clone(), called.clone()); deps.push(Alias { name: called, to: name.clone() }) }
         let rootf = ""
         for c in [if lib != "" { "$dir/$lib" } else { "$dir/src/lib.rs" }, "$dir/src/main.rs"] { if rootf == "" && is_there(c) { rootf = c.clone() } }
-        p.mods.push(Module { lang: .Rust, name, dir: dir.clone(), root: rootf, version: inherited(pk, ws, "version"), edition: std.text.parse_u64(ed) ?? 2015, external: !under(dir, root) || shelves.contains(dir_of(dir)), deps })
+        p.mods.push(Module { lang: .Rust, name, dir: dir.clone(), root: rootf, version: inherited(pk, ws, "version"), edition: std.text.parse_u64(ed) ?? 2015, external: !under(dir, root) || shelves.contains(dir_of(dir)), deps: deps.clone() })
+        wants.push(CrateWants { name: ts(pk, "name"), feats: if v.get("features") is .Some(f) { crate_feats(f) } else { Map.new() }, asks, deps, first: !outside })
     }
+    let names: Vec<str> = []
+    for m in base..p.mods.len() { names.push(p.mods[m].name.clone()) }
+    let on = crate_features(names, wants)
+    for m in base..p.mods.len() { p.mods[m].feats = .Some(on[m - base].clone()) }
     for m in base..p.mods.len() {
         for k in 0..p.mods[m].deps.len() {
             let a = p.mods[m].deps[k].clone()
