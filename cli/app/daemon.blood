@@ -1,0 +1,222 @@
+/// Warm background daemon over a Unix domain socket (`<cache_root>/daemon/<root_hash>.sock`).
+///
+/// Serves newline-delimited JSON requests (`check`, `diff`, `hover`, `status`, `stop`) against a
+/// warm in-memory `Workspace`, auto-refreshing changed files by mtime/size and idle-exiting after
+/// 15 minutes of inactivity.
+namespace app
+
+/// 15 minutes idle timeout in nanoseconds.
+const DAEMON_IDLE_NS: u64 = 900_000_000_000
+
+/// Maps a daemon command name to the underlying `Tools.call` tool name.
+pub fn daemon_tool_name(cmd: str) -> Option<str> {
+    match cmd {
+        "check" => .Some("diagnostics")
+        "diff" => .Some("diff")
+        "hover" => .Some("describe")
+        "status" => .Some("project_status")
+        _ => .None
+    }
+}
+
+/// Computes the Unix domain socket path for `root_hash` under `cache_base`.
+/// Falls back to `/tmp/langserve-d-<hash>.sock` if the path would exceed macOS's 104-byte `sun_path` limit.
+pub fn daemon_socket_path(cache_base: str, root_hash: u64) -> str {
+    let p = "$cache_base/daemon/$root_hash.sock"
+    if p.len() > 96 { "/tmp/langserve-d-$root_hash.sock" } else { p }
+}
+
+/// Encodes a JSON-line request `{"cmd":...,"args":...}\n`.
+pub fn daemon_encode_request(cmd: str, args_json: str) -> str {
+    let a = if args_json == "" { "{}" } else { args_json }
+    "{\"cmd\":${std.json.encode(cmd)},\"args\":$a}\n"
+}
+
+/// Parses a JSON-line request into `(cmd, args)`.
+pub fn daemon_parse_request(line: str) -> Option<(str, std.json.Value)> {
+    let v = std.json.Value.parse(line.trim()) ?? return .None
+    let cmd = jget(v, "cmd").as_str() ?? return .None
+    let args = jget(v, "args")
+    .Some((cmd.clone(), args))
+}
+
+/// Encodes a JSON-line response `{"ok":...,"out":...}\n`.
+pub fn daemon_encode_response(ok: bool, out: str) -> str {
+    "{\"ok\":${if ok { "true" } else { "false" }},\"out\":${std.json.encode(out)}}\n"
+}
+
+/// Parses a JSON-line response into `(ok, out)`.
+pub fn daemon_parse_response(line: str) -> Option<(bool, str)> {
+    let v = std.json.Value.parse(line.trim()) ?? return .None
+    let ok = jget(v, "ok").as_bool() ?? false
+    let out = jget(v, "out").as_str() ?? ""
+    .Some((ok, out.clone()))
+}
+
+/// Dispatches one JSON-line request against `t`, returning `(keep_running, response_line)`.
+pub fn daemon_dispatch_line(mut t: Tools, line: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let req = daemon_parse_request(line) ?? return (true, daemon_encode_response(false, "invalid daemon request"))
+    let cmd = req.0
+    if cmd == "stop" {
+        return (false, daemon_encode_response(true, "stopped"))
+    }
+    let tool = daemon_tool_name(cmd) ?? cmd
+    let res = t.call(tool, req.1)
+    (true, daemon_encode_response(res.0, res.1))
+}
+
+fn daemon_cache_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LANGSERVE_CACHE") is .Some(d) && d != "" { return d }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(d) && d != "" { return "$d/langserve" }
+    if std.sys.Env.var("HOME") is .Some(h) && h != "" { return "$h/.cache/langserve" }
+    "/tmp/langserve-cache"
+}
+
+fn read_line_fd(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let loops: u64 = 0
+    while loops < 65536 {
+        loops += 1
+        let n = try std.sys.Net.recv(fd, mut buf)
+        match n {
+            .Ok(k) => {
+                if k == 0 { break }
+                let v = buf.view_of()
+                let idx = std.bytes.find(v, 0, v.len, b"\n")
+                if idx < v.len { break }
+            }
+            .Err(_) => break
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn read_all_fd(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let loops: u64 = 0
+    while loops < 65536 {
+        loops += 1
+        let n = try std.sys.Net.recv(fd, mut buf)
+        match n {
+            .Ok(k) => { if k == 0 { break } }
+            .Err(_) => break
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Runs the warm background daemon for `root`, listening on a Unix domain socket.
+pub fn serve_daemon(root: str, mode: langserve.Mode, conf: adapters.Config, program: u64, comprehensive: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    std.sys.Process.ignore_sigpipe()
+    let sock = daemon_socket_path(daemon_cache_root(), langserve.repo_id(root))
+    let dir = langserve.dir_of(sock)
+    if dir != "" { let _ = try std.sys.Fs.make_dir_all(dir) }
+    let _ = try std.sys.Fs.remove(sock)
+
+    let t = Tools.open(root, mode, conf, program, false)
+    t.ws.comprehensive = comprehensive
+    t.ws.track = true
+    t.auto_sync = true
+    if t.cache { let _ = t.ws.save() }
+
+    let listener = match try std.sys.Unix.listen(sock, 16) {
+        .Ok(fd) => fd
+        .Err(_) => { std.sys.Stdio.eprintln("langserve daemon: failed to listen on $sock"); return 1 }
+    }
+    let listen_raw = listener.raw()
+
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => { std.sys.Net.close_quiet(move listener); let _ = try std.sys.Fs.remove(sock); return 1 }
+    }
+    let tok = std.sys.Token { raw: 1 }
+    let _ = try std.sys.Poll.register(mut poll, listen_raw, tok, std.sys.Interest.of(.Readable))
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let running = true
+    while running {
+        events.clear()
+        let ready = match try std.sys.Poll.wait(mut poll, mut events, .Some(DAEMON_IDLE_NS)) {
+            .Ok(n) => n
+            .Err(_) => 0
+        }
+        // Idle timeout (15 min) or poll error: shut down cleanly.
+        if ready == 0 { break }
+        let client = match try std.sys.Unix.accept(listener) {
+            .Ok(fd) => fd
+            .Err(_) => continue
+        }
+        let line = read_line_fd(client)
+        let res = daemon_dispatch_line(mut t, line)
+        running = res.0
+        let _ = try std.sys.Net.send(client, std.bytes.of_str(res.1))
+        let _ = try std.sys.Net.shutdown_write(client)
+        std.sys.Net.close_quiet(move client)
+    }
+
+    let _ = try std.sys.Poll.close(mut poll)
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Fs.remove(sock)
+    0
+}
+
+fn mode_name(m: langserve.Mode) -> str {
+    match m {
+        .Index => "index"
+        .Source => "source"
+        .Build => "build"
+        .Redundant => "redundant"
+        .Auto => "auto"
+    }
+}
+
+fn spawn_daemon(root: str, mode: langserve.Mode, comprehensive: bool) needs { std.sys.Process } {
+    let exe = match try std.sys.Process.self_path() {
+        .Ok(p) => p
+        .Err(_) => return
+    }
+    let c = std.sys.command("sh")
+    c.arg("-c")
+    c.arg("nohup \"$0\" \"$@\" >/dev/null 2>&1 </dev/null &")
+    c.arg(exe)
+    c.arg("daemon")
+    c.arg("--root")
+    c.arg(root)
+    c.arg("--mode")
+    c.arg(mode_name(mode))
+    if comprehensive { c.arg("--comprehensive") }
+    let _ = try std.sys.Process.run_status(c)
+}
+
+/// Connects to the warm daemon for `root` (spawning it if needed), sends one request, and returns `(ok, out)`.
+pub fn daemon_request(root: str, mode: langserve.Mode, comprehensive: bool, cmd: str, args_json: str) -> Option<(bool, str)> needs { std.sys.Host } {
+    let sock = daemon_socket_path(daemon_cache_root(), langserve.repo_id(root))
+    let conn = try std.sys.Unix.connect(sock)
+    let fd = match move conn {
+        .Ok(f) => f
+        .Err(_) => {
+            if cmd == "stop" { return .Some((true, "not running")) }
+            spawn_daemon(root, mode, comprehensive)
+            let got: Option<std.os.Fd> = .None
+            let tries: u64 = 0
+            while tries < 250 {
+                tries += 1
+                std.sys.Clock.sleep(std.time.Duration.from_millis(20))
+                if (try std.sys.Unix.connect(sock)) is .Ok(f) { got = .Some(move f); break }
+            }
+            match move got {
+                .Some(f) => f
+                .None => return .None
+            }
+        }
+    }
+    let req = daemon_encode_request(cmd, args_json)
+    if (try std.sys.Net.send(fd, std.bytes.of_str(req))).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let resp = read_all_fd(fd)
+    std.sys.Net.close_quiet(move fd)
+    daemon_parse_response(resp)
+}
