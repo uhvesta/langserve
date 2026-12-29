@@ -1,0 +1,432 @@
+/// What generators make of a `.proto` file, as names: for each declaration in the generated source its path
+/// there and the `.proto` symbol it stands for. The rules are those that the generators document.
+namespace langserve
+
+struct PbRow { key: u64, h: u32, sym: u32 }
+
+struct PbTab {
+    rows: Vec<PbRow> = []
+    by: Map<u64, u32> = Map.new()
+    /// The package that the generated source says it is in; empty when any will do.
+    pkg: str = ""
+}
+
+/// The path of a generated declaration as a number: `up` is that of what encloses it, or `PB_TOP`.
+const PB_TOP: u64 = 1
+fn pb_mix(up: u64, h: u32) -> u64 { std.hash.mix64(up ^ (h.to_u64() << 17)) }
+
+/// The names in `ws` for `sym`.
+fn PbTab.puts(mut t: PbTab, up: u64, ws: Vec<str>, sym: u32) { for w in ws { let _ = t.put(up, w, sym) } }
+
+/// Notes that `name` in `up` is made for `sym`; what was noted first stands.
+fn PbTab.put(mut t: PbTab, up: u64, name: str, sym: u32) -> u64 {
+    let h = hash(std.bytes.of_str(name))
+    let k = pb_mix(up, h)
+    if !t.by.contains(k) { t.by.insert(k, sym); t.rows.push(PbRow { key: k, h, sym }) }
+    k
+}
+
+/// The declarations of a `.proto` file by what they stand in; the last list is of those at the top.
+fn pb_kids(f: File) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for _i in 0..f.syms.len() + 1 { out.push([]) }
+    for i in 0..f.syms.len() { let p = f.syms[i].parent; out[if p == NONE { f.syms.len() } else { p.to_u64() }].push(i.to_u32()) }
+    out
+}
+
+fn is_low(c: u8) -> bool { c >= 'a' && c <= 'z' }
+fn is_up(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+fn pb_upper(s: str) -> str { let b = std.bytes.Bytes.new(); for i in 0..s.len() { let c = s.byte(i); b.push_byte(if is_low(c) { c - 32 } else { c }) }; std.text.from_utf8_lossy(b) }
+
+/// The table of `.proto` file `f`, whose path is `path`, for a language; empty for one without generator.
+fn pb_table(f: File, path: str, lang: Lang) -> PbTab {
+    match lang {
+        .Go => pb_go(f)
+        .Java => pb_java(f, path)
+        .Python => pb_python(f)
+        .Rust => pb_rust(f)
+        .C | .Cpp => pb_cpp(f)
+        _ => PbTab {}
+    }
+}
+
+// ---- Go: protoc-gen-go and protoc-gen-go-grpc
+
+/// `order_id` as `OrderId`, `Order.item` as `OrderItem` and `Order.Item` as `Order_Item`.
+fn go_camel(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let low = i + 1 < n && is_low(s.byte(i + 1))
+        if c == '.' && low { i += 1; continue }
+        if c == '.' { b.push_byte('_'); i += 1; continue }
+        if c == '_' && (i == 0 || s.byte(i - 1) == '.') { b.push_byte('X'); i += 1; continue }
+        if c == '_' && low { i += 1; continue }
+        if c >= '0' && c <= '9' { b.push_byte(c); i += 1; continue }
+        b.push_byte(if is_low(c) { c - 32 } else { c })
+        i += 1
+        while i < n && is_low(s.byte(i)) { b.push_byte(s.byte(i)); i += 1 }
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Methods that every message has, which its fields must not be called.
+const GO_TAKEN: str = " Reset String ProtoMessage Marshal Unmarshal ExtensionRangeArray ExtensionMap Descriptor "
+
+priv fn go_free(mut used: Set<str>, name: str, getter: bool) -> str {
+    let n = name.clone()
+    while used.contains(n) || getter && used.contains("Get$n") { n.push("_") }
+    used.insert(n.clone())
+    if getter { used.insert("Get$n") }
+    n
+}
+
+priv fn pb_go(f: File) -> PbTab {
+    let t = PbTab {}
+    let kids = pb_kids(f)
+    // What a declaration at the top of a file has as its path: no receiver.
+    for i in 0..f.syms.len() {
+        let y = f.syms[i]
+        let me = i.to_u32()
+        let name = f.str_of(y.name)
+        let up = if y.parent == NONE { "" } else { go_camel(f.qualified(y.parent)) }
+        if y.kind == K_STRUCT {
+            let own = go_camel(f.qualified(me))
+            let k = t.put(PB_TOP, own, me)
+            let used: Set<str> = Set.new()
+            for w in std.text.split(GO_TAKEN, " ") { if w != "" { used.insert(w.clone()) } }
+            let nested: Set<str> = Set.new()
+            for c in kids[i] { if is_type_kind(f.syms[c.to_u64()].kind) { nested.insert(go_camel(f.qualified(c))) } }
+            let ones: Set<str> = Set.new()
+            for c in kids[i] {
+                let z = f.syms[c.to_u64()]
+                if z.kind != K_FIELD || z.flags & (PB_EXT | PB_ONEOF) != 0 { continue }
+                // A group's field has the name of its message.
+                let raw = if z.flags & PB_GROUP != 0 { f.str_of(z.ty) } else { f.str_of(z.name) }
+                let n = go_free(mut used, go_camel(raw), true)
+                if z.tparams.len > 0 {
+                    let one = f.str_of(z.tparams)
+                    // The oneof itself is named with the first of its fields.
+                    if ones.insert(one.clone()) {
+                        for o in kids[i] { if f.syms[o.to_u64()].flags & PB_ONEOF != 0 && f.str_of(f.syms[o.to_u64()].name) == one {
+                            let g = go_free(mut used, go_camel(one), false)
+                            for w in [g.clone(), "Get$g", "Has$g", "Clear$g", "Which$g"] { let _ = t.put(k, w, o) }
+                            let _ = t.put(PB_TOP, "is${own}_$g", o)
+                        } }
+                    }
+                    let w = "${own}_$n"
+                    while nested.contains(w) { w.push("_") }
+                    let wrap = t.put(PB_TOP, w, c)
+                    let _ = t.put(wrap, n, c)
+                } else { let _ = t.put(k, n, c) }
+                for w in ["Get", "Set", "Has", "Clear"] { let _ = t.put(k, "$w$n", c) }
+                let _ = t.put(PB_TOP, "Default_${own}_$n", c)
+            }
+        } else if y.kind == K_ENUM {
+            let own = go_camel(f.qualified(me))
+            let _ = t.put(PB_TOP, own, me)
+            for w in ["name", "value"] { let _ = t.put(PB_TOP, "${own}_$w", me) }
+            for c in kids[i] { let _ = t.put(PB_TOP, "${if up == "" { own.clone() } else { up.clone() }}_${f.sym_name(c)}", c) }
+        } else if y.kind == K_FIELD && y.flags & PB_EXT != 0 {
+            let _ = t.put(PB_TOP, "E_${if up == "" { "" } else { "${up}_" }}${go_camel(name)}", me)
+        } else if y.kind == K_INTERFACE {
+            let s = go_camel(name)
+            let low = "${s[0..1].lower()}${s[1..]}"
+            let ks: Vec<u64> = []
+            for w in ["${s}Client", "${low}Client", "${s}Server", "Unimplemented${s}Server"] { ks.push(t.put(PB_TOP, w, me)) }
+            for w in ["New${s}Client", "Register${s}Server", "Unsafe${s}Server", "${s}_ServiceDesc", "_${s}_serviceDesc"] { let _ = t.put(PB_TOP, w, me) }
+            for c in kids[i] {
+                let m = go_camel(f.sym_name(c))
+                for k in ks { let _ = t.put(k, m, c) }
+                for w in ["${s}_${m}_FullMethodName", "${s}_${m}Client", "${s}_${m}Server", "_${s}_${m}_Handler", "$low${m}Client", "$low${m}Server"] { let _ = t.put(PB_TOP, w, c) }
+            }
+        }
+    }
+    t
+}
+
+/// `order_id` as `OrderId`, as protoc does it for Java and C++: a letter after anything but a letter is a capital.
+fn pb_camel(s: str, first: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    let up = first
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_low(c) { b.push_byte(if up { c - 32 } else { c }); up = false }
+        else if is_up(c) { b.push_byte(if i == 0 && !up { c + 32 } else { c }); up = false }
+        else if c >= '0' && c <= '9' { b.push_byte(c); up = true }
+        else { up = true }
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+// ---- Java: protoc and protoc-gen-grpc-java
+
+/// The class that holds what a file has no class of its own for.
+fn pb_java_outer(f: File, path: str) -> str {
+    let o = f.pb_option("java_outer_classname")
+    if o != "" { return o }
+    let b = base_of(path)
+    let n = pb_camel(b.replace(".proto", ""), true)
+    for y in f.syms { if (is_type_kind(y.kind) || y.kind == K_INTERFACE) && f.str_of(y.name) == n { return "${n}OuterClass" } }
+    n
+}
+
+const PB_JAVA_TAKEN: str = " Class Initialized SerializedSize AllFields DescriptorForType InitializationErrorString UnknownFields CachedSize "
+
+priv fn pb_java(f: File, path: str) -> PbTab {
+    let t = PbTab { pkg: if f.pb_option("java_package") != "" { f.pb_option("java_package") } else { f.str_of(f.pkg) } }
+    let kids = pb_kids(f)
+    let outer = t.put(PB_TOP, pb_java_outer(f, path), NONE)
+    let many = f.pb_option("java_multiple_files") == "true"
+    for i in kids[f.syms.len()] { pb_java_in(f, kids, i, if many && !(f.syms[i.to_u64()].kind == K_FIELD) { PB_TOP } else { outer }, mut t) }
+    t
+}
+
+priv fn pb_java_in(f: File, kids: Vec<Vec<u32>>, i: u32, up: u64, mut t: PbTab) {
+    let y = f.syms[i.to_u64()]
+    let name = f.str_of(y.name)
+    if y.kind == K_ENUM {
+        let k = t.put(up, name, i)
+        for c in kids[i.to_u64()] { t.puts(k, [f.sym_name(c), "${f.sym_name(c)}_VALUE"], c) }
+    } else if y.kind == K_FIELD && y.flags & PB_EXT != 0 {
+        t.puts(up, [pb_camel(name, false), "${pb_upper(name)}_FIELD_NUMBER"], i)
+    } else if y.kind == K_INTERFACE {
+        // Always a class of its own.
+        let g = t.put(PB_TOP, "${name}Grpc", i)
+        let ks: Vec<u64> = []
+        for w in ["ImplBase", "Stub", "BlockingStub", "FutureStub", "BlockingV2Stub"] { ks.push(t.put(g, "$name$w", i)) }
+        ks.push(t.put(g, "AsyncService", i))
+        t.puts(g, ["newStub", "newBlockingStub", "newFutureStub", "newBlockingV2Stub", "getServiceDescriptor", "SERVICE_NAME"], i)
+        for c in kids[i.to_u64()] {
+            let r = f.sym_name(c)
+            let m = pb_mixed(r)
+            for k in ks { t.puts(k, [m.clone(), "${m}_"], c) }
+            t.puts(g, ["get${r}Method"], c)
+        }
+    } else if y.kind == K_STRUCT {
+        let k = t.put(up, name, i)
+        let b = t.put(k, "Builder", i)
+        let o = t.put(up, "${name}OrBuilder", i)
+        let fs: Vec<(u32, str)> = []
+        for c in kids[i.to_u64()] {
+            let z = f.syms[c.to_u64()]
+            if z.kind != K_FIELD || z.flags & PB_EXT != 0 { pb_java_in(f, kids, c, k, mut t); continue }
+            let raw = if z.flags & PB_GROUP != 0 { f.str_of(z.ty) } else { f.str_of(z.name) }
+            fs.push((c, pb_camel(raw, true)))
+        }
+        // What every field has comes first: `foo_count` before the count of `foo`.
+        for (c, n) in fs {
+            let w = f.sym_name(c)
+            if f.syms[c.to_u64()].flags & PB_ONEOF != 0 {
+                let e = t.put(k, "${n}Case", c)
+                t.puts(e, ["${pb_upper(w)}_NOT_SET"], c)
+                for (d, _) in fs { if f.syms[d.to_u64()].flags & PB_ONEOF == 0 && f.str_of(f.syms[d.to_u64()].tparams) == w { t.puts(e, [pb_upper(f.sym_name(d))], d) } }
+                for u in [k, b, o] { t.puts(u, ["get${n}Case"], c) }
+                t.puts(b, ["clear$n"], c)
+                continue
+            }
+            t.puts(k, ["${pb_upper(w)}_FIELD_NUMBER"], c)
+            let ns = [n.clone()]
+            if PB_JAVA_TAKEN.contains(" $n ") { ns = ["${n}_"] }
+            for m in ns { for u in [k, b, o] { t.puts(u, ["get$m", "has$m", "set$m", "clear$m"], c) } }
+        }
+        for (c, n) in fs {
+            let z = f.syms[c.to_u64()]
+            if z.flags & PB_ONEOF != 0 { continue }
+            let map = z.flags & PB_MAP != 0
+            let ws: Vec<str> = if map { ["contains$n", "get${n}Map", "get${n}Count", "get${n}OrDefault", "get${n}OrThrow", "get${n}Value", "get${n}ValueMap", "get${n}ValueOrDefault", "get${n}ValueOrThrow"] }
+                else if z.flags & PB_REPEATED != 0 { ["get${n}List", "get${n}Count", "get${n}Bytes", "get${n}Value", "get${n}ValueList", "get${n}OrBuilder", "get${n}OrBuilderList"] }
+                else { ["get${n}Bytes", "get${n}Value", "get${n}OrBuilder"] }
+            for u in [k, b, o] { t.puts(u, ws.clone(), c) }
+            let bs: Vec<str> = if map { ["remove$n", "put$n", "putAll$n", "getMutable$n", "put${n}Value", "putAll${n}Value", "getMutable${n}Value", "put${n}BuilderIfAbsent"] }
+                else { ["add$n", "addAll$n", "add${n}Bytes", "add${n}Value", "addAll${n}Value", "set${n}Bytes", "set${n}Value", "merge$n", "remove$n", "get${n}Builder", "get${n}BuilderList", "add${n}Builder"] }
+            t.puts(b, bs, c)
+        }
+    }
+}
+
+/// `GetOrder` and `get_order` as gRPC for Java names the method: `getOrder`.
+fn pb_mixed(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let up = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '_' { up = true; continue }
+        b.push_byte(if i == 0 && is_up(c) { c + 32 } else if up && is_low(c) { c - 32 } else { c })
+        up = false
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+// ---- Python: protoc, its stubs, those of mypy-protobuf, and grpcio-tools
+
+priv fn pb_python(f: File) -> PbTab {
+    let t = PbTab {}
+    let kids = pb_kids(f)
+    for i in kids[f.syms.len()] { pb_python_in(f, kids, i, PB_TOP, mut t) }
+    t
+}
+
+priv fn pb_python_in(f: File, kids: Vec<Vec<u32>>, i: u32, up: u64, mut t: PbTab) {
+    let y = f.syms[i.to_u64()]
+    let name = f.str_of(y.name)
+    if y.kind == K_ENUM {
+        let ks = [t.put(up, name, i), t.put(up, "_$name", i), t.put(up, "_${name}EnumTypeWrapper", i), up]
+        for c in kids[i.to_u64()] { for k in ks { t.puts(k, [f.sym_name(c)], c) } }
+    } else if y.kind == K_FIELD {
+        if y.flags & PB_EXT != 0 { t.puts(up, [name, "${pb_upper(name)}_FIELD_NUMBER"], i) }
+        else if y.flags & PB_ONEOF == 0 { t.puts(up, [name, "${pb_upper(name)}_FIELD_NUMBER"], i) }
+    } else if y.kind == K_INTERFACE {
+        let ks = [t.put(up, "${name}Stub", i), t.put(up, "${name}AsyncStub", i), t.put(up, "${name}Servicer", i), t.put(up, name, i)]
+        t.puts(up, ["add_${name}Servicer_to_server"], i)
+        for c in kids[i.to_u64()] { for k in ks { t.puts(k, [f.sym_name(c)], c) } }
+    } else if y.kind == K_STRUCT {
+        let k = t.put(up, name, i)
+        for c in kids[i.to_u64()] { pb_python_in(f, kids, c, k, mut t) }
+    }
+}
+
+// ---- Rust: prost-build with tonic-build, and protobuf-codegen
+
+/// The words of a name in the way of the crate `heck`, which prost uses.
+fn pb_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // 1: after a small letter, 2: after a capital.
+    let mode: u8 = 0
+    let from: u64 = 0
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte(i)
+        if !(is_low(c) || is_up(c) || c >= '0' && c <= '9') {
+            if i > from { out.push(s[from..i].lower()) }
+            from = i + 1
+            mode = 0
+            continue
+        }
+        let next: u8 = if i + 1 < n { s.byte(i + 1) } else { 0 }
+        let now: u8 = if is_low(c) { 1 } else if is_up(c) { 2 } else { mode }
+        if now == 1 && is_up(next) { out.push(s[from..i + 1].lower()); from = i + 1; mode = 0 }
+        else if mode == 2 && is_up(c) && is_low(next) { if i > from { out.push(s[from..i].lower()) }; from = i; mode = 0 }
+        else { mode = now }
+    }
+    if from < n { out.push(s[from..].lower()) }
+    out
+}
+
+fn pb_snake(s: str) -> str { std.text.join(pb_words(s), "_") }
+fn pb_pascal(s: str) -> str { let o = ""; for w in pb_words(s) { o.push(pb_upper(w[0..1])); o.push(w[1..]) }; o }
+
+priv fn pb_rust(f: File) -> PbTab {
+    let t = PbTab {}
+    let kids = pb_kids(f)
+    for i in kids[f.syms.len()] { pb_rust_in(f, kids, i, PB_TOP, mut t) }
+    t
+}
+
+priv fn pb_rust_in(f: File, kids: Vec<Vec<u32>>, i: u32, up: u64, mut t: PbTab) {
+    let y = f.syms[i.to_u64()]
+    let name = f.str_of(y.name)
+    if y.kind == K_ENUM {
+        let own = pb_pascal(name)
+        let k = t.put(up, own, i)
+        let k2 = t.put(up, name, i)
+        for c in kids[i.to_u64()] {
+            let v = pb_pascal(f.sym_name(c))
+            // The name of the enum goes, unless what is left is no name by itself.
+            if v.starts_with(own) && v.len() > own.len() && is_up(v.byte(own.len())) { v = v[own.len()..].clone() }
+            t.puts(k, [v], c)
+            t.puts(k2, [f.sym_name(c)], c)
+        }
+    } else if y.kind == K_FIELD && y.flags & PB_EXT != 0 {
+        t.puts(pb_mix(up, hash(b"exts")), [name], i)
+    } else if y.kind == K_INTERFACE {
+        let c = t.put(up, "${pb_snake(name)}_client", i)
+        let s = t.put(up, "${pb_snake(name)}_server", i)
+        let ks = [t.put(c, "${pb_pascal(name)}Client", i), t.put(s, pb_pascal(name), i)]
+        t.puts(s, ["${pb_pascal(name)}Server"], i)
+        for m in kids[i.to_u64()] {
+            for k in ks { t.puts(k, [pb_snake(f.sym_name(m))], m) }
+            t.puts(ks[1], ["${pb_pascal(f.sym_name(m))}Stream"], m)
+        }
+    } else if y.kind == K_STRUCT {
+        let ks: Vec<u64> = [t.put(up, pb_pascal(name), i)]
+        if pb_pascal(name) != name { ks.push(t.put(up, name, i)) }
+        let m = t.put(up, pb_snake(name), i)
+        for c in kids[i.to_u64()] {
+            let z = f.syms[c.to_u64()]
+            if z.kind != K_FIELD || z.flags & PB_EXT != 0 { pb_rust_in(f, kids, c, m, mut t); continue }
+            let w = f.str_of(z.name)
+            let n = pb_snake(w)
+            for k in ks { t.puts(k, [n.clone(), "${n}_", w.clone(), "${w}_"], c) }
+            if z.flags & PB_ONEOF != 0 { t.puts(m, [pb_pascal(w)], c); continue }
+            if z.tparams.len > 0 { t.puts(pb_mix(m, hash(std.bytes.of_str(pb_pascal(f.str_of(z.tparams))))), [pb_pascal(w), pb_camel(w, true)], c) }
+        }
+        // Methods of protobuf-codegen, after all the fields.
+        for c in kids[i.to_u64()] {
+            let z = f.syms[c.to_u64()]
+            if z.kind != K_FIELD || z.flags & (PB_EXT | PB_ONEOF) != 0 { continue }
+            let w = f.str_of(z.name)
+            for k in ks { t.puts(k, ["set_$w", "clear_$w", "has_$w", "mut_$w", "take_$w"], c) }
+        }
+    }
+}
+
+// ---- C++: protoc and grpc_cpp_plugin
+
+priv fn pb_cpp(f: File) -> PbTab {
+    let t = PbTab {}
+    let kids = pb_kids(f)
+    for i in 0..f.syms.len() {
+        let y = f.syms[i]
+        let me = i.to_u32()
+        let name = f.str_of(y.name)
+        let flat = f.qualified(me).replace(".", "_")
+        let up = if y.parent == NONE { PB_TOP } else { pb_mix(PB_TOP, hash(std.bytes.of_str(f.qualified(y.parent).replace(".", "_")))) }
+        if y.kind == K_ENUM {
+            let _ = t.put(PB_TOP, flat, me)
+            for s in ["Name", "Parse", "IsValid", "descriptor"] { t.puts(PB_TOP, ["${flat}_$s"], me) }
+            if y.parent != NONE { t.puts(up, [name, "${name}_Name", "${name}_Parse", "${name}_IsValid", "${name}_descriptor"], me) }
+            for c in kids[i] {
+                let v = f.sym_name(c)
+                if y.parent == NONE { t.puts(PB_TOP, [v], c) } else { t.puts(PB_TOP, ["${flat}_$v"], c); t.puts(up, [v], c) }
+            }
+        } else if y.kind == K_FIELD && y.flags & PB_EXT != 0 {
+            t.puts(up, [name, "k${pb_camel(name, true)}FieldNumber"], me)
+        } else if y.kind == K_INTERFACE {
+            let k = t.put(PB_TOP, name, me)
+            let ks: Vec<u64> = []
+            for w in ["StubInterface", "Stub", "Service"] { ks.push(t.put(k, w, me)) }
+            t.puts(k, ["NewStub"], me)
+            for c in kids[i] {
+                let m = f.sym_name(c)
+                for u in ks { t.puts(u, [m.clone(), "Async$m", "PrepareAsync$m", "Request$m"], c) }
+                t.puts(k, ["WithAsyncMethod_$m", "WithCallbackMethod_$m", "WithGenericMethod_$m", "WithRawMethod_$m", "WithStreamedUnaryMethod_$m"], c)
+            }
+        } else if y.kind == K_STRUCT {
+            let k = t.put(PB_TOP, flat, me)
+            // Also by the name it has inside the message around it.
+            if y.parent != NONE { t.puts(up, [name], me) }
+            for c in kids[i] {
+                let z = f.syms[c.to_u64()]
+                if z.kind != K_FIELD || z.flags & PB_EXT != 0 { continue }
+                let w = f.str_of(z.name).lower()
+                let n = pb_camel(f.str_of(z.name), true)
+                if is_keyword(.Cpp, hash(std.bytes.of_str(w))) { w.push("_") }
+                if z.flags & PB_ONEOF != 0 { t.puts(k, ["${n}Case", "${w}_case", "clear_$w", "has_$w", "${pb_upper(w)}_NOT_SET"], c); continue }
+                t.puts(k, [w.clone(), "${w}_", "set_$w", "clear_$w", "has_$w", "mutable_$w", "release_$w", "set_allocated_$w", "unsafe_arena_release_$w", "unsafe_arena_set_allocated_$w", "k${n}FieldNumber"], c)
+                if z.tparams.len > 0 { t.puts(k, ["k$n"], c) }
+            }
+            for c in kids[i] {
+                let z = f.syms[c.to_u64()]
+                if z.kind != K_FIELD || z.flags & (PB_EXT | PB_ONEOF) != 0 || z.flags & (PB_REPEATED | PB_MAP) == 0 { continue }
+                let w = f.str_of(z.name).lower()
+                if is_keyword(.Cpp, hash(std.bytes.of_str(w))) { w.push("_") }
+                t.puts(k, ["add_$w", "${w}_size"], c)
+            }
+        }
+    }
+    t
+}

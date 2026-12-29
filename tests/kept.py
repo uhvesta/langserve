@@ -152,6 +152,18 @@ if len(sys.argv) > 2:
     c.step("upgraded in place", exe=work + "/bin/langserve", reuse=False)
     c.step("the old one still has its own", reuse=True)
 
+# ---- .proto: what an import leads to, and what it declares.
+PB = {"a.proto": 'syntax = "proto3";\npackage p;\nimport "b.proto";\nmessage A { B b = 1; C c = 2; }\n', "b.proto": 'syntax = "proto3";\npackage p;\nmessage B {}\nmessage C {}\n', "z.proto": 'syntax = "proto3";\nmessage Z { int32 a = 1; }\n', "n.go": "package n\n"}
+c = Case("proto", PB)
+c.step("a message goes", {"b.proto": PB["b.proto"].replace("message C {}\n", "")}, differs="`C`")
+c.step("and is back", {"b.proto": PB["b.proto"]}, differs="`C`")
+c.step("its package is another", {"b.proto": PB["b.proto"].replace("package p", "package q")}, differs="`B`")
+c.step("an import that is not there", {"a.proto": PB["a.proto"].replace("b.proto", "c.proto")}, differs="`B`")
+c.step("a file for it that declares nothing", {"c.proto": 'syntax = "proto3";\n'}, differs="`B`")
+c.step("the file goes to another place", {"d/c.proto": 'syntax = "proto3";\n'}, gone=["c.proto"])
+c.step("the file goes", gone=["d/c.proto"], differs="`B`")
+c.step("an edit elsewhere", {"n.go": "package n\n\nvar X int\n"}, reuse=True)
+
 # ---- Several at once, while files change.
 files = {"go.mod": "module m\n\ngo 1.22\n", **{"f%d.go" % i: "package m\n\nfunc f%d() { f%d() }\n" % (i, (i + 1) % 60) for i in range(60)}}
 c = Case("together", files, ge)

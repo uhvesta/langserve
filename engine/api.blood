@@ -46,6 +46,8 @@ pub struct Workspace {
     /// Files affected by changes that `take_changes` has not told yet.
     affected: Set<str> = Set.new()
     affected_all: bool = false
+    /// `Index.proto_edits` when classes were last offered from `.proto` files.
+    pb_seen: u64 = 0
     /// What checking found, for files nothing has touched since, when `track` is on.
     known: Map<u32, Known> = Map.new()
     /// Which build of the program this is; 0 when that is not known, and nothing is kept on disk.
@@ -487,7 +489,7 @@ fn reach(x: Index, move given: Map<u32, u16>, star: bool, bodies: bool, lib: boo
         let e = x.files[i]
         if e.file.size == 0 && !e.external { continue }
         // Labels are strings, which `mentions` does not see; checking these files is quick.
-        let mine = star && !e.external && e.file.lang is .Starlark || e.file.lang is .Terraform && tf_reached(e.file, e.path, names)
+        let mine = star && !e.external && e.file.lang is .Starlark || e.file.lang is .Proto && !e.external && names.contains(PB_WORLD) || e.file.lang is .Terraform && tf_reached(e.file, e.path, names)
         for h in hs {
             if e.external && h.1 & 63 != R_METHOD || !e.file.says(h.0) { continue }
             mine = true
@@ -516,6 +518,7 @@ fn asks_for(f: File, h: u32) -> bool {
 }
 
 priv fn Workspace.touch(mut ws: Workspace, f: u32) {
+    if ws.w.x.proto_made && ws.w.x.files[f.to_u64()].file.lang is .Proto { ws.affected_all = true }
     if ws.w.x.files[f.to_u64()].file.lang is .Starlark { ws.changed_star = true }
     for s in ws.w.schemas { if s.1 == ws.w.x.files[f.to_u64()].path { ws.affected_all = true } }
     let _ = ws.known.remove(f)
@@ -529,6 +532,7 @@ fn widen(mut m: Map<u32, u16>, h: u32, r: u16) { m.insert(h, farther(m.lookup(h)
 
 /// Everything a file declares, and the names it can be imported by.
 priv fn Workspace.note_file(mut ws: Workspace, path: str) {
+    if path.ends_with(".proto") { ws.affected_all = true }
     if ws.w.x.find(path) is .Some(f) { ws.touch(f); let ns = names_of(ws.w.x.files[f.to_u64()].file); ws.note(ns) }
     let b = base_of(path)
     let dot = std.text.find(b, ".") ?? b.len()
@@ -578,6 +582,8 @@ fn outline_diff(x: Vec<(u32, u32, u16)>, y: Vec<(u32, u32, u16)>) -> Vec<(u32, u
 /// Sorted (name, hash of the declaration, how far a change of it reaches).
 fn outline_of(f: File) -> Vec<(u32, u32, u16)> {
     let out: Vec<(u32, u32, u16)> = []
+    // What a name in a `.proto` file means can hang on any other of them, and to look at them all again is quick.
+    if f.lang is .Proto { return [(PB_WORLD, (std.hash.wyhash(f.text, 7) & 0xffffffff).to_u32() ^ pb_shape(f), R_NAME)] }
     let py = f.lang is .Python
     let lombok = f.lang is .Java && f.imports.any({ m => begins(f.bytes(m.path), b"lombok") })
     // Where the last function ends.
@@ -743,7 +749,8 @@ priv fn Workspace.settle_in<R>(mut ws: Workspace, f: u32, ask: |mut Q| -> R) -> 
 pub fn Workspace.settle<R>(mut ws: Workspace, f: |mut Q| -> R) -> R needs { std.sys.Fs } { ws.settle_long(16, f) }
 
 /// As `settle`, asking again up to `rounds` times.
-priv fn Workspace.settle_long<R>(mut ws: Workspace, rounds: u32, f: |mut Q| -> R) -> R needs { std.sys.Fs } {
+pub fn Workspace.settle_long<R>(mut ws: Workspace, rounds: u32, f: |mut Q| -> R) -> R needs { std.sys.Fs } {
+    ws.pb_renew()
     for _round in 0..rounds {
         let q = Q.new(ws.w)
         ws.go_kept.most = ws.w.perf.go_types()
@@ -930,6 +937,17 @@ pub fn Workspace.load_file(mut ws: Workspace, path: str) -> bool needs { std.sys
         let _ = ws.w.x.put(path, move f, true, .Some(text), 0, 0)
         return true
     }
+    if path.starts_with(PB_MADE) {
+        let p = pb_made_of(path)
+        let made = ""
+        if p.to_u64() < ws.w.x.files.len() && ws.w.x.files[p.to_u64()].file.lang is .Proto { let q = Q.new(ws.w); made = q.pb_py_write(p, path.ends_with("_grpc.pyi")) } else { return false }
+        let text: Vec<u8> = std.bytes.of_str(made)
+        let sc = Scratch.new()
+        let f = parse(.Python, text, false, mut sc)
+        let _ = ws.w.x.put(path, move f, true, .Some(text), 0, 0)
+        ws.w.x.proto_made = true
+        return true
+    }
     ws.look("f$path")
     let name = base_of(path)
     if detect(name) is .None && !nameless(name) { return false }
@@ -965,7 +983,8 @@ priv fn Workspace.load_many(mut ws: Workspace, wants: Vec<Want>) needs { std.sys
         match n {
             // What comes with this program is in no file.
             .File(p) => if p.starts_with("langserve:") { rest.push(n.clone()) } else if ws.w.x.find(p) is .None { paths.push(p.clone()) }
-            .Dir(_) | .Tree(_) => ()
+            .Dir(d) => if d.starts_with(PB_MADE_GO) { rest.push(n.clone()) }
+            .Tree(_) => ()
             _ => rest.push(n.clone())
         }
     }
@@ -1125,7 +1144,7 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
         if n is .Dir(d) { ws.look("l$d") } else if n is .List(d) { ws.look("l$d") } else if n is .Tree(d) { ws.look("t$d") } else if n is .Raw(p) { ws.look("f$p") }
         match n {
             .File(p) => { if !ws.load_file(p) && (std.sys.Fs.exists(p) ?? false) { ws.w.here.insert(p.clone()) } else { let _ = ws.w.here.remove(p) } }
-            .Dir(d) => {
+            .Dir(d) => if d.starts_with(PB_MADE_GO) { ws.pb_make_go(d) } else {
                 // Nothing worked out so far can depend on a directory not seen before.
                 let was = ws.w.x.go_decls
                 let fresh = ws.w.x.dir_id(d) is .None
@@ -1137,11 +1156,12 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
                 if ps.len() == 0 { ws.w.here.insert(d.clone()) }
                 for p in ps { let _ = ws.load_file(p) }
             }
-            .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { ws.put_class(read_class(ws.jars, at)) } }
+            .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { if at >> 32 == PB_JAR { ws.pb_make_java((at & 0xffffffff).to_u32()) } else { ws.put_class(read_class(ws.jars, at)) } } }
             .Jars => {
                 for p in jar_paths(ws.w.proj) { ws.add_jar(Jar.open(p)) }
                 if jdk_image(ws.w.proj) is .Some(m) { for n in JDK_MODULES { ws.add_jar(m.jar(n)) } }
                 ws.w.jars_known = true
+                ws.pb_offer_java()
             }
             .Links(d) => {
                 let names: Vec<str> = []
@@ -1344,7 +1364,7 @@ fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>, bell: Option<view Bel
     let at: Vec<u64> = []
     for n in wants {
         if n is .Class(k) {
-            if !ws.w.tried.contains(n) && ws.w.jar_classes.lookup(k) is .Some(a) { at.push(a) }
+            if !ws.w.tried.contains(n) && ws.w.jar_classes.lookup(k) is .Some(a) { if a >> 32 == PB_JAR { ws.pb_make_java((a & 0xffffffff).to_u32()) } else { at.push(a) } }
             ws.w.tried.insert(n.clone())
         } else if n is .Jars {
             let paths = jar_paths(ws.w.proj)
@@ -1355,6 +1375,7 @@ fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>, bell: Option<view Bel
                 for j in move ms { ws.add_jar(move j) }
             }
             ws.w.jars_known = true
+            ws.pb_offer_java()
             ws.w.tried.insert(n.clone())
         } else { rest.push(n.clone()) }
     }
@@ -1418,6 +1439,63 @@ priv fn read_class(jars: Vec<Jar>, at: u64) -> Class needs { std.sys.Fs } {
     let sc = Scratch.new()
     let file = parse(.Java, src, false, mut sc)
     Class { path: "langserve:/jar/${base_of(j.path)}/$name.java", src, file }
+}
+
+/// Java: the classes that generators would make of `.proto` files, where no source and no library has them, count as those of
+/// one more library.
+priv fn Workspace.pb_offer_java(mut ws: Workspace) {
+    ws.pb_seen = ws.w.x.proto_edits
+    for p in ws.w.x.protos {
+        let e = ws.w.x.files[p.to_u64()]
+        if e.file.size == 0 { continue }
+        for k in pb_java_tops(e.file, e.path) { if !ws.w.jar_classes.contains(k) && ws.w.x.java_tops((k >> 32).to_u32(), (k & 0xffffffff).to_u32()).is_empty() { ws.w.jar_classes.insert(k, (PB_JAR << 32) | p.to_u64()) } }
+    }
+}
+
+/// Puts the classes that would be made of `.proto` file `p` into the index.
+priv fn Workspace.pb_make_java(mut ws: Workspace, p: u32) {
+    let made: Vec<(str, str)> = []
+    { let q = Q.new(ws.w); made = q.pb_java_write(p) }
+    for m in made {
+        let path = "${PB_MADE}$p/${m.0}.java"
+        if ws.w.x.find(path) is .Some(f) { if ws.w.x.files[f.to_u64()].file.size > 0 { continue } }
+        let text: Vec<u8> = std.bytes.of_str(m.1)
+        let sc = Scratch.new()
+        let f = parse(.Java, text, false, mut sc)
+        let _ = ws.w.x.put(path, move f, true, .Some(text), 0, 0)
+    }
+    ws.w.x.proto_made = true
+}
+
+/// Puts the Go package that would be made of the `.proto` files that name `dir` as theirs into the index.
+priv fn Workspace.pb_make_go(mut ws: Workspace, dir: str) {
+    let made: Vec<(str, str)> = []
+    {
+        let q = Q.new(ws.w)
+        for p in ws.w.x.protos { let e = ws.w.x.files[p.to_u64()]; if e.file.size > 0 && pb_go_package(e.file).0 == dir[PB_MADE_GO.len()..] { made.push(("$dir/$p.pb.go", q.pb_go_write(p))) } }
+    }
+    for m in made {
+        let text: Vec<u8> = std.bytes.of_str(m.1)
+        let sc = Scratch.new()
+        let f = parse(.Go, text, false, mut sc)
+        let _ = ws.w.x.put(m.0, move f, true, .Some(text), 0, 0)
+    }
+    ws.w.x.proto_made = true
+}
+
+/// Forgets what was made of `.proto` files when one of them is not what it was.
+fn Workspace.pb_renew(mut ws: Workspace) {
+    if ws.pb_seen == ws.w.x.proto_edits { return }
+    ws.pb_seen = ws.w.x.proto_edits
+    let paths: Vec<str> = []
+    for e in ws.w.x.files { if e.external && e.file.size > 0 && e.path.starts_with(PB_MADE) { paths.push(e.path.clone()) } }
+    for p in paths { ws.w.x.remove(p); let _ = ws.w.tried.remove(.File(p.clone())); let _ = ws.w.tried.remove(.Dir(dir_of(p))) }
+    if !ws.w.jars_known { return }
+    let ks: Vec<u64> = []
+    for k in ws.w.jar_classes.keys_view() { if (ws.w.jar_classes.lookup(k) ?? 0) >> 32 == PB_JAR { ks.push(k) } }
+    for k in ks { let _ = ws.w.jar_classes.remove(k); let _ = ws.w.tried.remove(.Class(k)) }
+    ws.pb_offer_java()
+    ws.w.unlink()
 }
 
 priv fn Workspace.put_class(mut ws: Workspace, move c: Class) {
@@ -1561,15 +1639,17 @@ pub fn Workspace.refresh(mut ws: Workspace, path: str) needs { std.sys.Fs } {
 /// `prose`: also what Markdown files say, which is never sure.
 /// Every use of what is at `pos`, resolved in parallel over the files that mention its name.
 /// Uses that could not be resolved come back with `sure: false`.
-pub fn Workspace.references(mut ws: Workspace, path: str, pos: u32, prose: bool = true) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } { provide { Never } {
+/// `generated`: also what generated files say of a name that comes from a `.proto` file.
+pub fn Workspace.references(mut ws: Workspace, path: str, pos: u32, prose: bool = true, generated: bool = false) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } { provide { Never } {
     let file = ws.w.x.find(path) ?? return []
     // A code span stands for what it names.
     if ws.settle({ q => q.md_symbol(file, pos) }) is .Some(r) && ws.w.x.sym(r).kind != K_HEADING { let us = ws.uses_of(r); us.append_move(ws.mentions(r)); return us }
+    if ws.w.x.files[file.to_u64()].file.lang is .Proto { return if ws.settle({ q => q.pb_symbol(file, pos) }) is .Some(r) { ws.uses_of(r, generated) } else { [] } }
     if ws.w.x.files[file.to_u64()].file.lang.plain() { return ws.settle({ q => q.plain_references(file, pos) }) }
     let got = ws.settle({ q => q.use_target(file, pos) })
     let target = got.0
     if target.file == NONE { return got.1 }
-    let us = ws.uses_of(target)
+    let us = ws.uses_of(target, generated)
     if prose { us.append_move(ws.mentions(target)) }
     us
 } }
@@ -1580,6 +1660,8 @@ pub fn Q.use_target(mut q: Q, file: u32, pos: u32) -> (Ref, Vec<Use>) needs { St
     let out: Vec<Use> = []
     let d = q.doc_out(file) ?? return (none, out)
     let r = q.target_in(d, pos, mut out)
+    // A string or an argument may name a field of a `.proto` file.
+    if r.file == NONE && out.is_empty() && d.lang is .Python && !q.w.x.protos.is_empty() { let i = d.tok_at(pos); let h = q.at(d, i); if q.pb_hit(d, i, h) is .Some(p) { r = p } }
     q.doc_back(move d)
     (r, out)
 }
@@ -1623,7 +1705,8 @@ fn stretches(n: u64, most: u64) -> Vec<(u64, u64)> {
     out
 }
 
-pub fn Workspace.uses_of(mut ws: Workspace, target: Ref) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn Workspace.uses_of(mut ws: Workspace, target: Ref, generated: bool = false) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } {
+    if !ws.w.x.protos.is_empty() && ws.settle({ q => q.pb_root(target) }) is .Some(p) { return ws.pb_uses_all(p, generated) }
     if ws.w.x.files[target.file.to_u64()].file.lang.plain() { let at = ws.w.x.sym(target).at; return ws.settle({ q => q.plain_references(target.file, at) }) }
     let h = ws.w.x.sym(target).h
     let todo = ws.w.x.mentioning(h, false)
@@ -1633,6 +1716,12 @@ pub fn Workspace.uses_of(mut ws: Workspace, target: Ref) -> Vec<Use> needs { std
         todo = []
         for i in 0..ws.w.x.files.len() { if ws.w.x.files[i].file.lang is .Starlark && !ws.w.x.files[i].external { todo.push(i.to_u32()) } }
     }
+    ws.uses_among(todo, [(h, target)], false, NO_REF)
+}
+
+/// The uses of `targets`, each with the hash of its name, in the files `todo`. `source`: not in what is generated from
+/// `.proto` files. `field`: a field declared in one of those.
+fn Workspace.uses_among(mut ws: Workspace, move todo: Vec<u32>, targets: Vec<(u32, Ref)>, source: bool, field: Ref) -> Vec<Use> needs { std.sys.Fs, std.tasks.Tasks } {
     let out: Vec<Use> = []
     for _round in 0..8 {
         let w: World = ws.w
@@ -1653,8 +1742,11 @@ pub fn Workspace.uses_of(mut ws: Workspace, target: Ref) -> Vec<Use> needs { std
                 let _ = try std.sys.Fs.read_into(e.path, mut b)
                 src = b.view_of().to_vec()
             }
-            let d = Doc.open(f, e.file.lang, move src)
-            uses_in_no_stop(mut q, d, target, h, mut uses)
+            if !source || !w.x.pb_maybe(f) || !pb_generated(e.path, src) {
+                let d = Doc.open(f, e.file.lang, move src)
+                for t in targets { if targets.len() == 1 || e.file.mentions(t.0) && pb_same(w.x.files[t.1.file.to_u64()].file.lang, e.file.lang) { uses_in_no_stop(mut q, d, t.1, t.0, mut uses) } }
+                if field.file != NONE && e.file.lang is .Python { pb_py_uses_no_stop(mut q, d, field, mut uses) }
+            }
             out.push((f, uses, q.want.clone()))
             last = move q
             }
@@ -1751,6 +1843,7 @@ pub fn Workspace.check_all(mut ws: Workspace, paths: Vec<str>, bell: Option<view
 priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<view Bell>) -> Vec<(str, Vec<Diag>)> needs { std.sys.Fs, std.tasks.Tasks } {
     let out: Vec<(str, Vec<Diag>)> = []
     if ws.mode is .Index { return out }
+    ws.pb_renew()
     let todo: Vec<Todo> = []
     let java = false
     let found: Map<u32, Vec<Diag>> = Map.new()
@@ -2403,6 +2496,7 @@ pub fn Workspace.callers(mut ws: Workspace, target: Ref) -> Vec<Caller> needs { 
     for u in ws.uses_of(target) {
         if u.loc == own { continue }
         let f = ws.w.x.find(u.loc.path) ?? continue
+        if ws.w.x.files[f.to_u64()].file.lang is .Proto { continue }
         let from = ws.w.x.around(f, u.loc.at)
         if from.sym == NONE { continue }
         let at = out.len()
@@ -2416,6 +2510,7 @@ pub fn Workspace.callers(mut ws: Workspace, target: Ref) -> Vec<Caller> needs { 
 pub fn Workspace.symbol_at(mut ws: Workspace, path: str, pos: u32) -> Option<Ref> needs { std.sys.Fs } { provide { Never } {
     let f = ws.w.x.find(path) ?? return .None
     if ws.w.x.files[f.to_u64()].file.lang is .Markdown { return ws.settle({ q => q.md_symbol(f, pos) }) }
+    if ws.w.x.files[f.to_u64()].file.lang is .Proto { return ws.settle({ q => q.pb_symbol(f, pos) }) }
     if ws.w.x.files[f.to_u64()].file.lang.plain() {
         let ls = ws.definition(path, pos)
         if ls.len() != 1 { return .None }
@@ -2425,7 +2520,9 @@ pub fn Workspace.symbol_at(mut ws: Workspace, path: str, pos: u32) -> Option<Ref
     }
     if ws.ahead.at(f, pos) is .Some(t) { return if t.target.file == NONE { .None } else { .Some(t.target) } }
     let r = ws.settle({ q => q.use_target(f, pos).0 })
-    if r.file == NONE { .None } else { .Some(r) }
+    if r.file == NONE { return .None }
+    if ws.w.x.pb_unseen(r.file) { return ws.settle({ q => q.pb_above(r) }) }
+    .Some(r)
 } }
 
 /// Forgets what was looked for and not found, and reopens the class path, after the project model
@@ -2553,6 +2650,10 @@ priv fn link_java_group(w: World, bell: Option<view Bell>, fs: [u32]) -> (Vec<u3
 
 priv fn uses_in_no_stop(mut q: Q, d: Doc, target: Ref, h: u32, mut uses: Vec<Use>) {
     provide { Never } { q.uses_in(d, target, h, mut uses) }
+}
+
+priv fn pb_py_uses_no_stop(mut q: Q, d: Doc, field: Ref, mut uses: Vec<Use>) {
+    provide { Never } { q.pb_py_uses(d, field, mut uses) }
 }
 
 priv fn py_check_with_bell(w: World, r: [u32], bell: Option<view Bell>, tries: Map<u32, u32>, trees: Option<view PyTrees>) -> Vec<(u32, Vec<Diag>)> needs { std.sys.Fs } {
