@@ -21,7 +21,7 @@ pub fn run_all(ask: Ask, conf: Config) -> Vec<Outcome> needs { std.sys.Process, 
         if move r is .Ok(n) { if move n is .Built(o) { keep(mut out, o) } } else { break () }
     }
     std.sync.Channel.release(move ch)
-    reconcile_bazel_precedence(mut out)
+    reconcile_bazel_precedence_with(mut out, conf.bazel.prefer)
     out
 }
 
@@ -29,23 +29,31 @@ pub fn run_all(ask: Ask, conf: Config) -> Vec<Outcome> needs { std.sys.Process, 
 /// outcomes, give Bazel precedence for directories/roots owned by Bazel so mixed repos never
 /// produce duplicate module definitions, while native adapters still cover non-Bazel subdirs.
 pub fn reconcile_bazel_precedence(mut outs: Vec<Outcome>) {
-    let bzl_dirs: Set<str> = Set.new()
-    let bzl_roots: Set<str> = Set.new()
+    reconcile_bazel_precedence_with(mut outs, "auto")
+}
+
+/// Precedence reconciliation respecting `[bazel] prefer = "auto" | "bazel" | "native"`.
+pub fn reconcile_bazel_precedence_with(mut outs: Vec<Outcome>, prefer: str) {
+    let win_dirs: Set<str> = Set.new()
+    let win_roots: Set<str> = Set.new()
+    let native_wins = prefer == "native"
     for o in outs {
-        if o.status.adapter != "bazel" { continue }
+        let is_winner = if native_wins { o.status.adapter != "bazel" } else { o.status.adapter == "bazel" }
+        if !is_winner { continue }
         for m in o.mods {
-            if m.dir != "" { bzl_dirs.insert("${m.lang.id()}\t${langserve.normal(m.dir)}") }
-            if m.root != "" { bzl_roots.insert("${m.lang.id()}\t${langserve.normal(m.root)}") }
+            if m.dir != "" { win_dirs.insert("${m.lang.id()}\t${langserve.normal(m.dir)}") }
+            if m.root != "" { win_roots.insert("${m.lang.id()}\t${langserve.normal(m.root)}") }
         }
     }
-    if bzl_dirs.len() == 0 && bzl_roots.len() == 0 { return }
+    if win_dirs.len() == 0 && win_roots.len() == 0 { return }
     for i in 0..outs.len() {
-        if outs[i].status.adapter == "bazel" { continue }
+        let is_winner = if native_wins { outs[i].status.adapter != "bazel" } else { outs[i].status.adapter == "bazel" }
+        if is_winner { continue }
         let kept: Vec<langserve.Module> = []
         for m in outs[i].mods {
             let dk = "${m.lang.id()}\t${langserve.normal(m.dir)}"
             let rk = "${m.lang.id()}\t${langserve.normal(m.root)}"
-            if m.dir != "" && bzl_dirs.contains_str(dk) || m.root != "" && bzl_roots.contains_str(rk) { continue }
+            if m.dir != "" && win_dirs.contains_str(dk) || m.root != "" && win_roots.contains_str(rk) { continue }
             kept.push(m.clone())
         }
         outs[i].mods = kept
@@ -65,7 +73,7 @@ pub fn run_each(ask: Ask, conf: Config, ch: std.sync.Channel<News>) needs { std.
     let off: Vec<str> = conf.disable.clone()
     for i in 0..conf.builds.len() { for d in custom_dirs(conf.builds[i], ask.root, ask.manifests) { jobs.push((0, i, d.clone())); for r in conf.builds[i].replaces { off.push(r.clone()) } } }
     let names = builtin()
-    let bzl_owned = if applies("bazel", ask) { bazel_owned_manifests_fs(ask.root, ask.manifests) } else { Set.new() }
+    let bzl_owned = if conf.bazel.prefer != "native" && applies("bazel", ask) { bazel_owned_manifests_fs(ask.root, ask.manifests) } else { Set.new() }
     for i in 0..names.len() {
         if off.contains(names[i]) { continue }
         let sub_ask = if names[i] == "bazel" || bzl_owned.len() == 0 { ask.clone() } else { filter_ask_manifests(ask, bzl_owned) }
@@ -75,7 +83,7 @@ pub fn run_each(ask: Ask, conf: Config, ch: std.sync.Channel<News>) needs { std.
     let vars = std.sys.Env.snapshot()
     let _: Vec<()> = std.tasks.par_map_dynamic(jobs.view_of(), 1, { j =>
         let sub_ask = if j.0 == 0 || builtin()[j.1] == "bazel" || bzl_owned.len() == 0 { ask.clone() } else { filter_ask_manifests(ask, bzl_owned) }
-        let o = if j.0 == 0 { run_custom(conf.builds[j.1], j.2) } else { with_env(vars, builtin()[j.1], sub_ask) }
+        let o = if j.0 == 0 { run_custom(conf.builds[j.1], j.2) } else { with_env_conf(vars, builtin()[j.1], sub_ask, conf) }
         place(mut o.problems)
         o.status.detail = one_line(o.status.detail)
         let _ = ch.send(.Built(o))
@@ -247,22 +255,30 @@ priv fn applies(name: str, ask: Ask) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn run_builtin(name: str, ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
-    if outcome_cache_load(name, ask) is .Some(cached) { return cached }
+priv fn run_builtin_conf(name: str, ask: Ask, conf: Config) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+    let use_cache = !(name == "bazel" && (conf.bazel.targets.len() > 0 || conf.bazel.extra_aspects.len() > 0))
+    let cache_ask = if name == "gradle" {
+        let ga = ask.clone()
+        ga.manifests = gradle_cache_manifests_fs(ask.root, ask.manifests)
+        ga
+    } else { ask.clone() }
+    if use_cache {
+        if outcome_cache_load(name, cache_ask) is .Some(cached) { return cached }
+    }
     let o = match name {
         "maven" => run_maven(ask),
         "gradle" => run_gradle(ask),
-        "bazel" => run_bazel(ask),
+        "bazel" => run_bazel_conf(ask, conf.bazel),
         "cargo" => run_cargo(ask),
         "go" => run_go(ask),
         "python" => run_python(ask),
         "gha" => run_gha(ask),
         _ => Outcome { status: langserve.Status { adapter: name.clone(), dir: ask.root.clone(), ok: false, detail: "no such adapter" } },
     }
-    outcome_cache_save(name, ask, o)
+    if use_cache { outcome_cache_save(name, cache_ask, o) }
     o
 }
 
-priv fn with_env(vars: std.sys.EnvMap, name: str, ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
-    provide { std.sys.Env.Fixed(vars.clone()) } { run_builtin(name, ask) }
+priv fn with_env_conf(vars: std.sys.EnvMap, name: str, ask: Ask, conf: Config) -> Outcome needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    provide { std.sys.Env.Fixed(vars.clone()) } { run_builtin_conf(name, ask, conf) }
 }
