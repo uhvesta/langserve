@@ -70,5 +70,24 @@ Nothing when not asked for: no field is filled and no file is read before the fi
 files that differ are parsed twice, and what they reach is checked once more. Without: parsing, and what is reached
 twice.
 
+## Diff-aware LSP, noise levels, and performance modes
+The language server (`langserve serve` / `langserve lsp`) supports diff-aware diagnostics against a base revision:
+- Configure via `--diff-base <rev>` on the command line, `diff_base = "HEAD"` in `langserve.toml`,
+  `initializationOptions.diffBase`, `workspace/didChangeConfiguration` (`settings.langserve.diffBase`), or dynamically
+  via `workspace/executeCommand` (`langserve.diffBase`).
+- Query full diff, failure analysis, broken callers, or dead code from an editor via `workspace/executeCommand`
+  (`langserve.diff`).
+- **Noise levels** (`--noise minimal|balanced|strict|all`, `noise = "..."` in `langserve.toml`,
+  `initializationOptions.noise`, `settings.langserve.noise`, or MCP `diff` `noise` parameter):
+  - `minimal`: only certain new errors (in diff mode) or errors (suppressing warnings, hints, and unused).
+  - `balanced` (default): standard errors and warnings, plus likely findings in diff mode.
+  - `strict`: errors, warnings, breaking changes (`diff-break`), new failure modes (`diff-fail`), and unused/dead code (`unused-diff`).
+  - `all`: everything including hints, info, and all diff findings (`certain`, `likely`, and `all`).
+- **Performance modes** (`--performance` / `--perf efficient|balanced|instant`, `performance = "..."` in `langserve.toml`,
+  or `initializationOptions.performance` / `initializationOptions.perf`):
+  - `efficient`: least memory, single-threaded background checks, releases caches when idle.
+  - `balanced` (default): parallel checks with moderate memory.
+  - `instant`: all cores and look-ahead precomputation for open files.
+
 ## Left for later
 Three states (both parents of a merge); blame of an error on a commit in between; a hosted review; build tools run on the base.
