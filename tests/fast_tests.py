@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Refuses slow tests among those added since BASE (default origin/main). The rules: .claude/skills/fast-tests/SKILL.md
-usage: fast_tests.py [BASE] [--no-run]; BLOOD=the compiler to run (default ~/.local/share/blood-fast/blood, else blood)"""
-import os, re, subprocess, sys
-args = [a for a in sys.argv[1:] if not a.startswith("--")]; base = args[0] if args else "origin/main"
+usage: fast_tests.py [BASE] [--no-run | --results FILE]; FILE: what `blood test engine --json` said, then nothing is run again
+BLOOD=the compiler to run (default ~/.local/share/blood-fast/blood, else blood)"""
+import json, os, re, subprocess, sys
+argv = sys.argv[1:]; results = None
+if "--results" in argv: i = argv.index("--results"); results = os.path.abspath(argv[i + 1]); del argv[i:i + 2]
+# Tests of these names reach only a file system in memory and the like, and Blood is told to keep their results all the same.
+os.environ.setdefault("BLOOD_CACHE_HERMETIC", "python/,starlark/")
+args = [a for a in argv if not a.startswith("--")]; base = args[0] if args else "origin/main"
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 def git(*a): return subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout
 fork = git("merge-base", base, "HEAD").strip(); bad, slow = [], []
@@ -35,7 +40,16 @@ for c in sorted(now - old):
     n = re.sub(r"\.\w+$", "", c)
     if n not in native and n not in have: bad.append("tests/spec/%s: write it as a native test, or say in tests/spec/ON_DISK.txt why it needs the disk" % c)
 run = sorted(n for n in new if new[n][0].startswith("engine/") and not any(s.startswith(n + ": ") for s in slow))
-if run and not bad and "--no-run" not in sys.argv:
+def said(path):
+    """Passed and kept, from one run of the whole suite: a result is kept unless its tier is HostEffectful and its name is not one Blood was told about."""
+    d = json.loads(next(l for l in open(path) if l.startswith('{"route"'))); by = {c["name"].removeprefix("langserve."): c for c in d["choices"]}
+    told = tuple(x for x in os.environ["BLOOD_CACHE_HERMETIC"].split(",") if x)
+    gone = [n for n in run if n not in by]; wrong = [n for n in run if n in by and (by[n]["refusal"] or (by[n]["observation"] or {}).get("stop") != "Complete")]
+    lost = [n for n in run if n in by and by[n]["tier"] == "HostEffectful" and not by[n]["cached"] and not n.startswith(told)]
+    if gone or wrong: bad.append("new tests that did not run or did not pass: " + ", ".join(gone + wrong)[:1500])
+    if lost: bad.append("%d would run again though nothing changed, so they reach the system, a clock, a lock or the environment: %s" % (len(lost), ", ".join(lost)[:1500]))
+if run and not bad and results: said(results)
+elif run and not bad and "--no-run" not in argv:
     fast = os.path.expanduser("~/.local/share/blood-fast/blood"); exe = os.environ.get("BLOOD") or (fast if os.path.exists(fast) else "blood")
     def go():
         ks = [x for n in run for x in ("-k", "langserve." + n)]

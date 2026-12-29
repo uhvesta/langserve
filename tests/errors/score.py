@@ -206,6 +206,8 @@ def main():
             for d, r, n in pool.map(judge, [d for d in projects(top) if not has_twin(top, d)]):
                 total += r
                 notes += ["  %s: %s" % (os.path.relpath(d, top), x) for x in n]
+                # For the merge gate, which compares case by case: cases move to native tests, so sums over a language fall.
+                if os.environ.get("SPEC_PER_CASE") == "1": print("spec/case %s/%s %d %d %d" % (os.path.basename(top), os.path.relpath(d, top), r["caught"], r["type_ok"], r["def_ok"]))
             name = "/".join(top.split("/")[-2:])
             print("%-18s %8d %6d of %4d %6d %5d of %3d %5d of %3d %7d" % (name, total["projects"], total["caught"], total["want"], total["false"], total["type_ok"], total["type"], total["def_ok"], total["def"], total["crashed"]))
             if total["sure"]: print("%-18s %8s %6d of %4d" % ("  by default", "", total["sure_ok"], total["sure"]))
