@@ -40,25 +40,45 @@ pub fn found_lang(name: str) -> Option<Lang> { if detect(name) is .Some(l) { .So
 
 priv fn wanted(path: str, langs: u16, mut f: Found) needs { std.sys.Fs } {
     let b = base_of(path)
-    if (langs >> Lang.Shell.id()) & 1 == 1 && nameless(b) && detect(b) is .None { f.asked.push(path.clone()); if is_script(path) { f.sources.push(path.clone()) } }
-    if detect(b) is .Some(l) && (langs >> l.id()) & 1 == 1 { f.sources.push(path.clone()) }
+    match detect(b) {
+        .Some(l) => { if (langs >> l.id()) & 1 == 1 { f.sources.push(path.clone()) } },
+        .None => {
+            if (langs >> Lang.Shell.id()) & 1 == 1 && nameless(b) {
+                f.asked.push(path.clone())
+                if is_script(path) { f.sources.push(path.clone()) }
+            }
+        },
+    }
     if b == "pyvenv.cfg" { f.envs.push(dir_of(path)) }
     if is_manifest(b) { f.manifests.push(path.clone()) }
 }
 
-/// Source files and build files under `root`, honouring ignore files. Top-level directories are
-/// split a few levels down and walked in parallel; the walker reads ancestor ignore files itself.
+/// Merges a worker's `Found` into `dst`.
+priv fn merge_found(mut dst: Found, move src: Found) {
+    let Found { sources, manifests, envs, dirs, asked } = move src
+    dst.dirs.append_move(move dirs)
+    dst.asked.append_move(move asked)
+    dst.envs.append_move(move envs)
+    dst.sources.append_move(move sources)
+    dst.manifests.append_move(move manifests)
+}
+
+/// Source files and build files under `root`, honouring ignore files. Uses a two-stage parallel
+/// frontier expansion (depth 0..2 serial, depth 2..4 parallel, depth 4+ parallel) so deep
+/// monorepo subtrees (e.g. `staging/src/k8s.io/*`) are split across cores instead of running on
+/// a single thread; the walker reads ancestor ignore files itself.
 pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
     let f = Found { sources: [], manifests: [] }
     let o = walk.Options.new([root.clone()])
-    o.max_depth = 3
+    o.max_depth = 2
     o.sorted = false
     let w = walk.Walk.new(o)
+    let stage1: Vec<str> = []
     let deep: Vec<(str, bool)> = []
     while w.next() is .Some(e) {
         if e.kind is .Dir {
             f.dirs.push(e.path.clone())
-            if e.depth == 3 { deep.push((e.path.clone(), false)) }
+            if e.depth == 2 { stage1.push(e.path.clone()) }
             if base_of(e.path) == "conda-meta" { f.envs.push(dir_of(e.path)) }
         } else if e.kind is .File { wanted(e.path, langs, mut f) }
     }
@@ -68,29 +88,50 @@ pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Ta
         if e.kind is .File { if detect(std.bytes.of_str(e.name)) is .Some(l) && l.plain() { wanted("$root/${e.name}", langs, mut f) } }
         else if e.kind is .Dir && std.text.split(HIDDEN_DIRS, " ").contains(e.name) { deep.push(("$root/${e.name}", true)); f.dirs.push("$root/${e.name}") }
     }
-    let parts = std.tasks.par_map_dynamic(deep.view_of(), 4, { item =>
-        let (d, hidden) = item
-        let g = Found { sources: [], manifests: [] }
-        let o2 = walk.Options.new([d.clone()])
-        o2.sorted = false
-        let w2 = walk.Walk.new(o2)
-        while w2.next() is .Some(e) {
-            if e.kind is .Dir { g.dirs.push(e.path.clone()) }
-            if e.kind is .File {
-                if hidden {
-                    if detect(std.bytes.of_str(base_of(e.path))) is .Some(l) && l.plain() { wanted(e.path, langs, mut g) }
-                } else { wanted(e.path, langs, mut g) }
+    if stage1.len() > 0 {
+        let mid = std.tasks.par_map_dynamic(stage1.view_of(), 1, { d =>
+            let g = Found { sources: [], manifests: [] }
+            let next_deep: Vec<(str, bool)> = []
+            let o1 = walk.Options.new([d.clone()])
+            o1.max_depth = 2
+            o1.sorted = false
+            let w1 = walk.Walk.new(o1)
+            while w1.next() is .Some(e) {
+                if e.kind is .Dir {
+                    if e.depth > 0 { g.dirs.push(e.path.clone()) }
+                    if e.depth == 2 { next_deep.push((e.path.clone(), false)) }
+                    if base_of(e.path) == "conda-meta" { g.envs.push(dir_of(e.path)) }
+                } else if e.kind is .File { wanted(e.path, langs, mut g) }
             }
+            (g, next_deep)
+        })
+        for item in move mid {
+            let (g, nd) = move item
+            merge_found(mut f, move g)
+            deep.append_move(move nd)
         }
-        g
-    })
-    for p in move parts {
-        let Found { sources, manifests, envs, dirs, asked } = move p
-        f.dirs.append_move(move dirs)
-        f.asked.append_move(move asked)
-        f.envs.append_move(move envs)
-        f.sources.append_move(move sources)
-        f.manifests.append_move(move manifests)
+    }
+    if deep.len() > 0 {
+        let parts = std.tasks.par_map_dynamic(deep.view_of(), 1, { item =>
+            let (d, hidden) = item
+            let g = Found { sources: [], manifests: [] }
+            let o2 = walk.Options.new([d.clone()])
+            o2.sorted = false
+            let w2 = walk.Walk.new(o2)
+            while w2.next() is .Some(e) {
+                if e.kind is .Dir {
+                    if e.depth > 0 { g.dirs.push(e.path.clone()) }
+                    if !hidden && base_of(e.path) == "conda-meta" { g.envs.push(dir_of(e.path)) }
+                }
+                if e.kind is .File {
+                    if hidden {
+                        if detect(std.bytes.of_str(base_of(e.path))) is .Some(l) && l.plain() { wanted(e.path, langs, mut g) }
+                    } else { wanted(e.path, langs, mut g) }
+                }
+            }
+            g
+        })
+        for p in move parts { merge_found(mut f, move p) }
     }
     let envs: Vec<str> = []
     for e in f.envs { if e != root { envs.push("$e/") } }
