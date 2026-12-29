@@ -15,7 +15,7 @@ rnd = random.Random(seed)
 work = tempfile.mkdtemp(prefix="langserve-edits-")
 root = os.path.join(work, "a/b/c/d/e/f/p")  # ruff's own fixtures look several levels above it
 shutil.copytree(src, root, symlinks=True, ignore=shutil.ignore_patterns(".git"))
-files = [os.path.join(b, f) for b, _, fs in os.walk(root) for f in fs if f.endswith((".go", ".py", ".rs", ".java", ".bzl"))]
+files = [os.path.join(b, f) for b, _, fs in os.walk(root) for f in fs if f.endswith((".go", ".py", ".rs", ".java", ".bzl", ".proto"))]
 if not files: files = [os.path.join(b, f) for b, _, fs in os.walk(root) for f in fs if f.endswith((".yaml", ".yml", ".tpl", ".json", ".jsonc", ".toml"))]
 VALUE = re.compile(r"^((?:var |const |pub const |\s+static final \w+ |\s+self\.)?[A-Za-z_]\w*(?: *: *[\w&' ]+)? *= *)[^=\n].*$", re.M)
 WORD = re.compile(r"[A-Za-z_]\w{2,}")
