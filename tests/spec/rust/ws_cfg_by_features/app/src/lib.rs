@@ -17,10 +17,10 @@ impl Text {
     pub fn wrap(&self) -> u16 { 0 }
 }
 
-macro_rules! cfg_loud { ($($i:item)*) => { $(#[cfg(feature = "loud")] $i)* } }
-macro_rules! cfg_not_loud { ($($i:item)*) => { $(#[cfg(not(feature = "loud"))] $i)* } }
-cfg_loud! { pub struct Clock(pub u8); }
-cfg_not_loud! { pub struct Clock(pub u16); }
+#[cfg(feature = "loud")]
+pub struct Clock(pub u8);
+#[cfg(not(feature = "loud"))]
+pub struct Clock(pub u16);
 
 pub fn items(w: Wrap, t: Text, c: Clock) -> u16 {
 //              ^ def: 5
