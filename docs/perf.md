@@ -352,11 +352,18 @@ and everything it asked for are the same. That is told by names, not by files (`
 
 - **What others can see of a file** is its outline: for each declared name a digest of its declaration (`Sym.sig`) and how
   far a change of it goes. A changed body is not in it, so it reaches the file itself and nobody else.
-- **Who is reached** by a changed name: files that mention it. A method also reaches everything if an interface, a
-  Python protocol or an abstract class asks for that name, since a conversion names neither. A type that is made
-  differently reaches everything.
-- **What has no type of its own passes a change on**: `var W = V` changes with `V`, though its text is the same, and
-  whoever uses `W` names only `W`. `passes_on` adds such names until there are no more.
+- **Who is reached** by a changed name: files that mention it (`File.says`, which also sees annotations in quotes).
+  Outside of Python a method also reaches everything if an interface asks for that name, since a conversion names
+  neither.
+- **What is declared with a name passes its change on.** Whoever uses `W` of `var W = V` names only `W`, though it is
+  `V` that changed. `edges_of` lists for a file which declarations take something of which names, and `passes_on` adds
+  names along these until there are no more. The text of a declaration does not show all of it: `File.feeds` has the
+  rest (an attribute that a body sets, a decorator, the length of an array in a parameter, a renamed import).
+- **What changed of a name** says how far that goes. A value or result (`R_PASS`) reaches what is made of it; what can
+  stand in a type (`R_TYPED`) also all that is declared with that type; the fields of a type (`R_SHAPE`) those who
+  build it; what a Python function takes only those who name it, unless it is handed on as a value (`Edge.handed`).
+  Someone who has a value of a class got it by a name that is declared with the class, so a class needs no more
+  than this.
 - **Python**: a check takes the result of a function without annotations as unknown (`Ck.guess` is off), so its body is
   not in the digest. What does show of a body: the attributes it sets (with the whole function, if they are made of its
   names), whether it is a generator (`async`), and whether it only ever raises. With `checks = "all"` results are

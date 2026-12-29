@@ -29,16 +29,18 @@ pub fn which(prog: str) -> str needs { std.sys.Fs, std.sys.Env } {
 
 fn on(langs: u16, l: Lang) -> bool { (langs >> l.id()) & 1 == 1 }
 
-/// Fills `p` from the build files found by discovery.
-pub fn scan_project(root: str, manifests: Vec<str>, x: Index, langs: u16) -> Project needs { std.sys.Fs, std.sys.Env } {
-    let p = Project.new()
+/// Fills `p` from the build files found by discovery: what they say for which the sources need not be known. It goes before `scan_sources`.
+pub fn scan_builds(root: str, manifests: Vec<str>, langs: u16, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
     if on(langs, .Go) { scan_go(root, manifests, mut p) }
     if on(langs, .Rust) { scan_rust(root, manifests, mut p) }
     if on(langs, .Python) { scan_python(root, manifests, mut p) }
+}
+
+/// The rest of it.
+pub fn scan_sources(root: str, manifests: Vec<str>, x: Index, langs: u16, mut p: Project) needs { std.sys.Fs, std.sys.Env } {
     if on(langs, .Java) { scan_java(root, manifests, x, mut p) }
     if on(langs, .Starlark) { let _ = scan_bazel(root, x, mut p); scan_rules(x, langs, mut p) }
     if on(langs, .C) || on(langs, .Cpp) || on(langs, .ObjC) || on(langs, .Swift) { scan_cfamily(root, manifests, x, mut p) }
-    p
 }
 
 // ---- Go
@@ -878,6 +880,81 @@ fn scan_gradle_build(s: str, m2: str, gradle_cache: str, mut p: Project) -> (u64
     (found, miss)
 }
 
+/// The quoted text after `key` in `l`: `version: "1.0"`.
+priv fn gradle_named(l: str, key: str) -> str {
+    let i = std.text.find(l, key) ?? return ""
+    i += key.len()
+    while i < l.len() && l.byte(i) == ' ' { i += 1 }
+    if i >= l.len() || l.byte(i) != '"' && l.byte(i) != '\'' { return "" }
+    let e = i + 1
+    while e < l.len() && l.byte(e) != l.byte(i) { e += 1 }
+    if e >= l.len() { "" } else { l[i + 1..e].clone() }
+}
+
+/// The modules that name a release of a library whose sources may be in the workspace too, and the builds that lie among
+/// the sources of another module.
+fn gradle_apart(files: Vec<(str, str)>) -> Vec<Apart> {
+    let manifests: Vec<str> = []
+    for f in files { manifests.push(f.0.clone()) }
+    let out: Vec<Apart> = []
+    let roots: Vec<str> = []
+    // Directory -> projects it asks for.
+    let asks: Map<str, Vec<str>> = Map.new()
+    for f in manifests { let b = base_of(f); if b == "settings.gradle" || b == "settings.gradle.kts" { roots.push(dir_of(f)) } }
+    for d in roots {
+        if !d.contains("/src/") { continue }
+        for f in manifests { let b = base_of(f); if (b == "build.gradle" || b == "build.gradle.kts") && d.starts_with("${dir_of(f)}/src/") { out.push(Apart { dir: d.clone(), orgs: [], sees: [] }); break } }
+    }
+    for at in 0..files.len() {
+        let f = files[at].0.clone()
+        let b = base_of(f)
+        if b != "build.gradle" && b != "build.gradle.kts" { continue }
+        let dir = dir_of(f)
+        let s = files[at].1.clone()
+        let top = ""
+        for r in roots { if r.len() > top.len() && (r == dir || under(dir, r)) { top = r.clone() } }
+        let of: Vec<str> = []
+        let old: Vec<str> = []
+        let new_: Vec<str> = []
+        for l in std.text.split(s, "\n") {
+            if l.contains("project(") {
+                let i = std.text.find(l, "project(") ?? 0
+                let k = i + 8
+                while k < l.len() && l.byte(k) != '"' && l.byte(k) != '\'' && l.byte(k) != ')' { k += 1 }
+                let e = k + 1
+                while e < l.len() && l.byte(e) != '"' && l.byte(e) != '\'' { e += 1 }
+                if e < l.len() && l.byte(k + 1) == ':' { let to = l[k + 1..e].clone(); of.push("$top${to.replace(":", "/")}") }
+                continue
+            }
+            let g = gradle_named(l, "group:")
+            if g == "" { continue }
+            let parts = std.text.split(g, ".")
+            if parts.len() < 3 { continue }
+            let org = "/${parts[0]}/${parts[1]}/"
+            let v = gradle_named(l, "version:")
+            let k: u64 = 0
+            while k < v.len() && v.byte(k) >= '0' && v.byte(k) <= '9' { k += 1 }
+            let to = if k > 0 && k < v.len() && v.byte(k) == '.' && !v.contains("$$") { old } else { new_ }
+            if !to.contains(org) { if k > 0 && k < v.len() && v.byte(k) == '.' && !v.contains("$$") { old.push(org) } else { new_.push(org) } }
+        }
+        let orgs: Vec<str> = []
+        for o in old { if !new_.contains(o) { orgs.push(o.clone()) } }
+        asks.insert(dir.clone(), of)
+        if orgs.len() > 0 { out.push(Apart { dir, orgs, sees: [] }) }
+    }
+    for k in 0..out.len() {
+        if out[k].orgs.len() == 0 { continue }
+        let sees: Vec<str> = [out[k].dir.clone()]
+        let i: u64 = 0
+        while i < sees.len() && sees.len() < 500 {
+            if asks.get_view(sees[i]) is .Some(l) { let add: Vec<str> = []; for x in l { if !sees.contains(x) { add.push(x.clone()) } }; for x in add { sees.push(x.clone()) } }
+            i += 1
+        }
+        out[k].sees = sees
+    }
+    out
+}
+
 /// The poms above the one with text `s`, one after the other, as far as they are at hand.
 priv fn pom_parents(m2: str, s: str) -> str needs { std.sys.Fs } {
     let out = ""
@@ -958,6 +1035,55 @@ fn scan_transitive_poms(m2: str, gradle_cache: str, of: Vec<(u64, str)>, lacks: 
             for d in p.mods[m].deps { for o in p.mods { if o.lang is .Java && o.dir == d.to && !o.sure { bad = true } } }
             if bad { p.mods[m].sure = false; more = true }
         }
+        if !more { break }
+    }
+    java_reach(of, needs, mut p)
+}
+
+/// Puts the jars that most modules ask for first, as a class that two jars have is read from the first, and notes for
+/// each Maven module which ones it asks for itself or by way of others.
+priv fn java_reach(of: Vec<(u64, str)>, needs: Vec<(u64, u64)>, mut p: Project) {
+    let n = p.classpath.len()
+    let was: Map<str, u64> = Map.new()
+    let asked: Vec<u64> = []
+    let order: Vec<u64> = []
+    for i in 0..n { was.insert(p.classpath[i].clone(), i); asked.push(0); order.push(i) }
+    for o in of { if was.lookup_str(o.1) is .Some(i) { asked[i] += 1 } }
+    order.sort_by { a, b => if asked[a] == asked[b] { a.cmp(b) } else { asked[b].cmp(asked[a]) } }
+    let paths: Vec<str> = []
+    let now: Vec<u64> = []
+    for _ in 0..n { now.push(0) }
+    for k in 0..n { paths.push(p.classpath[order[k]].clone()); now[order[k]] = k }
+    p.classpath = paths
+    // What each jar needs, itself included.
+    let words = (n + 63) / 64
+    let all: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let w: Vec<u64> = []
+        for _ in 0..words { w.push(0) }
+        w[now[i] / 64] |= 1u64 << (now[i] % 64)
+        all.push(w)
+    }
+    loop {
+        let more = false
+        for d in needs { for w in 0..words { let x = all[d.0][w] | all[d.1][w]; if x != all[d.0][w] { all[d.0][w] = x; more = true } } }
+        if !more { break }
+    }
+    for m in 0..p.mods.len() {
+        if !(p.mods[m].lang is .Java) || p.mods[m].root != "maven" { continue }
+        let w: Vec<u64> = []
+        for _ in 0..words { w.push(0) }
+        p.mods[m].reach = w
+        p.mods[m].bounded = true
+    }
+    for o in of { if was.lookup_str(o.1) is .Some(i) && p.mods[o.0].bounded { for w in 0..words { p.mods[o.0].reach[w] |= all[i][w] } } }
+    let at_dir: Map<str, u64> = Map.new()
+    for m in 0..p.mods.len() { if p.mods[m].bounded { at_dir.insert(p.mods[m].dir.clone(), m) } }
+    let links: Vec<(u64, u64)> = []
+    for m in 0..p.mods.len() { if p.mods[m].bounded { for d in p.mods[m].deps { if at_dir.lookup_str(d.to) is .Some(t) { links.push((m, t)) } } } }
+    loop {
+        let more = false
+        for l in links { for w in 0..words { let x = p.mods[l.0].reach[w] | p.mods[l.1].reach[w]; if x != p.mods[l.0].reach[w] { p.mods[l.0].reach[w] = x; more = true } } }
         if !more { break }
     }
 }
@@ -1475,6 +1601,13 @@ fn scan_java(root: str, manifests: Vec<str>, x: Index, mut p: Project) needs { s
         gmiss += r.1
     }
     scan_transitive_poms(m2, gradle_cache, of, lacks, mut p)
+    // Nobody says which of Gradle's jars is for which module.
+    for f in manifests { let b = base_of(f); if b == "settings.gradle" || b == "settings.gradle.kts" || b == "build.gradle" || b == "build.gradle.kts" { p.gradle_dirs.push(dir_of(f)) } }
+    if gfound > 0 { for m in 0..p.mods.len() { if p.in_gradle(p.mods[m].dir) { p.mods[m].bounded = false } } }
+    let gradles: Vec<(str, str)> = []
+    for f in manifests { let b = base_of(f); if b.contains(".gradle") { gradles.push((f.clone(), slurp(f) ?? "")) } }
+    p.apart = gradle_apart(gradles)
+    p.android = is_there("$root/Android.bp")
     p.java_ver = scan_java_version(root, manifests)
     if poms > 0 { p.status.push(Status { adapter: "maven", dir: root.clone(), ok: miss == 0, detail: if miss == 0 { "$poms modules" } else { "$miss dependencies are not in $m2" } }) }
     if gfound + gmiss > 0 { p.status.push(Status { adapter: "gradle", dir: root.clone(), ok: gmiss == 0, detail: "$gfound jars from version catalogs and build files ($gmiss not cached)" }) }
@@ -1542,6 +1675,11 @@ priv fn parse_java_ver(s: str) -> u64 {
 /// Scans Gradle/Maven manifests and Gradle convention plugins for the project's Java major version.
 priv fn scan_java_version(root: str, manifests: Vec<str>) -> u64 needs { std.sys.Fs } {
     let best: u64 = 0
+    // The JDK's own sources are of the release that they make.
+    if slurp("$root/make/conf/version-numbers.conf") is .Some(s) {
+        let idx = std.text.find(s, "DEFAULT_VERSION_FEATURE=") ?? s.len()
+        if idx < s.len() { return scan_uint(s, idx + 24) }
+    }
     for f in manifests {
         let b = base_of(f)
         if b != "pom.xml" && b != "build.gradle" && b != "build.gradle.kts" && b != "settings.gradle" && b != "settings.gradle.kts" { continue }
