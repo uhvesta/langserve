@@ -1,0 +1,140 @@
+/// Content-addressed persistent cache for parsed `File` entries.
+///
+/// Keyed by `(wyhash(content), lang, SNAP_VERSION)` rather than `(path, mtime)`, stored in
+/// sharded flat binary buckets `<cache_root>/cas/v<SNAP_VERSION>/<h_prefix>.cas` with atomic
+/// writes (`std.sys.AtomicFile`) and wyhash integrity checksums.
+///
+/// Pure encode/decode and bucket lookup/insert logic is separated from disk I/O so unit tests
+/// remain 100% Pure and cached.
+namespace langserve
+
+const CAS_MAGIC: u64 = 0x3153414353474e4c
+
+pub struct CasKey {
+    pub content_hash: u64
+    pub lang: u8
+}
+
+pub struct CasEntry {
+    pub content_hash: u64
+    pub lang: u8
+    pub blob: Vec<u8>
+}
+
+pub struct CasBucket {
+    pub entries: Vec<CasEntry>
+}
+
+pub fn cas_key(content: [u8], lang: Lang) -> CasKey {
+    CasKey { content_hash: std.hash.wyhash(content, lang.id().to_u64()), lang: lang.id() }
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+/// Two-character lowercase hex bucket prefix derived from the top byte of `content_hash`.
+pub fn cas_bucket_prefix(key: CasKey) -> str {
+    let top = ((key.content_hash >> 56) & 0xff).to_u8()
+    let buf: Vec<u8> = [hex_nibble(top >> 4), hex_nibble(top & 0x0f)]
+    std.text.from_utf8_lossy(buf)
+}
+
+pub fn CasBucket.new() -> CasBucket { CasBucket { entries: [] } }
+
+pub fn CasBucket.find(b: CasBucket, key: CasKey) -> Option<u64> {
+    for i in 0..b.entries.len() {
+        let e = b.entries[i]
+        if e.content_hash == key.content_hash && e.lang == key.lang { return .Some(i) }
+    }
+    .None
+}
+
+pub fn CasBucket.get_file(b: CasBucket, key: CasKey, lang: Lang) -> Option<File> {
+    let idx = b.find(key) ?? return .None
+    decode_file(b.entries[idx].blob, lang)
+}
+
+/// Inserts or updates `key -> blob` in the bucket. Returns `true` if the bucket changed.
+pub fn CasBucket.put(mut b: CasBucket, key: CasKey, move blob: Vec<u8>) -> bool {
+    if b.find(key) is .Some(idx) {
+        if b.entries[idx].blob == blob { return false }
+        b.entries[idx] = CasEntry { content_hash: key.content_hash, lang: key.lang, blob: move blob }
+        return true
+    }
+    b.entries.push(CasEntry { content_hash: key.content_hash, lang: key.lang, blob: move blob })
+    true
+}
+
+pub fn encode_cas_bucket(entries: [CasEntry]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    w64(mut b, CAS_MAGIC)
+    w64(mut b, SNAP_VERSION)
+    w32(mut b, entries.len().to_u32())
+    for e in entries {
+        w64(mut b, e.content_hash)
+        w32(mut b, e.lang.to_u32())
+        w32(mut b, e.blob.len().to_u32())
+        b.push_bytes(e.blob)
+    }
+    let sum = std.hash.wyhash(b, 5)
+    w64(mut b, sum)
+    b
+}
+
+pub fn decode_cas_bucket(b: [u8]) -> Option<Vec<CasEntry>> {
+    if b.len < 28 { return .None }
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u64() != CAS_MAGIC || r.u64() != SNAP_VERSION { return .None }
+    let body_end = b.len - 8
+    let sum_r = SnapRd { b, i: body_end, bad: false }
+    let want_sum = sum_r.u64()
+    if sum_r.bad || std.hash.wyhash(b[0..body_end], 5) != want_sum { return .None }
+    let n = r.count(16)
+    let out: Vec<CasEntry> = Vec.with_capacity(n)
+    for _i in 0..n {
+        let content_hash = r.u64()
+        let lang = (r.u32() & 255).to_u8()
+        let blen = r.count(1)
+        if r.bad || r.i + blen > body_end { return .None }
+        let blob = b[r.i..r.i + blen].to_vec()
+        r.i += blen
+        out.push(CasEntry { content_hash, lang, blob })
+    }
+    if r.bad || r.i != body_end { .None } else { .Some(out) }
+}
+
+pub fn cas_dir() -> str needs { std.sys.Env } { "${cache_root()}/cas/v$SNAP_VERSION" }
+
+pub fn cas_bucket_path(dir: str, key: CasKey) -> str { "$dir/${cas_bucket_prefix(key)}.cas" }
+
+pub fn load_cas_bucket(path: str) -> CasBucket needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(path, mut raw)).is_err() { return CasBucket.new() }
+    if decode_cas_bucket(raw) is .Some(entries) { CasBucket { entries } } else { CasBucket.new() }
+}
+
+pub fn save_cas_bucket(dir: str, path: str, bucket: CasBucket) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    let data = encode_cas_bucket(bucket.entries.view_of())
+    let f = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420u32) ?? return false
+    let ok = (try std.sys.AtomicFile.write_all(f, data)).is_ok()
+    if ok { (try std.sys.AtomicFile.commit_with(move f, .None)).is_ok() }
+    else { std.sys.AtomicFile.abort(move f); false }
+}
+
+pub fn cas_lookup_file(dir: str, content: [u8], lang: Lang) -> Option<File> needs { std.sys.Fs } {
+    let key = cas_key(content, lang)
+    let bucket = load_cas_bucket(cas_bucket_path(dir, key))
+    bucket.get_file(key, lang)
+}
+
+pub fn cas_store_file(dir: str, content: [u8], f: File) -> bool needs { std.sys.Fs } {
+    let key = cas_key(content, f.lang)
+    let path = cas_bucket_path(dir, key)
+    let bucket = load_cas_bucket(path)
+    let blob: Vec<u8> = []
+    encode_file(f, mut blob)
+    if !bucket.put(key, move blob) { return true }
+    save_cas_bucket(dir, path, bucket)
+}
