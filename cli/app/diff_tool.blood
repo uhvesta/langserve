@@ -1,0 +1,225 @@
+/// `diff` for people and agents: counts first, then what was asked for.
+namespace app
+
+priv fn count(n: u64, one: str, many: str) -> str { "$n ${if n == 1 { one } else { many }}" }
+
+priv fn Tools.shown(t: Tools, w: langserve.Whereabouts) -> str { "${t.short(w.path)}:${w.line + 1}:${w.col + 1}" }
+
+/// The parts that can be asked for.
+priv const PARTS: str = "errors changes reach breaks fails unused"
+
+fn Tools.diff(mut t: Tools, a: std.json.Value, limit: u64) -> (bool, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if t.ws.mode is .Index { return bad("the workspace is open in index mode, which has no diagnostics") }
+    let asked = jstr(a, "what")
+    let ws: Vec<str> = []
+    if asked == "all" { ws = std.text.split(PARTS, " ") }
+    else if asked == "" { ws = ["errors", "changes", "reach", "breaks", "fails"] }
+    else { for w in std.text.split(asked, ",") { let w: str = w.trim().clone(); if !std.text.split(PARTS, " ").contains(w) { return bad("`what`: no part `$w`; there are ${PARTS.replace(" ", ", ")}, or all") }; ws.push(w) } }
+    let level: u8 = match jstr(a, "level") { "" | "certain" => 0, "likely" => 1, "all" => 2, l => return bad("`level` is certain, likely or all, not `$l`") }
+    let form = jstr(a, "format")
+    if form != "" && form != "text" && form != "json" { return bad("`format` is text or json") }
+    let look = DiffLook { parts: ws, level, json: form == "json", limit }
+    let steps = jnum(a, "depth") ?? 2
+    let ask = langserve.DiffAsk { hints: jbool(a, "hints"), full: jbool(a, "full"), reach: look.has("reach"), breaks: look.has("breaks"), fails: look.has("fails"), unused: look.has("unused"), steps, dead: t.conf.dead.clone() }
+    let g = match adapters.against(t.ws.root, jstr(a, "base")) { .Ok(g) => g, .Err(e) => return bad(e) }
+    if g.now.is_empty() {
+        let d = t.ws.diff(g.base, g.moved, ask)
+        return ok(t.diff_said(g, d, look))
+    }
+    // The commit asked about is laid over the working tree, and taken off again.
+    let ps: Vec<str> = [p.clone() for p in g.now.files.keys_view()]
+    let now = g.now.clone()
+    provide { std.sys.Fs.AsOf(move now) } { t.ws.turn_to(ps) }
+    let now2 = g.now.clone()
+    let o = provide { std.sys.Fs.AsOf(move now2) } { let d = t.ws.diff(g.base, g.moved, ask); t.diff_said(g, d, look) }
+    t.ws.turn_to(ps)
+    ok(o)
+}
+
+/// Which parts of an answer to show, and how.
+priv struct DiffLook { parts: Vec<str>, level: u8, json: bool, limit: u64 }
+priv fn DiffLook.has(l: DiffLook, p: str) -> bool { l.parts.contains(p) }
+/// Whether something of this level is told.
+priv fn DiffLook.tells(l: DiffLook, v: langserve.DiffLevel) -> bool { v.rank() <= l.level }
+
+priv fn Tools.diff_said(t: Tools, g: adapters.Against, d: langserve.Diff, l: DiffLook) -> str {
+    if l.json { return t.diff_json(g, d, l) }
+    let o = if l.has("errors") { t.diff_text(g, d, l.limit) } else { "${count(d.files.len(), "file", "files")}, base ${g.commit[0..10]}\n" }
+    if l.has("changes") { o.push(t.changes_text(d, l.limit, l.level == 2)) }
+    if l.has("breaks") { o.push(t.breaks_text(d, l)) }
+    if l.has("fails") { o.push(t.fails_text(d, l)) }
+    if l.has("reach") { o.push(t.reach_text(d, l)) }
+    if l.has("unused") {
+        let any = false
+        for u in d.unused { if l.level == 0 && !(u.sure is .Certain) { continue }; if !any { o.push("left unused by the change\n"); any = true }; o.push("  ${u.kind} ${u.name}  ${t.short(u.loc.path)}: ${u.sure.name()}: ${u.why}\n") }
+    }
+    o
+}
+
+priv fn Tools.change_at(t: Tools, c: langserve.DeclChange) -> str { if c.now is .Some(p) { t.shown(p) } else if c.was is .Some(p) { t.shown(p) } else { "" } }
+
+priv fn change_name(c: langserve.DeclChange) -> str { if c.old_name == "" { c.name.clone() } else { c.old_name.clone() } }
+
+priv fn Tools.breaks_text(t: Tools, d: langserve.Diff, l: DiffLook) -> str {
+    let o = ""
+    let hid: u64 = 0
+    for b in d.breaks {
+        if !l.tells(b.level) { hid += 1; continue }
+        let c = d.changes[b.change.to_u64()]
+        o.push("  ${c.kind} ${change_name(c)}  ${t.change_at(c)}: ${b.why} (${b.level.name()})\n")
+    }
+    if o != "" { o = "can break users outside of this project\n$o" }
+    if hid > 0 { o.push("${count(hid, "change", "changes")} that may break users outside, but not for certain: raise `level`\n") }
+    o
+}
+
+priv fn Tools.fails_text(t: Tools, d: langserve.Diff, l: DiffLook) -> str {
+    let o = ""
+    let hid: u64 = 0
+    for part in [false, true] { for f in d.fails {
+        if f.gone != part { continue }
+        if !l.tells(f.level) { hid += 1; continue }
+        let c = d.changes[f.change.to_u64()]
+        o.push("  ${c.name}  ${t.change_at(c)}: ${if part { "no longer" } else { "now" }} ${if f.panics { "may panic: " } else { "fails with " }}${f.name}")
+        if f.note != "" { o.push(if f.note.starts_with("via") { " ${f.note}" } else { ": ${f.note}" }) }
+        o.push(" (${f.level.name()})\n")
+    } }
+    if o != "" { o = "ways to fail\n$o" }
+    if hid > 0 { o.push("${count(hid, "way", "ways")} to fail that may be new or gone, but calls could not all be followed: raise `level`\n") }
+    o
+}
+
+priv fn Tools.reach_text(t: Tools, d: langserve.Diff, l: DiffLook) -> str {
+    let o = ""
+    let alone: u64 = 0
+    let shown: u64 = 0
+    for r in d.reach {
+        if r.direct.is_empty() && r.tests.is_empty() && !r.cut { alone += 1; continue }
+        shown += 1
+        if shown > l.limit { continue }
+        let c = d.changes[r.change.to_u64()]
+        o.push("  ${change_name(c)}  ${t.change_at(c)}\n")
+        for part in 0..3u64 {
+            let us = if part == 0 { r.direct.view_of() } else if part == 1 { r.far.view_of() } else { r.tests.view_of() }
+            if us.is_empty() { continue }
+            o.push(match part { 0 => "    used by: ", 1 => "    and through them: ", _ => "    tests: " })
+            let n: u64 = 0
+            let perhaps: u64 = 0
+            for u in us {
+                if !u.sure && l.level == 0 { perhaps += 1; continue }
+                n += 1
+                if n <= 8 { o.push("${if n > 1 { ", " } else { "" }}${u.name} ${t.shown(u.place)}${if u.sure { "" } else { " (perhaps)" }}") }
+            }
+            if n > 8 { o.push(" and ${n - 8} more") }
+            if perhaps > 0 { o.push("${if n > 0 { ", and " } else { "" }}perhaps $perhaps${if n > 0 { " more" } else { "" }}, through interfaces or values of unknown type") }
+            o.push("\n")
+        }
+        if r.tests.is_empty() { o.push(if r.cut { "    tests: none found, but not everything was followed\n" } else { "    tests: none reaches it\n" }) }
+        else if r.cut { o.push("    (not everything was followed)\n") }
+    }
+    if o != "" { o = "who is reached\n$o" }
+    if alone > 0 { o.push("nothing found that uses ${count(alone, "changed declaration", "changed declarations")}\n") }
+    if shown > l.limit { o.push("(${shown - l.limit} more; raise `limit`)\n") }
+    o
+}
+
+/// JSON, put together from parts that are JSON already.
+priv fn jsons(v: Vec<str>) -> str { "[${std.text.join(v, ",")}]" }
+priv fn jtext(s: str) -> str { std.json.encode(s) }
+
+priv fn Tools.place_json(t: Tools, w: langserve.Whereabouts) -> str { "{\"path\":${jtext(t.short(w.path))},\"line\":${w.line + 1},\"column\":${w.col + 1}}" }
+
+priv fn Tools.users_json(t: Tools, us: Vec<langserve.DiffUser>) -> str {
+    let v: Vec<str> = []
+    for u in us { v.push("{\"kind\":${jtext(u.kind)},\"name\":${jtext(u.name)},\"at\":${t.place_json(u.place)},\"sure\":${u.sure},\"steps\":${u.steps}}") }
+    jsons(v)
+}
+
+priv fn Tools.errors_json(t: Tools, es: Vec<langserve.DiffError>) -> str {
+    let v: Vec<str> = []
+    for e in es {
+        let cs: Vec<str> = []
+        for c in e.causes { cs.push("{\"kind\":${jtext(c.kind)},\"name\":${jtext(c.name)},\"at\":${t.place_json(c.place)},\"how\":${jtext(c.how)},\"sure\":${c.sure}}") }
+        let sev = match e.sev { 1 => "error", 2 => "warning", 3 => "info", _ => "hint" }
+        v.push("{\"at\":${t.place_json(e.place)},\"severity\":\"$sev\",\"code\":${jtext(e.code)},\"message\":${jtext(e.msg)},\"on_changed_line\":${e.edited},\"causes\":${jsons(cs)}}")
+    }
+    jsons(v)
+}
+
+/// Everything, for programs. Levels hide nothing here: each finding says its own.
+priv fn Tools.diff_json(t: Tools, g: adapters.Against, d: langserve.Diff, l: DiffLook) -> str {
+    let o = "{\"base\":${jtext(g.commit)}"
+    if g.head != "" { o.push(",\"now\":${jtext(g.head)}") }
+    o.push(",\"not_in_clone\":${jsons([jtext(t.short(p)) for p in g.missing])}")
+    if l.has("errors") { o.push(",\"all_gone_errors_told\":${!d.part},\"errors_before\":${d.before},\"files_checked\":${d.looked},\"new_errors\":${t.errors_json(d.fresh)},\"gone_errors\":${t.errors_json(d.gone)}") }
+    // The other parts name a change by its place in this list.
+    let v: Vec<str> = []
+    for c in d.changes {
+        let x = "{\"change\":${jtext(c.what.name())},\"kind\":${jtext(c.kind)},\"name\":${jtext(c.name)}"
+        if c.old_name != "" { x.push(",\"old_name\":${jtext(c.old_name)}") }
+        if c.was is .Some(p) { x.push(",\"was\":${t.place_json(p)}") }
+        if c.now is .Some(p) { x.push(",\"now\":${t.place_json(p)}") }
+        x.push(",\"how\":${jsons([jtext(h) for h in c.how])},\"members\":${c.members},\"in_tests\":${c.in_tests}}")
+        v.push(x)
+    }
+    o.push(",\"changes\":${jsons(v)}")
+    if l.has("breaks") { o.push(",\"breaks\":${jsons(["{\"change\":${b.change},\"why\":${jtext(b.why)},\"level\":\"${b.level.name()}\"}" for b in d.breaks])}") }
+    if l.has("fails") { o.push(",\"fails\":${jsons(["{\"change\":${f.change},\"gone\":${f.gone},\"panic\":${f.panics},\"name\":${jtext(f.name)},\"note\":${jtext(f.note)},\"level\":\"${f.level.name()}\"}" for f in d.fails])}") }
+    if l.has("reach") { o.push(",\"reach\":${jsons(["{\"change\":${r.change},\"direct\":${t.users_json(r.direct)},\"further\":${t.users_json(r.far)},\"tests\":${t.users_json(r.tests)},\"complete\":${!r.cut}}" for r in d.reach])}") }
+    if l.has("unused") { o.push(",\"unused\":${jsons(["{\"kind\":${jtext(u.kind)},\"name\":${jtext(u.name)},\"path\":${jtext(t.short(u.loc.path))},\"level\":${jtext(u.sure.name())},\"why\":${jtext(u.why)}}" for u in d.unused])}") }
+    o.push("}\n")
+    o
+}
+
+priv fn Tools.diff_text(t: Tools, g: adapters.Against, d: langserve.Diff, limit: u64) -> str {
+    let o = "${count(d.files.len(), "file", "files")}, base ${g.commit[0..10]}${if g.head == "" { "" } else { ", now ${g.head[0..10]}" }}: ${count(d.fresh.len(), "error", "errors")} new, ${d.gone.len()} gone, ${d.before} there before in the ${count(d.looked, "file", "files")} that the change reaches"
+    if d.elsewhere is .Some(n) { if n > 0 { o.push(", $n elsewhere") } }
+    o.push("\n")
+    if d.part { o.push("the change reaches everything: every new error is here, but errors that are gone were looked for only in files that were edited, name what changed or have an error now; `full` looks everywhere\n") }
+    if g.missing.len() > 0 { o.push("not in this clone, so taken as not there: ${std.text.join([t.short(p) for p in g.missing], ", ")}\n") }
+    for part in [true, false] {
+        let es = if part { d.fresh.view_of() } else { d.gone.view_of() }
+        if es.is_empty() { continue }
+        o.push(if part { "new\n" } else { "gone\n" })
+        let n: u64 = 0
+        for e in es {
+            n += 1
+            if n > limit { o.push("  (${es.len() - limit} more; raise `limit`)\n"); break }
+            let sev = match e.sev { 1 => "error", 2 => "warning", 3 => "info", _ => "hint" }
+            o.push("  ${t.shown(e.place)}: $sev: ${e.msg} [${e.code}]\n")
+            if part { for c in e.causes { o.push("      caused by: ${c.kind} ${c.name}  ${t.shown(c.place)}, ${c.how}${if c.sure { "" } else { " (by its name)" }}\n") } }
+        }
+    }
+    o
+}
+
+/// What was declared differently: what others can see in full, bodies by their names.
+priv fn Tools.changes_text(t: Tools, d: langserve.Diff, limit: u64, all: bool) -> str {
+    if d.changes.is_empty() { return "" }
+    let kinds: Vec<langserve.DeclHow> = [.Removed, .Renamed, .Moved, .Signature, .Added, .Body, .Layout]
+    let o = ""
+    for part in [false, true] {
+        let line = ""
+        for k in kinds { let n: u64 = 0; for c in d.changes { if c.what == k && c.in_tests == part { n += 1 } }; if n > 0 { line.push("${if line == "" { "" } else { ", " }}$n ${k.name()}") } }
+        if line != "" { o.push("${if part { "in tests" } else { "declarations" }}: $line\n") }
+    }
+    let n: u64 = 0
+    for k in kinds {
+        let brief = k is .Body || k is .Layout
+        let line = ""
+        for c in d.changes {
+            if c.what != k || c.in_tests && !all { continue }
+            n += 1
+            if n > limit { continue }
+            let at = if c.now is .Some(p) { t.shown(p) } else if c.was is .Some(p) { t.shown(p) } else { "" }
+            if brief { line.push("${if line == "" { "" } else { ", " }}${c.name} $at"); continue }
+            o.push("  ${c.kind} ${if c.old_name == "" { c.name } else { c.old_name }}  $at: ${langserve.change_text(c)}")
+            if c.what is .Moved && c.was is .Some(p) { o.push(" from ${t.shown(p)}") }
+            if c.members > 0 { o.push(", with ${count(c.members.to_u64(), "member", "members")}") }
+            o.push("\n")
+        }
+        if line != "" { o.push("  ${k.name()}: $line\n") }
+    }
+    if n > limit { o.push("  (${n - limit} more; raise `limit`)\n") }
+    o
+}
