@@ -72,6 +72,41 @@ The main thread is in the parallel check for 88% of the time, in loading and the
    without a trait has to be in the crate of its type.
 10. After each load, a file that no usual place declares went through all manifests.
 
+## Idle cores
+A check goes in rounds: a sample of the files, what those lack is loaded, they are looked at again, then the
+next part. A mid-size repository has 20 to 30 rounds, most with fewer than 40 files, and between them everything
+ran on one thread. What was changed:
+
+- A worker takes a thirtieth of the Rust files of a round, not at least 24. A round of 36 files used to be two runs.
+- What macro calls among items write is worked out and parsed on all cores (`write_calls`), and only
+  put into the index one after the other.
+- Build files are read while the sources are parsed.
+- `rust_look`, once per load, starts from the last one: only names that the new files declare are gone through again,
+  and what files mention is merged in and not sorted anew. A build that worked it out both ways found no difference in
+  33 loads (tokio, diesel, rust-analyzer, 31 crates).
+- `libc` is a tree of globs under macro calls: one file of tokio went through it in 12 steps. When fewer than 64 files
+  wait, the calls of a file that was read are written at once.
+- Files that ask for something that was in the index all along (71 stubs in ruff) no longer count as new questions.
+
+Middle of three by turns, at a load of 30 to 80. "Cores" is how many threads wanted to run, by processor time;
+the wall is processor time through cores, phase by phase, and for the old program comes out as measured on the
+quiet machine (tokio 1.51 s, diesel 2.89, ruff 3.52).
+
+| | cores before | after | wall before | after | CPU s before | after |
+|---|---|---|---|---|---|---|
+| tokio | 2.3 | 4.1 | 1.66 | 1.03 | 3.8 | 4.1 |
+| axum | 1.6 | 4.1 | 1.84 | 1.06 | 2.9 | 4.3 |
+| diesel | 2.3 | 5.2 | 3.55 | 2.16 | 8.2 | 10.9 |
+| rust-analyzer | 2.9 | 5.4 | 2.96 | 1.93 | 8.6 | 10.8 |
+| ruff | 3.6 | 5.7 | 3.82 | 3.04 | 14.1 | 17.4 |
+
+More workers on few files each learn what one learned before: that is the processor time. What is left are chains of
+rounds with one or two files each, which wait for one body.
+
+Tried here and dropped: the next part joins as soon as few files are left of the last (diesel 24 rounds -> 14, but
+ruff looks at 3,000 files again: 15 -> 23 CPU s); following macro calls after each round (no difference); reading
+what the imports of each new library file lead to (rounds as before, more CPU, and one line of ruff changed).
+
 ## The budget for 10 s
 10 s is about 90 CPU s, or 350 to 400 G instructions: 11k to 12k per line.
 
