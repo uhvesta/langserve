@@ -657,6 +657,16 @@ def _rust_strip_owners(s):
                 if s.startswith("->", j): j += 2; continue
                 d += (s[j] == "<") - (s[j] == ">"); j += 1
             if s.startswith("::", j) and (s.startswith("<impl ", i) or re.match(r"::\w+::\w", s[j:])): i = j + 2; continue
+        # `Collector::<'db>::run::State`: the same in a type's own impl.
+        if s.startswith("::<", i):
+            j, d = i + 3, 1
+            while j < len(s) and d > 0:
+                if s.startswith("->", j): j += 2; continue
+                d += (s[j] == "<") - (s[j] == ">"); j += 1
+            m = re.match(r"(?:::\w+)+::(?=\w)", s[j:])
+            if m:
+                while out and (out[-1].isalnum() or out[-1] in "_:"): out.pop()
+                i = j + m.end(); continue
         out.append(s[i]); i += 1
     return "".join(out)
 

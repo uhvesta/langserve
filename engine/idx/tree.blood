@@ -1,0 +1,152 @@
+/// Which files a project has, kept from one run to the next. To ask each directory whether it is
+/// as it was costs a tenth of listing them all.
+namespace langserve
+
+const TREE_MAGIC: u64 = 0x3145455254534c31
+/// What changed this short a time before the walk may have changed again without another time.
+const TREE_YOUNG: i64 = 2000000000
+
+/// The state of what is at a path: 0 when nothing is, 2 when it changed since `before`.
+priv fn state_of(p: str, before: i64) -> i64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) ?? return 0
+    if st.modified.ns >= before || st.changed.ns >= before { 2 } else { stamp_of(st) }
+}
+
+priv fn states_of(ps: Vec<str>, before: i64) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(ps.view_of(), 256, { p => state_of(p, before) })
+}
+
+const TREE_ASKS: str = ".gitignore .ignore .rgignore .fdignore"
+
+/// The files in `d` that say what a walk leaves out.
+priv fn tree_asks(d: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for n in std.text.split(TREE_ASKS, " ") { out.push("$d/$n") }
+    let git = "$d/.git"
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(git)
+    if st is .Some(s) && s.kind is .Dir { out.push("$git/info"); out.push("$git/info/exclude"); return }
+    // The file of a worktree or a submodule leads to the real one.
+    out.push(git.clone())
+    let t = slurp(git) ?? return
+    if !t.starts_with("gitdir:") { return }
+    let to = std.text.split(t, "\n")[0][7..].trim().clone()
+    let real = if to.starts_with("/") { to } else { "$d/$to" }
+    out.push("$real/commondir")
+    out.push("$real/info/exclude")
+    if slurp("$real/commondir") is .Some(c) { let c = c.trim().clone(); out.push(if c.starts_with("/") { "$c/info/exclude" } else { "$real/$c/info/exclude" }) }
+}
+
+priv struct FoundBefore {
+    at: i64
+    /// Whether what the directories inside say is among `asks`: the second run finds out.
+    whole: bool
+    dirs: Vec<str>, dir_states: Vec<i64>
+    asks: Vec<str>, ask_states: Vec<i64>
+    sources: Vec<str>, manifests: Vec<str>
+}
+
+/// As `discover`, from what an earlier run found if the disk has not changed since.
+pub fn discover_again(root: str, langs: u16, program: u64) -> Found needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if program == 0 { return discover(root, langs) }
+    let path = "${snap_dir(root, program)}/${snap_name(root, langs)}.tree"
+    let b = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(path, mut b)).is_ok() && read_tree(b, root) is .Some(t) && holds_still(t) {
+        let t = t
+        let whole = t.whole
+        // One that changed since the walk is not known: walk again.
+        if whole || tree_inside(mut t) {
+            if !whole { let _ = write_tree(path, root, t) }
+            let FoundBefore { sources, manifests, .. } = move t
+            return Found { sources, manifests }
+        }
+    }
+    let at = std.sys.Clock.wall().ns
+    let above: Vec<str> = []
+    let d = dir_of(root)
+    while d.len() > 1 { tree_asks(d, mut above); d = dir_of(d) }
+    tree_asks("", mut above)
+    let before = states_of(above, at - TREE_YOUNG)
+    let f = discover(root, langs)
+    let dirs = std.mem.replace<Vec<str>>(mut f.dirs, [])
+    dirs.push("$root/.")
+    let dir_states = states_of(dirs, at - TREE_YOUNG)
+    if dir_states.any({ s => s == 0 || s == 2 }) || before.any({ s => s == 2 }) || before != states_of(above, at - TREE_YOUNG) { return f }
+    let scripts = std.mem.replace<Vec<str>>(mut f.asked, [])
+    let script_states = states_of(scripts, at - TREE_YOUNG)
+    if script_states.any({ s => s == 0 || s == 2 }) { return f }
+    above.append_move(scripts)
+    before.append_move(script_states)
+    let t = FoundBefore { at, whole: false, dirs, dir_states, asks: above, ask_states: before, sources: f.sources.clone(), manifests: f.manifests.clone() }
+    let _ = write_tree(path, root, t)
+    f
+}
+
+priv fn holds_still(t: FoundBefore) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let never: i64 = 0x7fffffffffffffff
+    states_of(t.dirs, never) == t.dir_states && states_of(t.asks, never) == t.ask_states
+}
+
+/// Adds the ignore files of every directory, which are as they were when they are older than the
+/// walk. Those that are not there were not there: their directories would tell.
+priv fn tree_inside(mut t: FoundBefore) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let found = std.tasks.par_map_dynamic(t.dirs.view_of(), 64, { d =>
+        let all: Vec<str> = []
+        tree_asks(d, mut all)
+        let out: Vec<str> = []
+        for a in all { if a.contains("/.git/") || (std.sys.Fs.exists(a) ?? false) { out.push(a.clone()) } }
+        out
+    })
+    let more: Vec<str> = []
+    for f in move found { more.append_move(f) }
+    let states = states_of(more, t.at - TREE_YOUNG)
+    if states.any({ s => s == 2 }) { return false }
+    t.asks.append_move(more)
+    t.ask_states.append_move(states)
+    t.whole = true
+    true
+}
+
+priv fn write_tree(path: str, root: str, t: FoundBefore) -> bool needs { std.sys.Fs } {
+    let b: Vec<u8> = []
+    w64(mut b, TREE_MAGIC)
+    w64(mut b, 0)
+    wstr(mut b, root)
+    w64(mut b, t.at.to_u64())
+    w32(mut b, if t.whole { 1 } else { 0 })
+    // Files go by their directory.
+    let ids: Map<str, u32> = Map.new()
+    w32(mut b, t.dirs.len().to_u32())
+    for i in 0..t.dirs.len() { wstr(mut b, t.dirs[i]); w64(mut b, t.dir_states[i].to_u64()); ids.insert(t.dirs[i].clone(), i.to_u32()) }
+    w32(mut b, t.asks.len().to_u32())
+    for i in 0..t.asks.len() { wstr(mut b, t.asks[i]); w64(mut b, t.ask_states[i].to_u64()) }
+    if !write_files(mut b, root, ids, t.sources) || !write_files(mut b, root, ids, t.manifests) { return false }
+    let sum = std.hash.wyhash(b[16..], 4)
+    for i in 0..8u64 { b[8 + i] = ((sum >> (8 * i)) & 255).to_u8() }
+    if (try std.sys.Fs.make_dir_all(dir_of(path))).is_err() { return false }
+    (try std.sys.Fs.write_atomic(path, b)).is_ok()
+}
+
+priv fn write_files(mut b: Vec<u8>, root: str, dirs: Map<str, u32>, l: Vec<str>) -> bool {
+    w32(mut b, l.len().to_u32())
+    for s in l { let d = dir_of(s); w32(mut b, if d == root { NONE } else { dirs.lookup_str(d) ?? return false }); wstr(mut b, base_of(s)) }
+    true
+}
+
+priv fn read_tree(b: [u8], root: str) -> Option<FoundBefore> {
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u64() != TREE_MAGIC { return .None }
+    let sum = r.u64()
+    if b.len() < 16 || std.hash.wyhash(b[16..], 4) != sum || r.str() != root { return .None }
+    let t = FoundBefore { at: r.u64().to_i64(), whole: r.u32() == 1, dirs: [], dir_states: [], asks: [], ask_states: [], sources: [], manifests: [] }
+    for _i in 0..r.count(12) { t.dirs.push(r.str()); t.dir_states.push(r.u64().to_i64()) }
+    for _i in 0..r.count(12) { t.asks.push(r.str()); t.ask_states.push(r.u64().to_i64()) }
+    for k in 0..2u64 {
+        for _i in 0..r.count(8) {
+            let d = r.u32()
+            let n = r.str()
+            if d != NONE && d.to_u64() >= t.dirs.len() { return .None }
+            let p = if d == NONE { "$root/$n" } else { "${t.dirs[d.to_u64()]}/$n" }
+            if k == 0 { t.sources.push(p) } else { t.manifests.push(p) }
+        }
+    }
+    if r.bad { .None } else { .Some(t) }
+}
