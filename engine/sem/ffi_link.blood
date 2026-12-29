@@ -1,0 +1,663 @@
+/// Cross-language FFI linking: JNI (Java <-> C/C++), cgo (Go <-> C), and PyO3 (Python <-> Rust).
+/// On-demand, zero overhead when a workspace has no FFI symbols.
+namespace langserve
+
+const H_PYFUNCTION: u32 = hash(b"pyfunction")
+const H_PYCLASS: u32 = hash(b"pyclass")
+const H_PYMETHODS: u32 = hash(b"pymethods")
+const H_PYMODULE: u32 = hash(b"pymodule")
+const H_PYO3: u32 = hash(b"pyo3")
+const H_C_IDENT: u32 = hash(b"C")
+
+/// One text replacement in a cross-language rename.
+pub struct RenameEdit {
+    pub loc: Loc
+    pub new_text: str
+}
+
+/// Outcome of a cross-language FFI rename check.
+pub enum FfiRename {
+    /// Not an FFI-linked symbol; fall back to normal single-language rename.
+    None
+    /// Refused cleanly with a reason.
+    Refused(str)
+    /// Coordinated edits across both languages.
+    Edits(Vec<RenameEdit>)
+}
+
+// ---------------------------------------------------------------------------
+// JNI (Java <-> C/C++)
+// ---------------------------------------------------------------------------
+
+/// JNI name mangling: `.` -> `_`, `_` -> `_1`, `;` -> `_2`, `[` -> `_3`, `$` -> `_00024`.
+pub fn jni_mangle(s: str) -> str {
+    let out = ""
+    let b = std.bytes.of_str(s)
+    for c in b {
+        if c == '.' { out.push("_") }
+        else if c == '_' { out.push("_1") }
+        else if c == ';' { out.push("_2") }
+        else if c == '[' { out.push("_3") }
+        else if c == '$' { out.push("_00024") }
+        else { out.push(std.text.from_utf8_lossy([c])) }
+    }
+    out
+}
+
+/// Whether `word` appears as a standalone identifier in `bytes`.
+priv fn has_word(bytes: [u8], word: [u8]) -> bool {
+    if word.len == 0 || bytes.len < word.len { return false }
+    let i: u64 = 0
+    while i + word.len <= bytes.len {
+        let p = std.bytes.find(bytes, i, bytes.len, word)
+        if p >= bytes.len { return false }
+        let left_ok = p == 0 || !ident_byte(bytes[p - 1])
+        let right_ok = p + word.len == bytes.len || !ident_byte(bytes[p + word.len])
+        if left_ok && right_ok { return true }
+        i = p + 1
+    }
+    false
+}
+
+/// Whether Java symbol `r` is a `native` method.
+pub fn Q.jni_is_native(mut q: Q, r: Ref) -> bool {
+    if r.file == NONE { return false }
+    let e = q.w.x.files[r.file.to_u64()]
+    if !(e.file.lang is .Java) || e.external { return false }
+    let y = e.file.syms[r.sym.to_u64()]
+    if y.kind != K_METHOD || y.parent == NONE { return false }
+    let src = q.text(r.file) ?? return false
+    let a = y.start.to_u64()
+    let b = y.at.to_u64()
+    if a >= b || b > src.len() { return false }
+    has_word(src[a..b], b"native")
+}
+
+/// The JNI C prefix `Java_<pkg>_<Class>_` for Java method `r` (without the method name).
+priv fn jni_prefix_of(f: File, sym: u32) -> str {
+    let y = f.syms[sym.to_u64()]
+    let chain: Vec<str> = []
+    let p = y.parent
+    while p != NONE {
+        let py = f.syms[p.to_u64()]
+        if is_type_kind(py.kind) { chain.push(f.sym_name(p)) }
+        p = py.parent
+    }
+    if chain.is_empty() { return "" }
+    chain.reverse()
+    let cls = std.text.join(chain, "$")
+    let pkg = f.str_of(f.pkg)
+    if pkg != "" { "Java_${jni_mangle(pkg)}_${jni_mangle(cls)}_" }
+    else { "Java_${jni_mangle(cls)}_" }
+}
+
+/// The full JNI C symbol name `Java_<pkg>_<Class>_<method>` for Java method `r`.
+pub fn Q.jni_name_of(q: Q, r: Ref) -> str {
+    let f = q.w.x.files[r.file.to_u64()].file
+    let pre = jni_prefix_of(f, r.sym)
+    if pre == "" { return "" }
+    "${pre}${jni_mangle(f.sym_name(r.sym))}"
+}
+
+/// C/C++ `Java_...` functions matching Java `native` method `r`.
+pub fn Q.jni_c_targets(mut q: Q, r: Ref) -> Vec<Ref> {
+    if !q.jni_is_native(r) { return [] }
+    let base = q.jni_name_of(r)
+    if base == "" { return [] }
+    let out: Vec<Ref> = []
+    let h = hash(std.bytes.of_str(base))
+    for c in q.w.x.named(h) {
+        let ce = q.w.x.files[c.file.to_u64()]
+        if ce.external || !ce.file.lang.cc_like() { continue }
+        let cy = ce.file.syms[c.sym.to_u64()]
+        if cy.kind == K_FUNC && ce.file.sym_name(c.sym) == base && !out.contains(c) { out.push(c) }
+    }
+    // Also match overloaded JNI names `Java_pkg_Cls_meth__...`.
+    let over_pre = "${base}__"
+    for fi in 0..q.w.x.files.len() {
+        let ce = q.w.x.files[fi]
+        if ce.external || !ce.file.lang.cc_like() { continue }
+        for si in 0..ce.file.syms.len() {
+            let cy = ce.file.syms[si]
+            if cy.kind != K_FUNC { continue }
+            let nm = ce.file.sym_name(si.to_u32())
+            if nm.starts_with(over_pre) {
+                let cr = Ref { file: fi.to_u32(), sym: si.to_u32() }
+                if !out.contains(cr) { out.push(cr) }
+            }
+        }
+    }
+    out
+}
+
+/// Strip overload suffix `__...` from a JNI C function name.
+priv fn jni_strip_overload(name: str) -> (str, bool) {
+    if !name.starts_with("Java_") { return ("", false) }
+    let b = std.bytes.of_str(name)
+    let pos = std.bytes.find(b, 5, b.len(), b"__")
+    if pos < b.len() {
+        (name[0..pos].clone(), true)
+    } else {
+        (name.clone(), false)
+    }
+}
+
+/// Java `native` methods matching C/C++ `Java_...` function `r`.
+pub fn Q.jni_java_targets(mut q: Q, r: Ref) -> Vec<Ref> {
+    if r.file == NONE { return [] }
+    let e = q.w.x.files[r.file.to_u64()]
+    if e.external || !e.file.lang.cc_like() { return [] }
+    let y = e.file.syms[r.sym.to_u64()]
+    if y.kind != K_FUNC { return [] }
+    let (base, _) = jni_strip_overload(e.file.sym_name(r.sym))
+    if base == "" { return [] }
+    let out: Vec<Ref> = []
+    let cands: Vec<Ref> = []
+    for fi in 0..q.w.x.files.len() {
+        let je = q.w.x.files[fi]
+        if je.external || !(je.file.lang is .Java) { continue }
+        for si in 0..je.file.syms.len() {
+            let jy = je.file.syms[si]
+            if jy.kind != K_METHOD || jy.parent == NONE { continue }
+            let jr = Ref { file: fi.to_u32(), sym: si.to_u32() }
+            if q.jni_name_of(jr) == base { cands.push(jr) }
+        }
+    }
+    for jr in cands {
+        if q.jni_is_native(jr) && !out.contains(jr) {
+            out.push(jr)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// cgo (Go <-> C)
+// ---------------------------------------------------------------------------
+
+/// Whether Go file `f` has `import "C"`.
+pub fn go_has_cgo(f: File) -> bool {
+    if !(f.lang is .Go) { return false }
+    for m in f.imports {
+        if f.str_of(m.path) == "C" { return true }
+    }
+    false
+}
+
+/// Whether token `i` in Go doc `d` is `C.<ident>` in a cgo file.
+priv fn is_cgo_ident(d: Doc, i: u64) -> bool {
+    if !(d.lang is .Go) || !go_has_cgo(d.f) { return false }
+    if i < 2 || i >= d.toks.len() { return false }
+    let t = d.toks[i]
+    t.kind == T_IDENT && is_punct(d.toks[i - 1], DOT) && d.toks[i - 2].kind == T_IDENT && d.toks[i - 2].h == H_C_IDENT
+}
+
+/// `#include "..."` basenames in a Go cgo preamble.
+priv fn cgo_includes(src: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = if src.len < 8192 { src.len } else { 8192 }
+    let i: u64 = 0
+    while i < n {
+        let p = std.bytes.find(src, i, n, b"#include")
+        if p >= n { break }
+        let k = p + 8
+        while k < n && (src[k] == ' ' || src[k] == '\t') { k += 1 }
+        if k < n && src[k] == '"' {
+            k += 1
+            let a = k
+            while k < n && src[k] != '"' && src[k] != '\n' { k += 1 }
+            if k > a && k < n && src[k] == '"' {
+                out.push(std.text.from_utf8_lossy(src[a..k]))
+            }
+        }
+        i = k + 1
+    }
+    out
+}
+
+/// C declarations matching Go `C.<name>` at token `i`.
+pub fn Q.cgo_c_targets(q: Q, d: Doc, i: u64) -> Vec<Ref> {
+    if !is_cgo_ident(d, i) { return [] }
+    let h = d.toks[i].h
+    let gdir = dir_of(q.w.x.path(d.file))
+    let incs = cgo_includes(d.src)
+    let out: Vec<Ref> = []
+    for r in q.w.x.named(h) {
+        let e = q.w.x.files[r.file.to_u64()]
+        if e.external || !e.file.lang.cc_like() { continue }
+        let same_dir = dir_of(e.path) == gdir
+        let included = false
+        if !same_dir && !incs.is_empty() {
+            for inc in incs {
+                if e.path.ends_with("/$inc") || base_of(e.path) == base_of(inc) { included = true; break }
+            }
+        }
+        if (same_dir || included) && !out.contains(r) { out.push(r) }
+    }
+    out
+}
+
+/// Go `C.<name>` uses of C declaration `r`.
+pub fn Q.cgo_go_uses(mut q: Q, r: Ref) -> Vec<Use> {
+    if r.file == NONE { return [] }
+    let ce = q.w.x.files[r.file.to_u64()]
+    if ce.external || !ce.file.lang.cc_like() { return [] }
+    let h = ce.file.syms[r.sym.to_u64()].h
+    let cdir = dir_of(ce.path)
+    let cbase = base_of(ce.path)
+    let out: Vec<Use> = []
+    for fi in 0..q.w.x.files.len() {
+        let ge = q.w.x.files[fi]
+        if ge.external || !go_has_cgo(ge.file) || !ge.file.mentions(h) { continue }
+        let same_dir = dir_of(ge.path) == cdir
+        let d = q.doc(fi.to_u32()) ?? continue
+        let ok = same_dir
+        if !ok {
+            for inc in cgo_includes(d.src) {
+                if base_of(inc) == cbase { ok = true; break }
+            }
+        }
+        if !ok { continue }
+        let gpath = q.w.x.path(fi.to_u32())
+        for i in 2..d.toks.len() {
+            let t = d.toks[i]
+            if t.kind == T_IDENT && t.h == h && is_punct(d.toks[i - 1], DOT) && d.toks[i - 2].kind == T_IDENT && d.toks[i - 2].h == H_C_IDENT {
+                out.push(Use { loc: Loc { path: gpath.clone(), at: t.at, end: t.end }, sure: true })
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// PyO3 (Python <-> Rust)
+// ---------------------------------------------------------------------------
+
+pub struct Pyo3Sym {
+    pub r: Ref
+    pub py_name: str
+    pub explicit_name: bool
+    pub kind: u8
+}
+
+/// Whether Rust file `f` mentions any PyO3 attribute.
+priv fn rust_has_pyo3(f: File) -> bool {
+    f.lang is .Rust && (f.mentions(H_PYFUNCTION) || f.mentions(H_PYCLASS) || f.mentions(H_PYMETHODS) || f.mentions(H_PYMODULE) || f.mentions(H_PYO3))
+}
+
+/// Whether any non-external Rust file in the workspace has PyO3 attributes.
+priv fn Q.has_any_pyo3(q: Q) -> bool {
+    for e in q.w.x.files {
+        if !e.external && rust_has_pyo3(e.file) { return true }
+    }
+    false
+}
+
+/// Extract attribute text immediately preceding byte `at` in Rust source `src`.
+priv fn rust_attr_slice(src: [u8], start: u32, at: u32) -> str {
+    let b = at.to_u64()
+    if b > src.len { b = src.len }
+    let a = start.to_u64()
+    if a > b { a = b }
+    // Also walk back over contiguous `#[...]` lines above `start` if `start` didn't include them.
+    let cur = line_start(src, a)
+    while cur > 0 {
+        let prev_end = cur - 1
+        let prev_start = line_start(src, prev_end)
+        let line = std.text.from_utf8_lossy(src[prev_start..prev_end]).trim()
+        if line.starts_with("#[") || line.starts_with("//") || line == "" {
+            cur = prev_start
+        } else {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(src[cur..b])
+}
+
+/// Extract `name = "..."` from PyO3 attribute text, if present.
+priv fn pyo3_explicit_name(attrs: str) -> Option<str> {
+    let b = std.bytes.of_str(attrs)
+    let i: u64 = 0
+    while i < b.len() {
+        let p = std.bytes.find(b, i, b.len(), b"name")
+        if p >= b.len() { return .None }
+        let left_ok = p == 0 || !ident_byte(b[p - 1])
+        let k = p + 4
+        let right_ok = k >= b.len() || !ident_byte(b[k])
+        if left_ok && right_ok {
+            while k < b.len() && (b[k] == ' ' || b[k] == '\t') { k += 1 }
+            if k < b.len() && b[k] == '=' {
+                k += 1
+                while k < b.len() && (b[k] == ' ' || b[k] == '\t') { k += 1 }
+                if k < b.len() && b[k] == '"' {
+                    k += 1
+                    let a = k
+                    while k < b.len() && b[k] != '"' && b[k] != '\n' { k += 1 }
+                    if k > a && k < b.len() && b[k] == '"' {
+                        return .Some(std.text.from_utf8_lossy(b[a..k]))
+                    }
+                }
+            }
+        }
+        i = p + 1
+    }
+    .None
+}
+
+/// PyO3 metadata for a Rust symbol `r`, if it is exposed to Python.
+pub fn Q.pyo3_info(mut q: Q, r: Ref) -> Option<Pyo3Sym> {
+    if r.file == NONE { return .None }
+    if q.w.x.files[r.file.to_u64()].external || !rust_has_pyo3(q.w.x.files[r.file.to_u64()].file) { return .None }
+    let y = q.w.x.files[r.file.to_u64()].file.syms[r.sym.to_u64()]
+    let py_kind: u8 = if y.parent != NONE { q.w.x.files[r.file.to_u64()].file.syms[y.parent.to_u64()].kind } else { 0 }
+    let py_start: u32 = if y.parent != NONE { q.w.x.files[r.file.to_u64()].file.syms[y.parent.to_u64()].start } else { 0 }
+    let py_at: u32 = if y.parent != NONE { q.w.x.files[r.file.to_u64()].file.syms[y.parent.to_u64()].at } else { 0 }
+    let sym_name = q.w.x.files[r.file.to_u64()].file.sym_name(r.sym)
+    let src = q.text(r.file) ?? return .None
+    let attrs = rust_attr_slice(src, y.start, y.at)
+    let exposed_kind: u8 = 0
+    if (y.kind == K_FUNC || y.kind == K_METHOD) && (attrs.contains("pyfunction") || attrs.contains("pymodule")) {
+        exposed_kind = if attrs.contains("pymodule") { K_MODULE } else { K_FUNC }
+    } else if (y.kind == K_STRUCT || y.kind == K_ENUM) && attrs.contains("pyclass") {
+        exposed_kind = K_CLASS
+    } else if (y.kind == K_FUNC || y.kind == K_METHOD) && y.parent != NONE && py_kind == K_IMPL {
+        let impl_attrs = rust_attr_slice(src, py_start, py_at)
+        if impl_attrs.contains("pymethods") {
+            exposed_kind = K_METHOD
+        }
+    }
+    if exposed_kind == 0 { return .None }
+    let (py_name, explicit_name) = if pyo3_explicit_name(attrs) is .Some(n) { (n, true) } else { (sym_name, false) }
+    .Some(Pyo3Sym { r, py_name, explicit_name, kind: exposed_kind })
+}
+
+/// Rust PyO3 symbols matching Python identifier at token `i`.
+pub fn Q.pyo3_rust_targets(mut q: Q, d: Doc, i: u64) -> Vec<Ref> {
+    if !(d.lang is .Python) || i >= d.toks.len() { return [] }
+    let t = d.toks[i]
+    if t.kind != T_IDENT || !q.has_any_pyo3() { return [] }
+    let name = d.tok_text(i)
+    let dotted = i > 0 && is_punct(d.toks[i - 1], DOT)
+    let out: Vec<Ref> = []
+    for fi in 0..q.w.x.files.len() {
+        let re = q.w.x.files[fi]
+        if re.external || !rust_has_pyo3(re.file) { continue }
+        for si in 0..re.file.syms.len() {
+            let rr = Ref { file: fi.to_u32(), sym: si.to_u32() }
+            if q.pyo3_info(rr) is .Some(info) && info.py_name == name {
+                if info.kind == K_METHOD && !dotted { continue }
+                if !out.contains(rr) { out.push(rr) }
+            }
+        }
+    }
+    out
+}
+
+/// Python uses of Rust PyO3 symbol `r`.
+pub fn Q.pyo3_py_uses(mut q: Q, r: Ref) -> Vec<Use> {
+    let info = q.pyo3_info(r) ?? return []
+    let py_h = hash(std.bytes.of_str(info.py_name))
+    let out: Vec<Use> = []
+    for fi in 0..q.w.x.files.len() {
+        let pe = q.w.x.files[fi]
+        if pe.external || !(pe.file.lang is .Python) || !pe.file.mentions(py_h) { continue }
+        let d = q.doc(fi.to_u32()) ?? continue
+        let ppath = q.w.x.path(fi.to_u32())
+        for i in 0..d.toks.len() {
+            let t = d.toks[i]
+            if t.kind != T_IDENT || t.h != py_h { continue }
+            let dotted = i > 0 && is_punct(d.toks[i - 1], DOT)
+            if info.kind == K_METHOD && !dotted { continue }
+            out.push(Use { loc: Loc { path: ppath.clone(), at: t.at, end: t.end }, sure: true })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unified FFI hooks for definition, hover, references, and rename
+// ---------------------------------------------------------------------------
+
+/// Augment definition locations `ls` with cross-language FFI targets.
+pub fn Q.ffi_both(mut q: Q, d: Doc, i: u64, h: Hit, move ls: Vec<Loc>) -> Vec<Loc> {
+    // 1. JNI: Java native method <-> C/C++ Java_...
+    if d.lang is .Java && h.def == DEF_SYM {
+        let cs = q.jni_c_targets(h.r)
+        for c in cs {
+            let l = q.w.x.loc(c)
+            if !ls.contains(l) { ls.push(l) }
+        }
+        return ls
+    }
+    if d.lang.cc_like() && h.def == DEF_SYM {
+        let js = q.jni_java_targets(h.r)
+        for j in js {
+            let l = q.w.x.loc(j)
+            if !ls.contains(l) { ls.push(l) }
+        }
+        let guses = q.cgo_go_uses(h.r)
+        for u in guses {
+            if !ls.contains(u.loc) { ls.push(u.loc.clone()) }
+        }
+        return ls
+    }
+    // 2. cgo: Go C.foo -> C foo
+    if d.lang is .Go && is_cgo_ident(d, i) {
+        let cs = q.cgo_c_targets(d, i)
+        for c in cs {
+            let l = q.w.x.loc(c)
+            if !ls.contains(l) { ls.push(l) }
+        }
+        return ls
+    }
+    // 3. PyO3: Python -> Rust
+    if d.lang is .Python {
+        let rs = q.pyo3_rust_targets(d, i)
+        for r in rs {
+            let l = q.w.x.loc(r)
+            if !ls.contains(l) { ls.push(l) }
+        }
+        return ls
+    }
+    ls
+}
+
+/// Cross-language hover fallback / doc enrichment.
+pub fn Q.ffi_hover(mut q: Q, d: Doc, i: u64, h: Hit, move o: Option<Hover>) -> Option<Hover> needs { Stop } {
+    if i >= d.toks.len() { return o }
+    let t = d.toks[i]
+    let counterpart: Option<Ref> = .None
+    if d.lang is .Go && is_cgo_ident(d, i) {
+        let cs = q.cgo_c_targets(d, i)
+        if !cs.is_empty() { counterpart = .Some(cs[0]) }
+    } else if d.lang is .Python && o is .None {
+        let rs = q.pyo3_rust_targets(d, i)
+        if !rs.is_empty() { counterpart = .Some(rs[0]) }
+    } else if d.lang is .Java && h.def == DEF_SYM {
+        let cs = q.jni_c_targets(h.r)
+        if !cs.is_empty() { counterpart = .Some(cs[0]) }
+    } else if d.lang.cc_like() && h.def == DEF_SYM {
+        let js = q.jni_java_targets(h.r)
+        if !js.is_empty() { counterpart = .Some(js[0]) }
+    }
+    let cr = counterpart ?? return o
+    let u = q.describe(cr) ?? return o
+    if o is .None {
+        return .Some(Hover { at: t.at, end: t.end, lang: u.lang, code: u.code, doc: u.doc, fails: u.fails, ty: u.ty })
+    }
+    if o is .Some(cur) {
+        let out = cur.clone()
+        if out.doc == "" && u.doc != "" { out.doc = u.doc }
+        return .Some(out)
+    }
+    o
+}
+
+/// Resolve an FFI target when `use_target` found no single-language symbol (e.g. Go `C.foo`, Python PyO3 call).
+pub fn Q.ffi_ref_target(mut q: Q, d: Doc, pos: u32) -> Ref {
+    let i = d.tok_at(pos)
+    if d.lang is .Go && is_cgo_ident(d, i) {
+        let cs = q.cgo_c_targets(d, i)
+        if !cs.is_empty() { return cs[0] }
+    }
+    if d.lang is .Python {
+        let rs = q.pyo3_rust_targets(d, i)
+        if !rs.is_empty() { return rs[0] }
+    }
+    NO_REF
+}
+
+/// Collect uses of a single-language symbol `target` across all workspace files (pure `Q` helper).
+priv fn Q.local_uses_of(mut q: Q, target: Ref) -> Vec<Use> needs { Stop } {
+    if target.file == NONE { return [] }
+    let h = q.w.x.sym(target).h
+    let out: Vec<Use> = []
+    for f in q.w.x.mentioning(h, false) {
+        let d = q.doc(f) ?? continue
+        q.uses_in(d, target, h, mut out)
+    }
+    out
+}
+
+/// Cross-language uses linked to `target` (to be merged into `uses_of`).
+pub fn Q.ffi_uses_of(mut q: Q, target: Ref) -> Vec<Use> needs { Stop } {
+    if target.file == NONE { return [] }
+    let lang = q.w.x.files[target.file.to_u64()].file.lang
+    let out: Vec<Use> = []
+    if lang is .Java {
+        for c in q.jni_c_targets(target) {
+            out.append_move(q.local_uses_of(c))
+        }
+    } else if lang.cc_like() {
+        for j in q.jni_java_targets(target) {
+            out.append_move(q.local_uses_of(j))
+        }
+        out.append_move(q.cgo_go_uses(target))
+    } else if lang is .Rust {
+        out.append_move(q.pyo3_py_uses(target))
+    }
+    out
+}
+
+/// All uses of `file` at `pos`, including cross-language FFI uses (pure `Q` entry point).
+pub fn Q.ffi_all_references(mut q: Q, file: u32, pos: u32) -> Vec<Use> needs { Stop } {
+    let (target, local_us) = q.use_target(file, pos)
+    if target.file == NONE {
+        if !local_us.is_empty() { return local_us }
+        let d = q.doc(file) ?? return []
+        target = q.ffi_ref_target(d, pos)
+        if target.file == NONE { return [] }
+    }
+    let out = q.local_uses_of(target)
+    out.append_move(q.ffi_uses_of(target))
+    dedup_uses(move out)
+}
+
+priv fn dedup_uses(move us: Vec<Use>) -> Vec<Use> {
+    us.sort_by { a, b => if a.loc.path != b.loc.path { a.loc.path.cmp(b.loc.path) } else if a.loc.at != b.loc.at { a.loc.at.cmp(b.loc.at) } else { b.sure.cmp(a.sure) } }
+    let out: Vec<Use> = []
+    for i in 0..us.len() {
+        if i == 0 || us[i].loc != us[i - 1].loc { out.push(Use { loc: us[i].loc.clone(), sure: us[i].sure }) }
+    }
+    out
+}
+
+/// Coordinated cross-language rename for JNI, cgo, and PyO3 symbols.
+pub fn Q.ffi_rename(mut q: Q, file: u32, pos: u32, new_name: str) -> FfiRename needs { Stop } {
+    if file == NONE { return .None }
+    let d = q.doc(file) ?? return .None
+    let i = d.tok_at(pos)
+    let h = q.at(d, i)
+    let target = if h.def == DEF_SYM { h.r } else { q.ffi_ref_target(d, pos) }
+    if target.file == NONE { return .None }
+    let tlang = q.w.x.files[target.file.to_u64()].file.lang
+
+    // 1. JNI: Java native method -> C Java_pkg_Cls_meth
+    if tlang is .Java && q.jni_is_native(target) {
+        let cs = q.jni_c_targets(target)
+        if cs.is_empty() { return .None }
+        for c in cs {
+            let cname = q.w.x.files[c.file.to_u64()].file.sym_name(c.sym)
+            if jni_strip_overload(cname).1 {
+                return .Refused("cannot automatically rename overloaded JNI native method")
+            }
+        }
+        let jf = q.w.x.files[target.file.to_u64()].file
+        let new_c_name = "${jni_prefix_of(jf, target.sym)}${jni_mangle(new_name)}"
+        let edits: Vec<RenameEdit> = []
+        for u in dedup_uses(q.local_uses_of(target)) {
+            if u.sure { edits.push(RenameEdit { loc: u.loc.clone(), new_text: new_name.clone() }) }
+        }
+        for c in cs {
+            for u in dedup_uses(q.local_uses_of(c)) {
+                if u.sure { edits.push(RenameEdit { loc: u.loc.clone(), new_text: new_c_name.clone() }) }
+            }
+        }
+        return .Edits(edits)
+    }
+
+    // 2. JNI: C Java_pkg_Cls_meth -> Java native method
+    if tlang.cc_like() {
+        let js = q.jni_java_targets(target)
+        if !js.is_empty() {
+            let cname = q.w.x.files[target.file.to_u64()].file.sym_name(target.sym)
+            if jni_strip_overload(cname).1 {
+                return .Refused("cannot automatically rename overloaded JNI C function")
+            }
+            let jf = q.w.x.files[js[0].file.to_u64()].file
+            let pre = jni_prefix_of(jf, js[0].sym)
+            if !new_name.starts_with(pre) || new_name.len() <= pre.len() {
+                return .Refused("JNI C function name must keep prefix '$pre'")
+            }
+            let new_j_name = new_name[pre.len()..].clone()
+            if new_j_name.contains("_") {
+                return .Refused("cannot automatically unmangle JNI method name '$new_j_name'")
+            }
+            let edits: Vec<RenameEdit> = []
+            for u in dedup_uses(q.local_uses_of(target)) {
+                if u.sure { edits.push(RenameEdit { loc: u.loc.clone(), new_text: new_name.clone() }) }
+            }
+            for j in js {
+                for u in dedup_uses(q.local_uses_of(j)) {
+                    if u.sure { edits.push(RenameEdit { loc: u.loc.clone(), new_text: new_j_name.clone() }) }
+                }
+            }
+            return .Edits(edits)
+        }
+
+        // 3. cgo: C symbol <-> Go C.foo
+        let guses = q.cgo_go_uses(target)
+        if !guses.is_empty() {
+            let edits: Vec<RenameEdit> = []
+            for u in dedup_uses(q.local_uses_of(target)) {
+                if u.sure { edits.push(RenameEdit { loc: u.loc.clone(), new_text: new_name.clone() }) }
+            }
+            for u in dedup_uses(move guses) {
+                if u.sure { edits.push(RenameEdit { loc: u.loc.clone(), new_text: new_name.clone() }) }
+            }
+            return .Edits(edits)
+        }
+    }
+
+    // 4. PyO3: Rust #[pyfunction]/#[pyclass]/#[pymethods] <-> Python
+    if tlang is .Rust {
+        if q.pyo3_info(target) is .Some(info) {
+            if info.explicit_name {
+                return .Refused("cannot automatically rename PyO3 symbol with explicit #[pyo3(name = \"${info.py_name}\")]")
+            }
+            let puses = q.pyo3_py_uses(target)
+            if !puses.is_empty() {
+                let edits: Vec<RenameEdit> = []
+                for u in dedup_uses(q.local_uses_of(target)) {
+                    if u.sure { edits.push(RenameEdit { loc: u.loc.clone(), new_text: new_name.clone() }) }
+                }
+                for u in dedup_uses(move puses) {
+                    if u.sure { edits.push(RenameEdit { loc: u.loc.clone(), new_text: new_name.clone() }) }
+                }
+                return .Edits(edits)
+            }
+        }
+    }
+
+    .None
+}

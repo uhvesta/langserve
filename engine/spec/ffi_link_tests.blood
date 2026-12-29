@@ -1,0 +1,190 @@
+/// Pure, cacheable tests for cross-language FFI linking (JNI, cgo, PyO3) and rename.
+namespace langserve
+
+priv fn ffi_put(mut w: World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let lang = detect_text(base_of(path), bytes.view_of()) ?? return
+    let sc = Scratch.new()
+    let f = parse(lang, bytes.view_of(), false, mut sc)
+    let _ = w.x.put(path, move f, false, .Some(move bytes), 0, 0)
+}
+
+priv fn ffi_pos(src: str, needle: str) -> u32 {
+    (std.text.find(src, needle) ?? 0).to_u32()
+}
+
+priv fn ffi_places(w: World, ls: Vec<Loc>) -> str {
+    let o: Vec<str> = []
+    for l in ls {
+        let id = w.x.find(l.path) ?? continue
+        if w.x.files[id.to_u64()].text is .Some(t) {
+            o.push("${base_of(l.path)}:${std.text.from_utf8_lossy(t[l.at.to_u64()..l.end.to_u64()])}")
+        }
+    }
+    std.text.join(o, " ")
+}
+
+priv fn ffi_uses_str(w: World, us: Vec<Use>) -> str {
+    let o: Vec<str> = []
+    for u in us {
+        let id = w.x.find(u.loc.path) ?? continue
+        if w.x.files[id.to_u64()].text is .Some(t) {
+            o.push("${base_of(u.loc.path)}:${std.text.from_utf8_lossy(t[u.loc.at.to_u64()..u.loc.end.to_u64()])}")
+        }
+    }
+    std.text.join(o, " ")
+}
+
+priv fn ffi_edits_str(edits: Vec<RenameEdit>) -> str {
+    let o: Vec<str> = []
+    for e in edits {
+        o.push("${base_of(e.loc.path)}:${e.new_text}")
+    }
+    o.sort()
+    std.text.join(o, " ")
+}
+
+test "ffi/jni_definition_and_mangling" {
+    let w = World.new()
+    w.root = "/p"
+    w.closed = true
+    let java_src = "package com.foo;\npublic class Bar {\n    public native int fast_add(int a, int b);\n    public int normal_add(int a, int b) { return a + b; }\n    void use() { fast_add(1, 2); normal_add(1, 2); }\n}\n"
+    let c_src = "// Computes fast sum.\nint Java_com_foo_Bar_fast_1add(void* env, void* obj, int a, int b) { return a + b; }\nint Java_com_foo_Bar_normal_1add(void* env, void* obj, int a, int b) { return a + b; }\n"
+    ffi_put(mut w, "/p/Bar.java", java_src)
+    ffi_put(mut w, "/p/bar.c", c_src)
+
+    let jf = w.x.find("/p/Bar.java") ?? NONE
+    let cf = w.x.find("/p/bar.c") ?? NONE
+
+    provide { Never } {
+        let q = Q.new(w)
+        // Definition on Java native method call -> Java decl + C JNI impl.
+        let j_def = ffi_places(w, q.definition(jf, ffi_pos(java_src, "fast_add(1")))
+        assert j_def == "Bar.java:fast_add bar.c:Java_com_foo_Bar_fast_1add"
+
+        // Definition on C Java_... impl -> C decl + Java native method.
+        let c_def = ffi_places(w, q.definition(cf, ffi_pos(c_src, "Java_com_foo_Bar_fast_1add")))
+        assert c_def == "bar.c:Java_com_foo_Bar_fast_1add Bar.java:fast_add"
+
+        // Near twin: non-native Java method must NOT link to C.
+        let twin_def = ffi_places(w, q.definition(jf, ffi_pos(java_src, "normal_add(1")))
+        assert twin_def == "Bar.java:normal_add"
+    }
+}
+
+test "ffi/jni_references_and_rename" {
+    let w = World.new()
+    w.root = "/p"
+    w.closed = true
+    let java_src = "package com.foo;\npublic class Bar {\n    public native int calc(int a);\n    public native int over(int a);\n    void run() { calc(42); }\n}\n"
+    let c_src = "int Java_com_foo_Bar_calc(void* env, void* obj, int a) { return a; }\nint Java_com_foo_Bar_over__I(void* env, void* obj, int a) { return a; }\n"
+    ffi_put(mut w, "/p/Bar.java", java_src)
+    ffi_put(mut w, "/p/bar.c", c_src)
+
+    let jf = w.x.find("/p/Bar.java") ?? NONE
+    let cf = w.x.find("/p/bar.c") ?? NONE
+
+    provide { Never } {
+        let q = Q.new(w)
+        // References from Java side include Java decl, Java call, and C impl.
+        let refs_j = ffi_uses_str(w, q.ffi_all_references(jf, ffi_pos(java_src, "calc(int")))
+        assert refs_j == "Bar.java:calc Bar.java:calc bar.c:Java_com_foo_Bar_calc"
+
+        // References from C side include Java decl, Java call, and C impl.
+        let refs_c = ffi_uses_str(w, q.ffi_all_references(cf, ffi_pos(c_src, "Java_com_foo_Bar_calc")))
+        assert refs_c == "Bar.java:calc Bar.java:calc bar.c:Java_com_foo_Bar_calc"
+
+        // Coordinated rename from Java native method updates both Java and C.
+        let ren = q.ffi_rename(jf, ffi_pos(java_src, "calc(int"), "compute")
+        let got = match ren { .Edits(es) => ffi_edits_str(es), _ => "" }
+        assert got == "Bar.java:compute Bar.java:compute bar.c:Java_com_foo_Bar_compute"
+
+        // Overloaded JNI method refuses automatic rename cleanly.
+        let over_ren = q.ffi_rename(jf, ffi_pos(java_src, "over(int"), "over2")
+        let refused = match over_ren { .Refused(_) => true, _ => false }
+        assert refused
+    }
+}
+
+test "ffi/cgo_definition_references_and_rename" {
+    let w = World.new()
+    w.root = "/g"
+    w.closed = true
+    let c_src = "// Adds two integers.\nint add(int a, int b) { return a + b; }\n"
+    let go_src = "package main\n\n/*\n#include \"math.c\"\n*/\nimport \"C\"\n\nfunc main() {\n\t_ = C.add(1, 2)\n}\n"
+    let twin_go = "package other\n\ntype cType struct{}\nfunc (cType) add(a, b int) int { return a + b }\nfunc f() { var C cType; _ = C.add(1, 2) }\n"
+    ffi_put(mut w, "/g/math.c", c_src)
+    ffi_put(mut w, "/g/main.go", go_src)
+    ffi_put(mut w, "/g/other/twin.go", twin_go)
+
+    let cf = w.x.find("/g/math.c") ?? NONE
+    let gf = w.x.find("/g/main.go") ?? NONE
+    let tf = w.x.find("/g/other/twin.go") ?? NONE
+
+    provide { Never } {
+        let q = Q.new(w)
+        // Definition on Go C.add -> C add.
+        let g_def = ffi_places(w, q.definition(gf, ffi_pos(go_src, "add(1")))
+        assert g_def == "math.c:add"
+
+        // Near twin: non-cgo Go C.add must NOT link to C.
+        let t_def = ffi_places(w, q.definition(tf, ffi_pos(twin_go, "C.add") + 2))
+        assert t_def == "twin.go:add"
+
+        // References on C add include C decl and Go C.add use.
+        let refs = ffi_uses_str(w, q.ffi_all_references(cf, ffi_pos(c_src, "add(")))
+        assert refs == "main.go:add math.c:add"
+
+        // Hover on Go C.add pulls C signature & doc.
+        let hov = q.hover(gf, ffi_pos(go_src, "add(1"))
+        let hov_doc = match hov { .Some(h) => h.doc, .None => "" }
+        assert hov_doc == "Adds two integers."
+
+        // Coordinated rename updates both C and Go.
+        let ren = q.ffi_rename(cf, ffi_pos(c_src, "add("), "sum")
+        let got = match ren { .Edits(es) => ffi_edits_str(es), _ => "" }
+        assert got == "main.go:sum math.c:sum"
+    }
+}
+
+test "ffi/pyo3_definition_references_and_rename" {
+    let w = World.new()
+    w.root = "/r"
+    w.closed = true
+    let rs_src = "#[pyfunction]\nfn add(a: i64, b: i64) -> i64 { a + b }\n\n#[pyfunction]\n#[pyo3(name = \"fast_mul\")]\nfn mul_impl(a: i64, b: i64) -> i64 { a * b }\n\n#[pyclass]\nstruct Counter { n: i64 }\n\n#[pymethods]\nimpl Counter {\n    fn inc(&mut self) { self.n += 1; }\n}\n"
+    let py_src = "from myext import add, fast_mul, Counter\nx = add(1, 2)\ny = fast_mul(3, 4)\nc = Counter()\nc.inc()\n"
+    ffi_put(mut w, "/r/src/lib.rs", rs_src)
+    ffi_put(mut w, "/r/app.py", py_src)
+
+    let rf = w.x.find("/r/src/lib.rs") ?? NONE
+    let pf = w.x.find("/r/app.py") ?? NONE
+
+    provide { Never } {
+        let q = Q.new(w)
+        // Python call to add -> Rust #[pyfunction] fn add.
+        let def_add = ffi_places(w, q.definition(pf, ffi_pos(py_src, "add(1")))
+        assert def_add == "lib.rs:add"
+
+        // Python call to explicit #[pyo3(name = "fast_mul")] -> Rust fn mul_impl.
+        let def_mul = ffi_places(w, q.definition(pf, ffi_pos(py_src, "fast_mul(3")))
+        assert def_mul == "lib.rs:mul_impl"
+
+        // Python method call c.inc() -> Rust #[pymethods] fn inc.
+        let def_inc = ffi_places(w, q.definition(pf, ffi_pos(py_src, "inc()")))
+        assert def_inc == "lib.rs:inc"
+
+        // References on Rust #[pyfunction] fn add include Python import and call.
+        let refs = ffi_uses_str(w, q.ffi_all_references(rf, ffi_pos(rs_src, "add(a")))
+        assert refs == "app.py:add app.py:add lib.rs:add"
+
+        // Coordinated rename of plain #[pyfunction] updates both Rust and Python.
+        let ren = q.ffi_rename(rf, ffi_pos(rs_src, "add(a"), "plus")
+        let got = match ren { .Edits(es) => ffi_edits_str(es), _ => "" }
+        assert got == "app.py:plus app.py:plus lib.rs:plus"
+
+        // Explicit #[pyo3(name = "fast_mul")] refuses automatic rename cleanly.
+        let ren_alias = q.ffi_rename(rf, ffi_pos(rs_src, "mul_impl"), "mul2")
+        let refused = match ren_alias { .Refused(_) => true, _ => false }
+        assert refused
+    }
+}
