@@ -1,0 +1,252 @@
+/// Direct Python-only spec runner: bypasses Workspace.open, MemFs, Env, Tasks, Clock.
+namespace langserve
+
+priv fn parse_py_only(src: [u8], deep: bool) -> File {
+    let toks: Vec<Tok> = []
+    lex(.Python, src, mut toks)
+    let main = toks.len()
+    lex_fields(.Python, src, mut toks)
+    let f = File.new(.Python)
+    f.size = src.len().to_u32()
+    let table: Vec<u32> = []
+    collect_uses(toks, mut table, mut f.uses)
+    let p = P { src, toks: toks[0..main], i: 0, deep, f: move f, scopes: [], block: 0, func: NONE, run: (0, 0, 0, 0) }
+    check_brackets(mut p)
+    py_file(mut p, false)
+    let P { f: done, .. } = move p
+    if deep && main < toks.len() {
+        let p2 = P { src, toks: toks.view_of(), i: 0, deep, f: move done, scopes: [], block: 0, func: NONE, run: (0, 0, 0, 0) }
+        py_fields(mut p2, main)
+        let P { f: all, .. } = move p2
+        return all
+    }
+    if !deep { sign(mut done, src); done.fit() }
+    done
+}
+
+priv fn py_direct_doc(fid: u32, text: str) -> Doc {
+    let bytes = std.bytes.of_str(text)
+    let deep = parse_py_only(bytes.view_of(), true)
+    let toks: Vec<Tok> = []
+    lex(.Python, bytes.view_of(), mut toks)
+    let main = toks.len()
+    lex_fields(.Python, bytes.view_of(), mut toks)
+    let order = local_order(deep.locals)
+    let decls: Vec<u64> = Vec.with_capacity(deep.syms.len())
+    for i in 0..deep.syms.len() { if deep.syms[i].kind != K_IMPL { decls.push((deep.syms[i].at.to_u64() << 32) | i) } }
+    decls.sort_unstable()
+    let imports_end: u32 = 0
+    for m in deep.imports { if m.end > imports_end { imports_end = m.end } }
+    Doc { file: fid, lang: .Python, src: move bytes, toks: move toks, main, f: move deep, order, decls, imports_end, go: GoDoc.empty() }
+}
+
+priv fn py_direct_errors(w: World, files: [(u32, str, str)]) -> Map<str, str> { provide { Never } {
+    let q = Q.new(w)
+    let by_file: Map<u32, Vec<Diag>> = Map.new()
+    let py_ids: Vec<u32> = []
+    for pf in files {
+        let d = py_direct_doc(pf.0, pf.2)
+        let ok = d.f.diags.is_empty()
+        let ds = q.check(d)
+        if !ds.is_empty() { by_file.insert(pf.0, ds) }
+        if ok { py_ids.push(pf.0) }
+    }
+    if py_ids.len() > 0 {
+        let parts = provide { std.sys.MemFs } { py_check(w, py_ids.view_of()) }
+        for e in move parts {
+            let (fid, pds) = move e
+            if pds.is_empty() { continue }
+            let ds = by_file.remove(fid) ?? []
+            ds.append_move(move pds)
+            by_file.insert(fid, ds)
+        }
+    }
+    let got: Map<str, str> = Map.new()
+    for pf in files {
+        if by_file.remove(pf.0) is .Some(ds) {
+            ds.sort_by { a, b => a.at.cmp(b.at) }
+            let src = std.bytes.of_str(pf.2)
+            for diag in ds {
+                if diag.sev <= D_WARN { got.insert("${pf.1}:${spec_line(src.view_of(), diag.at)}", diag.msg.clone()) }
+            }
+        }
+    }
+    got
+} }
+
+priv fn py_direct_settle<R>(mut w: World, mut kept: PyKept, mut open: Option<Doc>, mut docs: Map<u32, Doc>, f: |mut Q| -> R) -> R { provide { Never } {
+    for _round in 0..16 {
+        let want: Vec<Want> = []
+        {
+            let q = Q.new(w)
+            std.mem.swap(mut q.open, mut open)
+            std.mem.swap(mut q.docs, mut docs)
+            let r = f(mut q)
+            std.mem.swap(mut q.open, mut open)
+            std.mem.swap(mut q.docs, mut docs)
+            if q.want.is_empty() { return r }
+            want = q.want.clone()
+        }
+        let spots: Vec<(u32, u32)> = []
+        let types: Vec<u32> = []
+        for n in want {
+            match n {
+                .File(p) => {
+                    if p.starts_with("langserve:/stdlib/") && w.x.find(p) is .None {
+                        if shed_text(p[18..p.len() - 4]) is .Some(text) {
+                            let parsed = parse_py_only(text.view_of(), false)
+                            let _ = w.x.put(p.clone(), move parsed, true, .Some(move text), 0, 0)
+                        }
+                    }
+                    w.tried.insert(n.clone())
+                }
+                .Type(file, at) => spots.push((file, at))
+                .Types(file) => types.push(file)
+                _ => w.tried.insert(n.clone())
+            }
+        }
+        provide { std.sys.MemFs } {
+            for file in types {
+                if !w.facts.contains(file) {
+                    let (parts, _) = py_facts(w, [file])
+                    for p in move parts { w.facts.insert(p.0, move p.1) }
+                }
+            }
+            for s in spots {
+                if !w.spots.contains(s) {
+                    kept.most = w.perf.py_bytes()
+                    let (got, _) = py_spot(w, mut kept, s.0, s.1)
+                    w.spots.insert(s, move got)
+                }
+            }
+        }
+    }
+    let q = Q.new(w)
+    std.mem.swap(mut q.open, mut open)
+    std.mem.swap(mut q.docs, mut docs)
+    let r = f(mut q)
+    std.mem.swap(mut q.open, mut open)
+    std.mem.swap(mut q.docs, mut docs)
+    r
+} }
+
+/// Runs a Python spec case directly against Python's parser and typechecker in memory.
+fn py_direct_case(files: [(str, str)]) -> str { provide { Never } {
+    let root = "/w/p"
+    let want: Map<str, (str, bool)> = Map.new()
+    let asks: Vec<(u64, SpecAsk)> = []
+    for i in 0..files.len {
+        let code: (u64, u64) = (0, 0)
+        let at: u64 = 0
+        let n: u64 = 0
+        for l in std.text.split(files[i].1, "\n") {
+            n += 1
+            if spec_mark(l, "ERROR") is .Some(e) {
+                let sure = l[e..].starts_with("!")
+                want.insert("${files[i].0}:$n", (l[(if sure { e + 1 } else { e })..].trim().clone(), sure))
+            }
+            if spec_ask(l) is .Some(a) { asks.push((i, SpecAsk { at: code.0, line: code.1, col: a.0, def: a.1, want: a.2.clone() })) } else { code = (at, n) }
+            at += l.len() + 1
+        }
+    }
+    let w = World.new()
+    w.root = root.clone()
+    w.closed = true
+    w.perf = .Balanced
+    w.proj.sure = 0
+    let stub = std.bytes.of_str(py_stub())
+    let stub_file = parse_py_only(stub.view_of(), false)
+    let _ = w.x.put(PY_STUB, move stub_file, true, .Some(move stub), 0, 0)
+    let sc = Scratch.new()
+    add_c_modules(mut w.x, mut sc)
+    let env_prefixes: Vec<str> = []
+    let py_roots: Vec<str> = []
+    for f in files {
+        let path = "$root/${f.0}"
+        let b = base_of(path)
+        if b == "pyvenv.cfg" {
+            let d = dir_of(path)
+            if d != root { env_prefixes.push("$d/") }
+            if w.proj.py_minor == 0 {
+                let ver = py_cfg_value(f.1, "version_info")
+                if ver == "" { ver = py_cfg_value(f.1, "version") }
+                if ver != "" { w.proj.py_minor = py_minor_of(ver) }
+            }
+        } else if b == "pyproject.toml" {
+            let p = PyProject {}
+            py_read_pyproject(f.1, path, dir_of(path), mut p)
+            for r in p.roots { if !py_roots.contains(r) { py_roots.push(r.clone()) } }
+        }
+    }
+    let has_src = false
+    let has_src_init = false
+    let has_lib = false
+    let has_lib_init = false
+    let site_dirs: Vec<str> = []
+    let py_files: Vec<(u32, str, str)> = []
+    for f in files {
+        let path = "$root/${f.0}"
+        if path.starts_with("$root/src/") { has_src = true; if path == "$root/src/__init__.py" { has_src_init = true } }
+        if path.starts_with("$root/lib/") { has_lib = true; if path == "$root/lib/__init__.py" { has_lib_init = true } }
+        if f.0.ends_with(".py") || f.0.ends_with(".pyi") {
+            let ext = env_prefixes.any({ e => path.starts_with(e) })
+            if ext {
+                for marker in ["/site-packages/", "/dist-packages/"] {
+                    if (try std.text.find(path, marker)).ok() is .Some(at) {
+                        let sd = path[0..at + marker.len() - 1].clone()
+                        if !site_dirs.contains(sd) { site_dirs.push(sd) }
+                    }
+                }
+            }
+            let bytes = std.bytes.of_str(f.1)
+            let parsed = parse_py_only(bytes.view_of(), false)
+            let fid = w.x.put(path, move parsed, ext, .Some(move bytes), 0, 0)
+            if !ext { py_files.push((fid, f.0.clone(), f.1.clone())) }
+        }
+    }
+    if has_src && !has_src_init { w.proj.mods.push(Module { lang: .Python, name: "", dir: "$root/src", external: false }) }
+    if has_lib && !has_lib_init { w.proj.mods.push(Module { lang: .Python, name: "", dir: "$root/lib", external: false }) }
+    for r in py_roots { if !w.proj.mods.any({ m => m.lang is .Python && m.dir == r }) { w.proj.mods.push(Module { lang: .Python, name: "", dir: r.clone(), external: false }) } }
+    if !w.proj.mods.any({ m => m.lang is .Python && m.dir == root }) { w.proj.mods.push(Module { lang: .Python, name: "", dir: root.clone(), external: false }) }
+    for sd in site_dirs { w.proj.mods.push(Module { lang: .Python, name: "", dir: sd.clone(), external: true }) }
+    let out: Vec<str> = []
+    w.py_all = false
+    let plain = py_direct_errors(w, py_files.view_of())
+    for k in plain.keys_view() { if !want.contains(k) { out.push("false $k ${plain.lookup(k) ?? ""} (by default)") } }
+    for k in want.keys_view() { if want.lookup(k) is .Some(w0) && w0.1 && !plain.contains(k) { out.push("missed $k ${w0.0} (by default)") } }
+    w.py_all = true
+    let got = py_direct_errors(w, py_files.view_of())
+    for k in got.keys_view() { if !want.contains(k) { out.push("false $k ${got.lookup(k) ?? ""}") } }
+    for k in want.keys_view() { if !got.contains(k) && want.lookup(k) is .Some(w0) { out.push("missed $k ${w0.0}") } }
+    if asks.len() > 0 {
+        w.py_all = false
+        let kept = PyKept {}
+        let open: Option<Doc> = .None
+        let docs: Map<u32, Doc> = Map.new()
+        for (i, a) in asks {
+            let name = files[i].0.clone()
+            let path = "$root/$name"
+            let fid = w.x.find(path) ?? continue
+            let pos = spec_byte(files[i].1, a.at, a.col)
+            let where = "$name:${a.line}:${a.col + 1} want ${a.want}, got"
+            if !a.def {
+                let hv = py_direct_settle(mut w, mut kept, mut open, mut docs, { q => q.hover(fid, pos) })
+                let t = if hv is .Some(h) { spec_shown(h) } else { "" }
+                if !spec_bare(t).contains(spec_bare(a.want)) { out.push("type $where ${if t == "" { "nothing" } else { std.text.join(std.text.split(t.trim(), "\n"), " ") }}") }
+                continue
+            }
+            let (f, line) = if (try std.text.rfind(a.want, ":")).ok() is .Some(c) { (a.want[..c].clone(), a.want[c + 1..].clone()) } else { ("", a.want.clone()) }
+            let to = if f == "" { path.clone() } else if w.x.find("$root/$f") is .Some(_) { normal("$root/$f") } else { normal("${dir_of(path)}/$f") }
+            let ls: Vec<str> = []
+            let locs = py_direct_settle(mut w, mut kept, mut open, mut docs, { q => q.definition(fid, pos) })
+            for l in locs {
+                let lf = w.x.find(l.path)
+                let ln: u64 = if lf is .Some(id) { if w.x.files[id.to_u64()].text is .Some(b) { spec_line(b, l.at) } else { 1 } } else { 1 }
+                ls.push("${l.path}:$ln")
+            }
+            if !ls.contains("$to:$line") { out.push("def $where ${if ls.is_empty() { "nothing" } else { std.text.join(ls, " ").replace("$root/", "") }}") }
+        }
+    }
+    out.sort()
+    std.text.join(out, "\n")
+} }
