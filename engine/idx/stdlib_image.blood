@@ -1,0 +1,170 @@
+/// Pre-baked binary stdlib / JDK / typeshed images (`StdlibImage`).
+///
+/// Packs an entire toolchain's parsed standard library (Go GOROOT, Python typeshed,
+/// Rust core/std, JDK java.base) into a single flat, checksummed `.lsim` file under
+/// `<cache_root>/stdlib/<lang>-<toolchain_hash>.lsim`.
+///
+/// Binary layout (little-endian):
+///   [0..4]       LSIM_MAGIC (`"LSIM"` = 0x4d49534c)
+///   [4..8]       LSIM_VERSION (u32 = 1)
+///   [8..16]      SNAP_VERSION (u64, invalidated on parser/layout bump)
+///   [16..24]     fingerprint  (u64, toolchain fingerprint hash)
+///   [24..28]     entry_count  (u32)
+///   [28..N-8]    entries[0..entry_count]:
+///                  rel_path: u32 len + UTF-8 bytes
+///                  lang:     u32 (Lang.id())
+///                  key:      u64 (content wyhash)
+///                  blob:     u32 len + encode_file() bytes
+///   [N-8..N]     checksum     (u64, wyhash(bytes[0..N-8], LSIM_CHECKSUM_SEED))
+namespace langserve
+
+pub const LSIM_MAGIC: u32 = 0x4d49534c
+pub const LSIM_VERSION: u32 = 1
+const LSIM_CHECKSUM_SEED: u64 = 7
+const LSIM_MIN_BYTES: u64 = 36
+
+pub struct StdlibEntry {
+    pub rel_path: str
+    pub lang: u8
+    pub key: u64
+    pub blob: Vec<u8>
+}
+
+pub struct StdlibImage {
+    pub fingerprint: u64
+    pub entries: Vec<StdlibEntry>
+    by_rel: Map<str, u64>
+}
+
+/// Computes a deterministic toolchain fingerprint hash from a toolchain identifier string
+/// (e.g. `"go1.24.0:/usr/local/go"` or `"rustc-1.85.0"`).
+pub fn stdlib_fingerprint(toolchain_id: str) -> u64 {
+    std.hash.wyhash(std.bytes.of_str(toolchain_id), 37)
+}
+
+/// Canonical cache path for a pre-baked stdlib image:
+/// `<cache_root>/stdlib/<lang>-<toolchain_hash>.lsim`.
+pub fn stdlib_image_path(lang: str, toolchain_hash: u64) -> str needs { std.sys.Env } {
+    "${cache_root()}/stdlib/${lang}-${toolchain_hash}.lsim"
+}
+
+/// Parses and encodes a single stdlib source file into a `StdlibEntry`.
+pub fn bake_stdlib_entry(rel_path: str, lang: Lang, src: [u8], mut sc: Scratch) -> StdlibEntry {
+    let key = std.hash.wyhash(src, lang.id().to_u64())
+    let file = parse(lang, src, false, mut sc)
+    let blob: Vec<u8> = []
+    encode_file(file, mut blob)
+    StdlibEntry { rel_path: rel_path.clone(), lang: lang.id(), key, blob }
+}
+
+/// Builds an in-memory `StdlibImage` with an O(1) `rel_path` lookup index.
+pub fn StdlibImage.from_entries(fingerprint: u64, move entries: Vec<StdlibEntry>) -> StdlibImage {
+    let by_rel: Map<str, u64> = Map.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        by_rel.insert(entries[i].rel_path.clone(), i)
+    }
+    StdlibImage { fingerprint, entries, by_rel }
+}
+
+/// Encodes `entries` and `fingerprint` into the flat, checksummed `LSIM` binary format.
+pub fn encode_stdlib_image(fingerprint: u64, entries: [StdlibEntry]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    w32(mut b, LSIM_MAGIC)
+    w32(mut b, LSIM_VERSION)
+    w64(mut b, SNAP_VERSION)
+    w64(mut b, fingerprint)
+    w32(mut b, entries.len().to_u32())
+    for e in entries {
+        wstr(mut b, e.rel_path)
+        w32(mut b, e.lang.to_u32())
+        w64(mut b, e.key)
+        w32(mut b, e.blob.len().to_u32())
+        b.push_bytes(e.blob)
+    }
+    let sum = std.hash.wyhash(b, LSIM_CHECKSUM_SEED)
+    w64(mut b, sum)
+    b
+}
+
+/// Decodes and validates a `StdlibImage` from raw `LSIM` bytes.
+///
+/// Rejects truncated buffers, wrong magic/version/`SNAP_VERSION`, toolchain fingerprint
+/// mismatch, wyhash checksum mismatch, or malformed entry payloads.
+pub fn decode_stdlib_image(b: [u8], expected_fingerprint: u64) -> Option<StdlibImage> {
+    if b.len < LSIM_MIN_BYTES { return .None }
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u32() != LSIM_MAGIC { return .None }
+    if r.u32() != LSIM_VERSION { return .None }
+    if r.u64() != SNAP_VERSION { return .None }
+    let fp = r.u64()
+    if fp != expected_fingerprint { return .None }
+    let body_end = b.len - 8
+    let sum_r = SnapRd { b, i: body_end, bad: false }
+    let want_sum = sum_r.u64()
+    if sum_r.bad || std.hash.wyhash(b[0..body_end], LSIM_CHECKSUM_SEED) != want_sum { return .None }
+    let n = r.count(20)
+    if r.bad { return .None }
+    let entries: Vec<StdlibEntry> = Vec.with_capacity(n)
+    let by_rel: Map<str, u64> = Map.with_capacity(n)
+    for idx in 0..n {
+        let rel_path = r.str()
+        let lang = (r.u32() & 255).to_u8()
+        let key = r.u64()
+        let blen = r.count(1)
+        if r.bad || r.i + blen > body_end { return .None }
+        let blob = b[r.i..r.i + blen].to_vec()
+        r.i += blen
+        by_rel.insert(rel_path.clone(), idx)
+        entries.push(StdlibEntry { rel_path, lang, key, blob })
+    }
+    if r.bad || r.i != body_end { .None }
+    else { .Some(StdlibImage { fingerprint: fp, entries, by_rel }) }
+}
+
+pub fn StdlibImage.encode(img: StdlibImage) -> Vec<u8> {
+    encode_stdlib_image(img.fingerprint, img.entries.view_of())
+}
+
+pub fn StdlibImage.len(img: StdlibImage) -> u64 { img.entries.len() }
+
+pub fn StdlibImage.is_empty(img: StdlibImage) -> bool { img.entries.len() == 0 }
+
+pub fn StdlibImage.contains(img: StdlibImage, rel_path: str) -> bool {
+    img.by_rel.lookup_str(rel_path) is .Some(_)
+}
+
+/// O(1) lookup of a packed entry by its relative path inside the stdlib.
+pub fn StdlibImage.get(img: StdlibImage, rel_path: str) -> Option<StdlibEntry> {
+    let idx = img.by_rel.lookup_str(rel_path) ?? return .None
+    let e = img.entries[idx]
+    .Some(StdlibEntry { rel_path: e.rel_path.clone(), lang: e.lang, key: e.key, blob: e.blob.clone() })
+}
+
+/// O(1) lookup and decode of a parsed `File` by relative path and expected `Lang`.
+pub fn StdlibImage.get_file(img: StdlibImage, rel_path: str, lang: Lang) -> Option<File> {
+    let idx = img.by_rel.lookup_str(rel_path) ?? return .None
+    let e = img.entries[idx]
+    if e.lang != lang.id() { return .None }
+    decode_file(e.blob, lang)
+}
+
+/// Zero-copy slice view over all packed entries in the image.
+pub fn StdlibImage.iter(img: StdlibImage) -> [StdlibEntry] { img.entries.view_of() }
+
+/// Atomically writes a `StdlibImage` to `path` via `std.sys.AtomicFile`.
+pub fn StdlibImage.save(path: str, fingerprint: u64, entries: [StdlibEntry]) -> bool needs { std.sys.Fs } {
+    let dir = dir_of(path)
+    if dir != "" && (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    let data = encode_stdlib_image(fingerprint, entries)
+    let f = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420u32) ?? return false
+    let ok = (try std.sys.AtomicFile.write_all(f, data)).is_ok()
+    if ok { (try std.sys.AtomicFile.commit_with(move f, .None)).is_ok() }
+    else { std.sys.AtomicFile.abort(move f); false }
+}
+
+/// Loads a `StdlibImage` in a single read syscall, validating header, fingerprint, and checksum.
+pub fn StdlibImage.load(path: str, expected_fingerprint: u64) -> Option<StdlibImage> needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(path, mut raw)).is_err() { return .None }
+    decode_stdlib_image(raw, expected_fingerprint)
+}

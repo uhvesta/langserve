@@ -1,7 +1,7 @@
 # langserve
 
 Language servers for **Go, Java, Python, Rust and Bazel/Starlark**, and for **Bash, Terraform, Helm,
-YAML, TOML, JSON and Markdown**, written in [Blood](https://github.com/anomalyco/blood): one binary,
+YAML, TOML, JSON, Protocol Buffers and Markdown**, written in [Blood](https://github.com/anomalyco/blood): one binary,
 one engine, no language runtime needed.
 
 - **LSP server** for editors and **MCP server** for agents, over the same engine.
@@ -50,6 +50,13 @@ goes along when they go, and unused imports, variables, parameters, dependencies
 never run. `certain`: the language lets nobody else use it. `likely`: nothing in the project does, but
 reflection or another repository might. `only tests use it`: what it says. In an editor, the certain
 ones in open files appear faded.
+
+### Protocol Buffers
+
+A name in a `.proto` file and what `protoc` and its plugins make of it in Go, Java, Python, Rust (prost, tonic,
+rust-protobuf) and C++ are one thing. Definition of `order.getItemsCount()` or `Order_KIND_GIFT` gives the `.proto`
+declaration first and the generated source second; references give the same list from either side: uses in `.proto` files
+and in the source of every language. See `docs/proto.md`.
 
 ### Editors
 
@@ -149,6 +156,11 @@ chains = false
 # that costs less. Hover and definitions are the same. Also the LSP option `rust.checks`.
 [rust]
 checks = "certain"
+
+# References of a name from a `.proto` file leave out those inside generated files; true includes them. Also the LSP option
+# `proto.generated` and the argument `generated` of the tool `references`.
+[proto]
+generated = false
 
 # What `langserve dead` must take for used, besides what it knows itself.
 [dead_code]

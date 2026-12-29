@@ -152,12 +152,34 @@ pub struct Pool {
     /// and only `==` tells them apart, so they are made only for showing, never for findings.
     akas: Map<u32, (u32, u32)> = Map.new()
     aka_ix: Map<u64, u32> = Map.new()
+    /// Reusable scratch buffers to avoid heap churn in `sig` and `union`.
+    sig_buf: Vec<u32> = []
+    u_buf: Vec<u32> = []
+    /// O(1) flat side-tables to bypass `Map` hashing/probing for the hottest type constructors.
+    /// `inst0_c[cls]`: `V_INST(cls, 0, 0)` (0-arg class instances like `int`, `str`, `object`).
+    inst0_c: Vec<u32> = []
+    /// `type_of_c[t]`: `V_TYPE(t, 0, 0)` (parallel to `t`).
+    type_of_c: Vec<u32> = []
+    /// `opt_of_c[t]`: `t | None` when `!keep && akas.is_empty()` (parallel to `t`).
+    opt_of_c: Vec<u32> = []
+    /// `list1_c[x]`: 1-element list `[x]` for `x < t.len()` (parallel to `t`).
+    list1_c: Vec<u32> = []
+    /// 2048-entry direct-mapped L1 cache for `Pool.mk(k, a, b, c)`, bypassing flag computation & `Map.lookup`.
+    mk_t: Vec<PyTp> = Vec.filled<PyTp>(2048, PyTp { k: 0, fl: 0, a: 0, b: 0, c: 0 })
+    mk_v: Vec<u32> = Vec.filled<u32>(2048, 0)
 }
 
 pub fn Pool.new() -> Pool {
     let p = Pool { t: [], can: [], ix: Map.new(), l: [0], lix: Map.new(), s: [""], six: Map.new(), names: Map.new() }
     let basic: [PyTp; 8] = [PyTp { k: V_NIL }, PyTp { k: V_UNK, fl: TF_UNK }, PyTp { k: V_ANY, fl: TF_UNK }, PyTp { k: V_NEVER }, PyTp { k: V_NONE }, PyTp { k: V_UNBOUND }, PyTp { k: V_LITSTR }, PyTp { k: V_UNK, fl: TF_UNK, a: 1 }]
-    for t in basic { p.can.push(p.t.len().to_u32()); p.ix.insert(t, p.t.len().to_u32()); p.t.push(t) }
+    for t in basic {
+        p.can.push(p.t.len().to_u32())
+        p.ix.insert(t, p.t.len().to_u32())
+        p.t.push(t)
+        p.type_of_c.push(0)
+        p.opt_of_c.push(0)
+        p.list1_c.push(0)
+    }
     p
 }
 
@@ -173,6 +195,9 @@ pub fn Pool.aka(mut p: Pool, t0: u32, name: str) -> u32 {
     x.fl |= TF_AKA
     p.t.push(x)
     p.can.push(p.can[t.to_u64()])
+    p.type_of_c.push(0)
+    p.opt_of_c.push(0)
+    p.list1_c.push(0)
     p.aka_ix.insert(key, i)
     p.akas.insert(i, (t, s))
     i
@@ -192,6 +217,13 @@ pub fn Pool.items(p: Pool, l: u32) -> Vec<u32> { p.l[l.to_u64() + 1..l.to_u64() 
 @overflow(wrap)
 pub fn Pool.list(mut p: Pool, v: [u32]) -> u32 {
     if v.len() == 0 { return 0 }
+    if v.len() == 1 {
+        let x0 = v[0].to_u64()
+        if x0 < p.list1_c.len() {
+            let r = p.list1_c[x0]
+            if r != 0 { return r }
+        }
+    }
     let h: u64 = 14695981039346656037
     for x in v { h = (h ^ x.to_u64()) * 1099511628211; h = h ^ (h >> 29) }
     loop {
@@ -199,7 +231,10 @@ pub fn Pool.list(mut p: Pool, v: [u32]) -> u32 {
             if p.l[l.to_u64()].to_u64() == v.len() {
                 let same = true
                 for i in 0..v.len() { if p.l[l.to_u64() + 1 + i] != v[i] { same = false; break } }
-                if same { return l }
+                if same {
+                    if v.len() == 1 && v[0].to_u64() < p.list1_c.len() { p.list1_c[v[0].to_u64()] = l }
+                    return l
+                }
             }
             h += 1
             continue
@@ -208,6 +243,7 @@ pub fn Pool.list(mut p: Pool, v: [u32]) -> u32 {
         p.l.push(v.len().to_u32())
         for x in v { p.l.push(x) }
         p.lix.insert(h, l)
+        if v.len() == 1 && v[0].to_u64() < p.list1_c.len() { p.list1_c[v[0].to_u64()] = l }
         return l
     }
     0
@@ -225,6 +261,25 @@ pub fn Pool.name_of(p: Pool, h: u32) -> str { if p.names.lookup(h) is .Some(i) {
 
 /// The number of a type whose flags are to be worked out.
 pub fn Pool.mk(mut p: Pool, k: u8, a: u32, b: u32, c: u32) -> u32 {
+    if k == V_INST && b == 0 && c == 0 {
+        let idx = a.to_u64()
+        if idx < p.inst0_c.len() {
+            let r = p.inst0_c[idx]
+            if r != 0 { return r }
+        }
+    } else if k == V_TYPE && b == 0 && c == 0 {
+        let idx = a.to_u64()
+        if idx < p.type_of_c.len() {
+            let r = p.type_of_c[idx]
+            if r != 0 { return r }
+        }
+    }
+    let mk_slot = ((k.to_u64() << 8) ^ a.to_u64() ^ (a.to_u64() >> 11) ^ (b.to_u64() << 5) ^ (c.to_u64() << 3) ^ (c.to_u64() >> 8)) & 2047
+    let cached_v = p.mk_v[mk_slot]
+    if cached_v != 0 {
+        let ct = p.mk_t[mk_slot]
+        if ct.k == k && ct.a == a && ct.b == b && ct.c == c { return cached_v }
+    }
     let fl: u8 = 0
     match k {
         V_TYPE | V_FORM | V_MANY | V_GUARD | V_QUAL | V_PSPEC => { fl = p.t[a.to_u64()].fl }
@@ -237,12 +292,25 @@ pub fn Pool.mk(mut p: Pool, k: u8, a: u32, b: u32, c: u32) -> u32 {
     }
     fl &= 7
     let t = PyTp { k, fl, a, b, c }
-    if p.ix.lookup(t) is .Some(i) { return i }
+    if p.ix.lookup(t) is .Some(i) {
+        if k == V_INST && b == 0 && c == 0 { while p.inst0_c.len() <= a.to_u64() { p.inst0_c.push(0) }; p.inst0_c[a.to_u64()] = i }
+        else if k == V_TYPE && b == 0 && c == 0 && a.to_u64() < p.type_of_c.len() { p.type_of_c[a.to_u64()] = i }
+        p.mk_t[mk_slot] = t
+        p.mk_v[mk_slot] = i
+        return i
+    }
     let i = p.t.len().to_u32()
     p.t.push(t)
     p.can.push(i)
+    p.type_of_c.push(0)
+    p.opt_of_c.push(0)
+    p.list1_c.push(0)
     p.ix.insert(t, i)
-    let j = p.standing(t)
+    if k == V_INST && b == 0 && c == 0 { while p.inst0_c.len() <= a.to_u64() { p.inst0_c.push(0) }; p.inst0_c[a.to_u64()] = i }
+    else if k == V_TYPE && b == 0 && c == 0 && a.to_u64() < p.type_of_c.len() { p.type_of_c[a.to_u64()] = i }
+    p.mk_t[mk_slot] = t
+    p.mk_v[mk_slot] = i
+    let j = p.standing(t, i)
     if j != i { p.can[i.to_u64()] = j }
     i
 }
@@ -251,8 +319,8 @@ pub fn Pool.mk(mut p: Pool, k: u8, a: u32, b: u32, c: u32) -> u32 {
 /// a union follows from the code, and is kept because messages show it.
 @inline pub fn Pool.same(p: Pool, a: u32, b: u32) -> bool { a == b || p.can[a.to_u64()] == p.can[b.to_u64()] }
 
-/// Finds or makes the type that `Pool.can` tells for `t`, which is stored already.
-priv fn Pool.standing(mut p: Pool, t: PyTp) -> u32 {
+/// Finds or makes the type that `Pool.can` tells for `t`, which is stored already at `self_i`.
+priv fn Pool.standing(mut p: Pool, t: PyTp, self_i: u32) -> u32 {
     let a = t.a
     let b = t.b
     let c = t.c
@@ -262,26 +330,29 @@ priv fn Pool.standing(mut p: Pool, t: PyTp) -> u32 {
         V_PROP => { a = p.can[a.to_u64()]; b = p.can[b.to_u64()] }
         V_INST | PY_V_TUPLE | V_UNION | V_OVER => {
             let odd = false
-            for i in 0..p.n(c) { let x = p.at(c, i); if p.can[x.to_u64()] != x || t.k == V_UNION && i > 0 && p.at(c, i - 1) > x { odd = true; break } }
+            let n = p.n(c)
+            for i in 0..n { let x = p.at(c, i); if p.can[x.to_u64()] != x || t.k == V_UNION && i > 0 && p.at(c, i - 1) > x { odd = true; break } }
             if odd {
                 let v: Vec<u32> = []
-                for x in p.items(c) { v.push(p.can[x.to_u64()]) }
+                for i in 0..n { v.push(p.can[p.at(c, i).to_u64()]) }
                 if t.k == V_UNION { v.sort() }
                 c = p.list(v)
             }
         }
         V_FUNC | V_PARAMS => {
             let odd = p.can[p.ret(c).to_u64()] != p.ret(c)
-            for i in 0..p.npar(c) { let x = p.par(c, i).ty; if p.can[x.to_u64()] != x { odd = true } }
+            let np = p.npar(c)
+            if !odd { for i in 0..np { let x = p.par(c, i).ty; if p.can[x.to_u64()] != x { odd = true; break } } }
             if odd {
-                let ps = p.pars(c)
-                for i in 0..ps.len() { ps[i].ty = p.can[ps[i].ty.to_u64()] }
+                let ps: Vec<Par> = []
+                for i in 0..np { let q = p.par(c, i); ps.push(Par { name: q.name, kind: q.kind, ty: p.can[q.ty.to_u64()] }) }
                 let ret = p.can[p.ret(c).to_u64()]
                 c = p.sig(ret, p.sflags(c), ps)
             }
         }
         _ => {}
     }
+    if a == t.a && b == t.b && c == t.c { return self_i }
     p.mk(t.k, a, b, c)
 }
 
@@ -309,8 +380,9 @@ pub fn Pool.tuple(mut p: Pool, els: [u32]) -> u32 { let l = p.list(els); p.mk(PY
 pub fn Pool.tuple_of(mut p: Pool, t: u32) -> u32 { let m = p.mk(V_MANY, t, 0, 0); p.tuple([m]) }
 pub fn Pool.type_of(mut p: Pool, t: u32) -> u32 {
     if p.kind(t) == V_UNION {
+        let c = p.g(t).c
         let out: Vec<u32> = []
-        for x in p.items(p.g(t).c) { let y = p.mk(V_TYPE, x, 0, 0); out.push(y) }
+        for i in 0..p.n(c) { let y = p.mk(V_TYPE, p.at(c, i), 0, 0); out.push(y) }
         return p.union(out)
     }
     p.mk(V_TYPE, t, 0, 0)
@@ -320,7 +392,8 @@ pub fn Pool.lit_text(p: Pool, t: u32) -> str { p.s[p.g(t).a.to_u64()].clone() }
 
 pub fn Pool.union(mut p: Pool, ts: [u32]) -> u32 {
     if ts.len() == 1 { return ts[0] }
-    let v: Vec<u32> = []
+    let v = std.mem.take(mut p.u_buf)
+    v.clear()
     for t in ts {
         if t == NIL { continue }
         if p.kind(t) == V_UNION { let c = p.g(t).c; for i in 0..p.n(c) { let x = p.at(c, i); if !p.among(v, x) { v.push(x) } } }
@@ -341,29 +414,56 @@ pub fn Pool.union(mut p: Pool, ts: [u32]) -> u32 {
         for t in v { let g = p.g(t); let hit = false; if g.k == V_INST && g.fl & TF_UNK != 0 && g.c != 0 && p.at(g.c, 0) == EMPTY { for x in v { if x != t && p.kind(x) == V_INST && p.g(x).a == g.a { hit = true } } }; if !hit { w.push(t) } }
         v = move w
     }
-    if v.contains(ANY) && !v.contains(UNBOUND) { if !p.keep || v.len() == 1 { return ANY }; if !p.any_too { let w: Vec<u32> = []; for t in v { if t != ANY { w.push(t) } }; if !w.contains(UNK) { w.push(UNK) }; v = move w } }
-    if v.contains(UNK) && !v.contains(UNBOUND) && !p.keep { return UNK }
-    if v.len() == 0 { return NEVER }
+    if v.contains(ANY) && !v.contains(UNBOUND) { if !p.keep || v.len() == 1 { p.u_buf = move v; return ANY }; if !p.any_too { let w: Vec<u32> = []; for t in v { if t != ANY { w.push(t) } }; if !w.contains(UNK) { w.push(UNK) }; v = move w } }
+    if v.contains(UNK) && !v.contains(UNBOUND) && !p.keep { p.u_buf = move v; return UNK }
+    if v.len() == 0 { p.u_buf = move v; return NEVER }
     if v.len() > 1 {
         // `True | False` is bool only where the class is at hand; literals of a type already
         // present say nothing more.
-        if v.len() > 64 { return UNK }
+        if v.len() > 64 { p.u_buf = move v; return UNK }
         // None is looked at first and shown last.
         for i in 1..v.len() { if v[i] == NONE_T { while i > 0 { v[i] = v[i - 1]; i -= 1 }; v[0] = NONE_T; break } }
     }
-    if v.len() == 1 { return v[0] }
+    if v.len() == 1 { let r = v[0]; p.u_buf = move v; return r }
     let l = p.list(v)
     let u = p.mk(V_UNION, 0, 0, l)
+    let has_unk = v.contains(UNK)
+    p.u_buf = move v
     if p.akas.len() > 0 {
         // `Name | None` keeps the name of the union in it.
         let by: u32 = 0
         let plain = true
         for t in ts { if t == NONE_T || t == NEVER || t == NIL { continue }; if by == 0 && p.kind(t) == V_UNION && p.fl(t) & TF_AKA != 0 { by = t } else if t != by { plain = false } }
-        if by != 0 && plain && (!v.contains(UNK) || p.has(by, UNK)) { let s = p.alias_name(by); if p.same(by, u) { return p.aka(u, s) }; if !s.ends_with(" | None") { return p.aka(u, "$s | None") } }
+        if by != 0 && plain && (!has_unk || p.has(by, UNK)) { let s = p.alias_name(by); if p.same(by, u) { return p.aka(u, s) }; if !s.ends_with(" | None") { return p.aka(u, "$s | None") } }
     }
     u
 }
-pub fn Pool.or(mut p: Pool, a: u32, b: u32) -> u32 { if a == b { a } else { p.union([a, b]) } }
+pub fn Pool.or(mut p: Pool, a: u32, b: u32) -> u32 {
+    if a == b { return a }
+    if a == NIL || a == NEVER { return if b == NIL { NEVER } else { b } }
+    if b == NIL || b == NEVER { return a }
+    if !p.keep && p.akas.len() == 0 {
+        if a != UNBOUND && b != UNBOUND {
+            if a == ANY || b == ANY { return ANY }
+            if a == UNK || b == UNK { return UNK }
+        }
+        if b == NONE_T && a.to_u64() < p.opt_of_c.len() {
+            let r = p.opt_of_c[a.to_u64()]
+            if r != 0 { return r }
+            let u = p.union([a, b])
+            p.opt_of_c[a.to_u64()] = u
+            return u
+        }
+        if a == NONE_T && b.to_u64() < p.opt_of_c.len() {
+            let r = p.opt_of_c[b.to_u64()]
+            if r != 0 { return r }
+            let u = p.union([a, b])
+            p.opt_of_c[b.to_u64()] = u
+            return u
+        }
+    }
+    p.union([a, b])
+}
 
 /// The members of a union, or the type itself.
 pub fn Pool.parts(p: Pool, t: u32) -> Vec<u32> { if p.kind(t) == V_UNION { p.items(p.g(t).c) } else { [t] } }
@@ -371,8 +471,9 @@ pub fn Pool.parts(p: Pool, t: u32) -> Vec<u32> { if p.kind(t) == V_UNION { p.ite
 /// Without the members for which `t` is `x`.
 pub fn Pool.without(mut p: Pool, t: u32, x: u32) -> u32 {
     if p.kind(t) != V_UNION { return if p.same(t, x) { NEVER } else { t } }
+    let c = p.g(t).c
     let v: Vec<u32> = []
-    for m in p.items(p.g(t).c) { if !p.same(m, x) { v.push(m) } }
+    for i in 0..p.n(c) { let m = p.at(c, i); if !p.same(m, x) { v.push(m) } }
     p.union(v)
 }
 
@@ -387,9 +488,14 @@ pub fn Pool.has(p: Pool, t: u32, x: u32) -> bool {
 // ---- Signatures
 
 pub fn Pool.sig(mut p: Pool, ret: u32, flags: u32, ps: [Par]) -> u32 {
-    let v: Vec<u32> = [ret, flags]
+    let v = std.mem.take(mut p.sig_buf)
+    v.clear()
+    v.push(ret)
+    v.push(flags)
     for q in ps { v.push(q.name); v.push(q.kind); v.push(q.ty) }
-    p.list(v)
+    let r = p.list(v)
+    p.sig_buf = move v
+    r
 }
 @inline pub fn Pool.ret(p: Pool, sig: u32) -> u32 { p.at(sig, 0) }
 @inline pub fn Pool.sflags(p: Pool, sig: u32) -> u32 { p.at(sig, 1) }
@@ -417,17 +523,39 @@ pub fn Pool.subst(mut p: Pool, t: u32, from: [u32], to: [u32]) -> u32 {
             let a = p.subst(x.a, from, to)
             if a == x.a { t } else if p.kind(a) == PY_V_TUPLE && x.b == 1 { a } else if p.kind(a) == V_MANY { a } else { p.mk(V_MANY, a, if p.kind(a) == V_TVAR { x.b } else { 0 }, 0) }
         }
-        V_FORM | V_GUARD | V_QUAL => { let a = p.subst(x.a, from, to); p.mk(x.k, a, x.b, x.c) }
+        V_FORM | V_GUARD | V_QUAL => { let a = p.subst(x.a, from, to); if a == x.a { t } else { p.mk(x.k, a, x.b, x.c) } }
         V_PSPEC => { let a = p.subst(x.a, from, to); if a == x.a { t } else { UNK } }
-        V_SUPER => { let b = p.subst(x.b, from, to); p.mk(x.k, x.a, b, x.c) }
-        V_PROP => { let a = p.subst(x.a, from, to); let b = p.subst(x.b, from, to); p.mk(x.k, a, b, x.c) }
+        V_SUPER => { let b = p.subst(x.b, from, to); if b == x.b { t } else { p.mk(x.k, x.a, b, x.c) } }
+        V_PROP => { let a = p.subst(x.a, from, to); let b = p.subst(x.b, from, to); if a == x.a && b == x.b { t } else { p.mk(x.k, a, b, x.c) } }
         V_INST | PY_V_TUPLE | V_UNION | V_OVER => {
+            let n = p.n(x.c)
+            if x.k == V_INST {
+                if n == 1 {
+                    let o0 = p.at(x.c, 0)
+                    let e0 = p.subst(o0, from, to)
+                    if e0 == o0 { return t }
+                    let l = p.list([e0])
+                    return p.mk(V_INST, x.a, x.b, l)
+                }
+                if n == 2 {
+                    let o0 = p.at(x.c, 0)
+                    let o1 = p.at(x.c, 1)
+                    let e0 = p.subst(o0, from, to)
+                    let e1 = p.subst(o1, from, to)
+                    if e0 == o0 && e1 == o1 { return t }
+                    let l = p.list([e0, e1])
+                    return p.mk(V_INST, x.a, x.b, l)
+                }
+            }
             let v: Vec<u32> = []
-            for i in 0..p.n(x.c) {
+            let changed = false
+            for i in 0..n {
                 let o = p.at(x.c, i)
                 let e = p.subst(o, from, to)
-                if x.k == PY_V_TUPLE && p.kind(o) == V_MANY && p.kind(e) == PY_V_TUPLE { for y in p.items(p.g(e).c) { v.push(y) } } else { v.push(e) }
+                if e != o { changed = true }
+                if x.k == PY_V_TUPLE && p.kind(o) == V_MANY && p.kind(e) == PY_V_TUPLE { changed = true; for y in p.items(p.g(e).c) { v.push(y) } } else { v.push(e) }
             }
+            if !changed { return t }
             if x.k == V_UNION { return p.union(v) }
             let l = p.list(v)
             p.mk(x.k, x.a, x.b, l)
@@ -442,20 +570,23 @@ pub fn Pool.subst_sig(mut p: Pool, sig: u32, from: [u32], to: [u32]) -> u32 {
     let r0 = p.ret(sig)
     let ret = if r0 == 0 { 0 } else { p.subst(r0, from, to) }
     let ps: Vec<Par> = []
-    for q in p.pars(sig) {
+    let np = p.npar(sig)
+    for pi in 0..np {
+        let q = p.par(sig, pi)
         let ty = p.subst(q.ty, from, to)
         if q.k() == PK_PSPEC && ty != q.ty {
             let g = p.g(ty)
             if g.k == V_PARAMS {
                 flags |= p.sflags(g.c) & SF_ANY
-                for z in p.pars(g.c) { ps.push(z) }
+                for zi in 0..p.npar(g.c) { ps.push(p.par(g.c, zi)) }
             } else if g.k == V_TVAR { ps.push(Par { name: 0, kind: PK_PSPEC, ty }) } else { flags |= SF_ANY }
             continue
         }
         if q.k() == PK_ARGS.to_u32() && p.kind(q.ty) == V_MANY && ty != q.ty && p.kind(ty) == PY_V_TUPLE {
             // `*args: *Ts`
-            let els = p.items(p.g(ty).c)
-            for e in els {
+            let ec = p.g(ty).c
+            for ei in 0..p.n(ec) {
+                let e = p.at(ec, ei)
                 if p.kind(e) == V_MANY { let inner = if p.kind(p.g(e).a) == V_TVAR { e } else { p.g(e).a }; ps.push(Par { name: q.name, kind: PK_ARGS.to_u32(), ty: inner }) } else { ps.push(Par { name: 0, kind: PK_POS.to_u32(), ty: e }) }
             }
             continue

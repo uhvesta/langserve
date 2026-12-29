@@ -352,11 +352,18 @@ and everything it asked for are the same. That is told by names, not by files (`
 
 - **What others can see of a file** is its outline: for each declared name a digest of its declaration (`Sym.sig`) and how
   far a change of it goes. A changed body is not in it, so it reaches the file itself and nobody else.
-- **Who is reached** by a changed name: files that mention it. A method also reaches everything if an interface, a
-  Python protocol or an abstract class asks for that name, since a conversion names neither. A type that is made
-  differently reaches everything.
-- **What has no type of its own passes a change on**: `var W = V` changes with `V`, though its text is the same, and
-  whoever uses `W` names only `W`. `passes_on` adds such names until there are no more.
+- **Who is reached** by a changed name: files that mention it (`File.says`, which also sees annotations in quotes).
+  Outside of Python a method also reaches everything if an interface asks for that name, since a conversion names
+  neither.
+- **What is declared with a name passes its change on.** Whoever uses `W` of `var W = V` names only `W`, though it is
+  `V` that changed. `edges_of` lists for a file which declarations take something of which names, and `passes_on` adds
+  names along these until there are no more. The text of a declaration does not show all of it: `File.feeds` has the
+  rest (an attribute that a body sets, a decorator, the length of an array in a parameter, a renamed import).
+- **What changed of a name** says how far that goes. A value or result (`R_PASS`) reaches what is made of it; what can
+  stand in a type (`R_TYPED`) also all that is declared with that type; the fields of a type (`R_SHAPE`) those who
+  build it; what a Python function takes only those who name it, unless it is handed on as a value (`Edge.handed`).
+  Someone who has a value of a class got it by a name that is declared with the class, so a class needs no more
+  than this.
 - **Python**: a check takes the result of a function without annotations as unknown (`Ck.guess` is off), so its body is
   not in the digest. What does show of a body: the attributes it sets (with the whole function, if they are made of its
   names), whether it is a generator (`async`), and whether it only ever raises. With `checks = "all"` results are
@@ -427,3 +434,44 @@ One core with a stop for each hover against this (median, slowest twentieth, all
 Typing without a pause is as before. The first edit after a pause waits longer, 8 to 16 ms in the median on a busy
 machine, since all have to stop. Most memory of `serve`: cpython 140 to 277 MiB, guava 108 to 138, hugo 74 to 81.
 `tests/latency.py --edits` asks after an edit each time, which always rings.
+
+## Phase 2: current state (`0710d4ba`) and redesign path to <= 2.5x parse
+
+Measured 2026-12-29 on `work/landed` (`0710d4ba`, Apple arm64, 10 cores, load 14–25, with `VIRTUAL_ENV`, `GOROOT`, and JDK 24 set) via `tests/perf/bench.py` (3 runs, medians) and `status` vs `check` with fresh `XDG_CACHE_HOME`.
+
+### Benchmark table (`0710d4ba`)
+
+| repository | first `check`: wall / CPU / RSS MB | `check / status` CPU | re-check after 1 edit: wall / CPU / RSS MB | cold hover: first right s (all checked s / CPU / RSS MB) | warm hover: s / RSS MB |
+|---|---|---|---|---|---|
+| cpython (py) | 1.46 / 5.56 / 678 | 5.71x (6.9x `hot.py` parse) | 0.15 / 0.30 / 90 | 0.23 (3.06 / 6.88 / 343) | 0.10 / 92 |
+| django (py) | 0.49 / 2.74 / 460 | 5.07x | 0.20 / 0.47 / 60 | 0.33 (1.90 / 3.68 / 281) | 0.28 / 87 |
+| hugo (go) | 0.28 / 1.27 / 268 | 7.43x | 0.13 / 0.45 / 82 | 0.06 (1.14 / 1.95 / 169) | 0.07 / 34 |
+| guava (java+jdk) | 1.46 / 7.67 / 182 | 16.65x | 0.19 / 0.49 / 87 | 0.15 (2.45 / 8.17 / 146) | 0.09 / 67 |
+| tokio (rs) | 1.58 / 4.51 / 366 | - | 0.18 / 0.25 / 54 | 0.07 (4.94 / 14.77 / 186) | 0.08 / 54 |
+| ripgrep (rs) | 0.42 / 1.12 / 184 | - | 0.27 / 0.56 / 93 | 0.08 (1.17 / 1.88 / 132) | 0.09 / 51 |
+| skylib (bzl) | 0.09 / 0.24 / 73 | - | 0.07 / 0.13 / 33 | 0.10 (0.44 / 0.61 / 59) | 0.11 / 26 |
+
+Key wins already landed since the 2026-12-27 baseline:
+- **Kept results on macOS** (`8cfae956`): re-check after one edit dropped 8–25x in CPU (`cpython` 7.41 -> 0.30 s, `django` 3.68 -> 0.47 s, `guava` 5.27 -> 0.49 s, `tokio` 3.66 -> 0.25 s).
+- **Python**: `Ck.nm` incremental indexing (`9daffce8`), `Ck.swept` module pre-pass, and `PyTrees`/`PyDeal` shared parsed trees + work-stealing cut `cpython` check CPU from 7.92 -> 5.56 s (-30%) and `django` from 3.70 -> 2.74 s (-26%).
+
+### Why first `check` is still above 2.5x parse (profiles on `0710d4ba`)
+
+Both Python and Java profiles are now **flat** — no single language-checker function dominates:
+- **Python (`cpython`, `hot.py --sample`, 6.9x parse)**:
+  - Hash-map probes/inserts: `std.seek` 10.8% + `std.Map.put` 2.6% = **13.4%**
+  - Blood runtime allocator & buffers: `_tlv_get_addr` 7.0% + `buf_free_bytes` 3.3% + `_platform_memmove` 3.1% + `buf_grow_val` 2.1% + `slab_holds` 1.1% + `buf_grow_val_slow` 1.0% = **~17.6%**
+  - Type interning: `Pool.mk` 4.0% + `Pool.list` 1.1% + `Pool.union` 0.9% + `Pool.pars` 0.8% = **~6.8%**
+  - Highest individual Python functions: `Ck.expr` 2.1%, `Ck.name_spot` + `Ck.named_at` 2.6%, `Ck.in_module` 1.6%, `Ck.bind` 1.4%, `Ck.match_args` / `Ck.swept` / `Ck.chain` 1.0% each.
+- **Java (`guava`, `sample`, 16.65x `status`, % of active CPU excluding `__ulock_wait2`)**:
+  - Blood runtime allocator, TLS, refcounting & copies: `_tlv_get_addr` 8.8% + `buf_resize_aligned` / `buf_free_bytes` / `memmove` / `cache_take` / `retain` / `drop` (`Buf_Ty`, `Str`, `Vec_JCand`, `Ty`) = **~35%**
+  - Hash-map lookups: `std.seek` = **6.2%**
+  - Highest individual Java functions: `Q.java_ref_in` 3.6%, `JPool.mk` 2.3%, `Q.java_merge` 2.2%, `Q.jk_fits` 2.0%, `Q.jk_begin` 1.7%.
+
+### Architectural redesigns needed to reach <= 2.5x parse
+
+Because algorithmic hotspots are largely gone, closing the remaining gap (5–16x -> <= 2.5x) requires structural data-layout and runtime changes rather than local micro-optimizations:
+1. **Arena-backed per-worker AST/type/env tables**: replace per-node/per-type heap `Vec` and refcounted `Ty`/`Str` allocations with bump-allocated worker arenas (`std.arena.Arena` / `region`) reset between runs, eliminating the ~18–35% allocator, `_tlv_get_addr`, and `retain`/`drop` overhead.
+2. **Dense-ID flat arrays instead of `Map<u32, ...>`**: key per-node memos, symbol tables, and type-pool side tables by dense `u32` indices into `Vec`s rather than hash maps, cutting the 6–13% `std.seek`/`Map.put` share.
+3. **Shared cross-worker interned type pools for stdlib/typeshed/JDK**: pre-intern `builtins`/`typing`/typeshed (Python) and JDK classes/signatures (Java) once before workers start so each worker's `Pool`/`JPool` only interns project-local types.
+4. **Rust**: continue reducing multi-round re-checking (item 3) and per-body vector growth (item 6) alongside the arena/dense-ID layout above.
