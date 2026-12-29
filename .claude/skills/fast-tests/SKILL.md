@@ -11,7 +11,7 @@ The loop is one bug, one small native test, one command:
 blood test engine -k "langserve.<lang>/<name>"
 ```
 
-About 3 s after an edit the test reaches, 0.3 s after one it does not. Choosing other tests than last time recompiles (about 8-10 s); rerunning the same selection does not. If yours takes longer, mend the test or the code it reaches before you go on: every later loop pays for it.
+About 1–3 s after an edit the test reaches, 0.3 s after one it does not (and `0.02 s` to repeat an unchanged broken check on `blood-fast`). With `blood-fast`, switching `-k A → -k B → -k A` reuses cached memos/providers without recompiling. If yours takes longer, mend the test or the code it reaches before you go on: every later loop pays for it.
 
 ## Steps
 1. **Reduce the bug** to the fewest lines that show it, and say what is right: from the language's compiler or its specification, not from our output.

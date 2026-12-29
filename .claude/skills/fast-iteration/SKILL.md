@@ -5,7 +5,7 @@ description: How to make and keep the edit, build, test loop fast in any Blood c
 
 # Fast iteration in a Blood codebase
 
-Blood keeps each test's result, keyed by the compiler, the settings and the code that test reaches (its cone). The work is to make results keepable and cones small. Measured on Blood 0.0.25 with the `uhvesta/fast-testing-cache` patch, macOS arm64; tiers may differ elsewhere, so measure. A patched build: <https://github.com/uhvesta/blood/releases/tag/v0.0.25-fast.1>.
+Blood keeps each test's result, keyed by the compiler, the settings and the code that test reaches (its cone). The work is to make results keepable and cones small. Measured on Blood `0.0.25` / `dev` with the `uhvesta/blood` fast-iteration patches (`blood-fast`, ThinLTO+PGO), macOS arm64; tiers may differ elsewhere, so measure.
 
 ## Diagnose a slow codebase
 
@@ -75,6 +75,17 @@ Failed tests are never kept.
 - **Small tests**: one behavior each, stubs of the few library declarations used, an expected value.
 - **Do not split files for build speed**: an edit to one body recompiled one unit of about 15,800, whatever the file size.
 
+## Authoring fast Blood code (compiler & runtime traps)
+
+These patterns directly affect compile time, borrow-check time, and peak memory in Blood codebases:
+
+- **Break giant mutually-recursive function SCCs.** In cold `blood check`, ownership/borrow-checking (`.Access` / `access ring solve`) is **~55–60% of wall time**. A huge mutually-recursive SCC (e.g., 200–300+ functions calling each other) forces fixpoint re-solving across the whole ring whenever any member changes. Break accidental cycles with iterative worklists, explicit state tables, or narrow service boundaries.
+- **Pass by `view` (default) or `move`; avoid `.clone()` on large `Map`/`Vec`/AST structs.** Prefer `std.mem.take` / `std.mem.replace` to transfer ownership instead of cloning, and never clone large tables before a cache/fast-path check that may return early.
+- **Pre-size collections and drop dead stages early.** Use `Vec.with_capacity` / `Map.with_capacity` when the size is known, and drop large intermediate tables before starting downstream phases or subprocesses.
+- **Keep unit-test cones inside the direct backend.** Blood's direct ARM64/x64 emitter compiles **5–10× faster** than the LLVM fallback and hot-patches edits in **~1–5 s**. Keep `@export`/FFI and host-only code out of pure unit-test helpers so test cohorts don't decline direct emit.
+- **Prefer `Vec.sort` over `Vec.sort_unstable` in pure tests** (unless `BLOOD_CACHE_RUN_DEPENDENT=1` is set) so tests stay in the `Pure` cache tier without extra flags.
+- **Parallelize independent read-only checks in harnesses.** Running independent cached vs. uncached checks concurrently (e.g., `ThreadPoolExecutor(2)` in `same_after_edits.py`) cuts harness wall time ~2× (`45 s → 23 s`).
+
 ## Builds and checks
 
 - **Std proofs reused?** After a fresh `blood check`, look for `memo.pack` in the workspace's store:
@@ -82,17 +93,18 @@ Failed tests are never kept.
   o=$(grep -l "\"physical_path\":\"$(pwd -P)\"" ~/.cache/blood/v1/ws/*/origin | head -1)
   ls "${o%/origin}"/f*/k2-cache/std/
   ```
-  Missing means std is proved again in this project. Cause (a toolchain bug, being patched): a package outside std declares a trait whose method name std looked up. Seen with the `regex` (private trait `CandidateSink`) and `jsonrpc` (trait `Handler`) packages. A patch for this gave no measured gain (only test runs were measured), so do not restructure for it.
+  Patched `blood-fast` unlocks `std.proof` across whole-workspace checks even when non-`std` packages declare traits (cutting `.Bake` retries `86 → 0` and producers `-34%`).
+- **Broken builds repeat in `0.02 s`.** Patched `blood-fast` caches unchanged broken `check`/`build` verdicts (`k2-fail-cache`) and recovers immediately on fix (`~0.29 s`).
 - Type-checked project work is per worktree. Branch `work/speedtools` seeds a new one from kept results (`docs/tooling-speed.md`: first `check` 0.5 s instead of 95 s). Without that it starts cold: run `blood check` once first (first test run about 8 s instead of about 20 s).
 - A `--dev` build finds type errors itself; `blood check` before optimised builds.
 - Do not delete stores to "clean up".
-- **Memory.** `MallocLargeCache=0` cut a cold check's peak by 17-24% for 2-5% more CPU. Fewer `BLOOD_JOBS` does not lower the peak. mimalloc used 6-23% more memory.
+- **Memory & concurrency.** `blood-fast` now auto-sets `MallocLargeCache=0` on macOS for `build`/`test` (no manual env var needed; explicit overrides are respected). Pass `--efficient` (or `BLOOD_EFFICIENT=1`) when running memory-tight or concurrent jobs (~1 GB lower peak at ~17% wall cost). Do not run two heavy cold `blood` builds/tests concurrently without a queue (`b`), and avoid `mimalloc` on macOS (worse `phys_footprint`).
 
 ## Measure
 
 - Always report: nothing changed, edit reached by the test, edit not reached, cold worktree. One number hides which cache failed.
 - Under load, compare CPU seconds, medians, old and new interleaved. `BLOOD_TEST_PROFILE=1`, `--slowest N` and `--self-profile` show where time goes.
-- Reference from our codebase: reached edit about 21 s to 3.2 s with the patch; identical run 0.3 s; another `-k` selection about 8 s. The test cache has a single slot, so a changed selection recompiles; rerunning the same one does not.
+- Reference from our codebase (`blood-fast`): reached edit `~1–5 s` (hot-patch); unchanged broken check `0.02 s`; identical test run `0.3 s`; switching `-k A → -k B → -k A` reuses cached memos/providers without recompiling.
 
 ## In langserve
 
