@@ -155,8 +155,12 @@ pub struct Custom {
     pub timeout_ns: u64
 }
 
-/// `[format]`: `python = ["black", "-"]`.
-pub struct FormatterConf { pub name: str, pub command: Vec<str> }
+/// `[format]`: `go = true`, `go = false`, `python = "ruff format -"`, or `python = ["black", "-"]`.
+pub struct FormatterConf {
+    pub name: str
+    pub enabled: bool = true
+    pub command: Vec<str> = []
+}
 
 pub struct DebuggerConf {
     pub name: str
@@ -183,6 +187,67 @@ fn text(v: toml.Value, key: str) -> str { v.get_str(key) ?? "" }
 fn tables(v: toml.Value, key: str) -> Vec<toml.Value> {
     let out: Vec<toml.Value> = []
     if v.get(key) is .Some(a) && a is .Array(items) { for i in items { out.push(i.clone()) } }
+    out
+}
+
+/// Canonical list of languages supported by `[format]` and `langserve format --config`.
+pub fn all_format_langs() -> Vec<(str, langserve.Lang)> {
+    [
+        ("go", .Go),
+        ("rust", .Rust),
+        ("starlark", .Starlark),
+        ("python", .Python),
+        ("java", .Java),
+        ("c", .C),
+        ("cpp", .Cpp),
+        ("objc", .ObjC),
+        ("swift", .Swift),
+        ("toml", .Toml),
+        ("shell", .Shell),
+        ("json", .Json),
+        ("yaml", .Yaml),
+        ("markdown", .Markdown),
+        ("terraform", .Terraform),
+        ("proto", .Proto),
+    ]
+}
+
+/// Canonical `[format]` key name for a language.
+pub fn format_lang_name(l: langserve.Lang) -> str {
+    for pair in all_format_langs() {
+        if pair.1 == l { return pair.0.clone() }
+    }
+    l.name()
+}
+
+/// Splits a command string such as `"ruff format --stdin-filename {path} -"` into argv tokens.
+pub fn split_cmd_str(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+        if i >= b.len() { break }
+        let tok: Vec<u8> = []
+        while i < b.len() && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' {
+            if b[i] == '"' || b[i] == '\'' {
+                let q = b[i]
+                i += 1
+                while i < b.len() && b[i] != q {
+                    if q == '"' && b[i] == '\\' && i + 1 < b.len() {
+                        i += 1
+                    }
+                    tok.push(b[i])
+                    i += 1
+                }
+                if i < b.len() && b[i] == q { i += 1 }
+            } else {
+                tok.push(b[i])
+                i += 1
+            }
+        }
+        if !tok.is_empty() { out.push(std.text.from_utf8_lossy(tok)) }
+    }
     out
 }
 
@@ -312,11 +377,25 @@ pub fn parse_config(src: str) -> Config {
                     c.errors.push("langserve.toml: unknown [format] language '${e.key}'")
                     continue
                 }
-                let k = strs(t, e.key)
-                if k.len() > 0 {
-                    forms.push(FormatterConf { name: e.key.clone(), command: k })
+                if e.value is .Bool(b) {
+                    forms.push(FormatterConf { name: e.key.clone(), enabled: b, command: [] })
+                } else if e.value is .Str(s) {
+                    let k = split_cmd_str(s)
+                    if k.len() > 0 {
+                        forms.push(FormatterConf { name: e.key.clone(), enabled: true, command: k })
+                    } else {
+                        c.errors.push("langserve.toml: [format] '${e.key}' needs a boolean, command string or array")
+                    }
+                } else if e.value is .Array(items) {
+                    let k: Vec<str> = []
+                    for item in items { if item is .Str(s) { k.push(s.clone()) } }
+                    if k.len() > 0 {
+                        forms.push(FormatterConf { name: e.key.clone(), enabled: true, command: k })
+                    } else {
+                        c.errors.push("langserve.toml: [format] '${e.key}' needs a boolean, command string or array")
+                    }
                 } else {
-                    c.errors.push("langserve.toml: [format] '${e.key}' needs a command string or array")
+                    c.errors.push("langserve.toml: [format] '${e.key}' needs a boolean, command string or array")
                 }
             }
         } else {
@@ -336,7 +415,140 @@ pub fn parse_config(src: str) -> Config {
     c
 }
 
-pub fn read_config(root: str) -> Config needs { std.sys.Fs } {
-    let b: Option<Vec<u8>> = try std.sys.Fs.read("$root/langserve.toml")
+/// Merges `[format]` entries from global `config.toml` and project `langserve.toml`,
+/// with project entries taking precedence over global entries for the same language.
+pub fn merge_format_configs(global_forms: Vec<FormatterConf>, project_forms: Vec<FormatterConf>) -> Vec<FormatterConf> {
+    let out: Vec<FormatterConf> = []
+    let seen: Vec<langserve.Lang> = []
+    for f in project_forms {
+        if format_lang_of(f.name) is .Some(l) {
+            if !seen.contains(l) {
+                seen.push(l)
+                out.push(f.clone())
+            }
+        }
+    }
+    for f in global_forms {
+        if format_lang_of(f.name) is .Some(l) {
+            if !seen.contains(l) {
+                seen.push(l)
+                out.push(f.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Pure helper that updates or removes a language entry inside the `[format]` table of a TOML document.
+/// - `val_toml == .Some(v)` sets `<canon_key> = <v>` (replacing any existing entry/alias for that language).
+/// - `val_toml == .None` removes any existing entry/alias for that language under `[format]`.
+pub fn update_format_config_toml(src: str, lang_key: str, val_toml: Option<str>) -> str {
+    let target_lang = format_lang_of(lang_key)
+    let canon_key = if target_lang is .Some(l) { format_lang_name(l) } else { lang_key.clone() }
+    let lines = if src == "" { [] } else { std.text.split(src, "\n") }
+    // Drop single trailing empty element produced by splitting a newline-terminated string.
+    if !lines.is_empty() && lines[lines.len() - 1] == "" {
+        let _ = try lines.pop()
+    }
+    let out: Vec<str> = []
+    let in_format = false
+    let saw_format = false
+    let wrote_entry = false
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[") {
+            let hdr = trimmed.clone()
+            let hb = std.bytes.of_str(trimmed)
+            let hi: u64 = 0
+            while hi < hb.len() {
+                if hb[hi] == '#' {
+                    hdr = std.text.from_utf8_lossy(hb[..hi]).trim()
+                    break
+                }
+                hi += 1
+            }
+            if in_format && !wrote_entry {
+                if val_toml is .Some(v) {
+                    // Insert before trailing blank lines preceding the next section.
+                    let blanks: Vec<str> = []
+                    while !out.is_empty() && out[out.len() - 1].trim() == "" {
+                        blanks.push(out.pop() ?? "")
+                    }
+                    out.push("$canon_key = $v")
+                    while !blanks.is_empty() { out.push(blanks.pop() ?? "") }
+                    wrote_entry = true
+                }
+            }
+            in_format = hdr == "[format]"
+            if in_format { saw_format = true }
+            out.push(line.clone())
+            continue
+        }
+        if in_format && trimmed != "" && !trimmed.starts_with("#") {
+            let eq: Option<u64> = try std.text.find(line, "=")
+            if eq is .Some(pos) {
+                let k = line[..pos].trim()
+                let matches = if target_lang is .Some(tl) {
+                    format_lang_of(k) == .Some(tl)
+                } else {
+                    k == canon_key
+                }
+                if matches {
+                    if val_toml is .Some(v) && !wrote_entry {
+                        out.push("$canon_key = $v")
+                        wrote_entry = true
+                    }
+                    continue
+                }
+            }
+        }
+        out.push(line.clone())
+    }
+    if in_format && !wrote_entry {
+        if val_toml is .Some(v) {
+            let blanks: Vec<str> = []
+            while !out.is_empty() && out[out.len() - 1].trim() == "" {
+                blanks.push(out.pop() ?? "")
+            }
+            out.push("$canon_key = $v")
+            while !blanks.is_empty() { out.push(blanks.pop() ?? "") }
+            wrote_entry = true
+        }
+    }
+    if !saw_format {
+        if val_toml is .Some(v) {
+            if !out.is_empty() && out[out.len() - 1].trim() != "" {
+                out.push("")
+            }
+            out.push("[format]")
+            out.push("$canon_key = $v")
+        }
+    }
+    if out.is_empty() { "" } else { "${std.text.join(out, "\n")}\n" }
+}
+
+/// Global user config path: `${XDG_CONFIG_HOME:-~/.config}/langserve/config.toml`.
+pub fn global_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return "$xdg/langserve/config.toml"
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return "$home/.config/langserve/config.toml"
+    }
+    ".config/langserve/config.toml"
+}
+
+/// Reads the global user config file if present.
+pub fn read_global_config() -> Config needs { std.sys.Fs, std.sys.Env } {
+    let p = global_config_path()
+    let b: Option<Vec<u8>> = try std.sys.Fs.read(p)
     if b is .Some(t) { parse_config(std.text.from_utf8_lossy(t)) } else { Config {} }
+}
+
+pub fn read_config(root: str) -> Config needs { std.sys.Fs, std.sys.Env } {
+    let g = read_global_config()
+    let b: Option<Vec<u8>> = try std.sys.Fs.read("$root/langserve.toml")
+    let c = if b is .Some(t) { parse_config(std.text.from_utf8_lossy(t)) } else { Config {} }
+    c.formatters = merge_format_configs(g.formatters, c.formatters)
+    c
 }
