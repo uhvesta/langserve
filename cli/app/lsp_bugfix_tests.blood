@@ -193,3 +193,191 @@ test "lsp_bugfix: 6. invalid diffBase warns once per value and resets on new val
     assert s.out.len() == 1
     assert s.out[0].contains("other-bad-ref")
 }
+
+test "lsp_bugfix: #4 folder delete preserves open files while evicting unopened ones" {
+    let indexed: Vec<str> = [
+        "/repo/pkg/open.go",
+        "/repo/pkg/closed.go",
+        "/repo/pkg/sub/Cargo.toml",
+        "/repo/other/keep.go",
+    ]
+    let open: Set<str> = Set.new()
+    let _ = open.insert("/repo/pkg/open.go")
+    let (evict, has_manifest) = filter_evictable_dir_paths(indexed, "/repo/pkg", open)
+    assert has_manifest
+    assert evict.len() == 2
+    assert !evict.contains("/repo/pkg/open.go")
+    assert evict.contains("/repo/pkg/closed.go")
+    assert evict.contains("/repo/pkg/sub/Cargo.toml")
+    assert !evict.contains("/repo/other/keep.go")
+}
+
+test "lsp_bugfix: #5 multi-root path_in and uri_out handle symlinked extra roots" {
+    let s = Server.new("/real/a", .Source)
+    s.root = "/real/a"
+    s.linked = "/link/a"
+    s.roots = ["/real/a", "/real/b"]
+    s.linked_roots = [("/real/a", "/link/a"), ("/real/b", "/link/b")]
+
+    assert s.path_in("file:///link/a/main.go") == "/real/a/main.go"
+    assert s.path_in("file:///link/b/lib.rs") == "/real/b/lib.rs"
+    assert s.uri_out("/real/a/main.go") == "file:///link/a/main.go"
+    assert s.uri_out("/real/b/lib.rs") == "file:///link/b/lib.rs"
+}
+
+test "lsp_bugfix: #14 and #19 reload_project_config propagates fields and preserves proto.generated override" {
+    let s = Server.new("/repo", .Source)
+    s.t.ws.root = "/repo"
+    s.fixed_proto_generated = .Some(true)
+
+    let c1 = adapters.Config {
+        py_all: true,
+        rust_off: true,
+        pb_generated: false,
+        languages: ["go", "rust"],
+        mode: "build",
+        gha_cache_dir: "/custom/gha",
+    }
+    s.apply_reloaded_config(move c1, "", "/default/gha")
+    assert s.t.ws.w.py_all
+    assert !s.t.ws.rust_reports && s.t.ws.w.rs_off
+    assert s.t.conf.pb_generated
+    assert s.mode is .Build && s.t.ws.mode is .Build
+    assert s.t.ws.w.gha_cache == "/custom/gha"
+    let expected_langs = (1u16 << langserve.Lang.Go.id()) | (1u16 << langserve.Lang.Rust.id())
+    assert s.t.ws.langs == expected_langs
+
+    // When editor fixes mode, subsequent reload must preserve editor mode and default gha_cache when empty.
+    s.fixed_mode = true
+    s.mode = .Source
+    s.t.ws.mode = .Source
+    let c2 = adapters.Config {
+        py_all: false,
+        rust_off: false,
+        pb_generated: false,
+        mode: "index",
+        gha_cache_dir: "",
+    }
+    s.apply_reloaded_config(move c2, "", "/default/gha")
+    assert !s.t.ws.w.py_all
+    assert s.t.ws.rust_reports && !s.t.ws.w.rs_off
+    assert s.t.conf.pb_generated
+    assert s.mode is .Source && s.t.ws.mode is .Source
+    assert s.t.ws.w.gha_cache == "/default/gha"
+    assert s.t.ws.langs == langserve.ALL_LANGS
+}
+
+test "lsp_bugfix: #17 changing noise or diffBase refreshes unopened shown files" {
+    let s = Server.new("/repo", .Source)
+    s.ready = true
+    let _ = s.open.insert("/repo/open.go")
+    let _ = s.shown.insert("/repo/unopened_stale.go")
+
+    s.apply_config(std.json.Value.parse("{\"settings\":{\"langserve\":{\"noise\":\"minimal\"}}}") ?? .Null)
+    assert s.dirty.contains("/repo/open.go")
+    assert s.queue.contains("/repo/unopened_stale.go")
+
+    s.dirty.clear()
+    s.queue.clear()
+    s.apply_config(std.json.Value.parse("{\"settings\":{\"langserve\":{\"diffBase\":\"HEAD~1\"}}}") ?? .Null)
+    assert s.t.conf.diff_base == "HEAD~1"
+    assert s.dirty.contains("/repo/open.go")
+    assert s.queue.contains("/repo/unopened_stale.go")
+}
+
+test "lsp_bugfix: #18 diff mode sweeps unopened files with zero ordinary errors" {
+    let s = Server.new("/repo", .Source)
+    s.root = "/repo"
+    s.t.conf.noise = .Strict
+    let p_break = "/repo/api.rs"
+    let p_clean = "/repo/clean.rs"
+    let _ = s.shown.insert(p_clean.clone())
+
+    let d = langserve.Diff {
+        changes: [
+            langserve.DeclChange {
+                what: .Signature, kind: "function", name: "serve", old_name: "",
+                was: .None, now: .Some(langserve.Whereabouts { path: p_break.clone(), at: 7, line: 1, col: 8 }),
+                how: ["signature changed"], members: 0, in_tests: false,
+            },
+        ],
+        fresh: [],
+        breaks: [
+            langserve.DiffBreak { change: 0, why: "breaking param change", level: .Certain },
+        ],
+        fails: [],
+        unused: [],
+    }
+    let texts: Map<str, Vec<u8>> = Map.new()
+    texts.insert(p_break.clone(), std.bytes.of_str("pub fn serve() {}\n"))
+    texts.insert(p_clean.clone(), std.bytes.of_str("pub fn ok() {}\n"))
+
+    s.publish_sweep_diff_with_texts([p_break.clone(), p_clean.clone()], d, texts)
+    assert s.shown.contains(p_break)
+    assert !s.shown.contains(p_clean)
+    assert s.out.len() == 2
+    assert s.out[0].contains("file:///repo/api.rs") && s.out[0].contains("diff-break")
+    assert s.out[1].contains("file:///repo/clean.rs") && s.out[1].contains("\"diagnostics\":[]")
+}
+
+test "lsp_bugfix: #20 unique progress token per test run" {
+    let t1 = test_progress_token(lsp_id_key(std.json.Value.parse("1") ?? .Null))
+    let t2 = test_progress_token(lsp_id_key(std.json.Value.parse("2") ?? .Null))
+    let ts = test_progress_token(lsp_id_key(std.json.Value.parse("\"req-a\"") ?? .Null))
+    assert t1 == "langserve/test/1"
+    assert t2 == "langserve/test/2"
+    assert ts == "langserve/test/req-a"
+    assert t1 != t2
+    assert test_progress_token("") == "langserve/test"
+}
+
+test "lsp_bugfix: #21 file watching registration gated on client dynamicRegistration capability" {
+    let s_no = Server.new("/repo", .Source)
+    s_no.apply_init_capabilities(std.json.Value.parse("{\"capabilities\":{}}") ?? .Null)
+    assert !s_no.can_watch
+    s_no.emit_watch_registration()
+    assert s_no.out.is_empty()
+
+    let s_yes = Server.new("/repo", .Source)
+    s_yes.apply_init_capabilities(std.json.Value.parse("{\"capabilities\":{\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}}}}") ?? .Null)
+    assert s_yes.can_watch
+    s_yes.emit_watch_registration()
+    assert s_yes.out.len() == 1
+    assert s_yes.out[0].contains("client/registerCapability")
+    assert s_yes.out[0].contains("workspace/didChangeWatchedFiles")
+}
+
+test "lsp_bugfix: #22 build refresh deduplicates problems, skips stale generations, and deduplicates queue" {
+    let s = Server.new("/repo", .Auto)
+    s.t.ws.manifests.push("/repo/Cargo.toml")
+    s.t.ws.w.proj.problems.push(langserve.Problem { path: "/repo/old.rs", at: 0, end: 1, sev: langserve.D_ERROR, msg: "stale error" })
+    s.begin_build_refresh()
+    let g1 = s.build_gen
+    assert g1 == 1
+
+    // Supersede generation g1 with a newer build generation.
+    s.build_gen += 1
+    let stale_out = adapters.Outcome {
+        status: langserve.Status { adapter: "cargo", dir: "/repo", ok: true, detail: "stale" },
+        problems: [langserve.Problem { path: "/repo/a.rs", at: 0, end: 1, sev: langserve.D_ERROR, msg: "from stale build" }],
+    }
+    assert s.apply_build_refresh_for_gen(g1, [move stale_out]) is .None
+    assert s.t.outs.is_empty()
+
+    // Applying for the current generation clears previous problems and applies fresh ones once.
+    let fresh_out = adapters.Outcome {
+        status: langserve.Status { adapter: "cargo", dir: "/repo", ok: true, detail: "ok" },
+        problems: [langserve.Problem { path: "/repo/a.rs", at: 0, end: 1, sev: langserve.D_ERROR, msg: "fresh error" }],
+    }
+    assert s.apply_build_refresh_for_gen(s.build_gen, [move fresh_out]) is .Some(_)
+    assert s.t.ws.w.proj.problems.len() == 1
+    assert s.t.ws.w.proj.problems[0].msg == "fresh error"
+
+    // Re-applying does not duplicate problems or queue entries.
+    let _ = s.shown.insert("/repo/a.rs")
+    let _ = s.apply_build_refresh([])
+    assert s.t.ws.w.proj.problems.len() == 1
+    let a_count: u64 = 0
+    for q in s.queue { if q == "/repo/a.rs" { a_count += 1 } }
+    assert a_count <= 1
+}
