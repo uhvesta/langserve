@@ -10,6 +10,9 @@
 
 # Custom output path, LTO mode, or blood wrapper
 BLOOD_CMD="blood" ./tools/build_pgo.sh --lto thin -o build/langserve-pgo
+
+# CI mode: train on built-in multi-language spec corpus + engine/ (no OSS repos needed)
+./tools/build_pgo.sh --lto thin --ci -o build/langserve
 ```
 
 ### Options & Environment
@@ -18,18 +21,23 @@ BLOOD_CMD="blood" ./tools/build_pgo.sh --lto thin -o build/langserve-pgo
 | --- | --- | --- |
 | `-o, --out PATH` | `build/langserve-pgo` | Output path for the final optimized binary |
 | `--lto MODE` | `thin` | LTO mode passed to `blood build --lto=` (`thin`, `full`, or `off`) |
+| `--ci` | *(off)* | Train on built-in `tests/spec/{go,java,rust,python,starlark}` + `engine/` without OSS repos |
 | `--oss-dir DIR` | `$LANGSERVE_OSS` or `~/oss-parity` | Directory containing OSS training repositories |
 | `--repos LIST` | `kubernetes,guava,tokio,django` | Comma-separated training repository names |
 | `--keep-prof DIR` | *(temp dir, cleaned on exit)* | Preserve raw/merged profiles and instrumented binary in `DIR` |
 | `BLOOD_CMD` | `blood` | Command prefix used to invoke `blood` |
-| `LLVM_PROFDATA` | auto (`PATH` or `xcrun --find llvm-profdata`) | Path to `llvm-profdata` for merging `.profraw` files |
+| `LLVM_PROFDATA` | auto (`PATH`, `llvm-profdata-*`, or `xcrun`) | Path to `llvm-profdata`; if unavailable, falls back to `--release --lto=<mode>` |
 
 ## How It Works
 
 1. **Instrumented build**: Compiles `app.main` with `--release --pgo=generate=<profraw_dir>`.
-2. **Multi-language training**: Runs `check --root <repo>` with `LANGSERVE_NO_CACHE=1` across available OSS repositories (`kubernetes`, `guava`, `tokio`, `django`). If none are present locally in `--oss-dir`, the script automatically falls back to the built-in multi-language fixtures under `tests/spec/{go,java,rust,python}`.
-3. **Profile merge**: Merges all generated `.profraw` files into a single `langserve.profdata` using `llvm-profdata merge`.
+2. **Multi-language training**: Runs `check --root <repo>` with `LANGSERVE_NO_CACHE=1` across available OSS repositories (`kubernetes`, `guava`, `tokio`, `django`). In `--ci` mode (or when none are present in `--oss-dir`), the script trains on the repository's built-in multi-language spec corpus (`tests/spec/{go,java,rust,python,starlark}`) plus `engine/`.
+3. **Profile merge**: Merges all generated `.profraw` files into a single `langserve.profdata` using `llvm-profdata merge`. If `llvm-profdata` is unavailable on a runner, the script gracefully falls back to `--release --lto=<mode>` without failing the build.
 4. **Optimized build**: Compiles the final binary with `--release --lto=<mode> --pgo=use=<profdata>`.
+
+## CI Release Workflow
+
+`.github/workflows/release.yml` builds every native-architecture release target (`linux_amd64`, `linux_arm64`, `darwin_arm64`) using `tools/build_pgo.sh --lto thin --ci -o build/langserve`. Each runner executes the PGO training pass natively when `llvm-profdata` is available and falls back cleanly to ThinLTO otherwise.
 
 ## Benchmark Results
 

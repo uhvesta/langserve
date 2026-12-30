@@ -14,6 +14,51 @@ struct JavaRpcEnv {
     cds_archive: str = ""
 }
 
+/// Maximum idle duration (in milliseconds) before the shared helper JVM is cleanly shut down.
+pub const JAVA_RPC_IDLE_TIMEOUT_MS: u64 = 180000
+
+/// Maximum number of requests served before the shared helper JVM is recycled to prevent classloader leaks.
+pub const JAVA_RPC_MAX_REQUESTS: u64 = 64
+
+/// Java 8–24 safe low-footprint JVM flags for the shared persistent helper JVM:
+/// full JIT speed during active work (no `TieredStopAtLevel=1`), AppCDS fast restarts
+/// (`-Xshare:auto`), and G1GC heap-shrink ratios so unused pages are returned to the OS
+/// when idle. No unguarded JDK-12+ flags (safe on Java 8, 11, 17, 19, 21, 24).
+pub fn java_rpc_jvm_flags() -> Vec<str> {
+    [
+        "-Xms16m",
+        "-Xmx512m",
+        "-XX:+UseG1GC",
+        "-XX:MinHeapFreeRatio=10",
+        "-XX:MaxHeapFreeRatio=20",
+        "-Xshare:auto",
+        "-Djava.awt.headless=true",
+        "-Dorg.gradle.daemon.idletimeout=60000",
+    ]
+}
+
+/// Returns true when the shared helper JVM should be recycled due to request count or idle timeout.
+pub fn should_recycle_jvm(reqs: u64, idle_ms: u64) -> bool {
+    reqs >= JAVA_RPC_MAX_REQUESTS || idle_ms >= JAVA_RPC_IDLE_TIMEOUT_MS
+}
+
+/// Normalizes a JDK home into a shared pool key (keyed by JDK home, not per-project).
+pub fn java_rpc_pool_key(jdk_home: str) -> str {
+    let trimmed = jdk_home.trim()
+    if trimmed == "" { "default" } else { trimmed.clone() }
+}
+
+/// Content-fingerprinted pool key using `<JAVA_HOME>/release` bytes so multiple Bazel workspaces
+/// pointing at identical remote JDKs under different `output_base` paths share one helper JVM.
+pub fn java_rpc_pool_key_for_release(jdk_home: str, release_text: str) -> str {
+    let rel = release_text.trim()
+    if rel != "" {
+        let h = std.hash.wyhash(std.bytes.of_str(rel), 0x4a444b31u64)
+        return "jdk-rel-$h"
+    }
+    java_rpc_pool_key(jdk_home)
+}
+
 /// Active JSON-RPC connection to the stripped helper JVM.
 pub struct JavaRpc {
     child: Vec<std.sys.IoChild>
@@ -22,6 +67,21 @@ pub struct JavaRpc {
     next_id: u64 = 1
     pub gradle_home: str = ""
     pub source: str = ""
+    pub jdk_key: str = "default"
+    pub requests: u64 = 0
+    pub last_used_ms: u64 = 0
+}
+
+/// Shared persistent helper JVM pool keyed by JDK home (reused across projects,
+/// Gradle Tooling API queries, and Java annotation-processor / plugin RPC).
+pub struct JavaRpcPool {
+    live: Vec<JavaRpc>
+}
+
+/// Creates an empty shared helper JVM pool.
+pub fn JavaRpcPool.new() -> JavaRpcPool {
+    let live: Vec<JavaRpc> = Vec.new_linear()
+    JavaRpcPool { live }
 }
 
 priv fn first_jar(dir: str, prefix: str) -> str needs { std.sys.Fs } {
@@ -180,20 +240,22 @@ fn find_java_rpc(offline: bool) -> Option<JavaRpcEnv> needs { std.sys.Process, s
     .Some(JavaRpcEnv { java_bin: "java", cp: cp_run, gradle_home: ghome, source: "local-jdk" })
 }
 
-/// Starts the minimal, optimized RPC JVM helper process.
+/// Starts the minimal, optimized RPC JVM helper process using the default JDK.
 pub fn JavaRpc.start(offline: bool) -> Option<JavaRpc> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    JavaRpc.start_for_jdk("", offline)
+}
+
+/// Starts the minimal, optimized RPC JVM helper process for `jdk_home` (empty = default JDK).
+pub fn JavaRpc.start_for_jdk(jdk_home: str, offline: bool) -> Option<JavaRpc> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let env = find_java_rpc(offline) ?? return .None
-    let c = std.sys.command(env.java_bin)
-    c.args.push("-Xms8m")
-    c.args.push("-Xmx192m")
-    c.args.push("-XX:+UseSerialGC")
-    c.args.push("-XX:TieredStopAtLevel=1")
-    c.args.push("-XX:+TieredCompilation")
-    c.args.push("-XX:CICompilerCount=1")
-    c.args.push("-Djava.awt.headless=true")
-    c.args.push("-Dorg.gradle.daemon.idletimeout=60000")
-    if env.cds_archive != "" {
-        c.args.push("-Xshare:auto")
+    let java_bin = if jdk_home != "" && (std.sys.Fs.exists("$jdk_home/bin/java") ?? false) {
+        "$jdk_home/bin/java"
+    } else {
+        env.java_bin
+    }
+    let c = std.sys.command(java_bin)
+    for flag in java_rpc_jvm_flags() { c.args.push(flag.clone()) }
+    if env.cds_archive != "" && jdk_home == "" {
         c.args.push("-Xlog:cds=off")
         c.args.push("-XX:SharedArchiveFile=${env.cds_archive}")
     }
@@ -204,7 +266,13 @@ pub fn JavaRpc.start(offline: bool) -> Option<JavaRpc> needs { std.sys.Process, 
     if move started is .Some(k) {
         let child: Vec<std.sys.IoChild> = Vec.new_linear()
         child.push_linear(k)
-        return .Some(JavaRpc { child, buf: std.bytes.Bytes.new(), gradle_home: env.gradle_home, source: env.source })
+        return .Some(JavaRpc {
+            child,
+            buf: std.bytes.Bytes.new(),
+            gradle_home: env.gradle_home,
+            source: env.source,
+            jdk_key: java_rpc_pool_key(jdk_home),
+        })
     }
     .None
 }
@@ -230,6 +298,7 @@ pub fn JavaRpc.call(mut rpc: JavaRpc, method: str, params_json: str, timeout_ns:
     if rpc.child.len() == 0 { return .None }
     let id = rpc.next_id
     rpc.next_id += 1
+    rpc.requests += 1
     let req = "{\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params_json}\n"
     if (try rpc.child[0].write_all(std.bytes.of_str(req))).is_err() { return .None }
     let waited: u64 = 0
@@ -267,6 +336,44 @@ pub fn JavaRpc.close(move rpc: JavaRpc) needs { std.sys.Process } {
         let _ = try k.wait_within(2000000000)
         k.abort()
     }
+}
+
+/// Evicts the pooled helper JVM if it has been idle for at least `JAVA_RPC_IDLE_TIMEOUT_MS`
+/// or has served at least `JAVA_RPC_MAX_REQUESTS` requests.
+pub fn JavaRpcPool.evict_if_stale(mut pool: JavaRpcPool, now_ms: u64) needs { std.sys.Process } {
+    if pool.live.len() == 0 { return }
+    let idle_ms = if now_ms >= pool.live[0].last_used_ms { now_ms - pool.live[0].last_used_ms } else { 0 }
+    if should_recycle_jvm(pool.live[0].requests, idle_ms) {
+        if move (try pool.live.pop()) is .Ok(old) { old.close() }
+    }
+}
+
+/// Dispatches any JSON-RPC method (`gradle.model`, `gradle.compile`, `javac.process`,
+/// `javac.plugins`, etc.) through the shared persistent helper JVM keyed by `jdk_home`.
+pub fn JavaRpcPool.call(mut pool: JavaRpcPool, jdk_home: str, offline: bool, now_ms: u64, method: str, params_json: str, timeout_ns: u64) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let want_key = java_rpc_pool_key(jdk_home)
+    if pool.live.len() > 0 {
+        let idle_ms = if now_ms >= pool.live[0].last_used_ms { now_ms - pool.live[0].last_used_ms } else { 0 }
+        if pool.live[0].jdk_key != want_key || should_recycle_jvm(pool.live[0].requests, idle_ms) {
+            if move (try pool.live.pop()) is .Ok(old) { old.close() }
+        }
+    }
+    if pool.live.len() == 0 {
+        let started = JavaRpc.start_for_jdk(jdk_home, offline)
+        if move started is .Some(r) {
+            pool.live.push_linear(r)
+        } else {
+            return .None
+        }
+    }
+    pool.live[0].last_used_ms = now_ms
+    pool.live[0].call(method, params_json, timeout_ns)
+}
+
+/// Shuts down any active helper JVM in the pool.
+pub fn JavaRpcPool.close(move pool: JavaRpcPool) needs { std.sys.Process } {
+    let JavaRpcPool { live } = move pool
+    for r in move live { r.close() }
 }
 
 /// Reads a bool field from a JSON object value, or `dflt`.
@@ -336,8 +443,13 @@ pub fn java_rpc_plugins(mut rpc: JavaRpc, files: Vec<str>, classpath: Vec<str>, 
 /// Builds the JSON-RPC `params` payload for a `gradle.model` request.
 /// Supported strategies: `"init"`, `"action"` (`PhasedBuildAction` / `projectsLoaded`), and `"idea"`.
 pub fn gradle_model_params(dir: str, offline: bool, diagnose: bool, timeout_ms: u64, init_path: str, gradle_home: str, java_home: str, strategy: str, compile_tasks: Vec<str>) -> str {
+    gradle_model_params_cod(dir, offline, diagnose, timeout_ms, init_path, gradle_home, java_home, strategy, compile_tasks, false)
+}
+
+/// Builds the JSON-RPC `params` payload for a `gradle.model` request with optional `--configure-on-demand`.
+pub fn gradle_model_params_cod(dir: str, offline: bool, diagnose: bool, timeout_ms: u64, init_path: str, gradle_home: str, java_home: str, strategy: str, compile_tasks: Vec<str>, configure_on_demand: bool) -> str {
     let strat = if strategy == "" { "init" } else { strategy }
-    "{\"dir\":${std.json.encode(dir)},\"offline\":${if offline { "true" } else { "false" }},\"diagnose\":${if diagnose { "true" } else { "false" }},\"timeoutMs\":$timeout_ms,\"initPath\":${std.json.encode(init_path)},\"gradleHome\":${std.json.encode(gradle_home)},\"javaHome\":${std.json.encode(java_home)},\"strategy\":${std.json.encode(strat)},\"compileTasks\":${std.json.encode(compile_tasks)}}"
+    "{\"dir\":${std.json.encode(dir)},\"offline\":${if offline { "true" } else { "false" }},\"diagnose\":${if diagnose { "true" } else { "false" }},\"timeoutMs\":$timeout_ms,\"initPath\":${std.json.encode(init_path)},\"gradleHome\":${std.json.encode(gradle_home)},\"javaHome\":${std.json.encode(java_home)},\"strategy\":${std.json.encode(strat)},\"compileTasks\":${std.json.encode(compile_tasks)},\"configureOnDemand\":${if configure_on_demand { "true" } else { "false" }}}"
 }
 
 /// Returns the embedded Java RPC helper source.
@@ -370,6 +482,8 @@ public class RpcServer {
     private final Map<String, ProjectConnection> conns = new LinkedHashMap<>();
     private final PrintStream rpcOut;
     private final ScheduledExecutorService timer;
+    private ScheduledFuture<?> idleGcTask;
+    private static final long IDLE_GC_DELAY_MS = 15000L;
 
     RpcServer(PrintStream rpcOut) {
         this.rpcOut = rpcOut;
@@ -378,6 +492,22 @@ public class RpcServer {
             t.setDaemon(true);
             return t;
         });
+    }
+
+    private synchronized void cancelIdleGc() {
+        if (idleGcTask != null) {
+            idleGcTask.cancel(false);
+            idleGcTask = null;
+        }
+    }
+
+    private synchronized void scheduleIdleGc() {
+        cancelIdleGc();
+        idleGcTask = timer.schedule(() -> {
+            try {
+                System.gc();
+            } catch (Throwable ignored) {}
+        }, IDLE_GC_DELAY_MS, TimeUnit.MILLISECONDS);
     }
 
     public static void main(String[] args) throws Exception {
@@ -418,6 +548,7 @@ public class RpcServer {
                     : Collections.emptyMap();
 
                 if ("shutdown".equals(method)) {
+                    cancelIdleGc();
                     closeAll();
                     timer.shutdownNow();
                     Map<String, Object> res = new LinkedHashMap<>();
@@ -425,8 +556,13 @@ public class RpcServer {
                     respondOk(id, res);
                     break;
                 }
-                Map<String, Object> res = dispatch(method, params);
-                respondOk(id, res);
+                cancelIdleGc();
+                try {
+                    Map<String, Object> res = dispatch(method, params);
+                    respondOk(id, res);
+                } finally {
+                    scheduleIdleGc();
+                }
             } catch (Throwable t) {
                 respondError(id, describe(t));
             }
@@ -512,6 +648,7 @@ public class RpcServer {
         String gradleHome = asString(params.get("gradleHome"), "");
         File daemonJava = findDaemonJavaHome(asString(params.get("javaHome"), ""));
         String strategy = asString(params.get("strategy"), "init");
+        boolean configureOnDemand = asBool(params.get("configureOnDemand"), false);
         List<String> compileTasks = asStringList(params.get("compileTasks"));
         if (compileTasks.isEmpty()) compileTasks = Collections.singletonList("testClasses");
 
@@ -524,7 +661,7 @@ public class RpcServer {
         String used = strategy;
 
         if ("action".equals(strategy)) {
-            IdeaResult act = queryPhasedBuildAction(conn, offline, timeoutMs, daemonJava);
+            IdeaResult act = queryPhasedBuildAction(conn, offline, configureOnDemand, timeoutMs, daemonJava);
             boolean hasFacts = act.ok && !act.facts.isEmpty()
                 && (act.facts.contains("root\t") || act.facts.contains("lang_root\t")
                     || act.facts.contains("jar\t") || act.facts.contains("py_wheel\t"));
@@ -538,7 +675,7 @@ public class RpcServer {
                 timedOut = true;
                 used = "action";
             } else if (!initPath.isEmpty()) {
-                InitResult initRes = runInitModel(conn, initPath, offline, diagnose, compileTasks, timeoutMs, daemonJava);
+                InitResult initRes = runInitModel(conn, initPath, offline, diagnose, configureOnDemand, compileTasks, timeoutMs, daemonJava);
                 facts = initRes.facts;
                 stderr = initRes.stderr.isEmpty() ? act.stderr : initRes.stderr;
                 ok = initRes.ok;
@@ -551,7 +688,7 @@ public class RpcServer {
                         ok = true;
                         used = "action";
                     } else {
-                        IdeaResult idea = queryIdeaModel(conn, offline, timeoutMs, daemonJava);
+                        IdeaResult idea = queryIdeaModel(conn, offline, configureOnDemand, timeoutMs, daemonJava);
                         if (idea.ok && !idea.facts.isEmpty()) {
                             facts = idea.facts;
                             ok = true;
@@ -568,7 +705,7 @@ public class RpcServer {
                 ok = true;
                 used = "action";
             } else {
-                IdeaResult idea = queryIdeaModel(conn, offline, timeoutMs, daemonJava);
+                IdeaResult idea = queryIdeaModel(conn, offline, configureOnDemand, timeoutMs, daemonJava);
                 facts = idea.facts;
                 stderr = idea.stderr.isEmpty() ? act.stderr : idea.stderr;
                 ok = idea.ok;
@@ -576,14 +713,14 @@ public class RpcServer {
                 used = idea.ok ? "idea-fallback" : "action";
             }
         } else if ("init".equals(strategy) && !initPath.isEmpty()) {
-            InitResult initRes = runInitModel(conn, initPath, offline, diagnose, compileTasks, timeoutMs, daemonJava);
+            InitResult initRes = runInitModel(conn, initPath, offline, diagnose, configureOnDemand, compileTasks, timeoutMs, daemonJava);
             facts = initRes.facts;
             stderr = initRes.stderr;
             ok = initRes.ok;
             compileOk = initRes.compileOk;
             timedOut = initRes.timedOut;
             if (!ok && !timedOut) {
-                IdeaResult idea = queryIdeaModel(conn, offline, timeoutMs, daemonJava);
+                IdeaResult idea = queryIdeaModel(conn, offline, configureOnDemand, timeoutMs, daemonJava);
                 if (idea.ok && !idea.facts.isEmpty()) {
                     facts = idea.facts;
                     ok = true;
@@ -594,7 +731,7 @@ public class RpcServer {
                 }
             }
         } else {
-            IdeaResult idea = queryIdeaModel(conn, offline, timeoutMs, daemonJava);
+            IdeaResult idea = queryIdeaModel(conn, offline, configureOnDemand, timeoutMs, daemonJava);
             facts = idea.facts;
             stderr = idea.stderr;
             ok = idea.ok;
@@ -627,7 +764,7 @@ public class RpcServer {
         }
     }
 
-    private InitResult runInitModel(ProjectConnection conn, String initPath, boolean offline, boolean diagnose, List<String> compileTasks, long timeoutMs, File daemonJava) throws IOException {
+    private InitResult runInitModel(ProjectConnection conn, String initPath, boolean offline, boolean diagnose, boolean configureOnDemand, List<String> compileTasks, long timeoutMs, File daemonJava) throws IOException {
         Path tmpFacts = Files.createTempFile("langserve-gradle-", ".facts");
         ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
@@ -646,7 +783,7 @@ public class RpcServer {
             List<String> args = new ArrayList<>();
             args.add("--console=plain");
             args.add("--no-configuration-cache");
-            args.add("--no-configure-on-demand");
+            args.add(configureOnDemand ? "--configure-on-demand" : "--no-configure-on-demand");
             args.add("--continue");
             args.add("-I");
             args.add(initPath);
@@ -758,7 +895,7 @@ public class RpcServer {
         appendFact(sb, "done");
     }
 
-    private IdeaResult queryPhasedBuildAction(ProjectConnection conn, boolean offline, long timeoutMs, File daemonJava) {
+    private IdeaResult queryPhasedBuildAction(ProjectConnection conn, boolean offline, boolean configureOnDemand, long timeoutMs, File daemonJava) {
         ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
         StringBuilder sb = new StringBuilder();
@@ -766,6 +903,7 @@ public class RpcServer {
         try {
             List<String> args = new ArrayList<>();
             args.add("--console=plain");
+            if (configureOnDemand) args.add("--configure-on-demand");
             if (offline) args.add("--offline");
             final IdeaProject[] holder = new IdeaProject[1];
             timedOut = withTimeout(timeoutMs, tok -> {
@@ -837,7 +975,7 @@ public class RpcServer {
         }
     }
 
-    private IdeaResult queryIdeaModel(ProjectConnection conn, boolean offline, long timeoutMs, File daemonJava) {
+    private IdeaResult queryIdeaModel(ProjectConnection conn, boolean offline, boolean configureOnDemand, long timeoutMs, File daemonJava) {
         ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
         StringBuilder sb = new StringBuilder();
@@ -845,6 +983,7 @@ public class RpcServer {
         try {
             List<String> args = new ArrayList<>();
             args.add("--console=plain");
+            if (configureOnDemand) args.add("--configure-on-demand");
             if (offline) args.add("--offline");
             final IdeaProject[] holder = new IdeaProject[1];
             timedOut = withTimeout(timeoutMs, tok -> {
