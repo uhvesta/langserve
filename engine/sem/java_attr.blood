@@ -18,6 +18,10 @@ pub struct JAttr {
     caps: Map<u32, Option<Vec<u32>>>
     /// The declaration of each class, by symbol.
     decls: Map<u32, u32>
+    /// Calls, lambdas and method references whose type is being worked out: two arguments may ask for each other.
+    solving: Vec<u32> = []
+    /// What `Q.ja_gives_ty` and `Q.ja_passed_ty` said while nothing else was being worked out.
+    solved: Map<u32, Ty> = Map.new()
 }
 
 pub fn JAttr.open(file: u32, move src: Vec<u8>) -> JAttr {
@@ -58,7 +62,7 @@ pub const JM_VALUES: u8 = 5
 pub const JM_VALUEOF: u8 = 6
 
 /// What a call runs. `params` and `ret` are as declared, `actual` the parameters as this call has them, after inference,
-/// each unknown when it is not certain; `result` is what this call gives; `spread` says that the last
+/// each unknown when it is not certain, or the type of the argument when that is all a cast of it depends on; `result` is what this call gives; `spread` says that the last
 /// arguments go into an array, and `elem` is then what that is an array of, after inference; unknown when it is not certain.
 pub struct JCallee { pub k: u8 = JM_NONE, pub r: Ref = Ref { file: NONE, sym: NONE }, pub site: Ty = Ty {}, pub params: Vec<Ty> = [], pub actual: Vec<Ty> = [], pub ret: Ty = Ty {}, pub result: Ty = Ty {}, pub spread: bool = false, pub elem: Ty = Ty {} }
 
@@ -125,13 +129,33 @@ pub fn Q.jattr_ty(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> Ty needs { Stop } 
             return q.ja_poly(cx, mut a, id, n)
         }
         J_ARRLIT => return q.ja_arrlit(cx, mut a, id)
+        J_CLASSLIT => {
+            // `int.class` is a `Class<Integer>` (JLS 15.8.2).
+            let k = a.c.tree.node(a.c.tree.kid(n, 0))
+            if k.b == k.a + 1 {
+                let t = q.java_type_at(cx, k.a.to_u64(), k.b.to_u64())
+                let e = if t.is_b("void") { q.java_lang("Void") } else if t.k == TY_BUILTIN && java_rank_of(t) < 99 { java_boxed(mut q, t) } else { Ty {} }
+                if e.k == TY_INST { let c = q.java_lang("Class"); c.args = [e]; return c }
+            }
+        }
+        // What an anonymous class extends has its type arguments inferred.
+        J_TYPE if ja_diamond(cx, n) && ja_has_body(a, id) => { let mk = a.around(id); return q.ja_diamond_ty(cx, mut a, mk) }
         J_NAME | J_FIELD if q.ja_makes(cx, a, id) => { let t = q.java_type_at(cx, n.a.to_u64(), n.b.to_u64()); return if q.doubt { Ty {} } else { t } }
         J_NAME => { if q.ja_label(cx, mut a, id) is .Some(h) { return if h.def == DEF_SYM { h.ty.clone() } else { Ty {} } } }
         _ => {}
     }
     let j = q.jc_ty_j(cx, mut a.c, id)
     let t = q.jty_to(j)
-    if q.doubt { Ty {} } else { t }
+    if !q.doubt && t.known() { return t }
+    if n.k == J_CALL { q.ja_gives_ty(cx, mut a, id) } else { Ty {} }
+}
+
+/// Whether type `id` is what a `new` with a class body names.
+priv fn ja_has_body(a: JAttr, id: u32) -> bool {
+    let up = a.around(id)
+    if up == NONE { return false }
+    let p = a.c.tree.node(up)
+    p.k == J_NEW && p.f & JF_BODY != 0 && a.c.tree.kid(p, 0) == id
 }
 
 /// Whether `h` can be the name of a signature polymorphic method.
@@ -485,7 +509,7 @@ priv fn Q.ja_home(mut q: Q, file: u32, pos: u32, r: Ref) -> Ty needs { Stop } {
     Ty { k: TY_INST, r: own }
 }
 
-priv fn is_field_kind(k: u8) -> bool { k == K_FIELD || k == K_CONST || k == K_VARIANT }
+fn is_field_kind(k: u8) -> bool { k == K_FIELD || k == K_CONST || k == K_VARIANT }
 
 /// What the name at node `id` means.
 pub fn Q.jattr_name(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> JNameRef needs { Stop } {
@@ -516,6 +540,7 @@ pub fn Q.jattr_name(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> JNameRef needs {
         let ty = q.jattr_ty(cx, mut a, id)
         return JNameRef { k: if cx.locals[h.local.to_u64()].how == L_TPARAM { JN_TYPE } else { JN_LOCAL }, local: h.local, ty }
     }
+    if h.def == DEF_BUILTIN && h.ty.k == TY_VAR { return JNameRef { k: JN_TYPE, r: h.ty.r, ty: h.ty.clone() } }
     if h.def != DEF_SYM {
         // What is neither a variable nor a type before a `.` is a package (JLS 6.5.2), when a type follows.
         let k = id
@@ -684,6 +709,7 @@ fn Q.ja_part_spreads(q: Q, r: Ref) -> bool {
 /// What the array of variable arity call `n` of `h` is an array of; `last` is the declared type of its last parameter.
 priv fn Q.ja_elem(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode, h: JHit, last: Ty, result: Ty) -> Ty needs { Stop } {
     let own = Ref { file: h.r.file, sym: q.w.x.sym(h.r).parent }
+    if n.k == J_NEW && last.arg(0).k == TY_VAR && last.arg(0).r == own && ja_diamond(cx, a.c.tree.node(a.c.tree.kid(n, 0))) { return q.ja_solve(cx, mut a, id, n, h, own, last.arg(0).ptr.to_u64()) }
     let e = java_plain(java_subst(last.arg(0), own, h.args))
     if !has_var(e, h.r) { return e }
     // The variables under an array are what is inferred.
@@ -692,7 +718,8 @@ priv fn Q.ja_elem(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode, h: JHit, la
     if core.k == TY_INST { return e }
     if core.k != TY_VAR || n.k == J_NEW { return Ty {} }
     let i = core.ptr.to_u64()
-    let t = ja_nth(q.ja_solve(cx, mut a, id, n, h, result), i)
+    let t = q.ja_param(cx, mut a, id, n, h, h.r, i)
+    if !t.known() { t = ja_nth(q.ja_solve(cx, mut a, id, n, h, result), i) }
     if !t.known() { return Ty {} }
     let binds: Vec<Ty> = Vec.filled(i + 1, Ty {})
     binds[i] = t
@@ -853,10 +880,15 @@ priv fn Q.ja_actual(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode, h: JHit, 
         let to = Ty {}
         if core.r.file == h.r.file && core.r.sym == h.r.sym {
             if n.k != J_NEW { to = java_plain(ja_nth(q.ja_solve(cx, mut a, id, n, h, result), i)) }
+            if !to.known() && core.k == p.k { to = q.ja_passed(cx, mut a, id, n, h, h.r, i, out.len()) }
             out.push(if to.known() { q.ja_put(p, to) } else { to })
             continue
         }
-        if i >= args.len() { out.push(if args.len() == 0 { p.clone() } else { Ty {} }); continue }
+        if i >= args.len() || !args[i].known() {
+            let of_class = core.r == own && n.k == J_NEW && ja_diamond(cx, a.c.tree.node(a.c.tree.kid(n, 0)))
+            out.push(if of_class && core.k == p.k { q.ja_passed(cx, mut a, id, n, h, own, i, out.len()) } else if args.len() == 0 { p.clone() } else { Ty {} })
+            continue
+        }
         let g = args[i].clone()
         if g.w != 0 && g.w != W_LOWER {
             // The capture of a wildcard, whose erasure is that of its upper bound (JLS 5.1.10).
@@ -870,12 +902,23 @@ priv fn Q.ja_actual(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode, h: JHit, 
     out
 }
 
+/// What parameter `k` is, which is just type parameter `i` of `of`, as far as a cast of its argument goes.
+priv fn Q.ja_passed(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode, h: JHit, of: Ref, i: u64, k: u64) -> Ty needs { Stop } {
+    let t = q.ja_solve(cx, mut a, id, n, h, of, i)
+    if t.known() { return t }
+    let at = k + (if n.k == J_NEW { 1u64 } else { 0 }) + (if n.f & JF_RECV != 0 { 1u64 } else { 0 })
+    if n.k == J_ECONST || at >= n.n.to_u64() { return Ty {} }
+    let u = q.ja_plain_arg(cx, mut a, a.c.tree.kid(n, at))
+    q.ja_enter(cx)
+    if u.is_b("null") { q.java_lang("Object") } else { u }
+}
+
 /// `p`, a type variable or an array of one, with `to` in its place.
 priv fn Q.ja_put(q: Q, p: Ty, to: Ty) -> Ty { if p.is_b("array") { Ty.of("array", [q.ja_put(p.arg(0), to)]) } else { to.clone() } }
 
 /// Whether the call `n` of the variable arity `h` puts its last arguments into an array (JLS 15.12.2.4): it does unless there
 /// are as many as parameters and the last goes into the array type itself.
-priv fn Q.ja_spread(mut q: Q, cx: Cx, mut a: JAttr, n: JNode, h: JHit, ps: Vec<Ty>) -> bool needs { Stop } {
+fn Q.ja_spread(mut q: Q, cx: Cx, mut a: JAttr, n: JNode, h: JHit, ps: Vec<Ty>) -> bool needs { Stop } {
     let from: u64 = if n.k == J_NEW { 1 } else { 0 }
     if n.f & JF_RECV != 0 { from += 1 }
     let to = n.n.to_u64()
@@ -906,6 +949,11 @@ pub fn Q.jattr_sam(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> JSam needs { Stop
     let to = if n.a > 0 { q.java_target(cx, n.a.to_u64()) } else { Ty {} }
     q.argc = NONE
     if q.doubt || !to.known() { let w = q.ja_wanted(cx, mut a, id); if w.1.known() { to = w.1.clone(); q.doubt = false } }
+    if q.doubt || !to.known() || q.java_sam(to) is .None {
+        let u = q.ja_passed_ty(cx, mut a, id)
+        q.ja_enter(cx)
+        if u.known() { to = u }
+    }
     let f = q.java_sam(to) ?? return JSam { target: to }
     if q.doubt { return JSam { target: to } }
     let open = false
@@ -914,6 +962,17 @@ pub fn Q.jattr_sam(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> JSam needs { Stop
         let full = q.ja_inferred(cx, mut a, id)
         if !q.doubt && full.known() { if q.java_sam(full) is .Some(m) { if m.r == f.r { f = m; to = full } } }
         q.ja_enter(cx)
+        open = false
+        for x in f.args { if !x.known() { open = true } }
+        if open {
+            let u = q.ja_passed_ty(cx, mut a, id)
+            q.ja_enter(cx)
+            if u.known() && u.r == to.r && u.args.len() == to.args.len() {
+                for i in 0..to.args.len() { if !to.args[i].known() { to.args[i] = u.args[i].clone() } }
+                if q.java_sam(to) is .Some(m) { f = m }
+                q.ja_enter(cx)
+            }
+        }
     }
     let own = Ref { file: f.r.file, sym: q.w.x.sym(f.r).parent }
     let raw = f.args.len() == 0 && q.w.x.sym(own).tparams.len > 0
@@ -965,7 +1024,7 @@ pub fn Q.jattr_mref(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> JMref needs { St
     let on = if made || qn.k == J_TYPE { q.java_type_at(cx, s, dot) } else { q.jattr_ty(cx, mut a, qi) }
     if made && on.is_b("array") { return JMref { k: JR_ARRAY, site: on.clone(), params: [Ty.builtin("int")], ret: on.clone() } }
     // A type stands there, when the name does not mean a variable.
-    let is_type = qn.k == J_TYPE || on.k == TY_TYPE
+    let is_type = qn.k == J_TYPE || on.k == TY_TYPE || on.k == TY_VAR && qn.k == J_NAME && q.jattr_name(cx, mut a, qi).k == JN_TYPE
     q.ja_enter(cx)
     let h = q.java_mref(cx, s, dot, t.h, .Some(f.params.clone()))
     if q.doubt || h.weak || h.vague || h.ambig { return JMref {} }
@@ -1384,7 +1443,7 @@ priv fn ja_waits(cx: Cx, a: JAttr, id: u32) -> bool {
 }
 
 /// Whether type `n` ends in `<>`.
-priv fn ja_diamond(cx: Cx, n: JNode) -> bool { let b = n.b.to_u64(); b >= n.a.to_u64() + 2 && is_punct(cx.toks[b - 1], GT) && is_punct(cx.toks[b - 2], LT) }
+fn ja_diamond(cx: Cx, n: JNode) -> bool { let b = n.b.to_u64(); b >= n.a.to_u64() + 2 && is_punct(cx.toks[b - 1], GT) && is_punct(cx.toks[b - 2], LT) }
 
 // ---- Captures
 
@@ -1408,7 +1467,7 @@ pub fn Q.jattr_captures(mut q: Q, cx: Cx, mut a: JAttr, id0: u32) -> Option<Vec<
             base = q.java_super(Ty { k: TY_INST, r: Ref { file: cx.file, sym: s } })
         } else {
             let p = a.c.tree.node(a.around(id))
-            if p.k == J_NEW { base = q.jattr_ty(cx, mut a, a.c.tree.kid(p, 0)); if !base.known() { ok = false } }
+            if p.k == J_NEW { base = q.ja_made(cx, mut a, p); if !base.known() { ok = false } }
         }
         if base.k == TY_INST { ok = q.ja_cap_class(cx, mut a, id, base.r, true, mut out) && ok }
     }
@@ -1416,6 +1475,15 @@ pub fn Q.jattr_captures(mut q: Q, cx: Cx, mut a: JAttr, id0: u32) -> Option<Vec<
     let v: Option<Vec<u32>> = if ok { .Some(out) } else { .None }
     a.caps.insert(id, v.clone())
     v
+}
+
+/// The class that `n` makes one of, whatever its type arguments are.
+priv fn Q.ja_made(mut q: Q, cx: Cx, mut a: JAttr, n: JNode) -> Ty needs { Stop } {
+    if n.f & JF_RECV != 0 { return q.jattr_ty(cx, mut a, a.c.tree.kid(n, 0)) }
+    q.ja_enter(cx)
+    let k = a.c.tree.node(a.c.tree.kid(n, 0))
+    let t = q.java_type_at(cx, k.a.to_u64(), k.b.to_u64())
+    if q.doubt { Ty {} } else { t }
 }
 
 /// Adds what making an object of class `r` takes, when it is a local one; false when that is not known.
@@ -1466,7 +1534,7 @@ priv fn Q.ja_cap(mut q: Q, cx: Cx, mut a: JAttr, root: u32, id: u32, lam: bool, 
         J_NEW => {
             let body = n.f & JF_BODY != 0
             let t = Ty {}
-            if !body { t = q.jattr_ty(cx, mut a, a.c.tree.kid(n, 0)); if !t.known() { return false } }
+            if !body { t = q.ja_made(cx, mut a, n); if !t.known() { return false } }
             if !body && !lam && t.k == TY_INST { if !q.ja_cap_class(cx, mut a, root, t.r, true, mut out) { return false } }
             for i in 1..n.n.to_u64() - (if body { 1u64 } else { 0 }) { if !q.ja_cap(cx, mut a, root, a.c.tree.kid(n, i), lam, mut out) { return false } }
             if body {
