@@ -25,27 +25,27 @@ pub struct Found {
 }
 
 /// Whether a file whose name does not tell starts with a line that runs a shell. Reads no more
-/// than that line.
-priv fn is_script(path: str) -> bool needs { std.sys.Fs } {
+/// than that line, reusing `buf` across calls.
+priv fn is_script(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     let fd: Option<std.os.Fd> = try std.sys.Fs.open(path, .Read)
     let f = fd ?? return false
-    let b = std.bytes.Bytes.new()
-    let _ = try std.sys.Fs.read_at(f, 0, 80, mut b)
+    buf.clear()
+    let _ = try std.sys.Fs.read_at(f, 0, 80, mut buf)
     let _ = try std.sys.Fs.close(move f)
-    sh_starts(b)
+    sh_starts(buf)
 }
 
 /// The language of a file that `discover` found.
 pub fn found_lang(name: str) -> Option<Lang> { if detect(name) is .Some(l) { .Some(l) } else if nameless(name) { .Some(.Shell) } else { .None } }
 
-priv fn wanted(path: str, langs: u16, mut f: Found) needs { std.sys.Fs } {
+priv fn wanted(path: str, langs: u16, mut f: Found, mut script_buf: std.bytes.Bytes) needs { std.sys.Fs } {
     let b = base_of(path)
     match detect(b) {
         .Some(l) => { if (langs >> l.id()) & 1 == 1 { f.sources.push(path.clone()) } },
         .None => {
             if (langs >> Lang.Shell.id()) & 1 == 1 && nameless(b) {
                 f.asked.push(path.clone())
-                if is_script(path) { f.sources.push(path.clone()) }
+                if is_script(path, mut script_buf) { f.sources.push(path.clone()) }
             }
         },
     }
@@ -75,23 +75,25 @@ pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Ta
     let w = walk.Walk.new(o)
     let stage1: Vec<str> = []
     let deep: Vec<(str, bool)> = []
+    let script_buf = std.bytes.Bytes.with_capacity(80)
     while w.next() is .Some(e) {
         if e.kind is .Dir {
             f.dirs.push(e.path.clone())
             if e.depth == 2 { stage1.push(e.path.clone()) }
             if base_of(e.path) == "conda-meta" { f.envs.push(dir_of(e.path)) }
-        } else if e.kind is .File { wanted(e.path, langs, mut f) }
+        } else if e.kind is .File { wanted(e.path, langs, mut f, mut script_buf) }
     }
     // The walk leaves hidden names out. Those that projects keep their settings in come back.
     for e in std.sys.Fs.list(root) ?? [] {
         if !e.name.starts_with(".") { continue }
-        if e.kind is .File { if detect(std.bytes.of_str(e.name)) is .Some(l) && l.plain() { wanted("$root/${e.name}", langs, mut f) } }
+        if e.kind is .File { if detect(std.bytes.of_str(e.name)) is .Some(l) && l.plain() { wanted("$root/${e.name}", langs, mut f, mut script_buf) } }
         else if e.kind is .Dir && std.text.split(HIDDEN_DIRS, " ").contains(e.name) { deep.push(("$root/${e.name}", true)); f.dirs.push("$root/${e.name}") }
     }
     if stage1.len() > 0 {
         let mid = std.tasks.par_map_dynamic(stage1.view_of(), 1, { d =>
             let g = Found { sources: [], manifests: [] }
             let next_deep: Vec<(str, bool)> = []
+            let sbuf = std.bytes.Bytes.with_capacity(80)
             let o1 = walk.Options.new([d.clone()])
             o1.max_depth = 2
             o1.sorted = false
@@ -101,7 +103,7 @@ pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Ta
                     if e.depth > 0 { g.dirs.push(e.path.clone()) }
                     if e.depth == 2 { next_deep.push((e.path.clone(), false)) }
                     if base_of(e.path) == "conda-meta" { g.envs.push(dir_of(e.path)) }
-                } else if e.kind is .File { wanted(e.path, langs, mut g) }
+                } else if e.kind is .File { wanted(e.path, langs, mut g, mut sbuf) }
             }
             (g, next_deep)
         })
@@ -115,6 +117,7 @@ pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Ta
         let parts = std.tasks.par_map_dynamic(deep.view_of(), 1, { item =>
             let (d, hidden) = item
             let g = Found { sources: [], manifests: [] }
+            let sbuf = std.bytes.Bytes.with_capacity(80)
             let o2 = walk.Options.new([d.clone()])
             o2.sorted = false
             let w2 = walk.Walk.new(o2)
@@ -125,8 +128,8 @@ pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Ta
                 }
                 if e.kind is .File {
                     if hidden {
-                        if detect(std.bytes.of_str(base_of(e.path))) is .Some(l) && l.plain() { wanted(e.path, langs, mut g) }
-                    } else { wanted(e.path, langs, mut g) }
+                        if detect(std.bytes.of_str(base_of(e.path))) is .Some(l) && l.plain() { wanted(e.path, langs, mut g, mut sbuf) }
+                    } else { wanted(e.path, langs, mut g, mut sbuf) }
                 }
             }
             g
@@ -167,14 +170,41 @@ pub struct Hold { left: std.sync.Atomic<i64> }
 
 pub fn Hold.new(most: u64) -> Hold { Hold { left: std.sync.Atomic.new<i64>(most.to_i64()) } }
 
+/// Reserves `n` bytes of hold budget if available.
+fn Hold.reserve(h: Hold, n: u64) -> bool {
+    let need = n.to_i64()
+    if std.sync.Atomic.load<i64>(h.left, std.sync.Ordering.Relaxed) < need { return false }
+    let _ = std.sync.Atomic.fetch_sub<i64>(h.left, need, std.sync.Ordering.Relaxed)
+    true
+}
+
 /// A copy of `b` while there is room, else nothing.
 fn Hold.take(h: Hold, b: [u8]) -> Vec<u8> {
-    let n = b.len().to_i64()
-    if std.sync.Atomic.load<i64>(h.left, std.sync.Ordering.Relaxed) < n { return [] }
-    let _ = std.sync.Atomic.fetch_sub<i64>(h.left, n, std.sync.Ordering.Relaxed)
-    b.to_vec()
+    if h.reserve(b.len()) { b.to_vec() } else { [] }
 }
 pub fn Hold.rest(h: Hold) -> u64 { let n = std.sync.Atomic.load<i64>(h.left, std.sync.Ordering.Relaxed); if n > 0 { n.to_u64() } else { 0 } }
+
+const READ_BUF_CAP: u64 = 16384
+const PARSE_CHUNK: u64 = 32
+
+/// Computes chunk start offsets for parallel parsing.
+priv fn chunk_starts(total: u64, step: u64) -> Vec<u64> {
+    let count = if total == 0 { 0 } else { (total + step - 1) / step }
+    let starts: Vec<u64> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < total {
+        starts.push(i)
+        i += step
+    }
+    starts
+}
+
+/// Parses a single file's bytes from a reusable scratch buffer, copying `raw` only when `keep_raw` is true.
+priv fn parse_buffered(path: str, lang: Lang, buf: [u8], keep_raw: bool, mut sc: Scratch) -> Parsed {
+    let key = std.hash.wyhash(buf, lang.id().to_u64())
+    let raw: Vec<u8> = if keep_raw { buf.to_vec() } else { [] }
+    Parsed { path: path.clone(), file: parse(lang, buf, false, mut sc), key, raw }
+}
 
 /// Reads the file at `path` with no more calls than it takes; `.None` when it cannot be read or is
 /// too large.
@@ -190,25 +220,19 @@ fn read_source(path: str, mut buf: std.bytes.Bytes) -> Option<std.sys.Stat> need
 
 /// Reads and shallow-parses `paths` on every core. Unreadable and oversized files are dropped.
 pub fn parse_all(paths: [str], hold: Hold) -> Vec<Parsed> needs { std.sys.Fs, std.tasks.Tasks } {
-    let step: u64 = 32
-    let starts: Vec<u64> = []
-    let i: u64 = 0
-    while i < paths.len() {
-        starts.push(i)
-        i += step
-    }
+    let starts = chunk_starts(paths.len(), PARSE_CHUNK)
     let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { at =>
         let sc = Scratch.new()
-        let buf = std.bytes.Bytes.new()
-        let out: Vec<Parsed> = []
-        let end = if at + step < paths.len() { at + step } else { paths.len() }
+        let buf = std.bytes.Bytes.with_capacity(READ_BUF_CAP)
+        let end = if at + PARSE_CHUNK < paths.len() { at + PARSE_CHUNK } else { paths.len() }
+        let out: Vec<Parsed> = Vec.with_capacity(end - at)
         for k in at..end {
             let path = paths[k]
             buf.clear()
             if read_source(path, mut buf) is .None { continue }
             let lang = detect_text(base_of(path), buf) ?? continue
-            let key = std.hash.wyhash(buf, lang.id().to_u64())
-            out.push(Parsed { path: path.clone(), file: parse(lang, buf, false, mut sc), key, raw: hold.take(buf) })
+            let keep_raw = hold.reserve(buf.len())
+            out.push(parse_buffered(path, lang, buf, keep_raw, mut sc))
         }
         out
     })
