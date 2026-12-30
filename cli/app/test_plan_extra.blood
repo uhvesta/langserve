@@ -1,0 +1,475 @@
+/// Pure helpers for IDE test/benchmark discovery and command planning:
+/// - Bazel target scoping from BUILD/BUILD.bazel files and benchmark command planning
+/// - Multi-module Gradle (:subproj:test), Maven (-pl submod), and wrapper binary resolution
+/// - Go TestMain/signature validation and Rust rstest/test_case attribute detection
+namespace app
+
+priv fn is_ascii_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_ascii_ident_cont(c: u8) -> bool {
+    is_ascii_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+/// Skips whitespace and `# ... \n` Starlark comments starting at `i`.
+priv fn skip_starlark_ws(b: [u8], start: u64, lim: u64) -> u64 {
+    let i = start
+    while i < lim {
+        let c = b[i]
+        if is_ascii_ws(c) {
+            i += 1
+        } else if c == '#' {
+            i += 1
+            while i < lim && b[i] != '\n' {
+                i += 1
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Reads a Starlark string literal starting at `start` (which must be `"` or `'`).
+/// Returns `(value, next_index)`.
+priv fn read_starlark_string(b: [u8], start: u64, lim: u64) -> (str, u64) {
+    if start >= lim { return ("", start) }
+    let q = b[start]
+    if q != '"' && q != '\'' { return ("", start) }
+    // Handle triple-quoted strings ("""...""" or '''...''').
+    if start + 2 < lim && b[start + 1] == q && b[start + 2] == q {
+        let i = start + 3
+        let body_start = i
+        while i + 2 < lim {
+            if b[i] == '\\' && i + 1 < lim {
+                i += 2
+                continue
+            }
+            if b[i] == q && b[i + 1] == q && b[i + 2] == q {
+                return (std.text.from_utf8_lossy(b[body_start..i]), i + 3)
+            }
+            i += 1
+        }
+        return (std.text.from_utf8_lossy(b[body_start..lim]), lim)
+    }
+    let i = start + 1
+    let body_start = i
+    while i < lim {
+        let c = b[i]
+        if c == '\\' && i + 1 < lim {
+            i += 2
+            continue
+        }
+        if c == q {
+            return (std.text.from_utf8_lossy(b[body_start..i]), i + 1)
+        }
+        if c == '\n' {
+            return (std.text.from_utf8_lossy(b[body_start..i]), i)
+        }
+        i += 1
+    }
+    (std.text.from_utf8_lossy(b[body_start..lim]), lim)
+}
+
+/// Finds the matching closing `)` for an opening `(` at `open_at`, skipping strings and comments.
+priv fn find_matching_paren(b: [u8], open_at: u64, lim: u64) -> u64 {
+    let depth: u32 = 0
+    let i = open_at
+    while i < lim {
+        let c = b[i]
+        if c == '#' {
+            i += 1
+            while i < lim && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let (_, nxt) = read_starlark_string(b, i, lim)
+            i = if nxt > i { nxt } else { i + 1 }
+            continue
+        }
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth <= 1 { return i }
+            depth -= 1
+        }
+        i += 1
+    }
+    lim
+}
+
+/// Scans a Starlark expression inside a call argument list until `,` at nesting depth 0 or `lim`.
+priv fn scan_arg_expr_end(b: [u8], start: u64, lim: u64) -> u64 {
+    let depth: u32 = 0
+    let i = start
+    while i < lim {
+        let c = b[i]
+        if c == '#' {
+            i += 1
+            while i < lim && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let (_, nxt) = read_starlark_string(b, i, lim)
+            i = if nxt > i { nxt } else { i + 1 }
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if depth > 0 { depth -= 1 }
+        } else if c == ',' && depth == 0 {
+            return i
+        }
+        i += 1
+    }
+    lim
+}
+
+/// Returns true if any string literal in `b[start..end]` equals `file_base` or `":$file_base"`.
+priv fn expr_contains_src(b: [u8], start: u64, end: u64, file_base: str, colon_base: str) -> bool {
+    let i = start
+    while i < end {
+        let c = b[i]
+        if c == '#' {
+            i += 1
+            while i < end && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let (s, nxt) = read_starlark_string(b, i, end)
+            if s == file_base || s == colon_base {
+                return true
+            }
+            i = if nxt > i { nxt } else { i + 1 }
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+/// Parses a `BUILD` / `BUILD.bazel` file's rule calls and finds the target `name`
+/// whose `srcs` list contains `file_base` (either `"add_test.go"` or `":add_test.go"`).
+/// Returns `"//$pkg_dir:$name"` (or `"//:$name"` when `pkg_dir == ""`), falling back to
+/// `"//..."` or `"//$pkg_dir/..."` if no matching rule is found.
+pub fn bazel_target_for_file(build_src: str, file_base: str, pkg_dir: str) -> str {
+    let dir = if pkg_dir == "." { "" } else { pkg_dir.clone() }
+    let fallback = if dir == "" { "//..." } else { "//$dir/..." }
+    if file_base == "" || build_src == "" { return fallback }
+
+    let colon_base = ":$file_base"
+    let b = std.bytes.of_str(build_src)
+    let n = b.len()
+    let i: u64 = 0
+
+    while i < n {
+        i = skip_starlark_ws(b, i, n)
+        if i >= n { break }
+        let c = b[i]
+        if c == '"' || c == '\'' {
+            let (_, nxt) = read_starlark_string(b, i, n)
+            i = if nxt > i { nxt } else { i + 1 }
+            continue
+        }
+        if is_ascii_ident_start(c) {
+            while i < n && is_ascii_ident_cont(b[i]) { i += 1 }
+            let after_ident = skip_starlark_ws(b, i, n)
+            if after_ident < n && b[after_ident] == '(' {
+                let close = find_matching_paren(b, after_ident, n)
+                let rule_name = ""
+                let has_src = false
+                let j = after_ident + 1
+                while j < close {
+                    j = skip_starlark_ws(b, j, close)
+                    if j >= close { break }
+                    if b[j] == ',' {
+                        j += 1
+                        continue
+                    }
+                    if is_ascii_ident_start(b[j]) {
+                        let k_start = j
+                        while j < close && is_ascii_ident_cont(b[j]) { j += 1 }
+                        let key = std.text.from_utf8_lossy(b[k_start..j])
+                        let eq_pos = skip_starlark_ws(b, j, close)
+                        if eq_pos < close && b[eq_pos] == '=' && !(eq_pos + 1 < close && b[eq_pos + 1] == '=') {
+                            let val_start = skip_starlark_ws(b, eq_pos + 1, close)
+                            let val_end = scan_arg_expr_end(b, val_start, close)
+                            if key == "name" && val_start < val_end && (b[val_start] == '"' || b[val_start] == '\'') {
+                                let (nm, _) = read_starlark_string(b, val_start, val_end)
+                                rule_name = nm
+                            } else if key == "srcs" {
+                                if expr_contains_src(b, val_start, val_end, file_base, colon_base) {
+                                    has_src = true
+                                }
+                            }
+                            j = if val_end < close { val_end + 1 } else { close }
+                            continue
+                        }
+                    }
+                    let expr_end = scan_arg_expr_end(b, j, close)
+                    j = if expr_end < close { expr_end + 1 } else { close }
+                }
+                if has_src && rule_name != "" {
+                    return if dir == "" { "//:$rule_name" } else { "//$dir:$rule_name" }
+                }
+                i = if close < n { close + 1 } else { n }
+                continue
+            }
+            i = after_ident
+            continue
+        }
+        i += 1
+    }
+    fallback
+}
+
+/// Plans a Bazel test or benchmark invocation for a resolved target.
+pub fn plan_bazel_test_cmd(target: str, lang: langserve.Lang, test_name: str, is_bench: bool) -> Vec<str> {
+    if is_bench {
+        match lang {
+            .Go => [
+                "bazel",
+                "test",
+                target.clone(),
+                "--nocache_test_results",
+                "--test_output=streamed",
+                "--test_arg=-test.run=^$",
+                "--test_arg=-test.bench=^${test_name}$",
+                "--test_arg=-test.benchmem",
+            ],
+            _ => ["bazel", "run", target.clone(), "--", test_name.clone()],
+        }
+    } else {
+        ["bazel", "test", target.clone(), "--test_filter=$test_name"]
+    }
+}
+
+/// Normalizes `path` relative to `root` (stripping trailing `/` from `root` and leading `./`).
+priv fn extra_norm_rel(path: str, root: str) -> str {
+    let r = root.clone()
+    while r.len() > 1 && r.ends_with("/") {
+        r = r[..r.len() - 1].clone()
+    }
+    let out = if r != "" && path == r {
+        ""
+    } else if r != "" && path.starts_with(r) && path.len() > r.len() && path.byte(r.len()) == '/' {
+        path[r.len() + 1..].clone()
+    } else {
+        path.clone()
+    }
+    if out.starts_with("./") {
+        out = out[2..].clone()
+    }
+    out
+}
+
+/// Returns true when `anc_dir` (non-empty) is an ancestor directory of `file_dir`.
+priv fn is_dir_ancestor(anc_dir: str, file_dir: str) -> bool {
+    if anc_dir == "" { return false }
+    if file_dir == anc_dir { return true }
+    file_dir.starts_with(anc_dir) && file_dir.len() > anc_dir.len() && file_dir.byte(anc_dir.len()) == '/'
+}
+
+/// Finds the deepest manifest directory strictly below `root` that is an ancestor of `path`
+/// and whose filename equals `name1` or `name2`.
+priv fn nearest_sub_manifest_dir(path: str, root: str, manifests: Vec<str>, name1: str, name2: str) -> str {
+    let file_rel = extra_norm_rel(path, root)
+    let file_dir = langserve.dir_of(file_rel)
+    if file_dir == "." { file_dir = "" }
+
+    let best = ""
+    for m in manifests {
+        let base = langserve.base_of(m)
+        if base != name1 && (name2 == "" || base != name2) { continue }
+        let m_rel = extra_norm_rel(m, root)
+        let m_dir = langserve.dir_of(m_rel)
+        if m_dir == "." { m_dir = "" }
+        if is_dir_ancestor(m_dir, file_dir) && m_dir.len() > best.len() {
+            best = m_dir
+        }
+    }
+    best
+}
+
+/// Finds the nearest `build.gradle` or `build.gradle.kts` directory strictly below `root`
+/// that is an ancestor of `path`, returning `":sub:proj:$task"` or `task` at root.
+pub fn gradle_subproject_task(path: str, root: str, manifests: Vec<str>, task: str) -> str {
+    let sub = nearest_sub_manifest_dir(path, root, manifests, "build.gradle", "build.gradle.kts")
+    if sub == "" {
+        task.clone()
+    } else {
+        ":${sub.replace("/", ":")}:$task"
+    }
+}
+
+/// Finds the nearest `pom.xml` directory strictly below `root` that is an ancestor of `path`,
+/// returning its relative path from `root` (e.g. `"services/auth"`), or `""` at root.
+pub fn maven_module_rel(path: str, root: str, manifests: Vec<str>) -> str {
+    nearest_sub_manifest_dir(path, root, manifests, "pom.xml", "")
+}
+
+/// Resolves the Maven binary (`./mvnw` when wrapper exists, else `mvn`).
+pub fn resolve_maven_bin(has_mvnw: bool) -> str {
+    if has_mvnw { "./mvnw" } else { "mvn" }
+}
+
+/// Resolves the Gradle binary (`./gradlew` when wrapper exists, else `gradle`).
+pub fn resolve_gradle_bin(has_gradlew: bool) -> str {
+    if has_gradlew { "./gradlew" } else { "gradle" }
+}
+
+/// Plans a Java test or benchmark command for Gradle (with subproject scoping) or Maven (with `-pl`),
+/// respecting wrapper availability.
+pub fn plan_java_test_cmd(
+    path: str,
+    test_name: str,
+    is_bench: bool,
+    root: str,
+    build_kind: str,
+    manifests: Vec<str>,
+    has_wrapper: bool,
+    maven_filter: str,
+) -> Vec<str> {
+    if build_kind == "gradle" {
+        let bin = resolve_gradle_bin(has_wrapper)
+        let base_task = if is_bench { "jmh" } else { "test" }
+        let task = gradle_subproject_task(path, root, manifests, base_task)
+        [bin, task, "--tests", test_name.clone()]
+    } else {
+        let bin = resolve_maven_bin(has_wrapper)
+        let submod = maven_module_rel(path, root, manifests)
+        if submod != "" {
+            [bin, "-pl", submod, "test", "-Dtest=$maven_filter"]
+        } else {
+            [bin, "test", "-Dtest=$maven_filter"]
+        }
+    }
+}
+
+/// Returns true if `params` contains `needle` not immediately followed by an identifier character.
+priv fn params_has_type(params: str, needle: str) -> bool {
+    let pb = std.bytes.of_str(params)
+    let nb = std.bytes.of_str(needle)
+    let plen = pb.len()
+    let nlen = nb.len()
+    if nlen == 0 || plen < nlen { return false }
+    let i: u64 = 0
+    while i + nlen <= plen {
+        let ok = true
+        let k: u64 = 0
+        while k < nlen {
+            if pb[i + k] != nb[k] {
+                ok = false
+                break
+            }
+            k += 1
+        }
+        if ok {
+            let after = i + nlen
+            if after == plen || !is_ascii_ident_cont(pb[after]) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Validates a Go test/benchmark/fuzz function signature starting at `fn_at` (clamped to `fn_end`).
+/// Rejects `TestMain` unconditionally and helpers without the required `*testing.{T,B,TB,F}` param.
+/// Returns `(is_test, is_bench)`.
+pub fn is_valid_go_test_sig(src: [u8], fn_at: u32, fn_end: u32, fn_name: str) -> (bool, bool) {
+    if fn_name == "TestMain" { return (false, false) }
+    let is_bench_name = fn_name.starts_with("Benchmark") && fn_name.len() > 9
+    let is_test_name = fn_name.starts_with("Test") && fn_name.len() > 4
+    let is_fuzz_name = fn_name.starts_with("Fuzz") && fn_name.len() > 4
+    if !is_bench_name && !is_test_name && !is_fuzz_name {
+        return (false, false)
+    }
+
+    let lim = if fn_end.to_u64() <= src.len() { fn_end.to_u64() } else { src.len() }
+    let i = if fn_at.to_u64() <= lim { fn_at.to_u64() } else { lim }
+
+    // Advance to the parameter list `(`, skipping any generic type params `[...]`, stopping before `{`.
+    let open: u64 = lim
+    let bracket_depth: u32 = 0
+    while i < lim {
+        let c = src[i]
+        if c == '[' {
+            bracket_depth += 1
+        } else if c == ']' {
+            if bracket_depth > 0 { bracket_depth -= 1 }
+        } else if bracket_depth == 0 {
+            if c == '(' {
+                open = i
+                break
+            }
+            if c == '{' {
+                break
+            }
+        }
+        i += 1
+    }
+    if open >= lim { return (false, false) }
+
+    // Find matching `)`.
+    let depth: u32 = 0
+    let close: u64 = lim
+    let j = open
+    while j < lim {
+        let c = src[j]
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth <= 1 {
+                close = j
+                break
+            }
+            depth -= 1
+        }
+        j += 1
+    }
+    if close >= lim || close <= open + 1 { return (false, false) }
+
+    let params = std.text.from_utf8_lossy(src[open + 1..close])
+    if is_bench_name {
+        if params_has_type(params, "*testing.B") || params_has_type(params, "*testing.TB") {
+            return (false, true)
+        }
+        return (false, false)
+    }
+    if is_test_name {
+        if params_has_type(params, "*testing.T") {
+            return (true, false)
+        }
+        return (false, false)
+    }
+    if params_has_type(params, "*testing.F") {
+        return (true, false)
+    }
+    (false, false)
+}
+
+/// Detects Rust test and benchmark attributes, including `#[rstest]` and `#[test_case(...)]`.
+/// Returns `(is_test, is_bench)`.
+pub fn is_rust_test_attr(attrs: str) -> (bool, bool) {
+    let is_bench = attrs.contains("#[bench]") || attrs.contains("::bench]") || attrs.contains("::bench(")
+    let is_test = !is_bench && (
+        attrs.contains("#[test]") ||
+        attrs.contains("::test]") ||
+        attrs.contains("::test(") ||
+        attrs.contains("#[rstest]") ||
+        attrs.contains("#[rstest(") ||
+        attrs.contains("::rstest]") ||
+        attrs.contains("::rstest(") ||
+        attrs.contains("#[test_case(") ||
+        attrs.contains("::test_case(")
+    )
+    (is_test, is_bench)
+}
