@@ -46,6 +46,7 @@ pub struct Tc {
     pub closure: bool = false
     pub capture_below: u32 = NONE
     pub captured: bool = false
+    pub cap_mut: bool = false
     /// Whether this is worked out by the compiler: a constant, a static or a `const fn`.
     pub fixed: bool = false
     /// Casts to look at once all is known: node, from, to.
@@ -80,7 +81,20 @@ pub struct Tc {
 }
 
 /// Notes that the place `e` is written, where control reaches.
-fn Tc.write(mut c: Tc, e: u32, tok: u32, steps: u32, set: bool) { if c.div == 0 && c.mute == 0 { c.writes.push((e, tok, steps, set)) } }
+fn Tc.write(mut c: Tc, e: u32, tok: u32, steps: u32, set: bool) {
+    if c.div == 0 && c.mute == 0 { c.writes.push((e, tok, steps, set)) }
+    if c.capture_below != NONE {
+        let cur = e
+        for _i in 0..16 {
+            let n = c.ast.at(cur)
+            if n.k == E_PAREN || n.k == E_FIELD || n.k == E_INDEX { cur = n.a; continue }
+            if n.k == E_PATH && cur.to_u64() < c.uses.len() && c.uses[cur.to_u64()].file == NONE && c.uses[cur.to_u64()].sym != NONE && c.uses[cur.to_u64()].sym < c.capture_below {
+                c.cap_mut = true
+            }
+            break
+        }
+    }
+}
 
 /// What a local named by token `tok` goes by: names a macro wrote are its own.
 fn Tc.lh(c: Tc, d: Doc, tok: u32) -> u32 {
@@ -583,6 +597,7 @@ priv fn Q.rs_body_in(mut q: Q, d: Doc, d0: Doc, sym: u32, y: Sym, lp: u64, rp: u
     c.ast = move p.out
     if c.ast.loose { c.shaky |= 1 }
     c.ready()
+    if q.comprehensive { q.tc_check_sig_comp(d, mut c, lp + 1, i) }
     for x in pats {
         let t = q.rs_norm(x.1)
         let tk = q.rs.tab.kind(q.rs.tab.res(t))
@@ -1017,6 +1032,11 @@ priv fn Q.tc_settle(mut q: Q, d: Doc, mut c: Tc) needs { Stop } {
             continue
         }
         if (k == R_CLOSURE || k == R_FNDEF || k == R_FNPTR) && o.args.len() > 1 && has(RS_FNS, q.w.x.sym(o.tr).h) {
+            if q.comprehensive && k == R_CLOSURE {
+                let cm = q.rs.tab.at(me).m
+                if cm & 4 != 0 { c.say(d, o.tok, "E0507", "cannot move out of an Fn closure"); continue }
+                if cm & 2 != 0 { c.say(d, o.tok, "E0594", "cannot assign to captured variable in an Fn closure"); continue }
+            }
             let want = q.rs.tab.res(o.args[1])
             let n = (q.rs_sig_of(me).len() - 1).to_u32()
             let wn = q.rs.tab.at(want).n
@@ -1158,6 +1178,7 @@ priv fn Q.tc_let(mut q: Q, d: Doc, mut c: Tc, y: RsNode) needs { Stop } {
         let a = c.ast.kid(y, 0).to_u64()
         let b = c.ast.kid(y, 1).to_u64()
         t = q.tc_ty(d, c, a, b)
+        if q.comprehensive { q.tc_check_array_len(d, mut c, a, b) }
     }
     if y.b != NONE {
         if t != NONE { let _ = q.tc_to(d, mut c, y.b, t) }
@@ -1190,6 +1211,107 @@ priv fn Q.tc_let(mut q: Q, d: Doc, mut c: Tc, y: RsNode) needs { Stop } {
     }
     if y.c == NONE && y.aux == 0 && c.mute == 0 { c.covers.push((y.a, t)) }
     if y.b == NONE { for i in from..c.locals.len() { c.locals[i].late = true } }
+}
+
+/// Comprehensive-only check for `[T; N]` where `N` is a constant whose type is not `usize`.
+priv fn Q.tc_check_array_len(mut q: Q, d: Doc, mut c: Tc, a: u64, b: u64) needs { Stop } {
+    if b <= a + 3 || !is_punct(d.toks[a], LB) || !is_punct(d.toks[b - 1], RB) { return }
+    let depth: i32 = 0
+    let semi: u64 = b
+    for k in (a + 1)..(b - 1) {
+        if is_open(d.toks[k]) { depth += 1 }
+        else if is_close(d.toks[k]) { depth -= 1 }
+        else if depth == 0 && is_punct(d.toks[k], SEMI) { semi = k; break }
+    }
+    if semi >= b || semi + 2 != b - 1 || d.toks[semi + 1].kind != T_IDENT { return }
+    let ti = semi + 1
+    let h = d.toks[ti].h
+    let ct = T_UNK
+    let hit = q.rs_hit(c.file, c.owner, [h], NS_VAL, false)
+    if hit.used == 1 && hit.def == DEF_SYM && q.w.x.sym(hit.r).kind == K_CONST {
+        ct = q.rs.tab.res(q.rs_norm(q.rs_alias(hit.r)))
+    } else {
+        ct = q.rs.tab.res(q.rs_const_ty(c.file, c.owner, h))
+    }
+    if ct != T_UNK && ct != T_USIZE && !q.rs.tab.open(ct) {
+        let got = q.rs_show(ct)
+        c.say(d, ti.to_u32(), "E0308", "mismatched types: expected `usize`, found `$got`")
+    }
+}
+
+/// Comprehensive-only signature checks: ambiguous `T::Item` across multiple bounds, and bare type
+/// name passed to a const generic parameter (`A<N>` when `struct N` shadows `const N`).
+priv fn Q.tc_check_sig_comp(mut q: Q, d: Doc, mut c: Tc, a: u64, b: u64) needs { Stop } {
+    let g = q.rs_gen(Ref { file: c.file, sym: c.owner }).to_u64()
+    let k = a
+    while k < b {
+        if rs_kw(d.toks[k], RS_WHERE) { break }
+        // 1. Ambiguous `T::Item` where `T` is a type parameter with >=2 bounds declaring `type Item`.
+        if k + 2 < b && d.toks[k].kind == T_IDENT && is_punct(d.toks[k + 1], PATHSEP) && d.toks[k + 2].kind == T_IDENT {
+            let prev_ok = k == a || !is_punct(d.toks[k - 1], PATHSEP) && !rs_kw(d.toks[k - 1], RS_AS)
+            if prev_ok && has(q.rs.gens[g].hs, d.toks[k].h) {
+                let th = d.toks[k].h
+                let ah = d.toks[k + 2].h
+                let seen: Vec<Ref> = []
+                for p in q.rs.penv {
+                    let pt = q.rs.tab.at(q.rs.tab.res(p.ty))
+                    if pt.k == R_PARAM && pt.h == th && p.tr.file != NONE {
+                        let tr = p.tr
+                        if !seen.contains(tr) {
+                            let tf = q.w.x.files[tr.file.to_u64()].file
+                            let has_assoc = false
+                            for si in 0..tf.syms.len() {
+                                if tf.syms[si].parent == tr.sym && tf.syms[si].kind == K_ALIAS && tf.syms[si].h == ah { has_assoc = true; break }
+                            }
+                            if has_assoc { seen.push(tr) }
+                        }
+                    }
+                }
+                if seen.len() >= 2 {
+                    c.say(d, (k + 2).to_u32(), "E0223", "ambiguous associated type")
+                }
+            }
+        }
+        // 2. Bare type name `N` passed where a const generic parameter is expected: `A<N>`.
+        if k + 3 < b && d.toks[k].kind == T_IDENT && is_punct(d.toks[k + 1], LT) {
+            let hit = q.rs_hit(c.file, c.owner, [d.toks[k].h], NS_TYPE, false)
+            if hit.used == 1 && hit.def == DEF_SYM && is_type_kind(q.w.x.sym(hit.r).kind) {
+                let ay = q.w.x.sym(hit.r)
+                if ay.tparams.len > 0 {
+                    let src: Vec<u8> = q.w.x.files[hit.r.file.to_u64()].file.bytes(ay.tparams).to_vec()
+                    let ptoks: Vec<Tok> = []
+                    lex(.Rust, src, mut ptoks)
+                    let pn = ptoks.len() - 1
+                    let is_const_param: Vec<bool> = []
+                    let pi: u64 = 0
+                    while pi < pn {
+                        let pe = rs_part_end(ptoks, pi, pn)
+                        if pi < pe && ptoks[pi].kind != T_LIFETIME {
+                            is_const_param.push(rs_kw(ptoks[pi], RS_CONST))
+                        }
+                        pi = pe + 1
+                    }
+                    let gt = past_angles(d.toks, k + 1)
+                    if gt > k + 2 && gt <= b {
+                        let ai: u64 = k + 2
+                        let idx: u64 = 0
+                        while ai + 1 < gt && idx < is_const_param.len() {
+                            let ae = rs_part_end(d.toks, ai, gt - 1)
+                            if is_const_param[idx] && ae == ai + 1 && d.toks[ai].kind == T_IDENT {
+                                let nhit = q.rs_hit(c.file, c.owner, [d.toks[ai].h], NS_TYPE, false)
+                                if nhit.used == 1 && nhit.def == DEF_SYM && is_type_kind(q.w.x.sym(nhit.r).kind) {
+                                    c.say(d, ai.to_u32(), "E0747", "type provided when a constant was expected")
+                                }
+                            }
+                            ai = ae + 1
+                            idx += 1
+                        }
+                    }
+                }
+            }
+        }
+        k += 1
+    }
 }
 
 /// The type written in tokens `[a, b)` of the body, with `_` left to inference.
@@ -2424,14 +2546,39 @@ priv fn Q.tc_closure(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32) -> u32 n
     c.closure = true
     let cap_below = c.capture_below
     let cap_was = c.captured
+    let cap_mut_was = c.cap_mut
     c.capture_below = outer_locals
     c.captured = false
+    c.cap_mut = false
     let at = c.ast.at(n.a).t0
     q.tc_body(d, mut c, n.a, inner, at)
     let did_cap = c.captured
+    let did_mut = c.cap_mut
+    let did_move = false
+    if q.comprehensive && did_cap {
+        let tail = n.a
+        for _i in 0..8 {
+            let tn = c.ast.at(tail)
+            if tn.k == E_PAREN { tail = tn.a; continue }
+            if tn.k == E_BLOCK && tn.n > 0 {
+                let last = c.ast.at(c.ast.kid(tn, tn.n - 1))
+                if last.k == S_EXPR && last.aux == 0 { tail = last.a; continue }
+            }
+            break
+        }
+        if c.ast.at(tail).k == E_PATH && tail.to_u64() < c.uses.len() && c.uses[tail.to_u64()].file == NONE && c.uses[tail.to_u64()].sym != NONE && c.uses[tail.to_u64()].sym < outer_locals {
+            let lty = q.rs.tab.res(c.locals[c.uses[tail.to_u64()].sym.to_u64()].ty)
+            if lty != T_UNK && !q.rs.tab.open(lty) {
+                let copy_tr = q.rs_lang("Copy")
+                if copy_tr.file != NONE && q.rs_select(copy_tr, lty, [], 0).k == 0 { did_move = true }
+            }
+        }
+    }
     c.capture_below = cap_below
     c.captured = cap_was || did_cap
-    if did_cap { q.rs.tab.tys[me.to_u64()].m = 1 }
+    c.cap_mut = cap_mut_was || did_mut
+    let cm: u8 = (if did_cap { 1 } else { 0 }) | (if did_mut { 2 } else { 0 }) | (if did_move { 4 } else { 0 })
+    if cm != 0 { q.rs.tab.tys[me.to_u64()].m = cm }
     if c.div == 1 { c.nevers.push(inner) }
     c.ret = ret
     c.div = div
@@ -2841,6 +2988,10 @@ priv fn Q.tc_opassign(mut q: Q, d: Doc, mut c: Tc, n: RsNode) needs { Stop } {
     let b = q.rs.tab.res(b0)
     if !rs_place(c.ast, n.a, false, 0) { c.say(d, n.t0, "E0067", "invalid left-hand side of assignment"); return }
     if c.ast.at(rs_unparen(c.ast, n.a)).k != E_PATH { c.write(n.a, n.t0, 0, true) }
+    else if c.capture_below != NONE {
+        let r = rs_unparen(c.ast, n.a)
+        if r.to_u64() < c.uses.len() && c.uses[r.to_u64()].file == NONE && c.uses[r.to_u64()].sym != NONE && c.uses[r.to_u64()].sym < c.capture_below { c.cap_mut = true }
+    }
     let u = c.uses[n.a.to_u64()]
     if c.ast.at(n.a).k == E_PATH && u.file == NONE && u.sym != NONE && !c.locals[u.sym.to_u64()].mut_ && (ak == R_INT || ak == R_IVAR || ak == R_FLOAT || ak == R_FVAR) { let nm = d.tok_text(n.t0.to_u64()); c.say(d, n.t0, "immutable", "cannot assign twice to '$nm': declare it 'mut'") }
     let _ = q.tc_op(d, mut c, n, a, b, false, shift, true)
