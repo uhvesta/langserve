@@ -8,6 +8,47 @@ namespace app
 /// 15 minutes idle timeout in nanoseconds.
 const DAEMON_IDLE_NS: u64 = 900_000_000_000
 
+/// Maximum client retry iterations when waiting for a newly-spawned daemon to bind its socket.
+pub const DAEMON_CONNECT_MAX_TRIES: u64 = 500
+
+/// Sleep duration (ms) between client connect retries (500 * 20 ms = 10 s connect budget).
+pub const DAEMON_CONNECT_STEP_MS: u64 = 20
+
+/// Age threshold (ns) after which a client spawn lock directory is treated as stale (15 s).
+pub const DAEMON_SPAWN_LOCK_STALE_NS: u64 = 15_000_000_000
+
+/// Age threshold (ns) after which a daemon bind lock directory is treated as stale (10 s).
+pub const DAEMON_BIND_LOCK_STALE_NS: u64 = 10_000_000_000
+
+/// Lock directory path used to serialize concurrent client daemon spawns for `sock`.
+pub fn daemon_spawn_lock_path(sock: str) -> str { "$sock.spawn.lock" }
+
+/// Lock directory path used to serialize concurrent `serve_daemon` bind attempts for `sock`.
+pub fn daemon_bind_lock_path(sock: str) -> str { "$sock.bind.lock" }
+
+/// Returns true if a lock directory with modification time `lock_mtime_ns` is older than
+/// `stale_after_ns` relative to `now_ns`. Returns false on zero/negative mtime or clock skew.
+pub fn daemon_lock_is_stale(lock_mtime_ns: i64, now_ns: i64, stale_after_ns: u64) -> bool {
+    if lock_mtime_ns <= 0 || now_ns <= lock_mtime_ns { return false }
+    (now_ns - lock_mtime_ns).to_u64() >= stale_after_ns
+}
+
+/// Decision made by `daemon_request` on how to obtain a connection to the daemon.
+@derive(Eq)
+pub enum DaemonSpawnAction {
+    UseExisting,
+    StopNotRunning,
+    SpawnAndConnect,
+    WaitForExistingSpawn,
+}
+
+/// Pure decision helper for client daemon connection/spawn coordination.
+pub fn daemon_decide_spawn(cmd: str, connected: bool, acquired_lock: bool) -> DaemonSpawnAction {
+    if connected { return .UseExisting }
+    if cmd == "stop" { return .StopNotRunning }
+    if acquired_lock { .SpawnAndConnect } else { .WaitForExistingSpawn }
+}
+
 /// Maps a daemon command name to the underlying `Tools.call` tool name.
 pub fn daemon_tool_name(cmd: str) -> Option<str> {
     match cmd {
@@ -237,13 +278,73 @@ fn read_all_fd(fd: std.os.Fd) -> str needs { std.sys.Net } {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
+fn daemon_try_acquire_lock(lock_path: str, stale_after_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let dir = langserve.dir_of(lock_path)
+    if dir != "" { let _ = try std.sys.Fs.make_dir_all(dir) }
+    if (try std.sys.Fs.create_dir(lock_path)).is_ok() { return true }
+    if (try std.sys.Fs.stat(lock_path)).ok() is .Some(st) {
+        let now_ns = std.sys.Clock.wall().ns
+        if daemon_lock_is_stale(st.modified.ns, now_ns, stale_after_ns) {
+            let _ = try std.sys.Fs.remove_tree(lock_path)
+            return (try std.sys.Fs.create_dir(lock_path)).is_ok()
+        }
+    }
+    false
+}
+
+fn daemon_release_lock(lock_path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(lock_path)
+}
+
 /// Runs the warm background daemon for `root`, listening on a Unix domain socket.
+///
+/// Binds and listens on the Unix socket immediately BEFORE loading the workspace so clients
+/// connect without timing out and wait for the single loading daemon instead of falling back
+/// to duplicate direct runs or spawning duplicate daemons.
 pub fn serve_daemon(root: str, mode: langserve.Mode, conf: adapters.Config, program: u64, comprehensive: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     std.sys.Process.ignore_sigpipe()
     let sock = daemon_live_socket_path(root, mode, comprehensive)
     let dir = langserve.dir_of(sock)
     if dir != "" { let _ = try std.sys.Fs.make_dir_all(dir) }
+
+    // Serialize socket bind so concurrent daemon startups cannot clobber a live daemon's socket.
+    let bind_lock = daemon_bind_lock_path(sock)
+    let bind_locked = false
+    let lock_tries: u64 = 0
+    while lock_tries < 100 {
+        if daemon_try_acquire_lock(bind_lock, DAEMON_BIND_LOCK_STALE_NS) {
+            bind_locked = true
+            break
+        }
+        // If another daemon finished binding while we waited, exit cleanly.
+        if (try std.sys.Unix.connect(sock)) is .Ok(existing) {
+            std.sys.Net.close_quiet(move existing)
+            return 0
+        }
+        lock_tries += 1
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+
+    // Never replace a live daemon already listening on `sock`.
+    if (try std.sys.Unix.connect(sock)) is .Ok(existing) {
+        std.sys.Net.close_quiet(move existing)
+        if bind_locked { daemon_release_lock(bind_lock) }
+        return 0
+    }
     let _ = try std.sys.Fs.remove(sock)
+
+    // Bind and listen BEFORE loading the workspace so incoming clients queue in the kernel
+    // backlog and wait for this single daemon to finish loading.
+    let listener = match try std.sys.Unix.listen(sock, 64) {
+        .Ok(fd) => fd
+        .Err(_) => {
+            if bind_locked { daemon_release_lock(bind_lock) }
+            std.sys.Stdio.eprintln("langserve daemon: failed to listen on $sock")
+            return 1
+        }
+    }
+    if bind_locked { daemon_release_lock(bind_lock) }
+    let listen_raw = listener.borrow().raw_fd()
 
     let t = Tools.open(root, mode, conf, program, false)
     t.ws.comprehensive = comprehensive
@@ -251,12 +352,6 @@ pub fn serve_daemon(root: str, mode: langserve.Mode, conf: adapters.Config, prog
     t.auto_sync = true
     if t.cache { let _ = t.ws.save() }
     let toml_stamp = daemon_config_stamp(root)
-
-    let listener = match try std.sys.Unix.listen(sock, 16) {
-        .Ok(fd) => fd
-        .Err(_) => { std.sys.Stdio.eprintln("langserve daemon: failed to listen on $sock"); return 1 }
-    }
-    let listen_raw = listener.borrow().raw_fd()
 
     let poll = match try std.sys.Poll.open() {
         .Ok(p) => p
@@ -324,9 +419,9 @@ fn spawn_daemon(root: str, mode: langserve.Mode, comprehensive: bool) needs { st
 
 fn connect_with_retry(sock: str) -> Option<std.os.Fd> needs { std.sys.Host } {
     let tries: u64 = 0
-    while tries < 250 {
+    while tries < DAEMON_CONNECT_MAX_TRIES {
         tries += 1
-        std.sys.Clock.sleep(std.time.millis(20))
+        std.sys.Clock.sleep(std.time.millis(DAEMON_CONNECT_STEP_MS))
         if (try std.sys.Unix.connect(sock)) is .Ok(f) { return .Some(move f) }
     }
     .None
@@ -339,11 +434,50 @@ pub fn daemon_request(root: str, mode: langserve.Mode, comprehensive: bool, cmd:
     let fd = match move conn {
         .Ok(f) => f
         .Err(_) => {
-            if cmd == "stop" { return .Some((true, "not running")) }
-            spawn_daemon(root, mode, comprehensive)
-            match connect_with_retry(sock) {
-                .Some(f) => f
-                .None => return .None
+            if daemon_decide_spawn(cmd, false, false) is .StopNotRunning {
+                return .Some((true, "not running"))
+            }
+            let spawn_lock = daemon_spawn_lock_path(sock)
+            let acquired = daemon_try_acquire_lock(spawn_lock, DAEMON_SPAWN_LOCK_STALE_NS)
+            match daemon_decide_spawn(cmd, false, acquired) {
+                .SpawnAndConnect => {
+                    // Re-check socket inside the lock in case a daemon just bound.
+                    let connected = match try std.sys.Unix.connect(sock) {
+                        .Ok(f) => .Some(move f)
+                        .Err(_) => {
+                            spawn_daemon(root, mode, comprehensive)
+                            connect_with_retry(sock)
+                        }
+                    }
+                    daemon_release_lock(spawn_lock)
+                    match move connected {
+                        .Some(f) => f
+                        .None => return .None
+                    }
+                }
+                .WaitForExistingSpawn => {
+                    // Another client is already spawning the daemon; wait for it to bind.
+                    match connect_with_retry(sock) {
+                        .Some(f) => f
+                        .None => {
+                            // Fallback if the original spawner died before starting the daemon.
+                            if !daemon_try_acquire_lock(spawn_lock, DAEMON_SPAWN_LOCK_STALE_NS) { return .None }
+                            let connected = match try std.sys.Unix.connect(sock) {
+                                .Ok(f) => .Some(move f)
+                                .Err(_) => {
+                                    spawn_daemon(root, mode, comprehensive)
+                                    connect_with_retry(sock)
+                                }
+                            }
+                            daemon_release_lock(spawn_lock)
+                            match move connected {
+                                .Some(f) => f
+                                .None => return .None
+                            }
+                        }
+                    }
+                }
+                _ => return .None
             }
         }
     }
