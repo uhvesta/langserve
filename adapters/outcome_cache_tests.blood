@@ -1,0 +1,124 @@
+namespace adapters
+
+test "outcome_cache: roundtrip encode/decode, corruption rejection, and key sensitivity" {
+    let o = Outcome {
+        status: langserve.Status { adapter: "cargo", dir: "/ws", ok: true, detail: "3 crates" },
+        mods: [
+            langserve.Module {
+                lang: .Rust,
+                name: "app",
+                dir: "/ws/app",
+                root: "/ws/app/src/lib.rs",
+                version: "0.1.0",
+                edition: 2021,
+                out: "/ws/target/out",
+                external: false,
+                sure: true,
+                deps: [langserve.Alias { name: "dep", to: "dep_crate" }],
+            },
+        ],
+        classpath: ["/a.jar"],
+        processor_path: ["/ap.jar"],
+        javac_opts: ["--release", "21"],
+        problems: [langserve.Problem { path: "/ws/a.rs", at: 10, end: 20, sev: langserve.D_WARN, msg: "unused" }],
+        sure: 8,
+        owns: 8,
+        go_tags: ["linux"],
+    }
+    let enc = outcome_encode(o)
+    let dec = outcome_decode(enc.view_of())
+    assert dec is .Some(got)
+        && got.status.adapter == "cargo"
+        && got.status.ok
+        && got.mods.len() == 1
+        && got.mods[0].name == "app"
+        && got.mods[0].deps.len() == 1
+        && got.mods[0].deps[0].to == "dep_crate"
+        && got.classpath.len() == 1
+        && got.javac_opts.len() == 2
+        && got.problems.len() == 1
+        && got.go_tags.len() == 1
+
+    // Bit-flip corruption and truncation must be rejected.
+    let bad = enc.clone()
+    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 0xff
+    assert outcome_decode(bad.view_of()) is .None
+    assert outcome_decode(enc[0..10]) is .None
+
+    // Key sensitivity: order-independent, sensitive to diagnose, mtime, and env vars.
+    let k1 = outcome_cache_key("cargo", "/ws", false, true, [("/ws/Cargo.toml", 100, 1000), ("/ws/Cargo.lock", 200, 2000)], [("RUSTFLAGS", "-Copt-level=2")])
+    let k2 = outcome_cache_key("cargo", "/ws", false, true, [("/ws/Cargo.lock", 200, 2000), ("/ws/Cargo.toml", 100, 1000)], [("RUSTFLAGS", "-Copt-level=2")])
+    assert k1 == k2 && k1.len() == 16
+    assert k1 != outcome_cache_key("cargo", "/ws", true, true, [("/ws/Cargo.toml", 100, 1000), ("/ws/Cargo.lock", 200, 2000)], [("RUSTFLAGS", "-Copt-level=2")])
+    assert k1 != outcome_cache_key("cargo", "/ws", false, true, [("/ws/Cargo.toml", 100, 1001), ("/ws/Cargo.lock", 200, 2000)], [("RUSTFLAGS", "-Copt-level=2")])
+    assert k1 != outcome_cache_key("cargo", "/ws", false, true, [("/ws/Cargo.toml", 100, 1000), ("/ws/Cargo.lock", 200, 2000)], [("RUSTFLAGS", "-Copt-level=3")])
+}
+
+test "run: reconcile_bazel_precedence gives Bazel precedence while keeping non-Bazel subdirs" {
+    let bzl = Outcome {
+        status: langserve.Status { adapter: "bazel", dir: "/ws", ok: true, detail: "2 targets" },
+        mods: [
+            langserve.Module { lang: .Rust, name: "a", dir: "/ws/crate_a", root: "/ws/crate_a/src/lib.rs" },
+            langserve.Module { lang: .Go, name: "ex.com/a", dir: "/ws/pkg_a" },
+        ],
+    }
+    let cargo = Outcome {
+        status: langserve.Status { adapter: "cargo", dir: "/ws", ok: true, detail: "2 crates" },
+        mods: [
+            langserve.Module { lang: .Rust, name: "a", dir: "/ws/crate_a", root: "/ws/crate_a/src/lib.rs" },
+            langserve.Module { lang: .Rust, name: "cli", dir: "/ws/tools/cli", root: "/ws/tools/cli/src/main.rs" },
+        ],
+    }
+    let go = Outcome {
+        status: langserve.Status { adapter: "go", dir: "/ws", ok: true, detail: "2 pkgs" },
+        mods: [
+            langserve.Module { lang: .Go, name: "ex.com/a", dir: "/ws/pkg_a" },
+            langserve.Module { lang: .Go, name: "ex.com/extra", dir: "/ws/cmd/extra" },
+        ],
+    }
+    let outs: Vec<Outcome> = [move bzl, move cargo, move go]
+    reconcile_bazel_precedence(mut outs)
+    assert outs[0].mods.len() == 2
+    assert outs[1].mods.len() == 1 && outs[1].mods[0].name == "cli"
+    assert outs[2].mods.len() == 1 && outs[2].mods[0].name == "ex.com/extra"
+}
+
+test "run: bazel_owned_manifests tracks direct and transitive go.work and Cargo.toml workspace members" {
+    let manifests: Vec<str> = [
+        "/ws/MODULE.bazel",
+        "/ws/go.work",
+        "/ws/a/go.mod",
+        "/ws/standalone/go.mod",
+        "/ws/Cargo.toml",
+        "/ws/crates/core/Cargo.toml",
+        "/ws/tools/cli/Cargo.toml",
+    ]
+    let texts: Map<str, str> = Map.new()
+    texts.insert("/ws/MODULE.bazel", "go_deps.from_file(go_work = \"//:go.work\")\ncrate.from_cargo(manifests = [\"//:Cargo.toml\"])\n")
+    texts.insert("/ws/go.work", "go 1.24\nuse (\n    ./a\n)\n")
+    texts.insert("/ws/Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n")
+    let owned = bazel_owned_manifests("/ws", manifests, texts)
+    assert owned.contains_str("/ws/go.work")
+    assert owned.contains_str("/ws/a/go.mod")
+    assert !owned.contains_str("/ws/standalone/go.mod")
+    assert owned.contains_str("/ws/Cargo.toml")
+    assert owned.contains_str("/ws/crates/core/Cargo.toml")
+    assert !owned.contains_str("/ws/tools/cli/Cargo.toml")
+}
+
+test "advice: python, cargo, and run missing-context advice formatting" {
+    let py_msg = py_missing_context_fault("no Python interpreter found", "/ws")
+    assert py_msg.contains("uv sync") && py_msg.contains("/ws")
+
+    let cg_auth = cargo_missing_context_advice("error: failed to authenticate: 401 Unauthorized", "crates/api")
+    assert cg_auth is .Some(m) && m.contains("cargo fetch") && m.contains("crates/api")
+    assert cargo_missing_context_advice("error[E0308]: mismatched types", "crates/api") is .None
+
+    let go_out = Outcome { status: langserve.Status { adapter: "go", dir: "/ws", ok: false, detail: "403 Forbidden fetching private repo" } }
+    enrich_missing_context_outcome(mut go_out)
+    assert go_out.status.detail.contains("go mod download") && go_out.status.detail.contains("GOPRIVATE")
+
+    let mvn_out = Outcome { status: langserve.Status { adapter: "maven", dir: "/ws", ok: false, detail: "401 Unauthorized from private registry" } }
+    enrich_missing_context_outcome(mut mvn_out)
+    assert mvn_out.status.detail.contains("settings.xml")
+}

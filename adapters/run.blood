@@ -21,7 +21,73 @@ pub fn run_all(ask: Ask, conf: Config) -> Vec<Outcome> needs { std.sys.Process, 
         if move r is .Ok(n) { if move n is .Built(o) { keep(mut out, o) } } else { break () }
     }
     std.sync.Channel.release(move ch)
+    reconcile_bazel_precedence_with(mut out, conf.bazel.prefer)
     out
+}
+
+/// When both Bazel and native adapters (`cargo`, `go`, `maven`, `gradle`, `python`) return
+/// outcomes, give Bazel precedence for directories/roots owned by Bazel so mixed repos never
+/// produce duplicate module definitions, while native adapters still cover non-Bazel subdirs.
+pub fn reconcile_bazel_precedence(mut outs: Vec<Outcome>) {
+    reconcile_bazel_precedence_with(mut outs, "auto")
+}
+
+/// Precedence reconciliation respecting `[bazel] prefer = "auto" | "bazel" | "native"`.
+pub fn reconcile_bazel_precedence_with(mut outs: Vec<Outcome>, prefer: str) {
+    let win_dirs: Set<str> = Set.new()
+    let win_roots: Set<str> = Set.new()
+    let native_wins = prefer == "native"
+    for o in outs {
+        let is_winner = if native_wins { o.status.adapter != "bazel" } else { o.status.adapter == "bazel" }
+        if !is_winner { continue }
+        for m in o.mods {
+            if m.dir != "" { win_dirs.insert("${m.lang.id()}\t${langserve.normal(m.dir)}") }
+            if m.root != "" { win_roots.insert("${m.lang.id()}\t${langserve.normal(m.root)}") }
+        }
+    }
+    if win_dirs.len() == 0 && win_roots.len() == 0 { return }
+    for i in 0..outs.len() {
+        let is_winner = if native_wins { outs[i].status.adapter != "bazel" } else { outs[i].status.adapter == "bazel" }
+        if is_winner { continue }
+        let kept: Vec<langserve.Module> = []
+        for m in outs[i].mods {
+            let dk = "${m.lang.id()}\t${langserve.normal(m.dir)}"
+            let rk = "${m.lang.id()}\t${langserve.normal(m.root)}"
+            if m.dir != "" && win_dirs.contains_str(dk) || m.root != "" && win_roots.contains_str(rk) { continue }
+            kept.push(m.clone())
+        }
+        outs[i].mods = kept
+    }
+}
+
+/// Maps an adapter name to its primary language for missing-context user advice.
+priv fn adapter_primary_lang(adapter: str) -> Option<langserve.Lang> {
+    match adapter {
+        "python" => .Some(.Python),
+        "cargo" => .Some(.Rust),
+        "go" => .Some(.Go),
+        "maven" => .Some(.Java),
+        "gradle" => .Some(.Java),
+        "bazel" => .Some(.Starlark),
+        _ => .None,
+    }
+}
+
+/// Enriches a failing outcome's status detail with a single actionable instruction when a 1%
+/// missing-context error (private registry auth, missing venv, or custom codegen) is detected.
+pub fn enrich_missing_context_outcome(mut o: Outcome) {
+    if o.status.ok { return }
+    let d = o.status.detail
+    if d.contains("langserve.toml") || d.contains("uv sync") || d.contains("cargo fetch") || d.contains("go mod download") || d.contains("settings.xml") {
+        return
+    }
+    let needs_advice = d.contains("401") || d.contains("403") || d.contains("Unauthorized") || d.contains("Forbidden")
+        || d.contains("authentication") || d.contains("credentials") || d.contains("GOPRIVATE")
+        || d.contains("private registry") || d.contains("could not fetch")
+    if !needs_advice { return }
+    let Some(lang) = adapter_primary_lang(o.status.adapter) else { return }
+    let adv = format_missing_context_advice(lang, d, o.status.dir)
+    o.status.detail = if d == "" { adv } else { "$d; $adv" }
 }
 
 /// Adds an outcome, in place of an earlier one of the same adapter and directory.
@@ -37,15 +103,163 @@ pub fn run_each(ask: Ask, conf: Config, ch: std.sync.Channel<News>) needs { std.
     let off: Vec<str> = conf.disable.clone()
     for i in 0..conf.builds.len() { for d in custom_dirs(conf.builds[i], ask.root, ask.manifests) { jobs.push((0, i, d.clone())); for r in conf.builds[i].replaces { off.push(r.clone()) } } }
     let names = builtin()
-    for i in 0..names.len() { if !off.contains(names[i]) && applies(names[i], ask) { jobs.push((1, i, ask.root.clone())) } }
+    let bzl_owned = if conf.bazel.prefer != "native" && applies("bazel", ask) { bazel_owned_manifests_fs(ask.root, ask.manifests) } else { Set.new() }
+    for i in 0..names.len() {
+        if off.contains(names[i]) { continue }
+        let sub_ask = if names[i] == "bazel" || bzl_owned.len() == 0 { ask.clone() } else { filter_ask_manifests(ask, bzl_owned) }
+        if applies(names[i], sub_ask) { jobs.push((1, i, ask.root.clone())) }
+    }
     // Workers see a copy of the environment.
     let vars = std.sys.Env.snapshot()
     let _: Vec<()> = std.tasks.par_map_dynamic(jobs.view_of(), 1, { j =>
-        let o = if j.0 == 0 { run_custom(conf.builds[j.1], j.2) } else { with_env(vars, builtin()[j.1], ask) }
+        let sub_ask = if j.0 == 0 || builtin()[j.1] == "bazel" || bzl_owned.len() == 0 { ask.clone() } else { filter_ask_manifests(ask, bzl_owned) }
+        let o = if j.0 == 0 { run_custom(conf.builds[j.1], j.2) } else { with_env_conf(vars, builtin()[j.1], sub_ask, conf) }
         place(mut o.problems)
+        enrich_missing_context_outcome(mut o)
         o.status.detail = one_line(o.status.detail)
         let _ = ch.send(.Built(o))
     })
+}
+
+priv fn filter_ask_manifests(ask: Ask, owned: Set<str>) -> Ask {
+    let ms: Vec<str> = []
+    for m in ask.manifests {
+        if !owned.contains_str(langserve.normal(m)) { ms.push(m.clone()) }
+    }
+    let out = ask.clone()
+    out.manifests = ms
+    out
+}
+
+/// Extracts Bazel label strings like `"//:go.mod"` or `"//sub:Cargo.toml"` from `MODULE.bazel` / `WORKSPACE` text
+/// and resolves them to normalized paths under `ws_dir`.
+priv fn bazel_direct_refs(ws_dir: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == '"' || c == '\'' {
+            let q = c
+            let s = i + 1
+            i = s
+            while i < n && text.byte(i) != q && text.byte(i) != '\n' { i += 1 }
+            if i < n && text.byte(i) == q {
+                let lit = text[s..i].clone()
+                if lit.starts_with("//") {
+                    let rest = lit[2..].clone()
+                    let rel = if rest.starts_with(":") { rest[1..].clone() } else { rest.replace(":", "/") }
+                    let base = langserve.base_of(rel)
+                    if base == "go.mod" || base == "go.work" || base == "Cargo.toml" || base == "requirements.txt" || base == "pyproject.toml" || base == "pom.xml" || base == "build.gradle" || base == "build.gradle.kts" {
+                        let full = langserve.normal("$ws_dir/$rel")
+                        if !out.contains(full) { out.push(full) }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Extracts `use` directories from a `go.work` file and maps each to `<dir>/go.mod`.
+priv fn gowork_member_mods(work_dir: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_block = false
+    for raw in std.text.split(text, "\n") {
+        let l = raw.trim()
+        let ci = std.text.find(l, "//") ?? l.len()
+        l = l[0..ci].trim()
+        if l == "" { continue }
+        if l.starts_with("use (") || l == "use(" { in_block = true; continue }
+        if in_block {
+            if l.starts_with(")") { in_block = false; continue }
+            let d = l.replace("\"", "").trim()
+            if d != "" { out.push(langserve.normal("${langserve.join_path(work_dir, d)}/go.mod")) }
+        } else if l.starts_with("use ") {
+            let d = l[4..].trim().replace("\"", "")
+            if d != "" { out.push(langserve.normal("${langserve.join_path(work_dir, d)}/go.mod")) }
+        }
+    }
+    out
+}
+
+/// Extracts `[workspace] members` from a `Cargo.toml` and matches against `manifests` (including `dir/*` globs).
+priv fn cargo_workspace_members(cargo_dir: str, text: str, manifests: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc: Option<toml.Value> = try toml.parse(text)
+    let Some(v) = move doc else { return out }
+    let Some(ws) = v.get("workspace") else { return out }
+    let Some(ms) = ws.get("members") else { return out }
+    if ms is .Array(xs) {
+        for x in xs {
+            if x is .Str(pat) {
+                if pat.ends_with("/*") {
+                    let prefix = "${langserve.normal(langserve.join_path(cargo_dir, pat[0..pat.len() - 2].clone()))}/"
+                    for m in manifests {
+                        let nm = langserve.normal(m)
+                        if langserve.base_of(nm) == "Cargo.toml" && nm.starts_with(prefix) {
+                            if !out.contains(nm) { out.push(nm) }
+                        }
+                    }
+                } else {
+                    let full = langserve.normal("${langserve.join_path(cargo_dir, pat)}/Cargo.toml")
+                    if !out.contains(full) { out.push(full) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Computes the set of native manifests owned directly or transitively by Bazel
+/// (`MODULE.bazel`/`WORKSPACE` -> `go.work`/`Cargo.toml` -> workspace members).
+pub fn bazel_owned_manifests(root: str, manifests: Vec<str>, texts: Map<str, str>) -> Set<str> {
+    let owned: Set<str> = Set.new()
+    let queue: Vec<str> = []
+    for m in manifests {
+        let b = langserve.base_of(m)
+        if b == "MODULE.bazel" || b == "WORKSPACE" || b == "WORKSPACE.bazel" {
+            let nm = langserve.normal(m)
+            if texts.lookup_str(nm) is .Some(t) {
+                let ws_dir = langserve.dir_of(nm)
+                for r in bazel_direct_refs(ws_dir, t) {
+                    if owned.insert(r.clone()) { queue.push(r.clone()) }
+                }
+            }
+        }
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur = queue[qi].clone()
+        qi += 1
+        let base = langserve.base_of(cur)
+        let Some(t) = texts.lookup_str(cur) else { continue }
+        let dir = langserve.dir_of(cur)
+        if base == "go.work" {
+            for gm in gowork_member_mods(dir, t) {
+                if owned.insert(gm.clone()) { queue.push(gm.clone()) }
+            }
+        } else if base == "Cargo.toml" {
+            for cm in cargo_workspace_members(dir, t, manifests) {
+                if owned.insert(cm.clone()) { queue.push(cm.clone()) }
+            }
+        }
+    }
+    owned
+}
+
+priv fn bazel_owned_manifests_fs(root: str, manifests: Vec<str>) -> Set<str> needs { std.sys.Fs } {
+    let texts: Map<str, str> = Map.new()
+    for m in manifests {
+        let b = langserve.base_of(m)
+        if b == "MODULE.bazel" || b == "WORKSPACE" || b == "WORKSPACE.bazel" || b == "go.work" || b == "Cargo.toml" {
+            if (try std.sys.Fs.read(m)).ok() is .Some(raw) {
+                texts.insert(langserve.normal(m), std.text.from_utf8_lossy(raw))
+            }
+        }
+    }
+    bazel_owned_manifests(root, manifests, texts)
 }
 
 /// Names of the adapters that come with langserve.
@@ -72,19 +286,30 @@ priv fn applies(name: str, ask: Ask) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn run_builtin(name: str, ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
-    match name {
+priv fn run_builtin_conf(name: str, ask: Ask, conf: Config) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+    let use_cache = !(name == "bazel" && (conf.bazel.targets.len() > 0 || conf.bazel.extra_aspects.len() > 0))
+    let cache_ask = if name == "gradle" {
+        let ga = ask.clone()
+        ga.manifests = gradle_cache_manifests_fs(ask.root, ask.manifests)
+        ga
+    } else { ask.clone() }
+    if use_cache {
+        if outcome_cache_load(name, cache_ask) is .Some(cached) { return cached }
+    }
+    let o = match name {
         "maven" => run_maven(ask),
         "gradle" => run_gradle(ask),
-        "bazel" => run_bazel(ask),
+        "bazel" => run_bazel_conf(ask, conf.bazel),
         "cargo" => run_cargo(ask),
         "go" => run_go(ask),
         "python" => run_python(ask),
         "gha" => run_gha(ask),
         _ => Outcome { status: langserve.Status { adapter: name.clone(), dir: ask.root.clone(), ok: false, detail: "no such adapter" } },
     }
+    if use_cache { outcome_cache_save(name, cache_ask, o) }
+    o
 }
 
-priv fn with_env(vars: std.sys.EnvMap, name: str, ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
-    provide { std.sys.Env.Fixed(vars.clone()) } { run_builtin(name, ask) }
+priv fn with_env_conf(vars: std.sys.EnvMap, name: str, ask: Ask, conf: Config) -> Outcome needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    provide { std.sys.Env.Fixed(vars.clone()) } { run_builtin_conf(name, ask, conf) }
 }

@@ -477,6 +477,37 @@ pub fn bep_read_binary(mut b: Bep, buf: [u8], mut out: Vec<str>) -> u64 {
     pos
 }
 
+/// Appends a new byte chunk to `tail`, decodes all complete length-delimited binary protobuf
+/// `BuildEvent` frames into `b` / `out`, and keeps any incomplete trailing frame in `tail`.
+/// Returns the number of bytes consumed from the combined buffer.
+pub fn bep_read_binary_chunk(mut b: Bep, mut tail: Vec<u8>, chunk: [u8], mut out: Vec<str>) -> u64 {
+    if chunk.len > 0 { tail.push_bytes(chunk) }
+    let consumed = bep_read_binary(mut b, tail.view_of(), mut out)
+    if consumed > 0 {
+        let rest: Vec<u8> = []
+        rest.push_bytes(tail[consumed..])
+        tail = rest
+    }
+    consumed
+}
+
+/// Incrementally tails a `--build_event_binary_file` at `path` from byte `offset`, decoding any
+/// newly written complete `BuildEvent` frames into `b` / `out` and keeping partial frames in `tail`.
+/// Returns the updated file byte offset.
+pub fn bep_read_binary_from(path: str, offset: u64, mut b: Bep, mut tail: Vec<u8>, mut out: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return offset
+    let at = offset
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let n: u64 = std.sys.Fs.read_at(fd, at, 1048576, mut buf) ?? 0
+        if n == 0 { break }
+        at += n
+        let _ = bep_read_binary_chunk(mut b, mut tail, buf.view_of(), mut out)
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    at
+}
+
 struct Link { from: u64, name: str, root: str }
 
 /// Resolved Java debug classpath and source roots from a build system adapter.
@@ -928,16 +959,33 @@ fn plain_text(s: str) -> str {
 
 fn bazel_status(dir: str, ok: bool, detail: str) -> langserve.Status { langserve.Status { adapter: "bazel", dir: dir.clone(), ok, detail: detail.clone() } }
 
+/// Computes the `--aspects=...` flags and target patterns for a Bazel run given `[bazel]` config.
+pub fn bazel_aspect_args(base_aspect: str, bconf: BazelConf) -> (Vec<str>, Vec<str>) {
+    let aspect_flags: Vec<str> = ["--aspects=$base_aspect"]
+    for ea in bconf.extra_aspects {
+        let t = ea.trim()
+        if t != "" { aspect_flags.push("--aspects=$t") }
+    }
+    let targets: Vec<str> = if bconf.targets.len() > 0 { bconf.targets.clone() } else { ["//..."] }
+    (aspect_flags, targets)
+}
+
 /// Runs Bazel in every outermost workspace under the root.
-pub fn run_bazel(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } { run_bazel_live(ask, { _o => }) }
+pub fn run_bazel(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } { run_bazel_live_conf(ask, BazelConf {}, { _o => }) }
+
+/// Runs Bazel with `[bazel]` configuration overrides.
+pub fn run_bazel_conf(ask: Ask, bconf: BazelConf) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } { run_bazel_live_conf(ask, bconf, { _o => }) }
 
 /// The same, handing what is known so far to `step` whenever more targets are done.
-pub fn run_bazel_live(ask: Ask, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn run_bazel_live(ask: Ask, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } { run_bazel_live_conf(ask, BazelConf {}, step) }
+
+/// `run_bazel_live` with `[bazel]` configuration overrides.
+pub fn run_bazel_live_conf(ask: Ask, bconf: BazelConf, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let ds = outer_workspaces(ask.manifests)
     let all = Outcome { status: bazel_status(if ds.len() == 1 { ds[0] } else { ask.root }, true, "") }
     let said: Vec<str> = []
     for d in ds {
-        let Outcome { status, mods, classpath, processor_path, javac_opts, problems, .. } = one_workspace(d, ask, step)
+        let Outcome { status, mods, classpath, processor_path, javac_opts, problems, .. } = one_workspace(d, ask, bconf, step)
         if !status.ok { all.status.ok = false }
         said.push(if ds.len() == 1 { status.detail } else { "${langserve.base_of(d)}: ${status.detail}" })
         for m in move mods { all.mods.push(m) }
@@ -960,22 +1008,22 @@ pub fn bazel_java_debug_info(dir: str, program: str, only: str, offline: bool, t
     if t.major == 0 { return .None }
     let mods = (std.sys.Fs.exists("$dir/MODULE.bazel") ?? false) && t.major >= 7
     let all_targets: Vec<str> = ["//..."]
-    let (_, bad, facts) = aspect_run(dir, ask, p, t, mods, true, "langserve_java_info,langserve_java_deps", all_targets, { _o => })
+    let (_, bad, facts) = aspect_run(dir, ask, p, t, mods, true, "langserve_java_info,langserve_java_deps", all_targets, [], { _o => })
     if bad {
-        let (_, _, f2) = aspect_run(dir, ask, p, t, mods, false, "langserve_java_info,langserve_java_deps", all_targets, { _o => })
+        let (_, _, f2) = aspect_run(dir, ask, p, t, mods, false, "langserve_java_info,langserve_java_deps", all_targets, [], { _o => })
         facts = f2
     }
     let info = facts.java_debug_info(program, only)
     if info.target != "" && facts.target_needs_build(info.target) {
         let one: Vec<str> = [info.target.clone()]
-        let (_, _, built_facts) = aspect_run(dir, ask, p, t, mods, !bad, "langserve_java_info,default", one, { _o => })
+        let (_, _, built_facts) = aspect_run(dir, ask, p, t, mods, !bad, "langserve_java_info,default", one, [], { _o => })
         let info2 = built_facts.java_debug_info(program, only)
         if info2.classpath.len() > 0 || info2.source_paths.len() > 0 { return .Some(info2) }
     }
     if info.classpath.len() > 0 || info.source_paths.len() > 0 { .Some(info) } else { .None }
 }
 
-fn one_workspace(dir: str, ask: Ask, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn one_workspace(dir: str, ask: Ask, bconf: BazelConf, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let (p, need) = complete_registry(dir, ask)
     // Workspaces nested in this one have module graphs of their own.
     if !ask.offline { for m in ask.manifests { let d = langserve.dir_of(m); if langserve.base_of(m) == "MODULE.bazel" && d != dir && langserve.under(d, dir) { let _ = complete_registry(d, ask) } } }
@@ -983,23 +1031,47 @@ fn one_workspace(dir: str, ask: Ask, step: |Outcome|) -> Outcome needs { std.sys
     let t = find_bazel(dir, ask.timeout_ns)
     if t.major == 0 { return Outcome { status: bazel_status(dir, false, "${t.why}, so targets were not analysed$lack") } }
     let mods = (std.sys.Fs.exists("$dir/MODULE.bazel") ?? false) && t.major >= 7
-    let (o, bad) = aspect_build(dir, ask, p, t, mods, true, step)
+    let (o, bad) = aspect_build(dir, ask, p, t, mods, true, bconf, step)
     // A rule set may lack what the aspect loads from it: go on with what Bazel has built in.
-    if bad { let (o2, _) = aspect_build(dir, ask, p, t, mods, false, step); o = o2 }
+    if bad { let (o2, _) = aspect_build(dir, ask, p, t, mods, false, bconf, step); o = o2 }
     if lack != "" { o.status.ok = false; o.status.detail = "${o.status.detail}$lack" }
     o
 }
 
+/// Counts `BUILD` / `BUILD.bazel` manifests under `dir` and resolves adaptive Bazel targets
+/// (plus an optional actionable notice for large monorepos > 500 BUILD files).
+pub fn bazel_adaptive_scope(dir: str, manifests: Vec<str>, bconf: BazelConf) -> (Vec<str>, Option<str>) {
+    let build_count: u64 = 0
+    let active_pkgs: Vec<str> = []
+    let norm_dir = langserve.normal(dir)
+    for m in manifests {
+        let b = langserve.base_of(m)
+        if b != "BUILD" && b != "BUILD.bazel" { continue }
+        let nm = langserve.normal(m)
+        if !langserve.under(nm, norm_dir) { continue }
+        build_count += 1
+        if active_pkgs.len() < 16 {
+            let d = langserve.dir_of(nm)
+            let rel = if d == norm_dir { "" } else if d.starts_with("$norm_dir/") { d[norm_dir.len() + 1..].clone() } else { "" }
+            if rel != "" && !active_pkgs.contains(rel) { active_pkgs.push(rel) }
+        }
+    }
+    adaptive_bazel_targets(build_count, active_pkgs, bconf.targets)
+}
+
 /// One build with the aspect. The flag says that the aspect itself could not be loaded.
-fn aspect_build(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, step: |Outcome|) -> (Outcome, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn aspect_build(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, bconf: BazelConf, step: |Outcome|) -> (Outcome, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let build_files = std.sys.Env.var_non_empty("LANGSERVE_BAZEL_BUILD_FILES") is .Some(_)
     let groups = if ask.diagnose { "default,langserve_facts,langserve_java_deps,langserve_files" } else if build_files { "langserve_facts,langserve_java_deps,langserve_files" } else { "langserve_facts,langserve_java_deps" }
-    let targets: Vec<str> = ["//..."]
-    let (o, bad, _) = aspect_run(dir, ask, p, t, mods, all, groups, targets, step)
+    let (targets, notice) = bazel_adaptive_scope(dir, ask.manifests, bconf)
+    let (o, bad, _) = aspect_run(dir, ask, p, t, mods, all, groups, targets, bconf.extra_aspects, step)
+    if notice is .Some(n) {
+        o.status.detail = if o.status.detail == "" { n } else { "${o.status.detail}; $n" }
+    }
     (o, bad)
 }
 
-fn aspect_run(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, groups: str, targets: Vec<str>, step: |Outcome|) -> (Outcome, bool, Facts) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn aspect_run(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, groups: str, targets: Vec<str>, extra_aspects: Vec<str>, step: |Outcome|) -> (Outcome, bool, Facts) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let home = "${langserve.cache_root()}/bazel"
     let base = "$home/${std.text.fmt_hex_u64(std.hash.wyhash(std.bytes.of_str(dir), 1), 16)}"
     let shared = std.sys.Env.var_non_empty("LANGSERVE_BAZEL_SHARED") is .Some(_)
@@ -1016,6 +1088,10 @@ fn aspect_run(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all
         "--experimental_convenience_symlinks=ignore",
         "--${add}_repository=langserve_aspects=$repo", "--aspects=${at}langserve_aspects//:aspects.bzl%langserve",
         "--output_groups=$groups", bep_flag] { args.push(a.clone()) }
+    for ea in extra_aspects {
+        let s = ea.trim()
+        if s != "" { args.push("--aspects=$s") }
+    }
     // Never write into a workspace that is only being looked at.
     if mods { args.push("--lockfile_mode=off") }
     if ask.offline { args.push("--repository_disable_download") }
@@ -1072,29 +1148,29 @@ fn aspect_run(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all
 struct Reader { path: str, bep: Bep, facts: Facts, binary: bool = false, at: u64 = 0, tail: Vec<u8> = [] }
 
 fn Reader.more(mut r: Reader) needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(r.path, .Read) ?? return
-    loop {
-        let b = std.bytes.Bytes.new()
-        let n: u64 = std.sys.Fs.read_at(fd, r.at, 1048576, mut b) ?? 0
-        if n == 0 { break }
-        r.at += n
-        r.tail.push_bytes(b)
-    }
-    let _ = try std.sys.Fs.close(move fd)
-    let s: u64 = 0
     let files: Vec<str> = []
     if r.binary {
-        s = bep_read_binary(mut r.bep, r.tail.view_of(), mut files)
+        r.at = bep_read_binary_from(r.path, r.at, mut r.bep, mut r.tail, mut files)
     } else {
+        let fd = std.sys.Fs.open(r.path, .Read) ?? return
+        loop {
+            let b = std.bytes.Bytes.new()
+            let n: u64 = std.sys.Fs.read_at(fd, r.at, 1048576, mut b) ?? 0
+            if n == 0 { break }
+            r.at += n
+            r.tail.push_bytes(b)
+        }
+        let _ = try std.sys.Fs.close(move fd)
+        let s: u64 = 0
         for i in 0..r.tail.len() {
             if r.tail[i] != '\n' { continue }
             r.bep.event(std.text.from_utf8_lossy(r.tail[s..i]), mut files)
             s = i + 1
         }
+        let rest: Vec<u8> = []
+        rest.push_bytes(r.tail[s..])
+        r.tail = rest
     }
-    let rest: Vec<u8> = []
-    rest.push_bytes(r.tail[s..])
-    r.tail = rest
     r.facts.exec_root = r.bep.exec_root.clone()
     for x in files { if (try std.sys.Fs.read(x)).ok() is .Some(t) { r.facts.read(std.text.from_utf8_lossy(t)) } }
 }
