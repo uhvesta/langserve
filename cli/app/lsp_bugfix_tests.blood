@@ -435,3 +435,98 @@ test "lsp_bugfix: detect_build_kind is ancestor-scoped so sibling Bazel/Gradle c
     assert detect_build_kind(manifests.clone(), .Go, "/ws/bazel_svc/pkg/a_test.go") == "bazel"
     assert detect_build_kind(manifests, .Java, "/ws/gradle_svc/src/Test.java") == "gradle"
 }
+
+test "lsp_bugfix: #12 resolve_hierarchy_ref matches qualified name so Bar.new never switches to Foo.new" {
+    let s = Server.new("/repo", .Source)
+    let _ = s.t.ws.put("/repo/a.rs", "struct Foo;\nimpl Foo { fn new() {} }\nstruct Bar;\nimpl Bar { fn new() {} }\n")
+    let fid = s.t.ws.w.x.find("/repo/a.rs") ?? 0
+    let foo_new: u32 = langserve.NONE
+    let bar_new: u32 = langserve.NONE
+    let ef = s.t.ws.w.x.files[fid.to_u64()].file
+    for i in 0..ef.syms.len() {
+        let r = langserve.Ref { file: fid, sym: i.to_u32() }
+        let q = s.t.ws.w.x.qualified(r)
+        if q.ends_with("Foo.new") || q.ends_with("Foo::new") { foo_new = i.to_u32() }
+        if q.ends_with("Bar.new") || q.ends_with("Bar::new") { bar_new = i.to_u32() }
+    }
+    assert foo_new != langserve.NONE && bar_new != langserve.NONE && foo_new != bar_new
+    let bar_qual = s.t.ws.w.x.qualified(langserve.Ref { file: fid, sym: bar_new })
+
+    // Even when saved sym index shifted to foo_new, qualified name recovers bar_new!
+    let shifted = std.json.Value.parse("{\"item\":{\"data\":{\"file\":$fid,\"sym\":$foo_new,\"name\":\"new\",\"qualified\":${std.json.encode(bar_qual)}}}}") ?? .Null
+    assert s.resolve_hierarchy_ref(shifted) == .Some(langserve.Ref { file: fid, sym: bar_new })
+
+    // When Baz.new does not exist, MUST return None instead of silently switching to Foo.new!
+    let missing_qual = bar_qual.replace("Bar", "Baz")
+    let deleted = std.json.Value.parse("{\"item\":{\"data\":{\"file\":$fid,\"sym\":$foo_new,\"name\":\"new\",\"qualified\":${std.json.encode(missing_qual)}}}}") ?? .Null
+    assert s.resolve_hierarchy_ref(deleted) is .None
+}
+
+test "lsp_bugfix: #15 diff cache reuses across sweep batches and invalidates on edits/config changes" {
+    let s = Server.new("/repo", .Source)
+    s.t.conf.diff_base = "HEAD"
+    s.t.conf.noise = .Balanced
+    assert s.cached_diff() is .None
+
+    let d = langserve.Diff { changes: [], fresh: [], breaks: [], fails: [], unused: [] }
+    s.store_diff_cache(d)
+    assert s.cached_diff() is .Some(_)
+
+    // Changing diff_base or noise misses cache.
+    s.t.conf.diff_base = "main"
+    assert s.cached_diff() is .None
+    s.t.conf.diff_base = "HEAD"
+    assert s.cached_diff() is .Some(_)
+    s.t.conf.noise = .Strict
+    assert s.cached_diff() is .None
+    s.t.conf.noise = .Balanced
+    assert s.cached_diff() is .Some(_)
+
+    // Invalidating cache bumps diff_gen and clears cached diff.
+    let g0 = s.diff_gen
+    s.invalidate_diff_cache()
+    assert s.diff_gen == g0 + 1
+    assert s.cached_diff() is .None
+}
+
+test "lsp_bugfix: #16 resolve_init_mode gives CLI --mode precedence over langserve.toml and initializationOptions" {
+    // CLI --mode explicitly given (cli_fixed=true): wins over langserve.toml AND initializationOptions.
+    let (m1, f1) = resolve_init_mode(.Source, true, "index", "build")
+    assert m1 is .Source && f1
+
+    // CLI --mode not given: initializationOptions.mode wins over langserve.toml.
+    let (m2, f2) = resolve_init_mode(.Auto, false, "index", "source")
+    assert m2 is .Source && f2
+
+    // Neither CLI nor initializationOptions: langserve.toml wins over default Auto.
+    let (m3, f3) = resolve_init_mode(.Auto, false, "index", "")
+    assert m3 is .Index && !f3
+
+    // Nothing set: keeps default mode.
+    let (m4, f4) = resolve_init_mode(.Auto, false, "", "")
+    assert m4 is .Auto && !f4
+}
+
+test "lsp_bugfix: #17 switching out of Index mode sets needs_rescan and triggers Auto build refresh" {
+    let s = Server.new("/repo", .Index)
+    s.t.ws.mode = .Index
+    s.ready = true
+    s.t.ws.manifests.push("/repo/Cargo.toml")
+
+    // Index -> Source sets needs_rescan so build files are loaded.
+    assert !s.needs_rescan
+    s.apply_config(std.json.Value.parse("{\"settings\":{\"langserve\":{\"mode\":\"source\"}}}") ?? .Null)
+    assert s.mode is .Source && s.t.ws.mode is .Source
+    assert s.needs_rescan
+
+    // Index -> Auto sets needs_rescan AND begins background build refresh.
+    let s2 = Server.new("/repo", .Index)
+    s2.t.ws.mode = .Index
+    s2.ready = true
+    s2.t.ws.manifests.push("/repo/Cargo.toml")
+    s2.apply_config(std.json.Value.parse("{\"settings\":{\"langserve\":{\"mode\":\"auto\"}}}") ?? .Null)
+    assert s2.mode is .Auto && s2.t.ws.mode is .Auto
+    assert s2.needs_rescan
+    assert s2.want_build
+    assert s2.build_refresh is .Refreshing
+}

@@ -43,6 +43,7 @@ pub fn plan_debug_test(
     manifests: Vec<str> = [],
     bazel_target: str = "",
     has_wrapper: bool = true,
+    exact: bool = true,
 ) -> DebugTestPlan {
     let rel = debug_rel_path(path, root)
     let dir = langserve.dir_of(rel)
@@ -91,7 +92,7 @@ pub fn plan_debug_test(
             }
             argv.push(test_name.clone())
             argv.push("--")
-            argv.push("--exact")
+            if exact { argv.push("--exact") }
             argv.push("--nocapture")
             DebugTestPlan {
                 tool: "cargo",
@@ -124,12 +125,15 @@ pub fn plan_debug_test(
                 let argv: Vec<str> = [bin]
                 if submod != "" {
                     argv.push("-pl")
-                    argv.push(submod)
+                    argv.push(submod.clone())
                     argv.push("-am")
                 }
                 argv.push("test")
                 argv.push(debug_flag)
                 argv.push("-Dtest=${debug_maven_filter(test_name)}")
+                if submod != "" {
+                    argv.push("-Dsurefire.failIfNoSpecifiedTests=false")
+                }
                 DebugTestPlan {
                     tool: "maven",
                     argv,
@@ -161,18 +165,27 @@ pub fn run_debug_test(plan: DebugTestPlan, cwd: str, timeout_ns: u64 = 120000000
 }
 
 /// Picks the nearest module directory for running tests (Pure).
-/// Uses the deepest matching `go.mod` for Go, `Cargo.toml` for Rust, and `pom.xml`/`build.gradle*` for Java.
-/// For Gradle builds (or when Gradle/Maven reactor manifests live at `root`), runs from `root` so `./gradlew`
-/// and Maven multi-module `-pl <submod> -am` invocations execute from the workspace root.
+/// Uses the deepest matching `go.mod` for Go, `Cargo.toml` for Rust, `gradle_project_root` for Gradle,
+/// and reactor root or nearest `pom.xml` for Maven.
 pub fn pick_test_cwd(lang: langserve.Lang, path: str, root: str, manifests: Vec<str>, build_kind: str = "") -> str {
     if lang is .Java {
-        if build_kind == "gradle" { return root.clone() }
+        if build_kind == "gradle" {
+            return gradle_project_root(path, root, manifests)
+        }
+        let has_gradle = false
         for m in manifests {
             let b = langserve.base_of(m)
             let d = langserve.dir_of(m)
-            if d == root && (b == "pom.xml" || b == "settings.gradle" || b == "settings.gradle.kts" || b == "build.gradle" || b == "build.gradle.kts" || b == "gradlew") {
+            if b == "pom.xml" && d == root {
                 return root.clone()
             }
+            if (b == "settings.gradle" || b == "settings.gradle.kts" || b == "build.gradle" || b == "build.gradle.kts")
+                && (path == d || path.starts_with("$d/")) {
+                has_gradle = true
+            }
+        }
+        if has_gradle {
+            return gradle_project_root(path, root, manifests)
         }
     }
     let best = ""
@@ -208,4 +221,217 @@ pub fn find_workspace_venv(root: str) -> str needs { std.sys.Fs } {
         }
     }
     ""
+}
+
+/// Pure decision helper: whether `langserve.debugTest` should attempt an interactive `debugger.Debugger`
+/// session (with `ycode_bridge` sync) before falling back to `plan_debug_test`.
+pub fn should_use_interactive_debug(
+    lang: langserve.Lang,
+    build_kind: str,
+    has_breakpoints: bool,
+    has_ycode_sock: bool,
+    interactive_flag: Option<bool> = .None,
+) -> bool {
+    if interactive_flag is .Some(false) { return false }
+    if build_kind == "bazel" { return false }
+    let supported = match lang {
+        .Go | .Rust | .Python | .Java => true,
+        _ => false,
+    }
+    if !supported { return false }
+    if interactive_flag is .Some(true) { return true }
+    has_breakpoints || has_ycode_sock
+}
+
+/// Checks whether a live `ycode` debug sync socket is configured or present in the user's state directory.
+pub fn has_ycode_debug_socket() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let sock = std.sys.Env.var("YCODE_DEBUG_SOCK") ?? ""
+    if sock != "" { return true }
+    let xdg = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    let folder = if xdg.starts_with("/") {
+        "$xdg/ycode"
+    } else {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home == "" { return false }
+        "$home/.local/state/ycode"
+    }
+    if (try std.sys.Fs.list(folder)).ok() is .Some(entries) {
+        for e in entries {
+            if e.name.ends_with(".sock") { return true }
+        }
+    }
+    false
+}
+
+/// Parses optional `breakpoints` array from `langserve.debugTest` JSON arguments into `"file:line"` or `"func"` specs.
+pub fn parse_debug_breakpoints_json(a: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in jlist(a, "breakpoints") {
+        if item.as_str() is .Some(s) {
+            let t = s.trim()
+            if t != "" { out.push(t) }
+        } else if item.is_object() {
+            let f = jstr(item, "file")
+            let ln = jnum(item, "line") ?? 0
+            let fn_name = jstr(item, "function")
+            if f != "" && ln > 0 {
+                out.push("$f:$ln")
+            } else if fn_name != "" {
+                out.push(fn_name)
+            }
+        }
+    }
+    out
+}
+
+/// Builds a `debugger.Launch` specification for running one test interactively (Pure).
+pub fn build_debug_launch_spec(
+    lang: langserve.Lang,
+    full_path: str,
+    test_name: str,
+    cwd: str,
+    venv_python: str,
+    breakpoints: Vec<str>,
+    stop_on_entry: bool = false,
+) -> debugger.Launch {
+    let breaks: Vec<debugger.Break> = []
+    for bp in breakpoints {
+        let t = bp.trim()
+        if t == "" { continue }
+        let at = t.len()
+        for k in 0..t.len() { if t.byte(k) == ':' { at = k } }
+        let line: Option<i64> = if at < t.len() { try std.num.parse_i64(t[at + 1..]) } else { .None }
+        if line is .Some(n) && n > 0 {
+            breaks.push(debugger.Break { id: 0, file: t[..at].clone(), line: n })
+        } else {
+            breaks.push(debugger.Break { id: 0, function: t })
+        }
+    }
+    let only = if lang is .Java { debug_maven_filter(test_name) } else { test_name.clone() }
+    debugger.Launch {
+        program: full_path.clone(),
+        only,
+        cwd: cwd.clone(),
+        language: lang.name(),
+        breaks,
+        stop_on_entry,
+        python: venv_python.clone(),
+        wait_ns: 30_000_000_000,
+    }
+}
+
+/// Result of attempting an interactive debug test launch via `debugger.Debugger`.
+pub struct InteractiveDebugResult {
+    pub ok: bool
+    pub mode: str
+    pub tool: str
+    pub command: str
+    pub summary: str
+    pub output: str
+}
+
+/// Queued background debug-test job dispatched from `serve_lsp`.
+pub struct InteractiveDebugJob {
+    pub id: std.json.Value
+    pub id_key: str
+    pub title: str
+    pub lang: langserve.Lang
+    pub full_path: str
+    pub test_name: str
+    pub cwd: str
+    pub venv_python: str
+    pub breakpoints: Vec<str>
+    pub stop_on_entry: bool
+    pub use_interactive: bool
+    pub conf: adapters.Config
+    pub fallback_plan: DebugTestPlan
+}
+
+/// Formats the LSP result JSON payload for `langserve.debugTest`, reporting `"mode":"interactive"` vs `"mode":"run"`.
+pub fn format_debug_test_result_json(ok: bool, mode: str, tool: str, command: str, summary: str, output: str) -> str {
+    "{\"ok\":$ok,\"passed\":$ok,\"debug\":true,\"mode\":${std.json.encode(mode)},\"tool\":${std.json.encode(tool)},\"command\":${std.json.encode(command)},\"summary\":${std.json.encode(summary)},\"output\":${std.json.encode(output)}}"
+}
+
+/// Attempts to launch a test interactively through `debugger.Debugger` and syncs breakpoints/stop state
+/// to `ycode` via `debugger.ycode_sync_snapshot`. Returns `.None` when no suitable adapter is installed
+/// or interactive launch fails so callers can fall back cleanly to `plan_debug_test`.
+pub fn try_run_interactive_debug_test(
+    lang: langserve.Lang,
+    full_path: str,
+    test_name: str,
+    cwd: str,
+    venv_python: str,
+    breakpoints: Vec<str>,
+    stop_on_entry: bool,
+    conf: adapters.Config,
+) -> Option<InteractiveDebugResult> needs { std.sys.Host } {
+    let extra: Vec<debugger.Adapter> = []
+    for x in conf.debuggers {
+        if (try debugger.Adapter.from_fields(x.name, x.languages, x.command, x.transport, x.launch, x.attach)).ok() is .Some(a) {
+            extra.push(a)
+        }
+    }
+    let dbg = debugger.Debugger.new(cwd, extra)
+    let lang_s = lang.name()
+    let adapter_name = ""
+    for a in dbg.adapters {
+        if a.languages.contains(lang_s) && a.available() {
+            adapter_name = a.name.clone()
+            break
+        }
+    }
+    if adapter_name == "" {
+        dbg.close()
+        return .None
+    }
+    let spec = build_debug_launch_spec(lang, full_path, test_name, cwd, venv_python, breakpoints, stop_on_entry)
+    let launched = try dbg.launch(spec)
+    match move launched {
+        .Ok(snap) => {
+            debugger.ycode_sync_snapshot(snap)
+            let ok = !(snap.phase is .Ended && snap.exit_code is .Some(c) && c != 0)
+            let out = snap.text()
+            dbg.close()
+            .Some(InteractiveDebugResult {
+                ok,
+                mode: "interactive",
+                tool: adapter_name,
+                command: "debugger.launch $lang_s $test_name",
+                summary: "Interactive debug test $test_name",
+                output: out,
+            })
+        }
+        .Err(_) => {
+            dbg.close()
+            .None
+        }
+    }
+}
+
+/// Runs a queued `InteractiveDebugJob`, trying interactive `debugger.Debugger` + `ycode_bridge` first
+/// when requested and falling back cleanly to `run_debug_test(job.fallback_plan, job.cwd)`.
+pub fn run_interactive_debug_job(job: InteractiveDebugJob) -> InteractiveDebugResult needs { std.sys.Host } {
+    if job.use_interactive {
+        if try_run_interactive_debug_test(
+            job.lang,
+            job.full_path,
+            job.test_name,
+            job.cwd,
+            job.venv_python,
+            job.breakpoints,
+            job.stop_on_entry,
+            job.conf,
+        ) is .Some(res) {
+            return res
+        }
+    }
+    let (ok_r, out_r) = run_debug_test(job.fallback_plan, job.cwd)
+    InteractiveDebugResult {
+        ok: ok_r,
+        mode: "run",
+        tool: job.fallback_plan.tool.clone(),
+        command: std.text.join(job.fallback_plan.argv, " "),
+        summary: job.fallback_plan.summary.clone(),
+        output: out_r,
+    }
 }
