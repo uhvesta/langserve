@@ -41,6 +41,12 @@ pub struct Server {
     fixed: bool = false
     fixed_noise: bool = false
     fixed_diff_base: bool = false
+    fixed_mode: bool = false
+    fixed_py_all: Option<bool> = .None
+    fixed_rust_off: Option<bool> = .None
+    fixed_proto_generated: Option<bool> = .None
+    /// The client supports dynamic registration for `workspace/didChangeWatchedFiles`.
+    pub can_watch: bool = false
     /// What the editor said about hints on failures, and whether it can be told to ask again.
     hints: Option<adapters.ErrorHints> = .None
     type_hints: Option<bool> = .None
@@ -96,10 +102,14 @@ pub struct Server {
     line_indices: Map<str, langserve.LineIndex> = Map.new()
     /// Non-blocking background build-system refresh state for `Mode.Auto`.
     pub build_refresh: BuildRefreshState = .Idle
+    /// Monotonic build generation counter used to skip stale build outcomes.
+    pub build_gen: u64 = 0
     /// Last invalid `diffBase` value we warned the editor about, to avoid spamming on every keystroke.
     last_bad_diff_base: str = ""
     /// All resolved workspace roots from `initialize` (`workspaceFolders` / `rootUri` / `rootPath`).
     pub roots: Vec<str> = []
+    /// Symlink mappings `(real_root, linked_root)` for any workspace root that resolved through a symlink.
+    linked_roots: Vec<(str, str)> = []
     /// When true (set by `serve_lsp`), test/bench/debug commands queue `TestJob`s for background execution.
     pub async_tests: bool = false
     /// Queued background test/bench/debug jobs to be dispatched by `serve_lsp`.
@@ -146,6 +156,11 @@ pub fn Server.progress_end(mut s: Server, token: str, message: str = "") {
     if !s.progress { return }
     let msg_part = if message != "" { ",\"message\":${std.json.encode(message)}" } else { "" }
     s.notify("$/progress", "{\"token\":${std.json.encode(token)},\"value\":{\"kind\":\"end\"$msg_part}}")
+}
+
+/// Builds a per-request LSP workDoneProgress token for test/bench/debug runs.
+pub fn test_progress_token(id_key: str) -> str {
+    if id_key == "" { "langserve/test" } else { "langserve/test/$id_key" }
 }
 
 /// Generated declarations have no file, so they get one the editor can open.
@@ -502,7 +517,7 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
                             else { s.refuse(id, -32602, "unknown noise '$ns' (minimal, balanced, strict or all)"); return }
                         }
                     }
-                    for o in s.open.items_view() { let _ = s.dirty.insert(o.clone()) }
+                    s.refresh_all_diagnostics()
                 }
                 s.reply(id, "{\"diffBase\":${std.json.encode(s.t.conf.diff_base)},\"noise\":${std.json.encode(s.t.conf.noise.name())}}")
             }
@@ -534,20 +549,22 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
                 }
                 let venv_py = jstr(a, "venv_python")
                 if venv_py == "" && lang is .Python { venv_py = find_workspace_venv(s.t.ws.root) }
+                let id_key = lsp_id_key(id)
+                let progress_tok = test_progress_token(id_key)
                 let progress_lbl = if is_bench { "Benchmarking $test_name" } else { "Running $test_name" }
-                s.progress_begin("langserve/test", progress_lbl)
+                s.progress_begin(progress_tok, progress_lbl)
                 let argv = plan_test_command(lang, full_path, test_name, is_bench, cwd, build_kind, venv_py, crate_name, s.t.ws.manifests, bazel_target, has_wrapper)
                 if s.async_tests {
                     s.test_jobs.push(TestJob {
                         id: id.clone(),
-                        id_key: lsp_id_key(id),
+                        id_key,
                         title: progress_lbl,
                         argv,
                         cwd,
                     })
                 } else {
                     let (ok_r, out_r) = run_test_command(argv, cwd)
-                    s.progress_end("langserve/test", if ok_r { "$test_name passed" } else { "$test_name failed" })
+                    s.progress_end(progress_tok, if ok_r { "$test_name passed" } else { "$test_name failed" })
                     let cmd_s = std.text.join(argv, " ")
                     s.reply(id, "{\"ok\":$ok_r,\"passed\":$ok_r,\"command\":${std.json.encode(cmd_s)},\"output\":${std.json.encode(out_r)}}")
                 }
@@ -573,12 +590,14 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
                 let venv_py = jstr(a, "venv_python")
                 if venv_py == "" && lang is .Python { venv_py = find_workspace_venv(s.t.ws.root) }
                 let attach = jbool(a, "attach")
-                s.progress_begin("langserve/test", "Debugging $test_name")
+                let id_key = lsp_id_key(id)
+                let progress_tok = test_progress_token(id_key)
+                s.progress_begin(progress_tok, "Debugging $test_name")
                 let plan = plan_debug_test(lang, full_path, test_name, cwd, build_kind, venv_py, attach)
                 if s.async_tests {
                     s.test_jobs.push(TestJob {
                         id: id.clone(),
-                        id_key: lsp_id_key(id),
+                        id_key,
                         title: "Debugging $test_name",
                         argv: plan.argv,
                         cwd,
@@ -588,7 +607,7 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
                     })
                 } else {
                     let (ok_r, out_r) = run_debug_test(plan, cwd)
-                    s.progress_end("langserve/test", if ok_r { "Debug $test_name passed" } else { "Debug $test_name failed" })
+                    s.progress_end(progress_tok, if ok_r { "Debug $test_name passed" } else { "Debug $test_name failed" })
                     let cmd_s = std.text.join(plan.argv, " ")
                     s.reply(id, "{\"ok\":$ok_r,\"passed\":$ok_r,\"debug\":true,\"tool\":${std.json.encode(plan.tool)},\"command\":${std.json.encode(cmd_s)},\"summary\":${std.json.encode(plan.summary)},\"output\":${std.json.encode(out_r)}}")
                 }
@@ -619,14 +638,34 @@ fn Server.call_item(s: Server, r: langserve.Ref) -> str needs { std.sys.Fs, std.
     "{\"name\":${std.json.encode(s.t.ws.w.x.name(r))},\"detail\":${std.json.encode(s.t.ws.w.x.qualified(r))},\"kind\":${symbol_kind(y.kind)},\"uri\":${std.json.encode(s.uri_out(real_path(s.t.ws, path)))},\"range\":${s.span(src, ls, y.start, y.end)},\"selectionRange\":${s.span(src, ls, y.at, y.at + y.name.len)},\"data\":{\"file\":${r.file},\"sym\":${r.sym}}}"
 }
 
+/// Extracts client capability flags from `initialize` params.
+pub fn Server.apply_init_capabilities(mut s: Server, p: std.json.Value) {
+    s.progress = jbool(p, "capabilities.window.workDoneProgress")
+    s.renews = jbool(p, "capabilities.workspace.inlayHint.refreshSupport")
+    s.can_watch = jbool(p, "capabilities.workspace.didChangeWatchedFiles.dynamicRegistration")
+}
+
+/// Emits `client/registerCapability` for `workspace/didChangeWatchedFiles` only when
+/// the client advertised `capabilities.workspace.didChangeWatchedFiles.dynamicRegistration`.
+pub fn Server.emit_watch_registration(mut s: Server) {
+    if !s.can_watch { return }
+    s.out.push("{\"jsonrpc\":\"2.0\",\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"watch\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":${std.json.encode(WATCH_GLOB_SOURCES)}},{\"globPattern\":${std.json.encode(WATCH_GLOB_MANIFESTS)}}]}}]}}")
+}
+
 fn Server.initialize(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let all_roots = extract_workspace_roots(p, s.fallback)
     let root = if !all_roots.is_empty() { all_roots[0].clone() } else { s.fallback.clone() }
     let resolved_roots: Vec<str> = []
+    let linked_roots: Vec<(str, str)> = []
     for r0 in all_roots {
-        resolved_roots.push(std.sys.Fs.resolve(r0) ?? r0.clone())
+        let raw = r0.clone()
+        while raw.len() > 1 && raw.ends_with("/") { raw = raw[0..raw.len() - 1].clone() }
+        let real_r = std.sys.Fs.resolve(raw) ?? raw.clone()
+        resolved_roots.push(real_r.clone())
+        if real_r != raw { linked_roots.push((real_r, raw)) }
     }
     s.roots = resolved_roots
+    s.linked_roots = linked_roots
     let real = std.sys.Fs.resolve(root) ?? root
     while root.len() > 1 && root.ends_with("/") { root = root[0..root.len() - 1].clone() }
     s.linked = if real == root { "" } else { root.clone() }
@@ -650,17 +689,16 @@ fn Server.initialize(mut s: Server, id: std.json.Value, p: std.json.Value) needs
     if s.diff_base_cli != "" { db = s.diff_base_cli.clone() }
     if db != "" { conf.diff_base = db; s.fixed_diff_base = true }
     let mode = s.mode
-    s.progress = jbool(p, "capabilities.window.workDoneProgress")
+    s.apply_init_capabilities(p)
     if conf.mode != "" && langserve.Mode.parse(conf.mode) is .Some(m) { mode = m }
-    if langserve.Mode.parse(jstr(p, "initializationOptions.mode")) is .Some(m) { mode = m }
-    if adapters.py_checks(jstr(p, "initializationOptions.python.checks")) is .Some(all) { conf.py_all = all }
-    if jbool(p, "initializationOptions.proto.generated") { conf.pb_generated = true }
-    if adapters.rust_checks(jstr(p, "initializationOptions.rust.checks")) is .Some(off) { conf.rust_off = off }
+    if langserve.Mode.parse(jstr(p, "initializationOptions.mode")) is .Some(m) { mode = m; s.fixed_mode = true }
+    if adapters.py_checks(jstr(p, "initializationOptions.python.checks")) is .Some(all) { conf.py_all = all; s.fixed_py_all = .Some(all) }
+    if jget(p, "initializationOptions.proto.generated") is .Bool(b) { conf.pb_generated = b; s.fixed_proto_generated = .Some(b) }
+    if adapters.rust_checks(jstr(p, "initializationOptions.rust.checks")) is .Some(off) { conf.rust_off = off; s.fixed_rust_off = .Some(off) }
     if jget(p, "initializationOptions.comprehensive") is .Bool(b) { s.comprehensive = .Some(b) }
     s.root = root
     s.mode = mode
     s.t.conf = conf
-    s.renews = jbool(p, "capabilities.workspace.inlayHint.refreshSupport")
     s.take_hints(jstr(p, "initializationOptions.hints.errors"))
     s.take_hint_bools(jget(p, "initializationOptions.hints"))
     s.pending = true
@@ -680,6 +718,7 @@ pub fn Server.open_mode(s: Server) -> langserve.Mode {
 /// and emits a `$/progress` notification (`"Refreshing build context..."`) when supported.
 pub fn Server.begin_build_refresh(mut s: Server) {
     if !(s.mode is .Auto) || !has_build_manifest(s.t.ws.manifests) { return }
+    s.build_gen += 1
     s.build_refresh = .Refreshing
     s.want_build = true
     s.progress_begin("langserve/build", "Refreshing build context...")
@@ -691,6 +730,7 @@ pub fn Server.begin_build_refresh(mut s: Server) {
 /// Returns the number of open documents marked dirty for re-publishing.
 pub fn Server.apply_build_refresh(mut s: Server, move outs: Vec<adapters.Outcome>) -> u64 {
     for o in move outs { adapters.keep(mut s.t.outs, move o) }
+    s.t.ws.w.proj.problems.clear()
     adapters.make_way(mut s.t.ws.w.proj, s.t.outs)
     for o in s.t.outs { adapters.merge(mut s.t.ws.w.proj, o.clone()) }
     s.t.built = true
@@ -707,6 +747,48 @@ pub fn Server.apply_build_refresh(mut s: Server, move outs: Vec<adapters.Outcome
     dirty_count
 }
 
+/// Applies refreshed build-system `Outcome`s only if `gen` has not been superseded by a newer `s.build_gen`.
+/// Returns `.None` if stale (discarding `outs`), or `.Some(dirty_count)` if applied.
+pub fn Server.apply_build_refresh_for_gen(mut s: Server, gen: u64, move outs: Vec<adapters.Outcome>) -> Option<u64> {
+    if gen < s.build_gen { return .None }
+    .Some(s.apply_build_refresh(move outs))
+}
+
+/// Indexes additional workspace folders (`s.roots[1..]`) in multi-root sessions.
+fn Server.index_extra_roots(mut s: Server) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    if s.roots.len() <= 1 { return }
+    let added_manifests = false
+    let sc = langserve.Scratch.new()
+    for i in 1..s.roots.len() {
+        let extra = s.roots[i]
+        if extra == "" || extra == s.root { continue }
+        let found = langserve.discover(extra, s.t.ws.langs)
+        for src_p in found.sources {
+            if s.t.ws.w.x.find(src_p) is .Some(_) { continue }
+            let b = std.bytes.Bytes.new()
+            if (try std.sys.Fs.read_into(src_p, mut b)).is_err() { continue }
+            let name = langserve.base_of(src_p)
+            if langserve.detect_text(std.bytes.of_str(name), b) is .Some(lang) {
+                let parsed = langserve.parse(lang, b, false, mut sc)
+                let size = parsed.size.to_u64()
+                let fkey = std.hash.wyhash(b, lang.id().to_u64())
+                let _ = s.t.ws.w.x.put(src_p, move parsed, false, .None, 1, fkey)
+                s.t.ws.stats.files += 1
+                s.t.ws.stats.bytes += size
+            }
+        }
+        for m in found.manifests {
+            if !s.t.ws.manifests.contains(m) {
+                s.t.ws.manifests.push(m.clone())
+                added_manifests = true
+            }
+        }
+    }
+    if added_manifests && !(s.t.ws.mode is .Index) {
+        s.t.ws.rescan()
+    }
+}
+
 /// Reads the workspace.
 pub fn Server.open_root(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     s.progress_begin("langserve/index", "Indexing workspace", s.root)
@@ -716,25 +798,57 @@ pub fn Server.open_root(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.
 }
 
 /// Goes on with the workspace that was read.
-fn Server.opened(mut s: Server, move t: Tools) {
+fn Server.opened(mut s: Server, move t: Tools) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     s.pending = false
     s.t = t
     if s.comprehensive is .Some(b) { s.t.ws.comprehensive = b }
     s.t.auto_sync = false
     s.ready = true
+    s.index_extra_roots()
     s.want_build = s.mode is .Build || s.mode is .Auto || s.mode is .Redundant
     s.build_refresh = if s.mode is .Auto && has_build_manifest(s.t.ws.manifests) { .Refreshing } else { .Idle }
     s.requeue()
 }
 
-/// Puts every workspace file back in line for a background check.
+/// Puts every workspace file back in line for a background check, deduplicating entries.
 fn Server.requeue(mut s: Server) {
     s.queue.clear()
     if s.t.ws.mode is .Index || !s.t.conf.background { return }
-    for f in s.t.ws.w.x.files { if !f.external && f.file.size > 0 && !s.t.ws.w.proj.copied(f.path) { s.queue.push(f.path.clone()) } }
-    for p in s.t.ws.told_of() { s.queue.push(p.clone()) }
+    let seen: Set<str> = Set.new()
+    for f in s.t.ws.w.x.files {
+        if !f.external && f.file.size > 0 && !s.t.ws.w.proj.copied(f.path) && !seen.contains(f.path) {
+            let _ = seen.insert(f.path.clone())
+            s.queue.push(f.path.clone())
+        }
+    }
+    for p in s.t.ws.told_of() {
+        if !seen.contains(p) {
+            let _ = seen.insert(p.clone())
+            s.queue.push(p.clone())
+        }
+    }
     // A build file that was put right has something to take back.
-    for p in s.shown.items_view() { if s.t.ws.w.x.find(p) is .None { s.queue.push(p.clone()) } }
+    for p in s.shown.items_view() {
+        if s.t.ws.w.x.find(p) is .None && !seen.contains(p) {
+            let _ = seen.insert(p.clone())
+            s.queue.push(p.clone())
+        }
+    }
+}
+
+/// Marks all open documents dirty and queues all workspace and previously-shown unopened files
+/// so background `sweep` re-evaluates or clears stale diagnostics.
+pub fn Server.refresh_all_diagnostics(mut s: Server) {
+    for o in s.open.items_view() { let _ = s.dirty.insert(o.clone()) }
+    s.requeue()
+    let queued: Set<str> = Set.new()
+    for q in s.queue { let _ = queued.insert(q.clone()) }
+    for p in s.shown.items_view() {
+        if !s.open.contains(p) && !queued.contains(p) {
+            s.queue.push(p.clone())
+            let _ = queued.insert(p.clone())
+        }
+    }
 }
 
 /// Puts the files in line that the edits since the last time can have affected.
@@ -841,15 +955,8 @@ pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) ->
     let left: Set<str> = Set.new()
     for p in s.t.ws.undone { left.insert(p.clone()); s.queue.push(p.clone()) }
     paths.retain({ p => !left.contains(p) })
-    let none: Vec<langserve.Diag> = []
-    for p in paths {
-        if !s.shown.contains(p) { continue }
-        let still = false
-        for r in found { if r.0 == p { still = true } }
-        if !still { s.shown.remove(p); s.publish(p, none) }
-    }
     let diff_opt: Option<langserve.Diff> = .None
-    if !found.is_empty() && s.t.conf.diff_base != "" {
+    if !paths.is_empty() && s.t.conf.diff_base != "" {
         let base_ref = s.t.conf.diff_base.clone()
         match adapters.against(s.t.ws.root, base_ref) {
             .Ok(g) => {
@@ -863,15 +970,28 @@ pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) ->
             }
         }
     }
-    for r in found {
-        let ds = if diff_opt is .Some(d) {
-            diff_diags_for_file(d, r.0, s.t.conf.noise, s.t.ws.text(r.0) ?? [])
-        } else {
-            filter_diags_by_noise(r.1, s.t.conf.noise)
+    if diff_opt is .Some(d) {
+        for p in paths {
+            let src = s.t.ws.text(p) ?? []
+            let ds = diff_diags_for_file(d, p, s.t.conf.noise, src)
+            if ds.is_empty() && !s.shown.contains(p) { continue }
+            if ds.is_empty() { s.shown.remove(p) } else { let _ = s.shown.insert(p.clone()) }
+            s.publish_with_src(p, ds, src)
         }
-        if ds.is_empty() && !s.shown.contains(r.0) { continue }
-        if ds.is_empty() { s.shown.remove(r.0) } else { let _ = s.shown.insert(r.0.clone()) }
-        s.publish(r.0, ds)
+    } else {
+        let none: Vec<langserve.Diag> = []
+        for p in paths {
+            if !s.shown.contains(p) { continue }
+            let still = false
+            for r in found { if r.0 == p { still = true } }
+            if !still { s.shown.remove(p); s.publish(p, none) }
+        }
+        for r in found {
+            let ds = filter_diags_by_noise(r.1, s.t.conf.noise)
+            if ds.is_empty() && !s.shown.contains(r.0) { continue }
+            if ds.is_empty() { s.shown.remove(r.0) } else { let _ = s.shown.insert(r.0.clone()) }
+            s.publish(r.0, ds)
+        }
     }
     if s.queue.is_empty() {
         s.notify("$/langserve/checked", "{}")
@@ -883,13 +1003,25 @@ pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) ->
     true
 }
 
-fn Server.publish(mut s: Server, path: str, ds: Vec<langserve.Diag>) needs { std.sys.Fs } {
+/// Pure helper that publishes (or clears) diff diagnostics for every swept unopened path in `paths`,
+/// even when `check_all` reported zero ordinary errors for that file.
+pub fn Server.publish_sweep_diff_with_texts(mut s: Server, paths: Vec<str>, d: langserve.Diff, texts: Map<str, Vec<u8>>) {
+    for p in paths {
+        let src: Vec<u8> = texts.lookup(p) ?? []
+        let ds = diff_diags_for_file(d, p, s.t.conf.noise, src)
+        if ds.is_empty() && !s.shown.contains(p) { continue }
+        if ds.is_empty() { s.shown.remove(p) } else { let _ = s.shown.insert(p.clone()) }
+        s.publish_with_src(p, ds, src)
+    }
+}
+
+/// Pure helper that formats and emits `textDocument/publishDiagnostics` using the provided `src` bytes.
+pub fn Server.publish_with_src(mut s: Server, path: str, ds: Vec<langserve.Diag>, src: [u8]) {
     let shown_ds = filter_diags_by_noise(ds, s.t.conf.noise)
     if shown_ds.is_empty() {
         s.notify("textDocument/publishDiagnostics", "{\"uri\":${std.json.encode(s.uri_out(path))},\"diagnostics\":[]}")
         return
     }
-    let src = s.t.ws.text(path) ?? []
     let idx = langserve.LineIndex.build(src)
     let o = "["
     for d in shown_ds {
@@ -901,13 +1033,31 @@ fn Server.publish(mut s: Server, path: str, ds: Vec<langserve.Diag>) needs { std
     s.notify("textDocument/publishDiagnostics", "{\"uri\":${std.json.encode(s.uri_out(path))},\"diagnostics\":$o}")
 }
 
+fn Server.publish(mut s: Server, path: str, ds: Vec<langserve.Diag>) needs { std.sys.Fs } {
+    let src = if ds.is_empty() { [] } else { s.t.ws.text(path) ?? [] }
+    s.publish_with_src(path, ds, src)
+}
+
+/// Pure helper for watched folder deletion: returns `(paths_to_evict, has_manifest)`,
+/// never evicting any path currently open in the editor.
+pub fn filter_evictable_dir_paths(indexed_paths: Vec<str>, dir: str, open: Set<str>) -> (Vec<str>, bool) {
+    let evict: Vec<str> = []
+    let has_manifest = false
+    for p_del in paths_under_dir(indexed_paths, dir) {
+        if is_watched_manifest_name(langserve.base_of(p_del)) { has_manifest = true }
+        if open.contains(p_del) { continue }
+        evict.push(p_del.clone())
+    }
+    (evict, has_manifest)
+}
+
 fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let path = s.path_in(jstr(p, "textDocument.uri"))
     match method {
         "initialized" => {
             s.notify("window/logMessage", "{\"type\":3,\"message\":${std.json.encode(s.t.status())}}")
             // Files that change behind the editor's back.
-            s.out.push("{\"jsonrpc\":\"2.0\",\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"watch\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":${std.json.encode(WATCH_GLOB_SOURCES)}},{\"globPattern\":${std.json.encode(WATCH_GLOB_MANIFESTS)}}]}}]}}")
+            s.emit_watch_registration()
             if s.mode is .Auto && has_build_manifest(s.t.ws.manifests) {
                 s.begin_build_refresh()
             }
@@ -959,7 +1109,7 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
             s.affected()
         }
         "textDocument/didSave" => {
-            if langserve.base_of(path) == "langserve.toml" {
+            if is_watched_manifest_name(langserve.base_of(path)) {
                 s.reload_project_config()
             }
             s.affected()
@@ -977,12 +1127,13 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
             for c in jlist(p, "changes") {
                 let f = s.path_in(jstr(c, "uri"))
                 let b = langserve.base_of(f)
-                if s.open.contains(f) && b != "langserve.toml" { continue }
                 if is_watched_manifest_name(b) { builds = true }
+                if s.open.contains(f) { continue }
                 let change_type = jnum(c, "type") ?? 0
                 if change_type == 3 && s.t.ws.w.x.find(f) is .None {
-                    for p_del in paths_under_dir(indexed_paths, f) {
-                        if is_watched_manifest_name(langserve.base_of(p_del)) { builds = true }
+                    let (evict, dir_has_manifest) = filter_evictable_dir_paths(indexed_paths, f, s.open)
+                    if dir_has_manifest { builds = true }
+                    for p_del in evict {
                         s.t.ws.refresh(p_del)
                     }
                 }
@@ -997,12 +1148,14 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
     }
 }
 
-/// Reloads `langserve.toml` and build manifests while preserving CLI/editor overrides.
-fn Server.reload_project_config(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+/// Applies a freshly-read `adapters.Config` to `Server` and `Workspace` state while preserving
+/// CLI/editor overrides (`performance`, `noise`, `diffBase`, `mode`, `hints`, `python.checks`,
+/// `rust.checks`, `proto.generated`). Pure helper for deterministic unit testing.
+pub fn Server.apply_reloaded_config(mut s: Server, move new_conf: adapters.Config, rust_types_env: str = "", default_gha_cache: str = "") {
     let perf = s.t.conf.performance.clone()
     let noise = s.t.conf.noise.clone()
     let diff_base = s.t.conf.diff_base.clone()
-    s.t.conf = adapters.read_config(s.t.ws.root)
+    s.t.conf = new_conf
     if s.fixed { s.t.conf.performance = perf }
     if s.fixed_noise { s.t.conf.noise = noise }
     if s.fixed_diff_base { s.t.conf.diff_base = diff_base }
@@ -1011,16 +1164,43 @@ fn Server.reload_project_config(mut s: Server) needs { std.sys.Process, std.sys.
     if s.param_hints is .Some(b) { s.t.conf.param_hints = b }
     if s.closure_hints is .Some(b) { s.t.conf.closure_hints = b }
     if s.chain_hints is .Some(b) { s.t.conf.chain_hints = b }
+    if s.fixed_py_all is .Some(v) { s.t.conf.py_all = v }
+    if s.fixed_rust_off is .Some(v) { s.t.conf.rust_off = v }
+    if s.fixed_proto_generated is .Some(v) { s.t.conf.pb_generated = v }
+    if !s.fixed_mode && s.t.conf.mode != "" {
+        if langserve.Mode.parse(s.t.conf.mode) is .Some(m) {
+            s.mode = m
+            s.t.ws.mode = m
+        }
+    }
     s.renew_hints()
     s.t.ws.w.perf = langserve.Perf.parse(s.t.conf.performance) ?? .Balanced
+    s.t.ws.w.py_all = s.t.conf.py_all
+    s.t.ws.rust_reports = rust_types_env != "0" && !s.t.conf.rust_off
+    s.t.ws.w.rs_off = !s.t.ws.rust_reports
+    let langs: u16 = langserve.ALL_LANGS
+    if s.t.conf.languages.len() > 0 {
+        langs = 0
+        for l in s.t.conf.languages { if adapters.lang_of(l) is .Some(x) { langs |= 1u16 << x.id() } }
+        if langs == 0 { langs = langserve.ALL_LANGS }
+    }
+    s.t.ws.langs = langs
+    s.t.ws.w.gha_cache = if s.t.conf.gha_cache_dir != "" { s.t.conf.gha_cache_dir.clone() } else { default_gha_cache.clone() }
     for e in s.t.conf.errors.clone() { s.notify("window/showMessage", "{\"type\":2,\"message\":${std.json.encode(e)}}") }
     if !(s.t.ws.w.perf is .Instant) { s.t.ws.ahead = langserve.Ahead {} }
     s.t.ws.w.schemas = schema_globs(s.t.ws.root, s.t.conf)
+}
+
+/// Reloads `langserve.toml` and build manifests while preserving CLI/editor overrides.
+fn Server.reload_project_config(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let types = std.sys.Env.var_non_empty("LANGSERVE_RUST_TYPES") ?? ""
+    let default_gha = "${langserve.cache_root()}/gha"
+    s.apply_reloaded_config(adapters.read_config(s.t.ws.root), types, default_gha)
+    s.build_gen += 1
     let _ = s.t.ws.sync()
     s.t.ws.rescan()
     if s.mode is .Build || s.mode is .Auto || s.mode is .Redundant { s.want_build = true }
-    for o in s.open.items_view() { s.dirty.insert(o.clone()) }
-    s.requeue()
+    s.refresh_all_diagnostics()
 }
 
 /// Pure state cleanup for `textDocument/didClose`: removes `path` from open/recent/dirty/shown/line_indices
@@ -1063,12 +1243,11 @@ pub fn Server.apply_config(mut s: Server, p: std.json.Value) {
     if ms == "" { ms = jstr(p, "settings.mode") }
     if ms != "" {
         if parse_lsp_mode_setting(ms) is .Some(parsed) {
-            let mode_changed = false
             if parsed.0 is .Some(m) {
+                s.fixed_mode = true
                 if s.mode != m || s.t.ws.mode != m {
                     s.mode = m
                     s.t.ws.mode = m
-                    mode_changed = true
                     refresh_diags = true
                 }
                 if m is .Build || m is .Auto || m is .Redundant { s.want_build = true }
@@ -1077,7 +1256,7 @@ pub fn Server.apply_config(mut s: Server, p: std.json.Value) {
                 if comp && (s.mode is .Index || s.t.ws.mode is .Index) {
                     s.mode = .Source
                     s.t.ws.mode = .Source
-                    mode_changed = true
+                    refresh_diags = true
                 }
                 if s.t.ws.comprehensive != comp || !(s.comprehensive is .Some(prev) && prev == comp) {
                     s.comprehensive = .Some(comp)
@@ -1085,7 +1264,6 @@ pub fn Server.apply_config(mut s: Server, p: std.json.Value) {
                     refresh_diags = true
                 }
             }
-            if mode_changed { s.requeue() }
         } else {
             s.notify("window/showMessage", "{\"type\":2,\"message\":${std.json.encode("langserve: unknown mode '$ms' (auto, build, fast, index, source, standard, redundant or comprehensive)")}}")
         }
@@ -1106,6 +1284,13 @@ pub fn Server.apply_config(mut s: Server, p: std.json.Value) {
         if langserve.Perf.parse(ps) is .Some(pf) { s.t.conf.performance = ps; s.t.ws.w.perf = pf; s.fixed = true }
         else { s.notify("window/showMessage", "{\"type\":2,\"message\":${std.json.encode("langserve: unknown performance '$ps' (efficient, balanced or instant)")}}") }
     }
+    if jget(p, "settings.langserve.proto.generated") is .Bool(b) {
+        s.t.conf.pb_generated = b
+        s.fixed_proto_generated = .Some(b)
+    } else if jget(p, "settings.proto.generated") is .Bool(b) {
+        s.t.conf.pb_generated = b
+        s.fixed_proto_generated = .Some(b)
+    }
     if jget(p, "settings.langserve.comprehensive") is .Bool(b) {
         s.comprehensive = .Some(b)
         s.t.ws.comprehensive = b
@@ -1115,7 +1300,7 @@ pub fn Server.apply_config(mut s: Server, p: std.json.Value) {
         s.t.ws.comprehensive = b
         refresh_diags = true
     }
-    if refresh_diags { for o in s.open.items_view() { let _ = s.dirty.insert(o.clone()) } }
+    if refresh_diags { s.refresh_all_diagnostics() }
     s.renew_hints()
 }
 
@@ -1243,6 +1428,7 @@ pub fn Server.idle(mut s: Server, bell: Option<view langserve.Bell> = .None) nee
 
 /// Takes in the build tools' answers and checks everything again with what they told.
 pub fn Server.absorb(mut s: Server, move outs: Vec<adapters.Outcome>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    if outs.is_empty() { return }
     s.t.absorb(move outs)
     for o in s.open.items_view() { s.dirty.insert(o.clone()) }
     s.requeue()
@@ -1517,7 +1703,16 @@ fn Server.take_hint_bools(mut s: Server, h: std.json.Value) {
 }
 
 /// The path the editor means by `uri`, and how the editor writes a path.
-fn Server.path_in(s: Server, uri: str) -> str { path_within(s.root, s.linked, uri) }
+fn Server.path_in(s: Server, uri: str) -> str {
+    let raw = path_of(uri)
+    let p = path_within(s.root, s.linked, uri)
+    if p != raw { return p }
+    for pair in s.linked_roots {
+        let mapped = path_within(pair.0, pair.1, uri)
+        if mapped != raw { return mapped }
+    }
+    raw
+}
 fn path_within(root: str, linked: str, uri: str) -> str {
     let p = path_of(uri)
     if linked != "" && p.starts_with(linked) && (p.len() == linked.len() || p.byte(linked.len()) == '/') { "$root${p[linked.len()..]}" } else { p }
@@ -1525,7 +1720,17 @@ fn path_within(root: str, linked: str, uri: str) -> str {
 pub fn uri_within(root: str, linked: str, path: str) -> str {
     if linked != "" && path.starts_with(root) && (path.len() == root.len() || path.byte(root.len()) == '/') { uri_of("$linked${path[root.len()..]}") } else { uri_of(path) }
 }
-fn Server.uri_out(s: Server, path: str) -> str { uri_within(s.root, s.linked, path) }
+fn Server.uri_out(s: Server, path: str) -> str {
+    if s.linked != "" && path.starts_with(s.root) && (path.len() == s.root.len() || path.byte(s.root.len()) == '/') {
+        return uri_within(s.root, s.linked, path)
+    }
+    for pair in s.linked_roots {
+        if path.starts_with(pair.0) && (path.len() == pair.0.len() || path.byte(pair.0.len()) == '/') {
+            return uri_within(pair.0, pair.1, path)
+        }
+    }
+    uri_of(path)
+}
 
 /// The editor asks again for the hints it shows.
 fn Server.renew_hints(mut s: Server) { if s.renews { s.out.push("{\"jsonrpc\":\"2.0\",\"id\":\"hints\",\"method\":\"workspace/inlayHint/refresh\"}") } }
@@ -1609,6 +1814,25 @@ pub fn take_frames(mut b: Vec<u8>, mut out: Vec<str>) -> bool {
     true
 }
 
+priv fn run_test_worker_loop(test_jobs_ch: std.sync.Channel<TestJob>, test_done_ch: std.sync.Channel<TestDone>, ch: std.sync.Channel<adapters.News>, cancels: TestCancelRegistry) needs { std.sys.Process, std.sys.Clock } {
+    loop {
+        let r = try test_jobs_ch.recv()
+        if move r is .Ok(job) {
+            let argv_copy = job.argv.clone()
+            let done = run_test_job_cancelable(job, cancels)
+            if !done.cancelled && !done.is_debug {
+                if detect_zero_tests(argv_copy, done.ok, done.output) is .Some(reason) {
+                    if done.output != "" && !done.output.ends_with("\n") { done.output.push("\n") }
+                    done.output.push(reason)
+                    done.ok = false
+                }
+            }
+            let _ = test_done_ch.send(done)
+            let _ = ch.send(.Opened)
+        } else { break }
+    }
+}
+
 pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", noise: str = "", diff_base: str = "") -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let ch: std.sync.Channel<adapters.News> = std.sync.Channel.new(0)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
@@ -1656,26 +1880,10 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                 }
             }
         }
-        let test_worker = fork {
-            provide { std.sys.Env.Fixed(vars.clone()) } {
-                loop {
-                    let r = try test_jobs_ch.recv()
-                    if move r is .Ok(job) {
-                        let argv_copy = job.argv.clone()
-                        let done = run_test_job_cancelable(job, cancels)
-                        if !done.cancelled && !done.is_debug {
-                            if detect_zero_tests(argv_copy, done.ok, done.output) is .Some(reason) {
-                                if done.output != "" && !done.output.ends_with("\n") { done.output.push("\n") }
-                                done.output.push(reason)
-                                done.ok = false
-                            }
-                        }
-                        let _ = test_done_ch.send(done)
-                        let _ = ch.send(.Opened)
-                    } else { break }
-                }
-            }
-        }
+        let test_worker_1 = fork { provide { std.sys.Env.Fixed(vars.clone()) } { run_test_worker_loop(test_jobs_ch, test_done_ch, ch, cancels) } }
+        let test_worker_2 = fork { provide { std.sys.Env.Fixed(vars.clone()) } { run_test_worker_loop(test_jobs_ch, test_done_ch, ch, cancels) } }
+        let test_worker_3 = fork { provide { std.sys.Env.Fixed(vars.clone()) } { run_test_worker_loop(test_jobs_ch, test_done_ch, ch, cancels) } }
+        let test_worker_4 = fork { provide { std.sys.Env.Fixed(vars.clone()) } { run_test_worker_loop(test_jobs_ch, test_done_ch, ch, cancels) } }
         let s = Server.new(root, mode)
         s.program = program
         s.perf = perf.clone()
@@ -1683,6 +1891,7 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
         s.diff_base_cli = diff_base.clone()
         s.async_tests = true
         let building = false
+        let in_flight_gen: u64 = 0
         // What came in while the project was read, first one first.
         let later: Vec<str> = []
         let next: u64 = 0
@@ -1698,7 +1907,7 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                     } else {
                         "Failed"
                     }
-                    s.progress_end("langserve/test", end_msg)
+                    s.progress_end(test_progress_token(done.id_key), end_msg)
                     s.out.push(format_test_reply(done))
                     flush(mut s)
                 } else { break }
@@ -1710,7 +1919,9 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                 if move r is .Ok(x) { m = .Some(x) }
             }
             if m is .None {
-                s.settle()
+                if !(building && (s.build_refresh is .Refreshing || in_flight_gen < s.build_gen)) {
+                    s.settle()
+                }
                 // What an edit left to do belongs to it, however long it takes.
                 let typed = !s.dirty.is_empty() || s.touched
                 s.idle(.Some(bell))
@@ -1719,6 +1930,7 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                 if !building && s.want_build && s.ready && !s.down {
                     s.want_build = false
                     building = true
+                    in_flight_gen = s.build_gen
                     if !(s.build_refresh is .Refreshing) {
                         s.progress_begin("langserve/build", if s.mode is .Auto { "Refreshing build context..." } else { "Loading build context" })
                     }
@@ -1767,8 +1979,12 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                     .Built(o) => { let _ = s.fresh.push(o) }
                     .BuildDone => {
                         building = false
-                        if s.build_refresh is .Refreshing {
+                        if in_flight_gen < s.build_gen {
+                            s.fresh.clear()
+                            s.want_build = true
+                        } else if s.build_refresh is .Refreshing {
                             let outs = std.mem.replace<Vec<adapters.Outcome>>(mut s.fresh, [])
+                            s.t.ws.rescan()
                             let _ = s.apply_build_refresh(move outs)
                             s.t.ws.reset_paths()
                         } else {
@@ -1791,7 +2007,10 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
         std.sys.Process.exit(if s.down { 0 } else { 1 })
         let _ = std.tasks.Task.join(move reader)
         let _ = std.tasks.Task.join(move builder)
-        let _ = std.tasks.Task.join(move test_worker)
+        let _ = std.tasks.Task.join(move test_worker_1)
+        let _ = std.tasks.Task.join(move test_worker_2)
+        let _ = std.tasks.Task.join(move test_worker_3)
+        let _ = std.tasks.Task.join(move test_worker_4)
     }
     std.sync.Channel.release(move ch)
     std.sync.Channel.release(move jobs)

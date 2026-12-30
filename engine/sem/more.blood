@@ -161,6 +161,90 @@ fn Q.py_dotted(q: Q, file: u32) -> str {
     std.text.join(parts, ".")
 }
 
+/// Byte offset of the line after a Python import ending at `end_pos`, advancing past a closing `)`
+/// if `end_pos` still lies inside a parenthesized `from ... import (...)` block.
+fn py_after_import(d: Doc, end_pos: u32) -> u32 {
+    let pos = end_pos
+    let ntok = if d.main > 0 { d.main - 1 } else { 0 }
+    if ntok > 0 {
+        let j = d.toks[..ntok].partition_point({ t => t.end <= pos })
+        let depth: i32 = 0
+        for i in 0..j {
+            let t = d.toks[i]
+            if is_punct(t, LP) { depth += 1 }
+            else if is_punct(t, RP) && depth > 0 { depth -= 1 }
+        }
+        while j < ntok && depth > 0 {
+            let t = d.toks[j]
+            if is_punct(t, LP) { depth += 1 }
+            else if is_punct(t, RP) {
+                depth -= 1
+                if depth == 0 { pos = t.end; break }
+            }
+            j += 1
+        }
+    }
+    next_line(d.src, pos)
+}
+
+/// Edit that removes an unused import statement without touching any other code on the same line.
+fn unused_import_edit(d: Doc, g: Diag) -> Option<Edit> {
+    let a = this_line(d.src, g.at)
+    let b = next_line(d.src, g.end)
+    if b <= a { return .None }
+    let ntok = if d.main > 0 { d.main - 1 } else { 0 }
+    let lo = d.toks[..ntok].partition_point({ t => t.at < a })
+    let hi = lo
+    while hi < ntok && d.toks[hi].at < b { hi += 1 }
+    let ti = lo
+    while ti < hi && d.toks[ti].end <= g.at { ti += 1 }
+    if ti >= hi { return .None }
+    let prev_semi = NONE
+    let next_semi = NONE
+    let depth: i32 = 0
+    let j = lo
+    while j < hi {
+        let t = d.toks[j]
+        if is_open(t) { depth += 1 }
+        else if is_close(t) { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && is_punct(t, SEMI) {
+            if j < ti { prev_semi = j.to_u32() }
+            else if next_semi == NONE { next_semi = j.to_u32() }
+        }
+        j += 1
+    }
+    let stmt_lo: u64 = if prev_semi != NONE { prev_semi.to_u64() + 1 } else { lo }
+    let stmt_hi: u64 = if next_semi != NONE { next_semi.to_u64() } else { hi }
+    if stmt_lo >= stmt_hi { return .None }
+    if d.lang is .Python {
+        let head = d.toks[stmt_lo]
+        if head.kind != T_IDENT || (head.h != PY_IMPORT && head.h != PY_FROM && head.h != PY_LAZY) { return .None }
+    }
+    let stmt_start = d.toks[stmt_lo].at
+    let stmt_end = d.toks[stmt_hi - 1].end
+    let n: u64 = 0
+    let whole = true
+    for m in d.f.imports {
+        if m.at < stmt_end && m.end > stmt_start {
+            n += 1
+            if m.at < stmt_start || m.end > stmt_end { whole = false }
+        }
+    }
+    if n != 1 || !whole { return .None }
+    let has_before = prev_semi != NONE && prev_semi.to_u64() > lo
+    let has_after = next_semi != NONE && next_semi.to_u64() + 1 < hi
+    if has_after {
+        let del_end = d.toks[next_semi.to_u64()].end.to_u64()
+        while del_end < b.to_u64() && (d.src[del_end] == ' ' || d.src[del_end] == '\t') { del_end += 1 }
+        return .Some(Edit { at: stmt_start, end: del_end.to_u32(), text: "" })
+    }
+    if has_before {
+        let del_end = if next_semi != NONE { d.toks[next_semi.to_u64()].end } else { stmt_end }
+        return .Some(Edit { at: d.toks[prev_semi.to_u64()].at, end: del_end, text: "" })
+    }
+    .Some(Edit { at: a, end: b, text: "" })
+}
+
 /// How to bring `r` into scope in file `into`: an import to add, and nothing when it needs none
 /// or cannot be written with certainty.
 pub fn Q.import_edit(mut q: Q, into: u32, d: Doc, r: Ref) -> Option<Fix> {
@@ -199,7 +283,13 @@ pub fn Q.import_edit(mut q: Q, into: u32, d: Doc, r: Ref) -> Option<Fix> {
     // and the file's opening comment or docstring.
     let at: u32 = 0
     if d.f.imports.len() > 0 {
-        for m in d.f.imports { if m.flags & I_SOFT == 0 { at = next_line(d.src, m.end) } }
+        let last_end: u32 = 0
+        let has_imp = false
+        for m in d.f.imports { if m.flags & I_SOFT == 0 { last_end = m.end; has_imp = true } }
+        if has_imp {
+            at = if d.lang is .Python { py_after_import(d, last_end) } else { next_line(d.src, last_end) }
+            if at == d.src.len().to_u32() && at > 0 && d.src[at.to_u64() - 1] != '\n' { line = "\n$line" }
+        }
     }
     if at == 0 && d.f.pkg.len > 0 { for t in d.toks { if is_punct(t, SEMI) { at = next_line(d.src, t.end); break } }; line = "\n$line" }
     else if at == 0 && d.toks.len() > 1 { let k: u64 = if d.toks[0].kind == T_STR { 1 } else { 0 }; at = this_line(d.src, d.toks[k].at) }
@@ -226,13 +316,9 @@ pub fn Q.fixes(mut q: Q, file: u32, from: u32, to: u32, ds: Vec<Diag>) -> Vec<(u
             }
         }
         if g.code == "unused-import" || g.code == "unused-load" {
-            let a = this_line(d.src, g.at)
-            let b = next_line(d.src, g.end)
-            // Only when the line holds this import and nothing else.
-            let n: u64 = 0
-            let whole = true
-            for m in d.f.imports { if m.at < b && m.end > a { n += 1; if m.at < a || m.end > b { whole = false } } }
-            if n == 1 && whole && b > a { out.push((k, Fix { title: "Remove unused import", edit: Edit { at: a, end: b, text: "" } })) }
+            if unused_import_edit(d, g) is .Some(edit) {
+                out.push((k, Fix { title: "Remove unused import", edit }))
+            }
         }
     }
     out
