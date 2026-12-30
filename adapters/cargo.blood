@@ -79,7 +79,39 @@ pub fn run_cargo(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.s
     if had != "" { o.note(had) }
     if all.broken > 0 { o.fault("${all.broken} crates do not compile") }
     if all.full { o.owns = 1u16 << langserve.Lang.Rust.id() }
+    cargo_add_sysroot(ask.root, ask.brief(), how.vars, mut o)
     o
+}
+
+/// Maps a `rustc --print sysroot` path to its Rust standard library source directory.
+pub fn cargo_sysroot_library(sysroot: str) -> str {
+    let s = sysroot.trim()
+    if s == "" { return "" }
+    langserve.normal("$s/lib/rustlib/src/rust/library")
+}
+
+/// Builds `cargo metadata` arguments with `--offline` fast-path and optional `--filter-platform`.
+pub fn cargo_meta_args(manifest: str, safe: Vec<str>, offline: bool, host: str) -> Vec<str> {
+    let args: Vec<str> = ["cargo", "metadata", "--format-version", "1", "--manifest-path", manifest.clone()]
+    for s in safe { args.push(s.clone()) }
+    if offline { args.push("--offline") }
+    if host != "" { args.push("--filter-platform"); args.push(host.clone()) }
+    args
+}
+
+/// Fallback via `rustc --print sysroot` so non-rustup toolchains (Nix, Homebrew, custom installs)
+/// expose `lib/rustlib/src/rust/library` cleanly.
+priv fn cargo_add_sysroot(dir: str, limit: u64, vars: Vec<str>, mut o: Outcome) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let r = tool_env(["rustc", "--print", "sysroot"], dir, limit, vars)
+    if !r.ok { return }
+    let lib = cargo_sysroot_library(r.out)
+    if lib == "" || !(std.sys.Fs.exists(lib) ?? false) { return }
+    for name in ["core", "alloc", "std"] {
+        let root = "$lib/$name/src/lib.rs"
+        if !(std.sys.Fs.exists(root) ?? false) { continue }
+        if o.mods.any({ m => m.lang is .Rust && m.name == name }) { continue }
+        o.mods.push(langserve.Module { lang: .Rust, name: name.clone(), dir: "$lib/$name", root, external: true })
+    }
 }
 
 /// The workspace or package at `manifest`.
@@ -131,7 +163,13 @@ priv fn cargo_one(manifest: str, ask: Ask, how: CgHow, mut o: Outcome, mut all: 
         if n >= 4 { let _ = put_file("${langserve.dir_of(c.path)}/langserve_stub.rs", "") }
         r = cargo_meta(from, dir, safe, ask, how)
     }
-    if note != "" { o.fault("${shorter(dir, ask.root)}: $note") }
+    if note != "" {
+        if cargo_missing_context_advice(r.err, shorter(dir, ask.root)) is .Some(adv) {
+            o.fault(adv)
+        } else {
+            o.fault("${shorter(dir, ask.root)}: $note")
+        }
+    }
     if !r.ok {
         all.full = false
         if r.timed_out { o.fault("${shorter(dir, ask.root)}: timed out after ${ask.timeout_ns / 1000000000} s") }
@@ -152,26 +190,47 @@ priv fn cargo_one(manifest: str, ask: Ask, how: CgHow, mut o: Outcome, mut all: 
 /// The user's path of one in the copy.
 priv fn back(p: str, tree: str, dir: str) -> str { if tree != "" && langserve.under(p, tree) { "$dir${p[tree.len()..]}" } else { p.clone() } }
 
+/// Plans `cargo metadata` attempts: offline fast-path first, then offline for `host`,
+/// then (when `!offline`) online fetch-on-miss scoped to `--filter-platform <host>` so
+/// unused cross-platform crates are never downloaded.
+pub fn cargo_meta_plan(offline: bool, host: str) -> Vec<(bool, str)> {
+    let plan: Vec<(bool, str)> = [(true, "")]
+    if host != "" { plan.push((true, host.clone())) }
+    if !offline { plan.push((false, host.clone())) }
+    plan
+}
+
 priv fn cargo_meta(manifest: str, dir: str, safe: Vec<str>, ask: Ask, how: CgHow) -> Ran needs { std.sys.Process, std.sys.Env } {
-    let r = Ran { ok: false, out: "", err: "" }
-    // First without the network whatever is allowed, which answers at once when all is there; then
-    // for this machine only, since other platforms' crates are not downloaded by building.
-    for i in 0..4 {
-        if i >= 2 && ask.offline { break }
-        let args: Vec<str> = ["cargo", "metadata", "--format-version", "1", "--manifest-path", manifest.clone()]
-        for s in safe { args.push(s.clone()) }
-        if i < 2 { args.push("--offline") }
-        if i % 2 == 1 {
-            let h = tool_env(["rustc", "-vV"], dir, ask.brief(), how.vars)
-            for l in std.text.split(h.out, "\n") { if l.starts_with("host: ") { args.push("--filter-platform"); args.push(l[6..].trim()) } }
-        }
-        r = tool_env(args, dir, ask.timeout_ns, how.vars)
-        if r.ok || r.timed_out || i < 2 && !not_downloaded(r.err) { break }
+    let r = tool_env(cargo_meta_args(manifest, safe, true, ""), dir, ask.timeout_ns, how.vars)
+    if r.ok || r.timed_out || !not_downloaded(r.err) { return r }
+    let host = ""
+    let h = tool_env(["rustc", "-vV"], dir, ask.brief(), how.vars)
+    for l in std.text.split(h.out, "\n") { if l.starts_with("host: ") { host = l[6..].trim() } }
+    let plan = cargo_meta_plan(ask.offline, host)
+    for i in 1..plan.len() {
+        let step = plan[i]
+        r = tool_env(cargo_meta_args(manifest, safe, step.0, step.1), dir, ask.timeout_ns, how.vars)
+        if r.ok || r.timed_out || step.0 && !not_downloaded(r.err) { break }
     }
     r
 }
 
 priv fn not_downloaded(err: str) -> bool { err.contains("but --offline was specified") || err.contains("--offline` was specified") || err.contains("net.offline") || err.contains("can't be updated in offline mode") || err.contains("in offline mode") && err.contains("unable to update") }
+
+/// Returns a single actionable user instruction for 1% Cargo missing-context errors
+/// (private registry auth failure or offline missing crates), or `.None` otherwise.
+pub fn cargo_missing_context_advice(err: str, hint: str) -> Option<str> {
+    if not_downloaded(err)
+        || err.contains("401 Unauthorized")
+        || err.contains("403 Forbidden")
+        || err.contains("failed to authenticate")
+        || err.contains("authentication")
+        || err.contains("credentials")
+        || err.contains("private registry") {
+        return .Some(format_missing_context_advice(.Rust, err, hint))
+    }
+    .None
+}
 
 /// The line that says the most, without cargo's advice.
 priv fn cargo_reason(err: str) -> str {
@@ -422,7 +481,13 @@ priv fn cargo_check(manifest: str, dir: str, tree: str, home: str, safe: Vec<str
     if lost != "" { o.fault("cargo check: $lost") }
     all.broken += bad.len()
     if r.timed_out { o.fault("cargo check timed out after ${ask.timeout_ns / 1000000000} s") }
-    else if !r.ok && said.len() == 0 && hurt.len() == 0 { o.fault("cargo check: ${if not_downloaded(r.err) { "dependencies are not downloaded (cargo fetch)" } else { cargo_reason(r.err) }}") }
+    else if !r.ok && said.len() == 0 && hurt.len() == 0 {
+        if cargo_missing_context_advice(r.err, shorter(dir, ask.root)) is .Some(adv) {
+            o.fault(adv)
+        } else {
+            o.fault("cargo check: ${cargo_reason(r.err)}")
+        }
+    }
 }
 
 /// The part of a span in the project's own files: where a macro was used, when it points into one

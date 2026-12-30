@@ -63,3 +63,93 @@ test "the cache drops what is old, and nothing else" {
 }
 
 priv fn tidy_has(p: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("/tmp/langserve-tidy-test/$p") ?? false }
+
+test "ext cache shard round-trip, version check, and damage" {
+    let src: Vec<u8> = std.bytes.of_str("package lib\nfunc Hello(x int) int { return x + 1 }\n")
+    let sc = Scratch.new()
+    let f = parse(.Go, src, false, mut sc)
+    let blob: Vec<u8> = []
+    encode_file(f, mut blob)
+    let ent = ExtEntry { name: "hello.go", lang: Lang.Go.id(), size: src.len(), mtime: 123456789, stamp: 987654321, key: 42, blob }
+    let encoded = encode_ext_shard([ent])
+    let decoded = decode_ext_shard(encoded) ?? []
+    assert decoded.len() == 1
+    assert decoded[0].name == "hello.go" && decoded[0].lang == Lang.Go.id() && decoded[0].size == src.len() && decoded[0].mtime == 123456789 && decoded[0].stamp == 987654321 && decoded[0].key == 42
+    let g = decode_file(decoded[0].blob, .Go) ?? File.new(.Go)
+    assert g.syms.len() == f.syms.len() && g.uses == f.uses
+    // Wrong SNAP_VERSION is rejected.
+    let bad_ver = encoded.clone()
+    bad_ver[8] = bad_ver[8] ^ 1
+    assert decode_ext_shard(bad_ver) is .None
+    // Truncated or corrupted shard is rejected.
+    assert decode_ext_shard(encoded[0..encoded.len() - 1]) is .None
+    let bad_sum = encoded.clone()
+    bad_sum[bad_sum.len() - 1] = bad_sum[bad_sum.len() - 1] ^ 0xff
+    assert decode_ext_shard(bad_sum) is .None
+}
+
+test "ext cache: cross-repo reuse and invalidation on change" {
+    // slow: tests disk ext_cache
+    let root = "/tmp/langserve-ext-cache-test"
+    let cache = "$root/cache"
+    let lib_dir = "$root/extlib"
+    let p1 = "$lib_dir/a.go"
+    let p2 = "$lib_dir/b.go"
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let _ = try std.sys.Fs.remove_tree(root)
+        std.sys.Fs.make_dir_all(lib_dir)?
+        std.sys.Fs.write(p1, std.bytes.of_str("package extlib\nfunc Alpha() int { return 1 }\n"))?
+        std.sys.Fs.write(p2, std.bytes.of_str("package extlib\nfunc Beta() int { return 2 }\n"))?
+        // First repo populates the shared external shard.
+        let r1 = parse_ext_all([p1.clone(), p2.clone()], cache, Hold.new(0))
+        assert r1.len() == 2 && !r1[0].reused && !r1[1].reused
+        // Second repo hits the shared external shard with 0 re-parses.
+        let r2 = parse_ext_all([p1.clone(), p2.clone()], cache, Hold.new(0))
+        assert r2.len() == 2 && r2[0].reused && r2[1].reused
+        assert r2[0].file.syms.len() == r1[0].file.syms.len() && r2[0].file.uses == r1[0].file.uses
+        // Modifying one external file invalidates only that entry and refreshes the shard.
+        std.sys.Fs.write(p1, std.bytes.of_str("package extlib\nfunc Alpha() int { return 1 }\nfunc Gamma() int { return 3 }\n"))?
+        let r3 = parse_ext_all([p1.clone(), p2.clone()], cache, Hold.new(0))
+        assert r3.len() == 2 && !r3[0].reused && r3[1].reused && r3[0].file.syms.len() > r1[0].file.syms.len()
+        // Subsequent repo sees the refreshed shard and reuses both.
+        let r4 = parse_ext_all([p1.clone(), p2.clone()], cache, Hold.new(0))
+        assert r4.len() == 2 && r4[0].reused && r4[1].reused && r4[0].file.syms.len() == r3[0].file.syms.len()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "snapshot toc zero-copy decode and damage checks" {
+    let payload = std.bytes.of_str("dummy-blob")
+    let out: Vec<u8> = []
+    w64(mut out, SNAP_MAGIC)
+    w64(mut out, SNAP_VERSION)
+    let blob_at = out.len()
+    out.push_bytes(payload)
+    let toc_at = out.len()
+    let toc: Vec<u8> = []
+    w32(mut toc, 1)
+    wstr(mut toc, "pkg/a.go")
+    w64(mut toc, 12345)
+    w64(mut toc, 67890)
+    w64(mut toc, blob_at)
+    w64(mut toc, payload.len())
+    w64(mut toc, std.hash.wyhash(payload, 2))
+    let sum = std.hash.wyhash(toc, 1)
+    out.push_bytes(toc)
+    w64(mut out, toc_at)
+    w64(mut out, sum)
+    let rows = read_toc(out) ?? []
+    assert rows.len() == 1
+    assert std.bytes.eq(out[rows[0].rel_at..rows[0].rel_at + rows[0].rel_len], std.bytes.of_str("pkg/a.go"))
+    assert rows[0].stamp == 12345 && rows[0].key == 67890 && rows[0].at == blob_at && rows[0].len == payload.len()
+    // Wrong version is rejected.
+    let bad_ver = out.clone()
+    bad_ver[8] = bad_ver[8] ^ 1
+    assert read_toc(bad_ver) is .None
+    // Bad checksum is rejected.
+    let bad_sum = out.clone()
+    bad_sum[bad_sum.len() - 1] = bad_sum[bad_sum.len() - 1] ^ 0xff
+    assert read_toc(bad_sum) is .None
+    // Truncated buffer is rejected.
+    assert read_toc(out[0..out.len() - 1]) is .None
+}

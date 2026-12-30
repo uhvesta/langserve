@@ -23,6 +23,103 @@ const NS_PUB: u8 = 16
 @derive(Copy, Eq, Hash)
 pub struct RsKey { pub file: u32, pub sym: u32, pub h: u32, pub ns: u8 }
 
+/// Sound cache key isolating per-crate immutable tables by crate root and active `cfg` feature set.
+@derive(Copy, Eq, Hash)
+pub struct RsCrateKey { pub crate_id: u32, pub cfg_hash: u64 }
+
+/// Deterministic, order-independent 64-bit hash of a crate's active and declared `cfg` features.
+@overflow(wrap)
+pub fn rs_cfg_hash(feats: Option<Vec<u32>>, all_feats: Option<Vec<u32>>) -> u64 {
+    let h: u64 = 14695981039346656037
+    if feats is .Some(v) {
+        h = (h ^ 1) * 1099511628211
+        let sorted = v.clone()
+        sorted.sort()
+        for f in sorted { h = (h ^ f.to_u64()) * 1099511628211 }
+    } else {
+        h = (h ^ 0) * 1099511628211
+    }
+    h = (h ^ 0xFF) * 1099511628211
+    if all_feats is .Some(v) {
+        h = (h ^ 1) * 1099511628211
+        let sorted = v.clone()
+        sorted.sort()
+        for f in sorted { h = (h ^ f.to_u64()) * 1099511628211 }
+    } else {
+        h = (h ^ 0) * 1099511628211
+    }
+    h
+}
+
+/// Immutable per-`(crate_id, cfg_hash)` table of crate-local `K_IMPL`, trait-item, and direct
+/// module-item slices. Depends ONLY on the crate's own files and `cfg` features — never on a
+/// caller's visibility or import scope.
+pub struct RsCrateTab {
+    pub key: RsCrateKey
+    pub files: Vec<u32> = []
+    pub impls_by_head: Map<u32, Vec<Ref>> = Map.new()
+    pub trait_items: Map<(u32, u32), Vec<Ref>> = Map.new()
+    pub mod_items: Map<RsKey, Vec<Ref>> = Map.new()
+}
+
+pub fn RsCrateTab.new(key: RsCrateKey) -> RsCrateTab { RsCrateTab { key } }
+
+pub fn RsCrateTab.add_impl(mut t: RsCrateTab, head: u32, r: Ref) {
+    let v = t.impls_by_head.remove(head) ?? []
+    v.push(r)
+    t.impls_by_head.insert(head, move v)
+}
+
+pub fn RsCrateTab.add_trait_item(mut t: RsCrateTab, tr_h: u32, item_h: u32, r: Ref) {
+    let k = (tr_h, item_h)
+    let v = t.trait_items.remove(k) ?? []
+    v.push(r)
+    t.trait_items.insert(k, move v)
+}
+
+pub fn RsCrateTab.add_mod_item(mut t: RsCrateTab, file: u32, scope: u32, h: u32, ns: u8, r: Ref) {
+    let k = RsKey { file, sym: scope, h, ns }
+    let v = t.mod_items.remove(k) ?? []
+    v.push(r)
+    t.mod_items.insert(k, move v)
+}
+
+pub fn RsCrateTab.impls_for(t: RsCrateTab, head: u32) -> Vec<Ref> {
+    t.impls_by_head.lookup(head) ?? []
+}
+
+pub fn RsCrateTab.trait_items_for(t: RsCrateTab, tr_h: u32, item_h: u32) -> Vec<Ref> {
+    t.trait_items.lookup((tr_h, item_h)) ?? []
+}
+
+pub fn RsCrateTab.mod_items_for(t: RsCrateTab, file: u32, scope: u32, h: u32, ns: u8) -> Vec<Ref> {
+    t.mod_items.lookup(RsKey { file, sym: scope, h, ns }) ?? []
+}
+
+/// Read-only shared registry of immutable `RsCrateTab`s keyed by `(crate_id, cfg_hash)`.
+pub struct RsCrateShare {
+    pub tables: Map<RsCrateKey, RsCrateTab> = Map.new()
+}
+
+pub fn RsCrateShare.put(mut s: RsCrateShare, move tab: RsCrateTab) {
+    let key = tab.key
+    s.tables.insert(key, move tab)
+}
+
+pub fn RsCrateShare.has(s: RsCrateShare, key: RsCrateKey) -> bool { s.tables.contains(key) }
+
+pub fn RsCrateShare.impls_for(s: RsCrateShare, key: RsCrateKey, head: u32) -> Option<Vec<Ref>> {
+    if s.tables.get_view(key) is .Some(t) { .Some(t.impls_for(head)) } else { .None }
+}
+
+pub fn RsCrateShare.trait_items_for(s: RsCrateShare, key: RsCrateKey, tr_h: u32, item_h: u32) -> Option<Vec<Ref>> {
+    if s.tables.get_view(key) is .Some(t) { .Some(t.trait_items_for(tr_h, item_h)) } else { .None }
+}
+
+pub fn RsCrateShare.mod_items_for(s: RsCrateShare, key: RsCrateKey, file: u32, scope: u32, h: u32, ns: u8) -> Option<Vec<Ref>> {
+    if s.tables.get_view(key) is .Some(t) { .Some(t.mod_items_for(file, scope, h, ns)) } else { .None }
+}
+
 /// What Rust resolution has worked out during one question.
 pub struct Span32 { pub at: u32, pub end: u32 }
 
@@ -57,6 +154,8 @@ pub struct RsKnown {
     /// `RsFacts.makers`, and the names each of them mentions with its number, in order.
     pub makers: Map<u16, Vec<u32>> = Map.new()
     pub named: Map<u16, Vec<u64>> = Map.new()
+    /// Immutable per-`(crate_id, cfg_hash)` crate-local tables shared read-only across workers.
+    pub crate_share: RsCrateShare = RsCrateShare {}
 }
 
 /// The types of `odd_items` that have something named `h`.
@@ -236,6 +335,7 @@ pub struct RsMemo {
     pub tr_impls: Map<RsKey, Vec<u32>> = Map.new()
     pub tr_count: Map<Ref, u32> = Map.new()
     pub tr_head: Map<(Ref, u64), Vec<u32>> = Map.new()
+    pub local_uses: Map<u32, Vec<u32>> = Map.new()
     /// The same without the impls in bodies of the file at hand, while it has some.
     pub far: RsFar = RsFar {}
     pub langs: Map<u32, Ref> = Map.new()
@@ -899,6 +999,57 @@ pub fn Q.rust_feats(mut q: Q, file: u32) -> Option<Vec<u32>> {
 pub fn Q.rust_all_feats(mut q: Q, file: u32) -> Option<Vec<u32>> {
     let m = q.rust_home(file) ?? return .None
     .Some(q.w.proj.mods[m].all_feats.clone())
+}
+
+/// Sound `(crate_id, cfg_hash)` key for `file`'s crate.
+pub fn Q.rust_crate_key(mut q: Q, file: u32) -> RsCrateKey {
+    let crate_id = q.rust_root(file)
+    let cfg_hash = rs_cfg_hash(q.rust_feats(file), q.rust_all_feats(file))
+    RsCrateKey { crate_id, cfg_hash }
+}
+
+/// Builds an immutable `RsCrateTab` for `root` from `files` belonging to that crate,
+/// indexing only crate-local active (`!rust_dim`) `K_IMPL`, trait items, and direct module items.
+pub fn Q.rust_build_crate_tab(mut q: Q, root: u32, files: [u32]) -> RsCrateTab {
+    let key = q.rust_crate_key(root)
+    let tab = RsCrateTab.new(key)
+    for f in files {
+        if f.to_u64() >= q.w.x.files.len() { continue }
+        if !(q.w.x.files[f.to_u64()].file.lang is .Rust) || q.w.x.files[f.to_u64()].shown { continue }
+        tab.files.push(f)
+        let n = q.w.x.files[f.to_u64()].file.syms.len()
+        for s in 0..n {
+            let r = Ref { file: f, sym: s.to_u32() }
+            if q.rust_dim(r) { continue }
+            let y = q.w.x.files[f.to_u64()].file.syms[s]
+            if y.kind == K_IMPL {
+                tab.add_impl(y.h, r)
+            } else if y.parent != NONE && q.w.x.files[f.to_u64()].file.syms[y.parent.to_u64()].kind == K_INTERFACE {
+                let tr_h = q.w.x.files[f.to_u64()].file.syms[y.parent.to_u64()].h
+                tab.add_trait_item(tr_h, y.h, r)
+            } else {
+                let scope = q.rust_scope(f, y.parent)
+                if ns_rank(y, NS_TYPE) > 0 { tab.add_mod_item(f, scope, y.h, NS_TYPE, r) }
+                if ns_rank(y, NS_VAL) > 0 { tab.add_mod_item(f, scope, y.h, NS_VAL, r) }
+                if ns_rank(y, NS_MAC) > 0 { tab.add_mod_item(f, scope, y.h, NS_MAC, r) }
+            }
+        }
+    }
+    tab
+}
+
+/// Read-only lookup of crate-local `K_IMPL`s from the shared `(crate_id, cfg_hash)` table.
+pub fn Q.rust_shared_impls(mut q: Q, file: u32, head: u32) -> Option<Vec<Ref>> {
+    if !q.w.rust_known.on { return .None }
+    let key = q.rust_crate_key(file)
+    q.w.rust_known.crate_share.impls_for(key, head)
+}
+
+/// Read-only lookup of crate-local trait items from the shared `(crate_id, cfg_hash)` table.
+pub fn Q.rust_shared_trait_items(mut q: Q, file: u32, tr_h: u32, item_h: u32) -> Option<Vec<Ref>> {
+    if !q.w.rust_known.on { return .None }
+    let key = q.rust_crate_key(file)
+    q.w.rust_known.crate_share.trait_items_for(key, tr_h, item_h)
 }
 
 /// What a kept condition of `file` comes to: 0 false, 1 true, 2 not known.
@@ -1757,6 +1908,8 @@ pub fn RsMemo.moved(mut m: RsMemo) {
     m.quoted = Map.new()
     m.for_any = Map.new()
     m.attr_of = Map.new()
+    m.local_uses = Map.new()
+    m.bases = Map.new()
 }
 
 /// Keeps of `m` what is about declarations in file `f`.
@@ -1837,7 +1990,9 @@ fn RsMemo.loaded_since(mut m: RsMemo, x: Index, old_files: u64) {
             let _ = m.picks.remove((k.file.to_u64() << 32) | k.sym.to_u64())
         } else if k.ns >= M_HIT && k.ns < M_HIT + 64 {
             let _ = m.hits.remove(RsKey { file: k.file, sym: k.sym, h: k.h, ns: k.ns - M_HIT })
-        } else if k.ns < 10 || (k.ns >= 64 && k.ns < 100) {
+        }
+        // NS_PUB (16) | NS_* (0..3) overlaps M_ADT..M_WHOLE (16..19), so always evict from m.names.
+        if k.ns < 4 || (k.ns >= 16 && k.ns < 20) {
             let _ = m.names.remove(k)
         }
     }
@@ -1917,6 +2072,8 @@ fn RsMemo.loaded_since(mut m: RsMemo, x: Index, old_files: u64) {
     std.mem.swap(mut n.offs, mut m.offs)
     std.mem.swap(mut n.dims, mut m.dims)
     std.mem.swap(mut n.macs, mut m.macs)
+    std.mem.swap(mut n.bases, mut m.bases)
+    std.mem.swap(mut n.local_uses, mut m.local_uses)
     std.mem.swap(mut n.uses, mut m.uses)
     std.mem.swap(mut n.stars, mut m.stars)
     std.mem.swap(mut n.scopes, mut m.scopes)

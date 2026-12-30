@@ -24,6 +24,15 @@ pub fn run_python(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.
     }
     if o.problems.len() > 0 { o.fault("${o.problems.len()} project files cannot be read") }
     for r in roots { o.mods.push(langserve.Module { lang: .Python, name: "", dir: r.clone(), external: !langserve.under(r, ask.root) }) }
+    // Auto-bridge maturin (PyO3/Rust) and scikit-build (CMake/C++) native source roots.
+    for proj in projects {
+        let pp = "${proj.0}/pyproject.toml"
+        if (try std.sys.Fs.read(pp)).ok() is .Some(raw) {
+            for bm in py_native_bridge_mods(proj.0, std.text.from_utf8_lossy(raw)) {
+                if !o.mods.any({ m => m.lang == bm.lang && m.dir == bm.dir }) { o.mods.push(bm.clone()) }
+            }
+        }
+    }
 
     let envs: Vec<langserve.PyEnv> = []
     for d in dirs { if envs.len() < 20 { if langserve.py_find_env(d, if d == projects[0].0 { projects[0].1.name } else { "" }, d == ask.root) is .Some(e) { if !envs.any({ x => x.dir == e.dir }) { envs.push(e) } } } }
@@ -35,11 +44,20 @@ pub fn run_python(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.
         version = envs[0].version.clone()
         let lib = langserve.py_base_library(envs[0])
         if lib != "" { langserve.py_add_dir(mut known, lib) } else { o.fault("the standard library ${envs[0].dir} was made from is gone") }
-        for e in envs { for s in e.sites { langserve.py_add_dir(mut known, s); if langserve.py_with_paths(s, mut known) { opaque = true } } }
+        let limit: u64 = if ask.timeout_ns < 20000000000 { ask.timeout_ns } else { 20000000000 }
+        for e in envs {
+            let env_opaque = false
+            for s in e.sites { langserve.py_add_dir(mut known, s); if langserve.py_with_paths(s, mut known) { env_opaque = true } }
+            if env_opaque {
+                if venv_editable_paths(e.dir, limit) is .Some(extra) {
+                    for x in extra { if std.sys.Fs.exists(x) ?? false { langserve.py_add_dir(mut known, x) } }
+                } else { opaque = true }
+            }
+        }
     }
     if !own || envs.any({ e => langserve.py_shares_system(e) }) {
         let s = system_paths(ask)
-        if s.0 == "" && !own { o.fault("no Python interpreter found") }
+        if s.0 == "" && !own { o.fault(py_missing_context_fault("no Python interpreter found", ask.root)) }
         if !own { version = s.0.clone() }
         for x in s.1 { if (std.sys.Fs.exists(x) ?? false) { langserve.py_add_dir(mut known, x); if langserve.py_with_paths(x, mut known) { opaque = true } } }
     }
@@ -75,6 +93,69 @@ pub fn run_python(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.
     // All that is declared is there: whatever else is imported is missing.
     if own && !absent && !opaque && o.status.ok && projects.any({ p => p.1.needs.len() > 0 }) { o.sure = 1u16 << langserve.Lang.Python.id() }
     o
+}
+
+/// Formats a 1% missing-context Python fault with a single actionable user instruction.
+pub fn py_missing_context_fault(reason: str, hint: str) -> str {
+    format_missing_context_advice(.Python, reason, hint)
+}
+
+/// Detects `maturin` (PyO3/Rust) or `scikit-build` (CMake/C++) build backends in `pyproject.toml`
+/// and returns the bridged Rust/C++ crate/source root modules to record alongside the Python venv.
+pub fn py_native_bridge_mods(dir: str, pyproject_text: str) -> Vec<langserve.Module> {
+    let out: Vec<langserve.Module> = []
+    let doc: Option<toml.Value> = try toml.parse(pyproject_text)
+    let Some(v) = move doc else { return out }
+    let Some(bs) = v.get("build-system") else { return out }
+    let backend = bs.get_str("build-backend") ?? ""
+    if backend == "" { return out }
+    let pkg_name = if v.get("project") is .Some(pr) { pr.get_str("name") ?? "" } else { "" }
+    if pkg_name == "" { pkg_name = langserve.base_of(dir) }
+    if backend == "maturin" || backend.starts_with("maturin.") {
+        let manifest_rel = "Cargo.toml"
+        if v.get("tool") is .Some(tl) && tl.get("maturin") is .Some(mt) {
+            if mt.get_str("manifest-path") is .Some(mp) && mp != "" { manifest_rel = mp }
+        }
+        let manifest_path = langserve.normal(langserve.join_path(dir, manifest_rel))
+        let crate_dir = langserve.dir_of(manifest_path)
+        out.push(langserve.Module { lang: .Rust, name: pkg_name, dir: crate_dir.clone(), root: "$crate_dir/src/lib.rs", external: false })
+    } else if backend.contains("scikit_build") || backend.contains("scikit-build") || backend == "skbuild" {
+        let src_rel = "."
+        if v.get("tool") is .Some(tl) {
+            let sb_opt: Option<toml.Value> = if tl.get("scikit-build") is .Some(sb) { .Some(sb) } else { tl.get("scikit_build") }
+            if sb_opt is .Some(sb) {
+                if sb.get("cmake") is .Some(cm) && cm.get_str("source-dir") is .Some(sd) && sd != "" { src_rel = sd }
+                else if sb.get_str("source-dir") is .Some(sd) && sd != "" { src_rel = sd }
+            }
+        }
+        let cpp_dir = langserve.normal(langserve.join_path(dir, src_rel))
+        out.push(langserve.Module { lang: .Cpp, name: pkg_name, dir: cpp_dir, root: "", external: false })
+    }
+    out
+}
+
+/// Parses lines from the venv editable-path probe (`sys.path` + editable finder search paths).
+pub fn py_parse_editable_probe(out: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for raw in std.text.split(out, "\n") {
+        let p = raw.trim()
+        if p == "" || !p.starts_with("/") || p.ends_with(".zip") { continue }
+        langserve.py_add_dir(mut paths, langserve.normal(p))
+    }
+    paths
+}
+
+const PY_EDITABLE_PROBE: str = "import os,sys;out=[]\ndef add(p):\n if isinstance(p,str) and p.startswith('/') and p not in out: out.append(p)\nfor p in sys.path: add(p)\nfor f in sys.meta_path:\n for a in ('MAPPING','_mapping','_path_map'):\n  m=getattr(f,a,None)\n  if isinstance(m,dict):\n   for k,v in m.items():\n    if isinstance(v,str): add(os.path.dirname(v) if v.endswith('.py') else v)\n for a in ('paths','_paths','_src_paths'):\n  ps=getattr(f,a,None)\n  if isinstance(ps,(list,tuple,set)):\n   for p in ps: add(str(p))\n for a in ('project_path','_src_path','_build_path'):\n  p=getattr(f,a,None)\n  if p is not None: add(str(p))\nprint('\\n'.join(out))"
+
+/// Queries a specific venv's Python binary to resolve `sys.path` and editable finder roots.
+priv fn venv_editable_paths(env_dir: str, limit: u64) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+        let exe = "$env_dir/$rel"
+        if !(std.sys.Fs.exists(exe) ?? false) { continue }
+        let r = tool_env([exe, "-c", PY_EDITABLE_PROBE.clone()], "/", limit, ["PYTHONDONTWRITEBYTECODE=1"])
+        if r.ok { return .Some(py_parse_editable_probe(r.out)) }
+    }
+    .None
 }
 
 /// The version and search path of the interpreter on `PATH`.

@@ -56,12 +56,20 @@ pub struct HereKey { pub file: u32, pub sym: u32, pub h: u32 }
 @derive(Copy, Eq, Hash)
 pub struct SetKey { pub ty: u32, pub h: u32, pub want: u32, pub file: u32, pub sym: u32 }
 
+/// Compact Copy candidate: `args` is a `JPool.lists` id (0 = empty).
+@derive(Copy)
+pub struct JCandJ {
+    pub r: Ref
+    pub args: u32 = 0
+    pub raw: bool = false
+}
+
 /// The candidates that gives, with their parameter types as seen there one after another.
 pub struct JSet {
     /// Whether it is here: it is taken out while it is used.
     pub on: bool = false
-    pub cs: Vec<JCand> = []
-    pub ps: Vec<Ty> = []
+    pub cs: Vec<JCandJ> = []
+    pub ps: Vec<u32> = []
     pub off: Vec<u32> = []
     pub len: Vec<u32> = []
     /// How much `Q.shared` grows.
@@ -194,6 +202,7 @@ pub struct JPool {
     pub names_at: Vec<Hit> = []
     pub set_memo: Map<SetKey, u32> = Map.new()
     pub sets: Vec<JSet> = []
+    pub has_near_set: bool = false
     /// How often `sets` began anew.
     pub sets_made: u32 = 0
     /// Whether candidates depended on where in the file they are asked for.
@@ -208,6 +217,12 @@ pub struct JPool {
     /// Methods whose type parameters' bounds, all in `bounds_memo`, name none of its type parameters.
     pub bounds_apart: Set<Ref> = Set.new()
     pub psig_meta: Map<u64, u32>
+    /// Cached `JPool.lists` id for `java_params_of(r)` (`1 + list_id`, keyed by `jref_key(r)`).
+    pub psig_j_memo: Map<u64, u32>
+    /// Cached `JTy` id for `java_sig(r)` (`1 + jty_id`, keyed by `jref_key(r)`).
+    pub sig_j_memo: Map<u64, u32>
+    /// Per-file resolved top-level/imported type name cache: `(file << 32) | h -> Ref`.
+    pub file_type_memo: Map<u64, Ref>
     /// 1-slot MRU cache for `Q.java_line` (never holds `missed` lines).
     pub last_line_r: Ref = NOWHERE
     pub last_line_id: u32 = NONE
@@ -241,9 +256,15 @@ pub struct JPool {
     pub tparam_bloom: u64 = 0
     /// Flat per-file 64-bit bloom over local type name hashes.
     pub ltype_bloom: Vec<(u8, u64)>
+    /// 32-slot direct-mapped fast-array for top `java.lang.*` types (0 hash lookups).
+    pub lang_fast_h: [u32; 32] = [0; 32]
+    pub lang_fast_r: [Ref; 32]
     /// 64-slot direct-mapped L1 cache for `java_cls_bloom`.
     pub cb_k: [u64; 64] = [0; 64]
     pub cb_v: [JBloom; 64]
+    /// 64-slot direct-mapped L1 cache for 0-arg `JK_INST` interning in `jty_from`.
+    pub mk_k: [u64; 64] = [0; 64]
+    pub mk_v: [u32; 64] = [0; 64]
 
     // Relation memo tables keyed by packed `(a_id << 32) | b_id` or `SubKey`.
     pub sub_memo: Map<SubKey, bool>
@@ -316,6 +337,9 @@ pub fn JPool.new() -> JPool {
         imp_of: [],
         bounds_memo: Map.new(),
         psig_meta: Map.new(),
+        psig_j_memo: Map.new(),
+        sig_j_memo: Map.new(),
+        file_type_memo: Map.new(),
         last_line_r: NOWHERE,
         last_line_id: NONE,
         tp_r0: NOWHERE,
@@ -340,6 +364,7 @@ pub fn JPool.new() -> JPool {
         tparam_file: NONE,
         tparam_bloom: 0,
         ltype_bloom: [],
+        lang_fast_r: [NOWHERE; 32],
         cb_k: [0; 64],
         cb_v: [JBloom {}; 64],
         sub_memo: Map.new(),
@@ -388,11 +413,11 @@ pub fn JPool.new() -> JPool {
     p
 }
 
-/// How many sets of candidates a worker keeps: they are asked for again soon or not at all, and each takes about a KiB.
-const JS_MOST: u64 = 128
+/// How many sets of candidates a worker keeps: they are asked for again soon or not at all.
+const JS_MOST: u64 = 1024
 
-/// How many names a worker keeps: most are asked for again in the same method.
-const JN_MOST: u64 = 256
+/// How many names a worker keeps: most are asked for again in the same file.
+const JN_MOST: u64 = 8192
 
 /// Clears only per-file resolution cache (keeps type pool & declaration memos).
 pub fn JPool.next_file(mut p: JPool, file: u32) {
@@ -443,6 +468,9 @@ pub fn JPool.trim(mut p: JPool, limit: u64) {
     if p.here_memo.len() > limit { p.here_memo.clear(); p.refs.clear() }
     if p.bounds_memo.len() > limit { p.bounds_memo.clear(); p.bounds_apart.clear() }
     if p.psig_meta.len() > limit * 4 { p.psig_meta.clear() }
+    if p.psig_j_memo.len() > limit * 4 { p.psig_j_memo.clear() }
+    if p.sig_j_memo.len() > limit * 4 { p.sig_j_memo.clear() }
+    if p.file_type_memo.len() > limit * 4 { p.file_type_memo.clear() }
     if p.cls_bloom.len() > limit * 8 { p.cls_bloom.clear() }
     if p.wline_bloom.len() > 65536 { p.wline_bloom.clear() }
     if p.qline_bloom.len() > 65536 { p.qline_bloom.clear() }
@@ -453,8 +481,28 @@ pub fn JPool.trim(mut p: JPool, limit: u64) {
 }
 
 @inline pub fn JPool.g(p: JPool, id: u32) -> JTyNode { p.nodes[id.to_u64()] }
+@inline pub fn JPool.known(p: JPool, id: u32) -> bool { p.nodes[id.to_u64()].k != JK_UNK }
 @inline pub fn JPool.len_of(p: JPool, list: u32) -> u32 { if list == 0 { 0 } else { p.lists[list.to_u64()] } }
 @inline pub fn JPool.at(p: JPool, list: u32, i: u32) -> u32 { p.lists[(list + 1 + i).to_u64()] }
+
+/// Primitive widening rank directly from a `JTy` id (0=boolean, 1=byte, 2=short/char, 3=int, 4=long, 5=float, 6=double, 99=other).
+@inline pub fn jty_rank_of(id: u32) -> u64 {
+    if id < JT_INT || id > JT_DOUBLE { return 99 }
+    match id {
+        JT_INT => 3, JT_LONG => 4, JT_BOOL => 0, JT_BYTE => 1,
+        JT_CHAR => 2, JT_SHORT => 2, JT_FLOAT => 5, JT_DOUBLE => 6,
+        _ => 99
+    }
+}
+
+/// Converts a `JPool.lists` id to a `Vec<Ty>` (for boundaries like `Hit.ty.args`).
+pub fn Q.jty_list_to(q: Q, list: u32) -> Vec<Ty> {
+    let n = q.jt.len_of(list)
+    if n == 0 { return [] }
+    let out: Vec<Ty> = Vec.with_capacity(n.to_u64())
+    for i in 0..n { out.push(q.jty_to(q.jt.at(list, i))) }
+    out
+}
 
 @inline pub fn jref_key(r: Ref) -> u64 { (r.file.to_u64() << 32) | r.sym.to_u64() }
 
@@ -542,7 +590,6 @@ pub fn JPool.inter(mut p: JPool, list: u32, w: u8) -> u32 {
 }
 
 pub fn JPool.with_w(mut p: JPool, id: u32, w: u8) -> u32 {
-    if id == JT_UNK { return JT_UNK }
     let n = p.nodes[id.to_u64()]
     if n.w == w { return id }
     n.w = w
@@ -599,12 +646,24 @@ pub fn JPool.subst(mut p: JPool, id: u32, of: Ref, args_list: u32) -> u32 {
 /// Converts a shared `Ty` into an interned `JTy` id in `q.jt`.
 pub fn Q.jty_from(mut q: Q, t: Ty) -> u32 {
     match t.k {
-        TY_UNKNOWN => JT_UNK
+        TY_UNKNOWN => if t.w == 0 { JT_UNK } else { q.jt.mk(JTyNode { k: JK_UNK, w: t.w, fl: JTF_UNK }) }
         TY_INST => {
             if t.r.file == NONE { return JT_UNK }
-            if t.args.len() == 0 { return q.jt.mk(JTyNode { k: JK_INST, w: t.w, fl: 0, file: t.r.file, sym: t.r.sym, list: 0 }) }
+            if t.args.len() == 0 {
+                if t.w == 0 && t.ptr == 0 {
+                    let k = ((t.r.file.to_u64() << 32) | t.r.sym.to_u64()) + 1
+                    let slot = ((t.r.file ^ t.r.sym ^ (t.r.sym >> 6)) & 63).to_u64()
+                    if q.jt.mk_k[slot] == k { return q.jt.mk_v[slot] }
+                    let id = q.jt.mk(JTyNode { k: JK_INST, w: 0, fl: 0, aux: 0, file: t.r.file, sym: t.r.sym, list: 0 })
+                    q.jt.mk_k[slot] = k
+                    q.jt.mk_v[slot] = id
+                    return id
+                }
+                return q.jt.mk(JTyNode { k: JK_INST, w: t.w, fl: 0, aux: t.ptr, file: t.r.file, sym: t.r.sym, list: 0 })
+            }
             let list = q.jty_list_from(t.args)
-            q.jt.inst(t.r, list, t.w)
+            let fl = q.jt.list_flags(list)
+            q.jt.mk(JTyNode { k: JK_INST, w: t.w, fl, aux: t.ptr, file: t.r.file, sym: t.r.sym, list })
         }
         TY_TYPE => {
             if t.r.file == NONE { return JT_UNK }
@@ -701,11 +760,12 @@ pub fn Q.jty_to(q: Q, id: u32) -> Ty {
     if id == JT_UNK { return Ty {} }
     let n = q.jt.g(id)
     match n.k {
+        JK_UNK => Ty { w: n.w }
         JK_PRIM => Ty.builtin(JV_PRIM_NAMES[n.aux.to_u64()])
         JK_VOID => Ty.builtin("void")
         JK_NULL => Ty.builtin("null")
         JK_INST => {
-            let t = Ty { k: TY_INST, r: Ref { file: n.file, sym: n.sym }, w: n.w }
+            let t = Ty { k: TY_INST, r: Ref { file: n.file, sym: n.sym }, ptr: n.aux, w: n.w }
             let len = q.jt.len_of(n.list)
             for i in 0..len { t.args.push(q.jty_to(q.jt.at(n.list, i))) }
             t

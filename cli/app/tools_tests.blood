@@ -1,0 +1,330 @@
+namespace app
+
+test "mode/parse_redundant_and_diagnose_default" {
+    assert langserve.Mode.parse("build") == .Some(.Build)
+    assert langserve.Mode.parse("redundant") == .Some(.Redundant)
+    assert langserve.Mode.parse("auto") == .Some(.Auto)
+    assert langserve.Mode.parse("source") == .Some(.Source)
+    assert langserve.Mode.parse("index") == .Some(.Index)
+    assert langserve.Mode.parse("bogus") == .None
+
+    let empty = std.json.Value.parse("{}") ?? .Null
+    let force_true = std.json.Value.parse("{\"diagnose\":true}") ?? .Null
+    let force_false = std.json.Value.parse("{\"diagnose\":false}") ?? .Null
+    assert build_diagnose(.Build, empty) == false
+    assert build_diagnose(.Auto, empty) == false
+    assert build_diagnose(.Source, empty) == false
+    assert build_diagnose(.Redundant, empty) == true
+    assert build_diagnose(.Build, force_true) == true
+    assert build_diagnose(.Redundant, force_false) == false
+}
+
+test "comprehensive/plumbs_to_q" {
+    let ws = langserve.Workspace.new()
+    assert ws.comprehensive == false
+    assert ws.ask({ q => q.comprehensive }) == false
+    ws.comprehensive = true
+    assert ws.ask({ q => q.comprehensive }) == true
+}
+
+test "mcp/edits_overlay_in_memory" {
+    let ws = langserve.Workspace.new()
+    ws.root = "/proj"
+    assert ws.put("/proj/a.py", "def f() -> int:\n    return 1\n")
+    let t = Tools { ws, conf: adapters.Config {}, built: false, auto_sync: false, cache: false }
+    let a = std.json.Value.parse("{\"edits\":{\"a.py\":\"def g() -> str:\\n    return 'x'\\n\"}}") ?? .Null
+    let saved = t.apply_edits(a)
+    assert saved.len() == 1
+    assert saved[0].path == "/proj/a.py"
+    assert t.ws.w.x.search("g", 10).len() == 1
+    assert t.ws.w.x.search("f", 10).len() == 0
+    // Restore in-memory state cleanly without touching disk.
+    for s in move saved {
+        if move s.text is .Some(b) { let _ = t.ws.put_bytes(s.path, move b, s.version) }
+    }
+    assert t.ws.w.x.search("f", 10).len() == 1
+    assert t.ws.w.x.search("g", 10).len() == 0
+}
+
+test "sig_hash/body_only_edit_early_cutoff" {
+    let sc = langserve.Scratch.new()
+    let f1 = langserve.parse(.Go, std.bytes.of_str("package m\nfunc F(a int) int { return 1 }\n"), false, mut sc)
+    let f2 = langserve.parse(.Go, std.bytes.of_str("package m\nfunc F(a int) int {\n    // body changed\n    return a + 42\n}\n"), false, mut sc)
+    let f3 = langserve.parse(.Go, std.bytes.of_str("package m\nfunc F(a, b int) int { return 1 }\n"), false, mut sc)
+    assert langserve.file_sig_hash(f1) == langserve.file_sig_hash(f2)
+    assert langserve.file_sig_hash(f1) != langserve.file_sig_hash(f3)
+
+    let ws = langserve.Workspace.new()
+    assert ws.put("/m/a.go", "package m\nfunc F(a int) int { return 1 }\n")
+    assert ws.put("/m/b.go", "package m\nvar b = F(1)\n")
+    ws.track = true
+    assert (ws.take_changes() ?? ["all"]).is_empty()
+    // Body-only edit: early cutoff keeps downstream caller untouched.
+    assert ws.put("/m/a.go", "package m\nfunc F(a int) int {\n    return a + 42\n}\n")
+    assert (ws.take_changes() ?? ["all"]).is_empty()
+    // Signature edit: downstream caller is invalidated.
+    assert ws.put("/m/a.go", "package m\nfunc F(a, b int) int { return 42 }\n")
+    let changed = ws.take_changes() ?? []
+    assert changed.contains("/m/b.go")
+}
+
+test "daemon/protocol_roundtrip" {
+    assert daemon_tool_name("check") == .Some("diagnostics")
+    assert daemon_tool_name("diff") == .Some("diff")
+    assert daemon_tool_name("hover") == .Some("describe")
+    assert daemon_tool_name("status") == .Some("project_status")
+    assert daemon_tool_name("unknown") == .None
+
+    assert daemon_socket_path("/tmp/c", 12345) == "/tmp/c/daemon/12345.sock"
+    let long_base = "/a/very/long/path/that/exceeds/macOS/unix/domain/socket/sun_path/limit/of/one/hundred/and/four/bytes"
+    assert daemon_socket_path(long_base, 99) == "/tmp/langserve-d-99.sock"
+
+    let req = daemon_encode_request("check", "{\"path\":\"a.go\"}")
+    let parsed_req = daemon_parse_request(req)
+    assert parsed_req is .Some(_)
+    if parsed_req is .Some(r) {
+        assert r.0 == "check"
+        assert jget(r.1, "path").as_str() == .Some("a.go")
+    }
+
+    let resp = daemon_encode_response(true, "0 errors")
+    let parsed_resp = daemon_parse_response(resp)
+    assert parsed_resp == .Some((true, "0 errors"))
+}
+
+test "ext_search/search_symbols_include_external" {
+    let sc = langserve.Scratch.new()
+    let x = langserve.Index.new()
+    let ws_f = langserve.parse(.Rust, std.bytes.of_str("pub struct LocalIdent {}\n"), false, mut sc)
+    let ext1 = langserve.parse(.Rust, std.bytes.of_str("pub struct Ident {}\n"), false, mut sc)
+    let ext2 = langserve.parse(.Rust, std.bytes.of_str("pub struct Ident {}\n"), false, mut sc)
+    let _ = x.put("/proj/src/lib.rs", move ws_f, false, .None, 0, 1)
+    let _ = x.put("/Users/u/.cargo/registry/src/idx/syn-1.0.109/src/ident.rs", move ext1, true, .None, 0, 2)
+    let _ = x.put("/Users/u/.cargo/registry/src/idx/syn-2.0.72/src/ident.rs", move ext2, true, .None, 0, 3)
+
+    // Default workspace scope excludes external symbols.
+    let q_ws = std.json.Value.parse("{\"query\":\"Ident\"}") ?? .Null
+    let ws_hits = search_symbols_hits(x, q_ws, 10)
+    assert ws_hits.len() == 1
+    assert ws_hits[0].1 == "struct LocalIdent"
+
+    // include_external=true returns workspace first, then external with [pkg@version].
+    let q_all = std.json.Value.parse("{\"query\":\"Ident\",\"include_external\":true}") ?? .Null
+    let all_hits = search_symbols_hits(x, q_all, 10)
+    assert all_hits.len() == 3
+    assert all_hits[0].1 == "struct LocalIdent"
+    assert all_hits[1].1.contains("[syn@")
+    assert all_hits[2].1.contains("[syn@")
+
+    // Version filter syntax `syn@2:Ident` narrows to syn@2.0.72 only.
+    let q_v2 = std.json.Value.parse("{\"query\":\"syn@2:Ident\"}") ?? .Null
+    let v2_hits = search_symbols_hits(x, q_v2, 10)
+    assert v2_hits.len() == 1
+    assert v2_hits[0].1 == "struct Ident [syn@2.0.72]"
+}
+
+test "lpt/descending_size_with_deterministic_tiebreak" {
+    let ordered = langserve.lpt_order([(5, 100), (2, 500), (9, 500), (1, 50), (3, 100)])
+    assert ordered == [2, 9, 3, 5, 1]
+    assert langserve.lpt_order([]) == []
+    assert langserve.lpt_order([(42, 0)]) == [42]
+}
+
+test "external_upgrade/header_only_to_full_on_demand" {
+    let ws = langserve.Workspace.new()
+    let ext_path = "/ext/crate/src/lib.rs"
+    let src = "pub fn helper(x: i32) -> i32 {\n    let local_val = x + 1;\n    local_val\n}\n"
+    let sc = langserve.Scratch.new()
+    let parsed = langserve.parse(.Rust, std.bytes.of_str(src), false, mut sc)
+    let _ = ws.w.x.put(ext_path, move parsed, true, .Some(std.bytes.of_str(src)), 1, 99)
+    assert !ws.is_header_only(ext_path)
+
+    ws.mark_header_only(ext_path)
+    assert ws.is_header_only(ext_path)
+    assert ws.ensure_full_external_in_memory(ext_path)
+    assert !ws.is_header_only(ext_path)
+    // Second call is a no-op since the file is already upgraded.
+    assert !ws.ensure_full_external_in_memory(ext_path)
+
+    // put() also upgrades a header-only external file cleanly.
+    ws.mark_header_only(ext_path)
+    assert ws.is_header_only(ext_path)
+    assert ws.put(ext_path, src)
+    assert !ws.is_header_only(ext_path)
+}
+
+test "test_skip/is_test_source_path_accuracy" {
+    // Test files across Go, Java, Python, Rust.
+    assert langserve.is_test_source_path("/repo/pkg/foo_test.go")
+    assert langserve.is_test_source_path("/repo/src/tests/integration.rs")
+    assert langserve.is_test_source_path("tests/unit.py")
+    assert langserve.is_test_source_path("/repo/src/test/java/com/acme/App.java")
+    assert langserve.is_test_source_path("/repo/pkg/testdata/fixture.go")
+    assert langserve.is_test_source_path("/repo/src/AppTest.java")
+    assert langserve.is_test_source_path("/repo/src/AppTests.java")
+    assert langserve.is_test_source_path("/repo/pkg/test_auth.py")
+    assert langserve.is_test_source_path("/repo/pkg/auth_test.py")
+    assert langserve.is_test_source_path("/repo/crates/core/src/parser_test.rs")
+
+    // Production files must not be matched.
+    assert !langserve.is_test_source_path("/repo/pkg/foo.go")
+    assert !langserve.is_test_source_path("/repo/pkg/testing.go")
+    assert !langserve.is_test_source_path("/repo/src/main/java/com/acme/Service.java")
+    assert !langserve.is_test_source_path("/repo/src/main/java/com/acme/Attestation.java")
+    assert !langserve.is_test_source_path("/repo/pkg/contest.py")
+    assert !langserve.is_test_source_path("/repo/pkg/models.py")
+    assert !langserve.is_test_source_path("/repo/crates/core/src/lib.rs")
+    assert !langserve.is_test_source_path("/repo/crates/core/src/latest.rs")
+
+    // should_skip_tests_for_paths: skip only when non-empty and no path is a test file.
+    let empty: Vec<str> = []
+    assert !langserve.should_skip_tests_for_paths(empty.view_of())
+    let prod_only: Vec<str> = ["/repo/pkg/foo.go", "/repo/pkg/bar.go"]
+    assert langserve.should_skip_tests_for_paths(prod_only.view_of())
+    let mixed: Vec<str> = ["/repo/pkg/foo.go", "/repo/pkg/foo_test.go"]
+    assert !langserve.should_skip_tests_for_paths(mixed.view_of())
+    let test_only: Vec<str> = ["/repo/pkg/test_auth.py"]
+    assert !langserve.should_skip_tests_for_paths(test_only.view_of())
+}
+
+test "lsp/lazy_line_index_conversion_accuracy" {
+    let src = std.bytes.of_str("fn main() {\n    let s = \"café😀\";\n    return 0;\n}\n")
+    let idx = langserve.LineIndex.empty()
+    assert !idx.built
+    // First query lazily builds the SIMD LineIndex.
+    assert lsp_idx_point(mut idx, src, 0, false) == (0, 0)
+    assert idx.built
+    assert idx.line_count() == 5
+
+    // UTF-16 vs UTF-8 column parity with Lines on ASCII and multi-byte/surrogate characters.
+    let ls = Lines.new(src)
+    for off in [0u32, 11u32, 12u32, 25u32, 29u32, 30u32, 34u32, 35u32, 50u32] {
+        assert lsp_idx_point(mut idx, src, off, false) == ls.point(src, off, false)
+        assert lsp_idx_point(mut idx, src, off, true) == ls.point(src, off, true)
+    }
+
+    // Round-trip (line, col) -> offset matches Lines.offset for both UTF-16 and UTF-8.
+    for pos in [(0u32, 0u32), (1u32, 13u32), (1u32, 17u32), (1u32, 19u32), (2u32, 4u32), (9u32, 0u32)] {
+        assert lsp_idx_offset(mut idx, src, pos.0, pos.1, false) == ls.offset(src, pos.0, pos.1, false)
+        assert lsp_idx_offset(mut idx, src, pos.0, pos.1, true) == ls.offset(src, pos.0, pos.1, true)
+    }
+}
+
+test "cas/content_cache_roundtrip_integration" {
+    let src = std.bytes.of_str("package m\nfunc Answer() int { return 42 }\n")
+    let sc = langserve.Scratch.new()
+    let parsed = langserve.parse(.Go, src, false, mut sc)
+    let key = langserve.cas_key(src, .Go)
+    let bucket = langserve.CasBucket.new()
+    let blob: Vec<u8> = []
+    langserve.encode_file(parsed, mut blob)
+    assert bucket.put(key, move blob)
+    // Duplicate put with identical bytes is a no-op.
+    let blob2: Vec<u8> = []
+    langserve.encode_file(parsed, mut blob2)
+    assert !bucket.put(key, move blob2)
+
+    // Serialize + deserialize bucket and verify cached File matches original signature hash.
+    let encoded = langserve.encode_cas_bucket(bucket.entries.view_of())
+    let decoded_entries = langserve.decode_cas_bucket(encoded.view_of())
+    assert decoded_entries is .Some(_)
+    if move decoded_entries is .Some(entries) {
+        let loaded = langserve.CasBucket { entries }
+        let hit = loaded.get_file(key, .Go)
+        assert hit is .Some(_)
+        if move hit is .Some(f) {
+            assert langserve.file_sig_hash(f) == langserve.file_sig_hash(parsed)
+            assert f.syms.len() == parsed.syms.len()
+        }
+    }
+}
+
+test "test_run/plan_test_command_all_langs_and_build_kinds" {
+    // Go native test & benchmark
+    assert plan_test_command(.Go, "/repo/pkg/math/add_test.go", "TestAdd", false, "/repo", "go", "") == ["go", "test", "-v", "-run=^TestAdd$", "./pkg/math"]
+    assert plan_test_command(.Go, "/repo/pkg/math/add_test.go", "BenchmarkAdd", true, "/repo", "go", "") == ["go", "test", "-run=^$", "-bench=^BenchmarkAdd$", "-benchmem", "./pkg/math"]
+
+    // Rust Cargo test & benchmark
+    assert plan_test_command(.Rust, "/repo/src/lib.rs", "test_parse", false, "/repo", "cargo", "") == ["cargo", "test", "test_parse", "--", "--exact", "--nocapture"]
+    assert plan_test_command(.Rust, "/repo/benches/perf.rs", "bench_parse", true, "/repo", "cargo", "") == ["cargo", "bench", "bench_parse"]
+
+    // Java Maven & Gradle (plus Gradle benchmark)
+    assert plan_test_command(.Java, "/repo/src/test/java/AppTest.java", "AppTest.testRun", false, "/repo", "maven", "") == ["mvn", "test", "-Dtest=AppTest#testRun"]
+    assert plan_test_command(.Java, "/repo/src/test/java/AppTest.java", "AppTest.testRun", false, "/repo", "gradle", "") == ["./gradlew", "test", "--tests", "AppTest.testRun"]
+    assert plan_test_command(.Java, "/repo/src/jmh/java/AppBench.java", "AppBench.benchRun", true, "/repo", "gradle", "") == ["./gradlew", "jmh", "--tests", "AppBench.benchRun"]
+
+    // Python native & polyglot venv (e.g. Gradle+Python repo with explicit venv_python) & benchmark
+    assert plan_test_command(.Python, "/repo/tests/test_api.py", "test_health", false, "/repo", "pytest", "") == ["python3", "-m", "pytest", "-v", "tests/test_api.py::test_health"]
+    assert plan_test_command(.Python, "/repo/py/tests/test_ml.py", "TestModel::test_fit", false, "/repo", "gradle", "/repo/.venv/bin/python") == ["/repo/.venv/bin/python", "-m", "pytest", "-v", "py/tests/test_ml.py::TestModel::test_fit"]
+    assert plan_test_command(.Python, "/repo/tests/test_perf.py", "bench_infer", true, "/repo", "pytest", "/repo/.venv/bin/python") == ["/repo/.venv/bin/python", "-m", "pytest", "tests/test_perf.py::bench_infer", "--benchmark-only"]
+
+    // Bazel across languages
+    assert plan_test_command(.Go, "/repo/svc/auth/auth_test.go", "TestLogin", false, "/repo", "bazel", "") == ["bazel", "test", "//svc/auth/...", "--test_filter=TestLogin"]
+    assert plan_test_command(.Java, "/repo/svc/auth/AuthTest.java", "AuthTest.testLogin", false, "/repo", "bazel", "") == ["bazel", "test", "//svc/auth/...", "--test_filter=AuthTest.testLogin"]
+}
+
+test "test_run/python_gradle_no_venv_fallback" {
+    assert detect_build_kind(["/repo/build.gradle", "/repo/pyproject.toml"], .Python) == "gradle"
+    assert detect_build_kind(["/repo/settings.gradle.kts"], .Python) == "gradle"
+    assert detect_build_kind(["/repo/pyproject.toml"], .Python) == "pytest"
+
+    assert plan_test_command(.Python, "/repo/py/tests/test_ml.py", "test_fit", false, "/repo", "gradle", "") == ["./gradlew", "pytest", "--file", "py/tests/test_ml.py", "--test-substring", "test_fit"]
+    assert plan_test_command(.Python, "/repo/py/tests/test_ml.py", "", false, "/repo", "gradle", "") == ["./gradlew", "pytest", "--file", "py/tests/test_ml.py"]
+}
+
+test "test_run/python_gradle_with_venv_direct_pytest" {
+    assert plan_test_command(.Python, "/repo/py/tests/test_ml.py", "TestModel::test_fit", false, "/repo", "gradle", "/repo/build/venv/bin/python") == ["/repo/build/venv/bin/python", "-m", "pytest", "-v", "py/tests/test_ml.py::TestModel::test_fit"]
+    assert plan_test_command(.Python, "/repo/py/tests/test_ml.py", "bench_fit", true, "/repo", "gradle", "/repo/build/venv/bin/python") == ["/repo/build/venv/bin/python", "-m", "pytest", "py/tests/test_ml.py::bench_fit", "--benchmark-only"]
+}
+
+test "test_run/find_file_tests_and_code_lens_json" {
+    let sc = langserve.Scratch.new()
+
+    // Go: Test*, Benchmark*, Fuzz*, and non-test helper
+    let go_src = std.bytes.of_str("package m\nfunc helper() {}\nfunc TestAdd(t *T) {}\nfunc BenchmarkAdd(b *B) {}\nfunc FuzzParse(f *F) {}\n")
+    let go_f = langserve.parse(.Go, go_src, false, mut sc)
+    let go_items = find_file_tests(go_f, go_src)
+    assert go_items.len() == 3
+    assert go_items[0].name == "TestAdd" && !go_items[0].is_bench && go_items[0].line == 2
+    assert go_items[1].name == "BenchmarkAdd" && go_items[1].is_bench && go_items[1].line == 3
+    assert go_items[2].name == "FuzzParse" && !go_items[2].is_bench && go_items[2].line == 4
+
+    // LSP CodeLens JSON output for Go file
+    let go_lens = code_lenses_json(go_f, go_src, "/repo/a_test.go", "file:///repo/a_test.go")
+    assert go_lens.contains("\"title\":\"Run Test\"")
+    assert go_lens.contains("\"title\":\"Debug Test\"")
+    assert go_lens.contains("\"title\":\"Run Benchmark\"")
+    assert go_lens.contains("\"command\":\"langserve.runTest\"")
+    assert go_lens.contains("\"command\":\"langserve.debugTest\"")
+    assert go_lens.contains("\"command\":\"langserve.runBench\"")
+    let parsed_lens: Option<std.json.Value> = try std.json.Value.parse(go_lens)
+    assert parsed_lens is .Some(_)
+
+    // Rust: #[test], #[tokio::test], #[bench], and non-test helper
+    let rs_src = std.bytes.of_str("fn helper() {}\n#[test]\nfn it_works() {}\n#[tokio::test]\nasync fn async_works() {}\n#[bench]\nfn bench_fast() {}\n")
+    let rs_f = langserve.parse(.Rust, rs_src, false, mut sc)
+    let rs_items = find_file_tests(rs_f, rs_src)
+    assert rs_items.len() == 3
+    assert rs_items[0].name == "it_works" && !rs_items[0].is_bench
+    assert rs_items[1].name == "async_works" && !rs_items[1].is_bench
+    assert rs_items[2].name == "bench_fast" && rs_items[2].is_bench
+
+    // Java: @Test, @ParameterizedTest, @Benchmark
+    let java_src = std.bytes.of_str("class AppTest {\n    void helper() {}\n    @Test\n    void testOne() {}\n    @ParameterizedTest\n    void testMany(int x) {}\n    @Benchmark\n    void benchOps() {}\n}\n")
+    let java_f = langserve.parse(.Java, java_src, false, mut sc)
+    let java_items = find_file_tests(java_f, java_src)
+    assert java_items.len() == 3
+    assert java_items[0].name == "AppTest.testOne" && !java_items[0].is_bench
+    assert java_items[1].name == "AppTest.testMany" && !java_items[1].is_bench
+    assert java_items[2].name == "AppTest.benchOps" && java_items[2].is_bench
+
+    // Python: def test_*, def bench_*, class Test*
+    let py_src = std.bytes.of_str("def helper():\n    pass\ndef test_top():\n    pass\ndef bench_top():\n    pass\nclass TestSuite:\n    def test_method(self):\n        pass\n")
+    let py_f = langserve.parse(.Python, py_src, false, mut sc)
+    let py_items = find_file_tests(py_f, py_src)
+    assert py_items.len() == 4
+    assert py_items[0].name == "test_top" && !py_items[0].is_bench
+    assert py_items[1].name == "bench_top" && py_items[1].is_bench
+    assert py_items[2].name == "TestSuite" && !py_items[2].is_bench
+    assert py_items[3].name == "TestSuite::test_method" && !py_items[3].is_bench
+}

@@ -1,0 +1,253 @@
+/// Tests for Index O(1) name_range directory, LSD radix sort, and SWAR ASCII check.
+namespace langserve
+
+@overflow(wrap)
+fn lcg(s: u32) -> u32 { s * 1664525 + 1013904223 }
+
+fn make_synth_file(hashes: [u32]) -> File {
+    let f = File.new(.Go)
+    for i in 0..hashes.len {
+        let s = Sym {
+            kind: K_FUNC,
+            h: hashes[i],
+            name: Txt {},
+            at: i.to_u32(),
+            start: i.to_u32(),
+            head: i.to_u32(),
+            end: (i + 1).to_u32(),
+        }
+        f.syms.push(s)
+    }
+    f
+}
+
+fn ref_name_range(e: Entry, h: u32) -> (u64, u64) {
+    let lo = e.by_name.view_of().partition_point({ i => e.file.syms[i.to_u64()].h < h })
+    let end = lo
+    while end < e.by_name.len() && e.file.syms[e.by_name[end].to_u64()].h == h { end += 1 }
+    if lo == end { (0, 0) } else { (lo, end) }
+}
+
+test "langserve.idx/name_range_dir_equiv" {
+    let x = Index.new()
+    let hashes: Vec<u32> = Vec.with_capacity(1200)
+    // Include boundary hashes (0, 1, 0xFFFFFFFF), duplicates, and pseudo-random spread.
+    hashes.push(0)
+    hashes.push(0)
+    hashes.push(0xFFFFFFFF)
+    hashes.push(0xFFFFFFFF)
+    hashes.push(1)
+    let state: u32 = 0x12345678
+    for i in 5..1200 {
+        state = lcg(state)
+        // Create periodic duplicates (~25% duplicate hashes)
+        let h = if i % 4 == 0 { hashes[i - 3] } else { state }
+        hashes.push(h)
+    }
+    let fid = x.put("synth.go", make_synth_file(hashes), false, .None, 1, 1)
+
+    // Verify every present hash matches reference binary search exactly.
+    for i in 0..hashes.len() {
+        let h = hashes[i]
+        let got = x.name_range(fid, h)
+        let want = ref_name_range(x.files[fid.to_u64()], h)
+        assert got.0 == want.0 && got.1 == want.1
+        assert got.1 > got.0
+        for k in got.0..got.1 {
+            let sym_i = x.files[fid.to_u64()].by_name[k]
+            assert x.files[fid.to_u64()].file.syms[sym_i.to_u64()].h == h
+        }
+    }
+
+    // Verify misses return (0, 0) and match reference.
+    let miss_state: u32 = 0x9E3779B9
+    for _ in 0..300 {
+        miss_state = lcg(miss_state)
+        let got = x.name_range(fid, miss_state)
+        let want = ref_name_range(x.files[fid.to_u64()], miss_state)
+        assert got.0 == want.0 && got.1 == want.1
+    }
+
+    // Incremental update: replace file with a smaller set of hashes.
+    let small: Vec<u32> = [42, 7, 42, 0, 99]
+    let fid2 = x.put("synth.go", make_synth_file(small), false, .None, 2, 2)
+    assert fid2 == fid
+    assert x.name_range(fid, 0xFFFFFFFF) == (0, 0)
+    let r42 = x.name_range(fid, 42)
+    assert r42.1 - r42.0 == 2
+    let r0 = x.name_range(fid, 0)
+    assert r0.1 - r0.0 == 1
+
+    // Remove file: all lookups must return (0, 0).
+    x.remove("synth.go")
+    assert x.name_range(fid, 42) == (0, 0)
+    assert x.name_range(fid, 0) == (0, 0)
+}
+
+test "langserve.idx/radix_sort_determinism" {
+    let x = Index.new()
+    let hashes: Vec<u32> = Vec.with_capacity(1024)
+    let state: u32 = 0xCAFEBABE
+    for i in 0..1024 {
+        state = lcg(state)
+        // Force collisions across all 4 radix bytes and tie-breaking on index.
+        let h = if i % 16 == 0 { 0 } else if i % 16 == 1 { 0xFFFFFFFF } else if i % 16 == 2 { 0x00FF00FF } else if i % 16 == 3 { 0xFF00FF00 } else { state & 0x000000FF | ((i.to_u32() & 7) << 24) }
+        hashes.push(h)
+    }
+    let fid = x.put("radix.go", make_synth_file(hashes), false, .None, 1, 1)
+    let by = x.files[fid.to_u64()].by_name
+    assert by.len() == 1024
+    for i in 1..by.len() {
+        let a = by[i - 1]
+        let b = by[i]
+        let ha = x.files[fid.to_u64()].file.syms[a.to_u64()].h
+        let hb = x.files[fid.to_u64()].file.syms[b.to_u64()].h
+        assert ha < hb || (ha == hb && a < b)
+    }
+}
+
+test "langserve.idx/is_all_ascii_swar" {
+    let empty: Vec<u8> = []
+    assert is_all_ascii_swar(empty.view_of()) == true
+    assert is_all_ascii_swar(std.bytes.of_str("a").view_of()) == true
+    assert is_all_ascii_swar(std.bytes.of_str("hello").view_of()) == true
+    assert is_all_ascii_swar(std.bytes.of_str("01234567").view_of()) == true
+    assert is_all_ascii_swar(std.bytes.of_str("012345678").view_of()) == true
+    assert is_all_ascii_swar(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of()) == true
+
+    // Non-ASCII at every byte position 0..19 (aligned and unaligned).
+    for len in 1..20 {
+        for bad_pos in 0..len {
+            let buf = Vec.filled<u8>(len, 'a')
+            buf[bad_pos] = 0x80
+            assert is_all_ascii_swar(buf.view_of()) == false
+            buf[bad_pos] = 0xFF
+            assert is_all_ascii_swar(buf.view_of()) == false
+            buf[bad_pos] = 0x7F
+            assert is_all_ascii_swar(buf.view_of()) == true
+        }
+    }
+
+    // Sub-slice unaligned views (start offset 1..7)
+    let big = Vec.filled<u8>(40, 'x')
+    assert is_all_ascii_swar(big.view_of()[1..33]) == true
+    assert is_all_ascii_swar(big.view_of()[3..35]) == true
+    big[20] = 0xC3
+    assert is_all_ascii_swar(big.view_of()[1..33]) == false
+    assert is_all_ascii_swar(big.view_of()[1..20]) == true
+    assert is_all_ascii_swar(big.view_of()[21..40]) == true
+}
+
+test "langserve.idx/line_index_ascii_swar_wiring" {
+    let src = std.bytes.of_str("0123456789abcdef0123456789\ncaf\u{00e9} world\nshort\r\n")
+    let idx = LineIndex.empty()
+    // Long ASCII line (> 16 bytes) exercises SWAR fast path in both directions.
+    assert idx.offset_to_line_col(src, 0) == (0, 0)
+    assert idx.offset_to_line_col(src, 15) == (0, 15)
+    assert idx.offset_to_line_col(src, 26) == (0, 26)
+    assert idx.line_col_to_offset(src, 0, 15) == 15
+    assert idx.line_col_to_offset(src, 0, 99) == 26
+    // UTF-8 multi-byte line exercises UTF-8 fallback.
+    // "café world" starts at byte 27: 'c'(27) 'a'(28) 'f'(29) 'é'(30..32) ' '(32) 'w'(33)
+    assert idx.offset_to_line_col(src, 30) == (1, 3)
+    assert idx.offset_to_line_col(src, 31) == (1, 3)
+    assert idx.offset_to_line_col(src, 32) == (1, 4)
+    assert idx.line_col_to_offset(src, 1, 4) == 32
+    // CRLF ASCII line clamps before \r.
+    assert idx.line_col_to_offset(src, 2, 10) == idx.line_end(src, 2)
+}
+
+test "langserve.idx/entry_path_and_content_meta" {
+    let x = Index.new()
+    let txt_a: Vec<u8> = [112, 97, 99, 107, 97, 103, 101, 32, 97] // "package a"
+    let txt_b: Vec<u8> = [112, 97, 99, 107, 97, 103, 101, 32, 98] // "package b"
+    let want_ch_a = std.hash.wyhash(txt_a.view_of(), 0)
+    let want_ch_b = std.hash.wyhash(txt_b.view_of(), 0)
+
+    // Nested, same-dir sibling, root, bare, and trailing-slash paths.
+    let f_nested1 = x.put("/repo/pkg/sub/a.go", make_synth_file([10]), false, .Some(txt_a), 1, 111)
+    let f_nested2 = x.put("/repo/pkg/sub/b.go", make_synth_file([20]), false, .None, 1, 222)
+    let f_root = x.put("/main.go", make_synth_file([30]), false, .None, 1, 333)
+    let f_bare = x.put("bare.go", make_synth_file([40]), false, .None, 1, 444)
+    let f_trail = x.put("/repo/pkg/sub/", make_synth_file([50]), false, .None, 1, 555)
+
+    // Verify dir_str / base_str match dir_of / base_of and dir_len / base_at / dir_hash are exact.
+    for fid in [f_nested1, f_nested2, f_root, f_bare, f_trail] {
+        let e = x.files[fid.to_u64()]
+        assert e.dir_str() == dir_of(e.path)
+        assert e.base_str() == base_of(e.path)
+        assert e.dir_len.to_u64() == dir_of(e.path).len()
+        assert e.dir_hash == std.hash.wyhash(std.bytes.of_str(dir_of(e.path)), 0)
+    }
+
+    assert x.files[f_nested1.to_u64()].dir_str() == "/repo/pkg/sub"
+    assert x.files[f_nested1.to_u64()].base_str() == "a.go"
+    assert x.files[f_nested1.to_u64()].base_at == 14
+    assert x.files[f_root.to_u64()].dir_str() == "/"
+    assert x.files[f_root.to_u64()].base_str() == "main.go"
+    assert x.files[f_root.to_u64()].dir_len == 1
+    assert x.files[f_root.to_u64()].base_at == 1
+    assert x.files[f_bare.to_u64()].dir_str() == ""
+    assert x.files[f_bare.to_u64()].base_str() == "bare.go"
+    assert x.files[f_bare.to_u64()].dir_len == 0
+    assert x.files[f_bare.to_u64()].base_at == 0
+    assert x.files[f_trail.to_u64()].dir_str() == "/repo/pkg/sub"
+    assert x.files[f_trail.to_u64()].base_str() == ""
+    assert x.files[f_trail.to_u64()].base_at == 14
+
+    // same_dir checks
+    assert x.files[f_nested1.to_u64()].same_dir(x.files[f_nested2.to_u64()]) == true
+    assert x.files[f_nested1.to_u64()].same_dir(x.files[f_trail.to_u64()]) == true
+    assert x.files[f_nested1.to_u64()].same_dir(x.files[f_root.to_u64()]) == false
+    assert x.files[f_root.to_u64()].same_dir(x.files[f_bare.to_u64()]) == false
+
+    // content_hash: wyhash(text) when text is Some, else key; updates on replace and clears on remove.
+    assert x.files[f_nested1.to_u64()].content_hash == want_ch_a
+    assert x.files[f_nested2.to_u64()].content_hash == 222
+    let _ = x.put("/repo/pkg/sub/a.go", make_synth_file([10]), false, .Some(txt_b), 2, 111)
+    assert x.files[f_nested1.to_u64()].content_hash == want_ch_b
+    x.remove("/repo/pkg/sub/a.go")
+    assert x.files[f_nested1.to_u64()].content_hash == 0
+}
+
+test "langserve.idx/two_shard_ws_vs_ext" {
+    let x = Index.new()
+    let ws0 = x.put("/ws/a.go", make_synth_file([100, 200, 300]), false, .None, 1, 1)
+    let ws1 = x.put("/ws/b.go", make_synth_file([200, 400]), false, .None, 1, 2)
+
+    assert x.ws_count() == 2
+    assert x.ext_count() == 0
+    assert x.ws_files().len() == 2
+    assert x.ext_files().len() == 0
+    let ws_names_rows_before = x.names.rows.len()
+    let ws_scoped_rows_before = x.scoped.rows.len()
+    let ws0_gen_before = x.files[ws0.to_u64()].gen
+    let ws0_by_len_before = x.files[ws0.to_u64()].by_name.len()
+
+    // Load external files in a later round: workspace tables and entries must not be touched.
+    let ext0 = x.put("/ext/lib/x.go", make_synth_file([200, 500, 600]), true, .None, 1, 3)
+    let ext1 = x.put("/ext/lib/y.go", make_synth_file([700]), true, .None, 1, 4)
+
+    assert x.ws_count() == 2
+    assert x.ext_count() == 2
+    assert x.ws_files()[0] == ws0 && x.ws_files()[1] == ws1
+    assert x.ext_files()[0] == ext0 && x.ext_files()[1] == ext1
+
+    // Workspace shard tables and entries are completely undisturbed.
+    assert x.names.rows.len() == ws_names_rows_before
+    assert x.scoped.rows.len() == ws_scoped_rows_before
+    assert x.ext_names.rows.len() == 4
+    assert x.files[ws0.to_u64()].gen == ws0_gen_before
+    assert x.files[ws0.to_u64()].by_name.len() == ws0_by_len_before
+
+    // Queries seamlessly span both shards.
+    let got200 = x.named(200)
+    assert got200.len() == 3
+    assert got200[0].file == ws0 && got200[1].file == ws1 && got200[2].file == ext0
+    let got500 = x.named(500)
+    assert got500.len() == 1 && got500[0].file == ext0
+    let ext_dir = x.files[ext0.to_u64()].dir
+    assert x.has_scoped_in(ext_dir, 0, 500) == true
+    assert x.scoped_in(ext_dir, 0, 500).len() == 1
+    assert x.symbol_count() == 9
+}

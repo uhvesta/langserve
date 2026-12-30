@@ -166,7 +166,31 @@ fn bep_file_entry(f: std.json.Value) -> (str, bool) {
     (std.text.join(parts, "/"), true)
 }
 
-/// Takes in one event. New files of our output group are added to `out`.
+fn Bep.drain_waiting(mut b: Bep, mut out: Vec<str>) {
+    let todo = b.waiting.clone()
+    b.waiting = []
+    let i: u64 = 0
+    while i < todo.len() {
+        let s = todo[i].clone()
+        i += 1
+        if b.seen.contains_str("set $s") { continue }
+        if b.sets.lookup_str(s) is .Some(x) {
+            if x.rel_files.len() > 0 && b.exec_root == "" {
+                b.waiting.push(s)
+                continue
+            }
+            for f in x.files { if !b.seen.contains_str(f) { b.seen.insert(f.clone()); out.push(f.clone()) } }
+            for rf in x.rel_files {
+                let full = if b.exec_root != "" { "${b.exec_root}/$rf" } else { rf.clone() }
+                if !b.seen.contains_str(full) { b.seen.insert(full.clone()); out.push(full) }
+            }
+            for m in x.sets { todo.push(m.clone()) }
+            b.seen.insert("set $s")
+        } else { b.waiting.push(s) }
+    }
+}
+
+/// Takes in one JSON event. New files of our output group are added to `out`.
 pub fn Bep.event(mut b: Bep, line: str, mut out: Vec<str>) {
     if line.trim() == "" { return }
     let e = std.json.Value.parse(line) ?? return
@@ -202,27 +226,286 @@ pub fn Bep.event(mut b: Bep, line: str, mut out: Vec<str>) {
             }
         }
     }
-    let todo = b.waiting.clone()
-    b.waiting = []
-    let i: u64 = 0
-    while i < todo.len() {
-        let s = todo[i].clone()
-        i += 1
-        if b.seen.contains_str("set $s") { continue }
-        if b.sets.lookup_str(s) is .Some(x) {
-            if x.rel_files.len() > 0 && b.exec_root == "" {
-                b.waiting.push(s)
-                continue
-            }
-            for f in x.files { if !b.seen.contains_str(f) { b.seen.insert(f.clone()); out.push(f.clone()) } }
-            for rf in x.rel_files {
-                let full = if b.exec_root != "" { "${b.exec_root}/$rf" } else { rf.clone() }
-                if !b.seen.contains_str(full) { b.seen.insert(full.clone()); out.push(full) }
-            }
-            for m in x.sets { todo.push(m.clone()) }
-            b.seen.insert("set $s")
-        } else { b.waiting.push(s) }
+    b.drain_waiting(mut out)
+}
+
+// ---- Zero-DOM streaming binary protobuf BEP wire decoder
+
+/// Decodes a base-128 protobuf varint from `buf[pos..end]`, advancing `pos`.
+pub fn pb_varint(buf: [u8], mut pos: u64, end: u64) -> Option<u64> {
+    let val: u64 = 0
+    let shift: u64 = 0
+    while pos < end && shift < 64 {
+        let b = buf[pos]
+        pos += 1
+        val = val | ((b & 0x7f).to_u64() << shift)
+        if (b & 0x80) == 0 { return .Some(val) }
+        shift += 7
     }
+    .None
+}
+
+/// Skips one protobuf wire value of type `wire` in `buf[pos..end]`.
+fn pb_skip(buf: [u8], mut pos: u64, end: u64, wire: u64) -> bool {
+    match wire {
+        0 => pb_varint(buf, mut pos, end).is_some()
+        1 => { if end - pos < 8 { return false }; pos += 8; true }
+        2 => {
+            let n = pb_varint(buf, mut pos, end) ?? return false
+            if n > end - pos { return false }
+            pos += n
+            true
+        }
+        5 => { if end - pos < 4 { return false }; pos += 4; true }
+        _ => false
+    }
+}
+
+fn pb_bytes_range(buf: [u8], mut pos: u64, end: u64) -> Option<(u64, u64)> {
+    let n = pb_varint(buf, mut pos, end) ?? return .None
+    if n > end - pos { return .None }
+    let s = pos
+    pos += n
+    .Some((s, pos))
+}
+
+fn pb_str(buf: [u8], mut pos: u64, end: u64) -> Option<str> {
+    let (s, e) = pb_bytes_range(buf, mut pos, end) ?? return .None
+    .Some(std.text.from_utf8_lossy(buf[s..e]))
+}
+
+/// Reads string field `want_field` from a submessage, skipping all other fields.
+fn pb_single_str(buf: [u8], s: u64, e: u64, want_field: u64) -> str {
+    let pos = s
+    let out = ""
+    while pos < e {
+        let tag = pb_varint(buf, mut pos, e) ?? break
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == want_field && wire == 2 {
+            out = pb_str(buf, mut pos, e) ?? break
+        } else if !pb_skip(buf, mut pos, e, wire) { break }
+    }
+    out
+}
+
+fn pb_decode_file(buf: [u8], s: u64, e: u64) -> (str, bool) {
+    let pos = s
+    let parts: Vec<str> = []
+    let name = ""
+    let uri = ""
+    while pos < e {
+        let tag = pb_varint(buf, mut pos, e) ?? break
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 2 {
+            let p = pb_str(buf, mut pos, e) ?? break
+            parts.push(p)
+        } else if field == 2 && wire == 2 {
+            name = pb_str(buf, mut pos, e) ?? break
+        } else if field == 3 && wire == 2 {
+            uri = pb_str(buf, mut pos, e) ?? break
+        } else if !pb_skip(buf, mut pos, e, wire) { break }
+    }
+    if uri.starts_with("file://localhost/") { return (langserve.unpercent(uri[16..]), false) }
+    if uri.starts_with("file://") { return (langserve.unpercent(uri[7..]), false) }
+    if name == "" { return ("", false) }
+    parts.push(name)
+    (std.text.join(parts, "/"), true)
+}
+
+fn pb_decode_named_set(buf: [u8], s: u64, e: u64) -> FileSet {
+    let fs = FileSet { files: [], rel_files: [], sets: [] }
+    let pos = s
+    while pos < e {
+        let tag = pb_varint(buf, mut pos, e) ?? break
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            let (p, is_rel) = pb_decode_file(buf, ms, me)
+            if p != "" {
+                if is_rel { fs.rel_files.push(p) } else { fs.files.push(p) }
+            }
+        } else if field == 2 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            let sid = pb_single_str(buf, ms, me, 1)
+            if sid != "" { fs.sets.push(sid) }
+        } else if !pb_skip(buf, mut pos, e, wire) { break }
+    }
+    fs
+}
+
+fn pb_decode_output_group(buf: [u8], s: u64, e: u64, mut waiting: Vec<str>) {
+    let pos = s
+    let name = ""
+    let ids: Vec<str> = []
+    while pos < e {
+        let tag = pb_varint(buf, mut pos, e) ?? break
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 2 {
+            name = pb_str(buf, mut pos, e) ?? break
+        } else if field == 2 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            let sid = pb_single_str(buf, ms, me, 1)
+            if sid != "" { ids.push(sid) }
+        } else if !pb_skip(buf, mut pos, e, wire) { break }
+    }
+    if name == "langserve_facts" || name == "langserve_java_info" {
+        for sid in ids { waiting.push(sid.clone()) }
+    }
+}
+
+fn pb_decode_target_complete(buf: [u8], s: u64, e: u64, mut waiting: Vec<str>) -> bool {
+    let pos = s
+    let success = false
+    while pos < e {
+        let tag = pb_varint(buf, mut pos, e) ?? break
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 0 {
+            let v = pb_varint(buf, mut pos, e) ?? break
+            success = v != 0
+        } else if field == 2 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            pb_decode_output_group(buf, ms, me, mut waiting)
+        } else if !pb_skip(buf, mut pos, e, wire) { break }
+    }
+    success
+}
+
+/// Decodes one `BuildEventId` submessage. Returns `(kind, value)` where `kind` is:
+/// 1=progress, 2=pattern, 3=workspace, 4=namedSet(id), 5=targetCompleted(label), 6=targetConfigured(label).
+fn pb_decode_event_id(buf: [u8], s: u64, e: u64) -> (u8, str) {
+    let pos = s
+    let kind: u8 = 0
+    let val = ""
+    while pos < e {
+        let tag = pb_varint(buf, mut pos, e) ?? break
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 3 && wire == 2 {
+            let _ = pb_bytes_range(buf, mut pos, e) ?? break
+            kind = 1
+        } else if field == 4 && wire == 2 {
+            let _ = pb_bytes_range(buf, mut pos, e) ?? break
+            kind = 2
+        } else if field == 25 && wire == 2 {
+            let _ = pb_bytes_range(buf, mut pos, e) ?? break
+            kind = 3
+        } else if field == 13 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            kind = 4
+            val = pb_single_str(buf, ms, me, 1)
+        } else if field == 6 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            kind = 5
+            val = pb_single_str(buf, ms, me, 1)
+        } else if field == 16 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            kind = 6
+            val = pb_single_str(buf, ms, me, 1)
+        } else if !pb_skip(buf, mut pos, e, wire) { break }
+    }
+    (kind, val)
+}
+
+/// Decodes a single `BuildEvent` protobuf message in `buf[s..e]` without building a DOM.
+pub fn Bep.event_proto(mut b: Bep, buf: [u8], s: u64, e: u64, mut out: Vec<str>) {
+    let pos = s
+    let id_kind: u8 = 0
+    let id_val = ""
+    let has_completed = false
+    let completed_ok = false
+    let comp_waiting: Vec<str> = []
+    let has_named_set = false
+    let named_set = FileSet { files: [], rel_files: [], sets: [] }
+    while pos < e {
+        let tag = pb_varint(buf, mut pos, e) ?? break
+        let field = tag >> 3
+        let wire = tag & 7
+        if field == 1 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            let (k, v) = pb_decode_event_id(buf, ms, me)
+            id_kind = k
+            id_val = v
+        } else if field == 2 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            let (ck, cv) = pb_decode_event_id(buf, ms, me)
+            if ck == 6 && cv != "" { b.wanted.insert(cv) }
+        } else if field == 3 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            let stderr = pb_single_str(buf, ms, me, 2)
+            if stderr != "" { b.log.push(stderr); b.log.push("\n") }
+        } else if field == 8 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            has_completed = true
+            completed_ok = pb_decode_target_complete(buf, ms, me, mut comp_waiting)
+        } else if field == 15 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            has_named_set = true
+            named_set = pb_decode_named_set(buf, ms, me)
+        } else if field == 25 && wire == 2 {
+            let (ms, me) = pb_bytes_range(buf, mut pos, e) ?? break
+            let er = pb_single_str(buf, ms, me, 1)
+            if er != "" { b.exec_root = er }
+        } else if !pb_skip(buf, mut pos, e, wire) { break }
+    }
+    if id_kind == 4 && has_named_set && id_val != "" {
+        b.sets.insert(id_val, named_set)
+    } else if id_kind == 5 && id_val != "" {
+        b.done.insert(id_val.clone())
+        if has_completed && !completed_ok && !b.failed.contains(id_val) { b.failed.push(id_val) }
+        for wid in comp_waiting { b.waiting.push(wid.clone()) }
+    }
+    b.drain_waiting(mut out)
+}
+
+/// Streams length-delimited binary protobuf `BuildEvent` messages from `buf`.
+/// Returns the number of bytes consumed; any incomplete trailing frame is left unconsumed.
+pub fn bep_read_binary(mut b: Bep, buf: [u8], mut out: Vec<str>) -> u64 {
+    let pos: u64 = 0
+    let end = buf.len
+    while pos < end {
+        let frame_start = pos
+        let len = pb_varint(buf, mut pos, end) ?? return frame_start
+        if len > end - pos { return frame_start }
+        b.event_proto(buf, pos, pos + len, mut out)
+        pos += len
+    }
+    pos
+}
+
+/// Appends a new byte chunk to `tail`, decodes all complete length-delimited binary protobuf
+/// `BuildEvent` frames into `b` / `out`, and keeps any incomplete trailing frame in `tail`.
+/// Returns the number of bytes consumed from the combined buffer.
+pub fn bep_read_binary_chunk(mut b: Bep, mut tail: Vec<u8>, chunk: [u8], mut out: Vec<str>) -> u64 {
+    if chunk.len > 0 { tail.push_bytes(chunk) }
+    let consumed = bep_read_binary(mut b, tail.view_of(), mut out)
+    if consumed > 0 {
+        let rest: Vec<u8> = []
+        rest.push_bytes(tail[consumed..])
+        tail = rest
+    }
+    consumed
+}
+
+/// Incrementally tails a `--build_event_binary_file` at `path` from byte `offset`, decoding any
+/// newly written complete `BuildEvent` frames into `b` / `out` and keeping partial frames in `tail`.
+/// Returns the updated file byte offset.
+pub fn bep_read_binary_from(path: str, offset: u64, mut b: Bep, mut tail: Vec<u8>, mut out: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return offset
+    let at = offset
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let n: u64 = std.sys.Fs.read_at(fd, at, 1048576, mut buf) ?? 0
+        if n == 0 { break }
+        at += n
+        let _ = bep_read_binary_chunk(mut b, mut tail, buf.view_of(), mut out)
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    at
 }
 
 struct Link { from: u64, name: str, root: str }
@@ -420,18 +703,28 @@ fn Facts.go(mut f: Facts, v: std.json.Value) {
     let g = child(v, "go")
     let name = langserve.json_text(g, "importpath")
     let at = ""
+    let srcs: Vec<str> = []
     for s in texts(g, "srcs") {
         if !s.ends_with(".go") { continue }
-        let d = langserve.dir_of(f.path(s))
-        // A package spread over directories has no single one to name.
-        if at == "" { at = d } else if at != d { return }
+        let sp = f.path(s)
+        if !srcs.contains(sp) { srcs.push(sp.clone()) }
+        let d = langserve.dir_of(sp)
+        if at == "" { at = d }
     }
     if at == "" || name == "" { return }
     let external = f.outside(at)
-    f.add(langserve.Module { lang: .Go, name, dir: at, external })
+    f.add(langserve.Module { lang: .Go, name, dir: at, external, srcs })
 }
 
 fn Facts.python(mut f: Facts, v: std.json.Value, label: str) {
+    let srcs: Vec<str> = []
+    for s in items(v, "srcs") {
+        let sp = langserve.json_text(s, "path")
+        if sp.ends_with(".py") {
+            let full = f.path(sp)
+            if !srcs.contains(full) { srcs.push(full) }
+        }
+    }
     for i in texts(child(v, "python"), "imports") {
         // Import paths start with the repository, as runfiles do.
         let e = std.text.find(i, "/") ?? i.len()
@@ -440,7 +733,7 @@ fn Facts.python(mut f: Facts, v: std.json.Value, label: str) {
         let main = repo == "_main" || repo == langserve.base_of(f.exec_root) || label.starts_with("//")
         let at = if main { f.path(rest) } else if rest == "" { f.path("external/$repo") } else { f.path("external/$repo/$rest") }
         let external = f.outside(at)
-        f.add(langserve.Module { lang: .Python, name: "", dir: at, external })
+        f.add(langserve.Module { lang: .Python, name: "", dir: at, external, srcs: srcs.clone() })
     }
 }
 
@@ -453,7 +746,16 @@ fn Facts.rust(mut f: Facts, v: std.json.Value) {
     let n = f.mods.len()
     f.crates.insert(root.clone(), n)
     let external = f.outside(root)
-    f.mods.push(langserve.Module { lang: .Rust, name: langserve.json_text(r, "name"), dir: langserve.dir_of(root), root: root.clone(), external })
+    let srcs: Vec<str> = []
+    for s in items(v, "srcs") {
+        let sp = langserve.json_text(s, "path")
+        if sp.ends_with(".rs") {
+            let full = f.path(sp)
+            if !srcs.contains(full) { srcs.push(full) }
+        }
+    }
+    if !srcs.contains(root) { srcs.push(root.clone()) }
+    f.mods.push(langserve.Module { lang: .Rust, name: langserve.json_text(r, "name"), dir: langserve.dir_of(root), root: root.clone(), external, srcs })
     for d in items(r, "deps") { f.links.push(Link { from: n, name: langserve.json_text(d, "name"), root: f.path(langserve.json_text(d, "root")) }) }
 }
 
@@ -465,13 +767,37 @@ pub fn Facts.outcome(f: Facts, move status: langserve.Status) -> Outcome needs {
     let seen_java: Set<str> = Set.new()
     for jt in f.java_targets {
         let pkg_dir = if jt.pkg != "" { f.path(jt.pkg) } else if jt.build != "" { langserve.dir_of(f.path(jt.build)) } else { "" }
+        let kinds: Vec<str> = []
+        let kind_dirs: Vec<str> = []
+        let kind_srcs: Vec<Vec<str>> = []
         for (src_path, gen) in jt.srcs {
             let root_dir = java_source_root(src_path, if gen { "" } else { pkg_dir }, f.dir)
             let kind = if gen { "generated" } else if jt.is_test || src_path.contains("/src/test/") || src_path.contains("/javatests/") { "test" } else { "main" }
-            let key = "$root_dir\t$kind"
+            let idx: Option<u64> = .None
+            for k in 0..kinds.len() {
+                if kinds[k] == kind { idx = .Some(k); break }
+            }
+            if idx is .Some(k) {
+                if !kind_srcs[k].contains(src_path) { kind_srcs[k].push(src_path.clone()) }
+            } else {
+                kinds.push(kind)
+                kind_dirs.push(root_dir)
+                kind_srcs.push([src_path.clone()])
+            }
+        }
+        for k in 0..kinds.len() {
+            let key = "${jt.label}\t${kinds[k]}"
             if seen_java.contains_str(key) { continue }
             seen_java.insert(key)
-            o.mods.push(langserve.Module { lang: .Java, name: jt.label.clone(), dir: root_dir, root: kind, external: false, sure: !jt.ap_enabled && !jt.has_gen_src })
+            o.mods.push(langserve.Module {
+                lang: .Java,
+                name: jt.label.clone(),
+                dir: kind_dirs[k].clone(),
+                root: kinds[k].clone(),
+                external: false,
+                sure: !jt.ap_enabled && !jt.has_gen_src,
+                srcs: kind_srcs[k].clone(),
+            })
         }
     }
     for (lbl, ad) in f.ap_dirs {
@@ -676,16 +1002,33 @@ fn plain_text(s: str) -> str {
 
 fn bazel_status(dir: str, ok: bool, detail: str) -> langserve.Status { langserve.Status { adapter: "bazel", dir: dir.clone(), ok, detail: detail.clone() } }
 
+/// Computes the `--aspects=...` flags and target patterns for a Bazel run given `[bazel]` config.
+pub fn bazel_aspect_args(base_aspect: str, bconf: BazelConf) -> (Vec<str>, Vec<str>) {
+    let aspect_flags: Vec<str> = ["--aspects=$base_aspect"]
+    for ea in bconf.extra_aspects {
+        let t = ea.trim()
+        if t != "" { aspect_flags.push("--aspects=$t") }
+    }
+    let targets: Vec<str> = if bconf.targets.len() > 0 { bconf.targets.clone() } else { ["//..."] }
+    (aspect_flags, targets)
+}
+
 /// Runs Bazel in every outermost workspace under the root.
-pub fn run_bazel(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } { run_bazel_live(ask, { _o => }) }
+pub fn run_bazel(ask: Ask) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } { run_bazel_live_conf(ask, BazelConf {}, { _o => }) }
+
+/// Runs Bazel with `[bazel]` configuration overrides.
+pub fn run_bazel_conf(ask: Ask, bconf: BazelConf) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } { run_bazel_live_conf(ask, bconf, { _o => }) }
 
 /// The same, handing what is known so far to `step` whenever more targets are done.
-pub fn run_bazel_live(ask: Ask, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn run_bazel_live(ask: Ask, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } { run_bazel_live_conf(ask, BazelConf {}, step) }
+
+/// `run_bazel_live` with `[bazel]` configuration overrides.
+pub fn run_bazel_live_conf(ask: Ask, bconf: BazelConf, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let ds = outer_workspaces(ask.manifests)
     let all = Outcome { status: bazel_status(if ds.len() == 1 { ds[0] } else { ask.root }, true, "") }
     let said: Vec<str> = []
     for d in ds {
-        let Outcome { status, mods, classpath, processor_path, javac_opts, problems, .. } = one_workspace(d, ask, step)
+        let Outcome { status, mods, classpath, processor_path, javac_opts, problems, .. } = one_workspace(d, ask, bconf, step)
         if !status.ok { all.status.ok = false }
         said.push(if ds.len() == 1 { status.detail } else { "${langserve.base_of(d)}: ${status.detail}" })
         for m in move mods { all.mods.push(m) }
@@ -708,22 +1051,22 @@ pub fn bazel_java_debug_info(dir: str, program: str, only: str, offline: bool, t
     if t.major == 0 { return .None }
     let mods = (std.sys.Fs.exists("$dir/MODULE.bazel") ?? false) && t.major >= 7
     let all_targets: Vec<str> = ["//..."]
-    let (_, bad, facts) = aspect_run(dir, ask, p, t, mods, true, "langserve_java_info,langserve_java_deps", all_targets, { _o => })
+    let (_, bad, facts) = aspect_run(dir, ask, p, t, mods, true, "langserve_java_info,langserve_java_deps", all_targets, [], { _o => })
     if bad {
-        let (_, _, f2) = aspect_run(dir, ask, p, t, mods, false, "langserve_java_info,langserve_java_deps", all_targets, { _o => })
+        let (_, _, f2) = aspect_run(dir, ask, p, t, mods, false, "langserve_java_info,langserve_java_deps", all_targets, [], { _o => })
         facts = f2
     }
     let info = facts.java_debug_info(program, only)
     if info.target != "" && facts.target_needs_build(info.target) {
         let one: Vec<str> = [info.target.clone()]
-        let (_, _, built_facts) = aspect_run(dir, ask, p, t, mods, !bad, "langserve_java_info,default", one, { _o => })
+        let (_, _, built_facts) = aspect_run(dir, ask, p, t, mods, !bad, "langserve_java_info,default", one, [], { _o => })
         let info2 = built_facts.java_debug_info(program, only)
         if info2.classpath.len() > 0 || info2.source_paths.len() > 0 { return .Some(info2) }
     }
     if info.classpath.len() > 0 || info.source_paths.len() > 0 { .Some(info) } else { .None }
 }
 
-fn one_workspace(dir: str, ask: Ask, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn one_workspace(dir: str, ask: Ask, bconf: BazelConf, step: |Outcome|) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let (p, need) = complete_registry(dir, ask)
     // Workspaces nested in this one have module graphs of their own.
     if !ask.offline { for m in ask.manifests { let d = langserve.dir_of(m); if langserve.base_of(m) == "MODULE.bazel" && d != dir && langserve.under(d, dir) { let _ = complete_registry(d, ask) } } }
@@ -731,36 +1074,67 @@ fn one_workspace(dir: str, ask: Ask, step: |Outcome|) -> Outcome needs { std.sys
     let t = find_bazel(dir, ask.timeout_ns)
     if t.major == 0 { return Outcome { status: bazel_status(dir, false, "${t.why}, so targets were not analysed$lack") } }
     let mods = (std.sys.Fs.exists("$dir/MODULE.bazel") ?? false) && t.major >= 7
-    let (o, bad) = aspect_build(dir, ask, p, t, mods, true, step)
+    let (o, bad) = aspect_build(dir, ask, p, t, mods, true, bconf, step)
     // A rule set may lack what the aspect loads from it: go on with what Bazel has built in.
-    if bad { let (o2, _) = aspect_build(dir, ask, p, t, mods, false, step); o = o2 }
+    if bad { let (o2, _) = aspect_build(dir, ask, p, t, mods, false, bconf, step); o = o2 }
     if lack != "" { o.status.ok = false; o.status.detail = "${o.status.detail}$lack" }
     o
 }
 
+/// Counts `BUILD` / `BUILD.bazel` manifests under `dir` and resolves adaptive Bazel targets
+/// (plus an optional actionable notice for large monorepos > 500 BUILD files).
+pub fn bazel_adaptive_scope(dir: str, manifests: Vec<str>, bconf: BazelConf) -> (Vec<str>, Option<str>) {
+    let build_count: u64 = 0
+    let active_pkgs: Vec<str> = []
+    let norm_dir = langserve.normal(dir)
+    for m in manifests {
+        let b = langserve.base_of(m)
+        if b != "BUILD" && b != "BUILD.bazel" { continue }
+        let nm = langserve.normal(m)
+        if !langserve.under(nm, norm_dir) { continue }
+        build_count += 1
+        if active_pkgs.len() < 16 {
+            let d = langserve.dir_of(nm)
+            let rel = if d == norm_dir { "" } else if d.starts_with("$norm_dir/") { d[norm_dir.len() + 1..].clone() } else { "" }
+            if rel != "" && !active_pkgs.contains(rel) { active_pkgs.push(rel) }
+        }
+    }
+    adaptive_bazel_targets(build_count, active_pkgs, bconf.targets)
+}
+
 /// One build with the aspect. The flag says that the aspect itself could not be loaded.
-fn aspect_build(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, step: |Outcome|) -> (Outcome, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn aspect_build(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, bconf: BazelConf, step: |Outcome|) -> (Outcome, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let build_files = std.sys.Env.var_non_empty("LANGSERVE_BAZEL_BUILD_FILES") is .Some(_)
     let groups = if ask.diagnose { "default,langserve_facts,langserve_java_deps,langserve_files" } else if build_files { "langserve_facts,langserve_java_deps,langserve_files" } else { "langserve_facts,langserve_java_deps" }
-    let targets: Vec<str> = ["//..."]
-    let (o, bad, _) = aspect_run(dir, ask, p, t, mods, all, groups, targets, step)
+    let (targets, notice) = bazel_adaptive_scope(dir, ask.manifests, bconf)
+    let (o, bad, _) = aspect_run(dir, ask, p, t, mods, all, groups, targets, bconf.extra_aspects, step)
+    if notice is .Some(n) {
+        o.status.detail = if o.status.detail == "" { n } else { "${o.status.detail}; $n" }
+    }
     (o, bad)
 }
 
-fn aspect_run(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, groups: str, targets: Vec<str>, step: |Outcome|) -> (Outcome, bool, Facts) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn aspect_run(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, groups: str, targets: Vec<str>, extra_aspects: Vec<str>, step: |Outcome|) -> (Outcome, bool, Facts) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let home = "${langserve.cache_root()}/bazel"
     let base = "$home/${std.text.fmt_hex_u64(std.hash.wyhash(std.bytes.of_str(dir), 1), 16)}"
     let shared = std.sys.Env.var_non_empty("LANGSERVE_BAZEL_SHARED") is .Some(_)
     let _ = try std.sys.Fs.make_dir_all(home)
-    let bep = "$base.${std.os.current_pid()}.json"
+    let use_json = std.sys.Env.var_non_empty("LANGSERVE_BAZEL_BEP_JSON") is .Some(_)
+    let bep = if use_json { "$base.${std.os.current_pid()}.json" } else { "$base.${std.os.current_pid()}.bep" }
     let _ = try std.sys.Fs.remove(bep)
     let repo = write_aspect(p, t.major, mods, all)
     let args: Vec<str> = if shared { [] } else { ["--output_base=$base", "--max_idle_secs=300"] }
     // From Bazel 8 a repository can be added; before, one that nobody declared is seen only by its canonical name.
     let (add, at) = if t.major >= 8 && mods { ("inject", "@") } else { ("override", if mods { "@@" } else { "@" }) }
-    for a in ["build", "--keep_going", "--color=no", "--curses=no", "--norun_validations", "--experimental_convenience_symlinks=ignore",
+    let bep_flag = if use_json { "--build_event_json_file=$bep" } else { "--build_event_binary_file=$bep" }
+    for a in ["build", "--keep_going", "--color=no", "--curses=no", "--norun_validations", "--remote_download_toplevel",
+        "--experimental_convenience_symlinks=ignore",
         "--${add}_repository=langserve_aspects=$repo", "--aspects=${at}langserve_aspects//:aspects.bzl%langserve",
-        "--output_groups=$groups", "--build_event_json_file=$bep"] { args.push(a.clone()) }
+        "--output_groups=$groups", bep_flag] { args.push(a.clone()) }
+    for ea in extra_aspects {
+        let s = ea.trim()
+        if s != "" { args.push("--aspects=$s") }
+    }
     // Never write into a workspace that is only being looked at.
     if mods { args.push("--lockfile_mode=off") }
     if ask.offline { args.push("--repository_disable_download") }
@@ -771,7 +1145,7 @@ fn aspect_run(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all
     c.cwd = dir.clone()
     c.timeout_ns = ask.timeout_ns
     let started: Option<std.sys.IoChild> = (try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })).ok()
-    let r = Reader { path: bep.clone(), bep: Bep.new(), facts: Facts.new(dir, "") }
+    let r = Reader { path: bep.clone(), bep: Bep.new(), facts: Facts.new(dir, ""), binary: !use_json }
     let err = ""
     let late = false
     if move started is .Some(k) {
@@ -814,28 +1188,32 @@ fn aspect_run(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all
 }
 
 /// Follows the event file while Bazel writes it.
-struct Reader { path: str, bep: Bep, facts: Facts, at: u64 = 0, tail: Vec<u8> = [] }
+struct Reader { path: str, bep: Bep, facts: Facts, binary: bool = false, at: u64 = 0, tail: Vec<u8> = [] }
 
 fn Reader.more(mut r: Reader) needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(r.path, .Read) ?? return
-    loop {
-        let b = std.bytes.Bytes.new()
-        let n: u64 = std.sys.Fs.read_at(fd, r.at, 1048576, mut b) ?? 0
-        if n == 0 { break }
-        r.at += n
-        r.tail.push_bytes(b)
-    }
-    let _ = try std.sys.Fs.close(move fd)
-    let s: u64 = 0
     let files: Vec<str> = []
-    for i in 0..r.tail.len() {
-        if r.tail[i] != '\n' { continue }
-        r.bep.event(std.text.from_utf8_lossy(r.tail[s..i]), mut files)
-        s = i + 1
+    if r.binary {
+        r.at = bep_read_binary_from(r.path, r.at, mut r.bep, mut r.tail, mut files)
+    } else {
+        let fd = std.sys.Fs.open(r.path, .Read) ?? return
+        loop {
+            let b = std.bytes.Bytes.new()
+            let n: u64 = std.sys.Fs.read_at(fd, r.at, 1048576, mut b) ?? 0
+            if n == 0 { break }
+            r.at += n
+            r.tail.push_bytes(b)
+        }
+        let _ = try std.sys.Fs.close(move fd)
+        let s: u64 = 0
+        for i in 0..r.tail.len() {
+            if r.tail[i] != '\n' { continue }
+            r.bep.event(std.text.from_utf8_lossy(r.tail[s..i]), mut files)
+            s = i + 1
+        }
+        let rest: Vec<u8> = []
+        rest.push_bytes(r.tail[s..])
+        r.tail = rest
     }
-    let rest: Vec<u8> = []
-    rest.push_bytes(r.tail[s..])
-    r.tail = rest
     r.facts.exec_root = r.bep.exec_root.clone()
     for x in files { if (try std.sys.Fs.read(x)).ok() is .Some(t) { r.facts.read(std.text.from_utf8_lossy(t)) } }
 }

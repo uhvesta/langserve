@@ -1,0 +1,258 @@
+/// External symbol search: `pkg@version` extraction from external paths, version-filtered
+/// query parsing, and tiered symbol ranking (workspace exact > workspace fuzzy > active-module
+/// direct dep > other dep > stdlib).
+namespace langserve
+
+pub const TIER_WS_EXACT: i64 = 50000
+pub const TIER_WS_FUZZY: i64 = 40000
+pub const TIER_DIRECT_DEP: i64 = 30000
+pub const TIER_OTHER_DEP: i64 = 20000
+pub const TIER_STDLIB: i64 = 10000
+
+@inline fn find_sub(s: str, pat: str) -> Option<u64> { (try std.text.find(s, pat)).ok() }
+
+/// Splits `<name>-<version>` into `<name>@<version>` when a version suffix is present.
+/// Prefers the first `-` followed by `<digits>.` (e.g. `proc-macro2-1.0.86` -> `proc-macro2@1.0.86`,
+/// `guava-33.2.1-jre` -> `guava@33.2.1-jre`), falling back to the last `-<digit>`.
+fn split_name_version(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let best: u64 = 0
+    let fallback: u64 = 0
+    for i in 1..b.len() {
+        if b[i - 1] == '-' && b[i] >= '0' && b[i] <= '9' {
+            fallback = i - 1
+            if best == 0 {
+                let j = i
+                while j < b.len() && b[j] >= '0' && b[j] <= '9' { j += 1 }
+                if j < b.len() && b[j] == '.' { best = i - 1 }
+            }
+        }
+    }
+    let cut = if best > 0 { best } else { fallback }
+    if cut == 0 { return s.clone() }
+    "${s[0..cut]}@${s[cut + 1..]}"
+}
+
+/// Extracts a `pkg@version` label from an external source or archive path.
+///
+/// Supports:
+/// - Cargo registry: `~/.cargo/registry/src/<index>/<crate>-<ver>/...` -> `<crate>@<ver>`
+/// - Go module cache: `.../pkg/mod/.../<mod>@<ver>/...` -> `<mod>@<ver>`
+/// - Maven / Gradle jars: `.../<artifact>-<ver>.jar` (or `.jar!/...`) -> `<artifact>@<ver>`
+/// - Python site-packages / dist-packages / `.dist-info` -> `<pkg>` or `<pkg>@<ver>`
+/// - Bazel external repos: `.../external/<repo>/...` -> `@<repo>`
+/// - Standard libraries (Rust, Go, Java, Python, C/C++) -> `std`
+pub fn ext_pkg_version(path: str) -> str {
+    if path == "" { return "" }
+    // Cargo registry: .../registry/src/<index>/<crate>-<ver>/...
+    if find_sub(path, "/registry/src/") is .Some(at) {
+        let rest = path[at + 14..]
+        if find_sub(rest, "/") is .Some(s1) {
+            let after_idx = rest[s1 + 1..]
+            let seg = if find_sub(after_idx, "/") is .Some(s2) { after_idx[0..s2] } else { after_idx }
+            if seg != "" { return split_name_version(seg.clone()) }
+        }
+    }
+    // Java / Maven / Gradle .jar paths
+    if find_sub(path, ".jar") is .Some(jat) {
+        let before = path[0..jat]
+        let base = base_of(before)
+        if base != "" { return split_name_version(base) }
+    }
+    // Go module cache: segment containing `@` (e.g. `sync@v0.8.0`)
+    let go_at = find_sub(path, "/pkg/mod/")
+    if go_at is .None { go_at = find_sub(path, "GOMODCACHE/") }
+    if go_at is .Some(gat) {
+        let rest = path[gat..]
+        let i: u64 = 0
+        let rb = std.bytes.of_str(rest)
+        while i < rb.len() {
+            let start = i
+            while i < rb.len() && rb[i] != '/' { i += 1 }
+            let seg = rest[start..i]
+            if find_sub(seg, "@") is .Some(a) && a > 0 { return seg.clone() }
+            if i < rb.len() { i += 1 }
+        }
+    }
+    // Python site-packages / dist-packages / .dist-info
+    let py_at = find_sub(path, "/site-packages/")
+    let py_off: u64 = 15
+    if py_at is .None {
+        py_at = find_sub(path, "/dist-packages/")
+        py_off = 15
+    }
+    if py_at is .Some(pat) {
+        let rest = path[pat + py_off..]
+        let seg = if find_sub(rest, "/") is .Some(s) { rest[0..s] } else { rest }
+        if seg.ends_with(".dist-info") {
+            return split_name_version(seg[0..seg.len() - 10].clone())
+        }
+        if seg.ends_with(".py") { return seg[0..seg.len() - 3].clone() }
+        if seg != "" { return seg.clone() }
+    }
+    // Bazel external/<repo>/...
+    if find_sub(path, "/external/") is .Some(bat) {
+        let rest = path[bat + 10..]
+        let seg = if find_sub(rest, "/") is .Some(s) { rest[0..s] } else { rest }
+        if seg != "" { return "@$seg" }
+    }
+    // Stdlib paths
+    if path.starts_with("langserve:")
+        || path.contains("/rustlib/src/rust/library/")
+        || path.contains("/library/std/")
+        || path.contains("/library/core/")
+        || path.contains("/library/alloc/")
+        || path.contains("/goroot/src/")
+        || path.contains("/libexec/src/")
+        || path.contains("/jmods/")
+        || path.contains("/src.zip")
+        || path.contains("/typeshed/")
+        || path.contains("/lib/python3.")
+        || path.starts_with("/usr/include/")
+        || path.contains("/SDKs/")
+    {
+        return "std"
+    }
+    ""
+}
+
+/// Parsed symbol search query with optional `pkg@version:` or `std:` prefix filter.
+pub struct ExtQuery {
+    pub pkg_filter: str
+    pub query: str
+}
+
+/// Parses optional version/package filter syntax such as `syn@2:Ident`, `guava@33:ImmutableList`,
+/// or `std:Vec`. Leaves Rust `::` paths intact as plain queries.
+pub fn parse_ext_query(raw: str) -> ExtQuery {
+    let b = std.bytes.of_str(raw)
+    for i in 0..b.len() {
+        if b[i] == ':' {
+            // Skip `::` path separators.
+            if i + 1 < b.len() && b[i + 1] == ':' { return ExtQuery { pkg_filter: "", query: raw.clone() } }
+            let left = raw[0..i]
+            let right = raw[i + 1..]
+            if left == "std" || left.contains("@") {
+                return ExtQuery { pkg_filter: left.clone(), query: right.clone() }
+            }
+            return ExtQuery { pkg_filter: "", query: raw.clone() }
+        }
+    }
+    ExtQuery { pkg_filter: "", query: raw.clone() }
+}
+
+/// Whether `pkg_ver` (e.g. `syn@2.0.72`) satisfies `filter` (e.g. `syn@2`, `syn@2.0`, `syn`, `std`).
+pub fn ext_pkg_matches(pkg_ver: str, filter: str) -> bool {
+    if filter == "" { return true }
+    if pkg_ver == filter { return true }
+    if pkg_ver == "" { return false }
+    if filter.contains("@") {
+        if !pkg_ver.starts_with(filter) { return false }
+        let rest = std.bytes.of_str(pkg_ver)[filter.len()..]
+        return rest.len == 0 || rest[0] == '.' || rest[0] == '-'
+    }
+    if find_sub(pkg_ver, "@") is .Some(a) {
+        return pkg_ver[0..a] == filter
+    }
+    false
+}
+
+fn is_active_dep(pkg_ver: str, active_deps: [str]) -> bool {
+    if pkg_ver == "" { return false }
+    for d in active_deps {
+        if ext_pkg_matches(pkg_ver, d) { return true }
+    }
+    false
+}
+
+/// Tiered symbol-search ranking:
+/// workspace exact > workspace prefix/fuzzy > active-module direct dep version > other dep version > stdlib.
+pub fn rank_symbol_hit(base_score: i64, external: bool, pkg_ver: str, active_deps: [str]) -> i64 {
+    if base_score <= 0 { return 0 }
+    let tier = if !external {
+        if base_score >= 1000 { TIER_WS_EXACT } else { TIER_WS_FUZZY }
+    } else if pkg_ver == "std" {
+        TIER_STDLIB
+    } else if is_active_dep(pkg_ver, active_deps) {
+        TIER_DIRECT_DEP
+    } else {
+        TIER_OTHER_DEP
+    }
+    tier + base_score
+}
+
+/// Scoped symbol search over `Index` with optional `pkg@ver:query` filtering and tiered ranking.
+/// `scope` is `"workspace"`, `"external"`, or `"all"`.
+pub fn Index.search_scoped(x: Index, raw_query: str, scope: str, limit: u64, active_deps: [str]) -> Vec<Ref> {
+    let eq = parse_ext_query(raw_query)
+    let s = Sought.new(eq.query)
+    let n = s.needle[s.cut..]
+    let want_ws = scope == "workspace" || scope == "all"
+    let want_ext = scope == "external" || scope == "all" || eq.pkg_filter != ""
+    let hits: Vec<Found2> = []
+    for f in 0..x.files.len() {
+        let e = x.files[f]
+        if e.path.starts_with("langserve:") { continue }
+        if e.external && !want_ext { continue }
+        if !e.external && (!want_ws || eq.pkg_filter != "") { continue }
+        let pv = if e.external { ext_pkg_version(e.path) } else { "" }
+        if eq.pkg_filter != "" && !ext_pkg_matches(pv, eq.pkg_filter) { continue }
+        for i in 0..e.file.syms.len() {
+            let y = e.file.syms[i]
+            if y.kind == K_IMPL || (s.own != 0 && y.own != s.own) { continue }
+            let v = score(e.file.bytes(y.name), n)
+            if v <= 0 { continue }
+            if y.kind == K_HEADING { v -= 30 }
+            if y.parent == NONE { v += 5 }
+            if is_type_kind(y.kind) { v += 4 }
+            if y.flags & (S_TEST | S_LOCAL) != 0 { v -= 20 }
+            let ranked = rank_symbol_hit(v, e.external, pv, active_deps)
+            hits.push(Found2 { r: Ref { file: f.to_u32(), sym: i.to_u32() }, score: ranked })
+        }
+    }
+    hits.sort_by { a, b => b.score.cmp(a.score) }
+    let out: Vec<Ref> = []
+    for h in hits { if out.len() < limit { out.push(h.r) } }
+    out
+}
+
+test "ext_search/pkg_version_paths" {
+    assert ext_pkg_version("/Users/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/syn-2.0.72/src/ident.rs") == "syn@2.0.72"
+    assert ext_pkg_version("/Users/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/proc-macro2-1.0.86/src/lib.rs") == "proc-macro2@1.0.86"
+    assert ext_pkg_version("/Users/u/go/pkg/mod/golang.org/x/sync@v0.8.0/errgroup/errgroup.go") == "sync@v0.8.0"
+    assert ext_pkg_version("/Users/u/.m2/repository/com/google/guava/guava/33.2.1-jre/guava-33.2.1-jre.jar!/com/google/common/collect/ImmutableList.class") == "guava@33.2.1-jre"
+    assert ext_pkg_version("/Users/u/.gradle/caches/modules-2/files-2.1/org.slf4j/slf4j-api/2.0.13/slf4j-api-2.0.13.jar") == "slf4j-api@2.0.13"
+    assert ext_pkg_version("/venv/lib/python3.12/site-packages/requests/api.py") == "requests"
+    assert ext_pkg_version("/venv/lib/python3.12/site-packages/requests-2.32.3.dist-info/METADATA") == "requests@2.32.3"
+    assert ext_pkg_version("/private/var/tmp/_bazel/external/rules_rust/rust/defs.bzl") == "@rules_rust"
+    assert ext_pkg_version("/Users/u/.rustup/toolchains/stable/lib/rustlib/src/rust/library/core/src/option.rs") == "std"
+    assert ext_pkg_version("/opt/homebrew/Cellar/go/1.24.0/libexec/src/fmt/print.go") == "std"
+    assert ext_pkg_version("/Library/Java/JavaVirtualMachines/jdk-21.jdk/Contents/Home/jmods/java.base.jmod") == "std"
+}
+
+test "ext_search/query_filter_and_ranking" {
+    let q1 = parse_ext_query("syn@2:Ident")
+    assert q1.pkg_filter == "syn@2"
+    assert q1.query == "Ident"
+    let q2 = parse_ext_query("guava@33:ImmutableList")
+    assert q2.pkg_filter == "guava@33"
+    assert q2.query == "ImmutableList"
+    let q3 = parse_ext_query("std::vec::Vec")
+    assert q3.pkg_filter == ""
+    assert q3.query == "std::vec::Vec"
+
+    assert ext_pkg_matches("syn@2.0.72", "syn@2")
+    assert !ext_pkg_matches("syn@20.0.0", "syn@2")
+    assert !ext_pkg_matches("syn@1.0.109", "syn@2")
+
+    let active: Vec<str> = ["syn@2.0"]
+    let ws_exact = rank_symbol_hit(1040, false, "", active.view_of())
+    let ws_fuzzy = rank_symbol_hit(700, false, "", active.view_of())
+    let direct_v2 = rank_symbol_hit(1040, true, "syn@2.0.72", active.view_of())
+    let other_v1 = rank_symbol_hit(1040, true, "syn@1.0.109", active.view_of())
+    let stdlib = rank_symbol_hit(1040, true, "std", active.view_of())
+    assert ws_exact > ws_fuzzy
+    assert ws_fuzzy > direct_v2
+    assert direct_v2 > other_v1
+    assert other_v1 > stdlib
+}

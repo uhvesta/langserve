@@ -1,0 +1,240 @@
+/// Cross-repo shared cache for parsed external files (stdlibs, registry crates, GOROOT,
+/// GOMODCACHE, venv site-packages, etc.).
+///
+/// Sharded by external directory under `<cache_root>/ext/v<build_id>/<dir_hash>.ext` so repos
+/// anywhere on the machine share parsed `File` index entries with ~1 open/read per directory
+/// instead of per file. Freshness is validated by `(size, mtime_ns, stamp)` on every hit;
+/// writes are atomic via `AtomicFile`.
+namespace langserve
+
+const EXT_MAGIC: u64 = 0x3154584553474e4c
+
+pub struct ExtEntry {
+    pub name: str
+    pub lang: u8
+    pub size: u64
+    pub mtime: i64
+    pub stamp: i64
+    pub key: u64
+    pub blob: Vec<u8>
+}
+
+pub fn ext_dir_hash(dir: str) -> u64 { std.hash.wyhash(std.bytes.of_str(dir), 31) }
+
+pub fn ext_cache_dir(program: u64) -> str needs { std.sys.Env } {
+    if program == 0 { "" } else { "${cache_root()}/ext/v${build_id(program)}" }
+}
+
+pub fn encode_ext_shard(entries: [ExtEntry]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    w64(mut b, EXT_MAGIC)
+    w64(mut b, SNAP_VERSION)
+    w32(mut b, entries.len().to_u32())
+    for e in entries {
+        wstr(mut b, e.name)
+        w32(mut b, e.lang.to_u32())
+        w64(mut b, e.size)
+        w64(mut b, pos(e.mtime))
+        w64(mut b, pos(e.stamp))
+        w64(mut b, e.key)
+        w32(mut b, e.blob.len().to_u32())
+        b.push_bytes(e.blob)
+    }
+    let sum = std.hash.wyhash(b, 3)
+    w64(mut b, sum)
+    b
+}
+
+pub fn decode_ext_shard(b: [u8]) -> Option<Vec<ExtEntry>> {
+    if b.len < 28 { return .None }
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u64() != EXT_MAGIC || r.u64() != SNAP_VERSION { return .None }
+    let body_end = b.len - 8
+    let sum_r = SnapRd { b, i: body_end, bad: false }
+    let want_sum = sum_r.u64()
+    if sum_r.bad || std.hash.wyhash(b[0..body_end], 3) != want_sum { return .None }
+    let n = r.count(40)
+    let out: Vec<ExtEntry> = Vec.with_capacity(n)
+    for _i in 0..n {
+        let name = r.str()
+        let lang = (r.u32() & 255).to_u8()
+        let size = r.u64()
+        let mtime = (r.u64() & 0x7fffffffffffffff).to_i64()
+        let stamp = (r.u64() & 0x7fffffffffffffff).to_i64()
+        let key = r.u64()
+        let blen = r.count(1)
+        if r.bad || r.i + blen > body_end { return .None }
+        let blob = b[r.i..r.i + blen].to_vec()
+        r.i += blen
+        out.push(ExtEntry { name, lang, size, mtime, stamp, key, blob })
+    }
+    if r.bad || r.i != body_end { .None } else { .Some(out) }
+}
+
+struct ExtSlot {
+    name_at: u64
+    name_len: u64
+    lang: u8
+    size: u64
+    mtime: i64
+    stamp: i64
+    key: u64
+    blob_at: u64
+    blob_len: u64
+}
+
+/// Zero-copy index of an `.ext` shard: validates magic, version, and checksum without
+/// allocating per-entry `str` names or `Vec<u8>` blobs.
+priv fn decode_ext_slots(b: [u8]) -> Option<Vec<ExtSlot>> {
+    if b.len < 28 { return .None }
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u64() != EXT_MAGIC || r.u64() != SNAP_VERSION { return .None }
+    let body_end = b.len - 8
+    let sum_r = SnapRd { b, i: body_end, bad: false }
+    let want_sum = sum_r.u64()
+    if sum_r.bad || std.hash.wyhash(b[0..body_end], 3) != want_sum { return .None }
+    let n = r.count(40)
+    if r.bad { return .None }
+    let out: Vec<ExtSlot> = Vec.with_capacity(n)
+    for _i in 0..n {
+        let name_len = r.u32().to_u64()
+        if r.bad || name_len > body_end || r.i + name_len > body_end { return .None }
+        let name_at = r.i
+        r.i += name_len
+        let lang = (r.u32() & 255).to_u8()
+        let size = r.u64()
+        let mtime = (r.u64() & 0x7fffffffffffffff).to_i64()
+        let stamp = (r.u64() & 0x7fffffffffffffff).to_i64()
+        let key = r.u64()
+        let blob_len = r.count(1)
+        if r.bad || r.i + blob_len > body_end { return .None }
+        let blob_at = r.i
+        r.i += blob_len
+        out.push(ExtSlot { name_at, name_len, lang, size, mtime, stamp, key, blob_at, blob_len })
+    }
+    if r.bad || r.i != body_end { .None } else { .Some(out) }
+}
+
+priv fn write_ext_shard_merged(cache_dir: str, shard_path: str, old_bytes: [u8], old_slots: [ExtSlot], replaced: [bool], added: [ExtEntry]) needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(cache_dir)).is_err() { return }
+    let count: u64 = added.len
+    let est: u64 = 28
+    for i in 0..old_slots.len {
+        if !replaced[i] {
+            count += 1
+            est += 44 + old_slots[i].name_len + old_slots[i].blob_len
+        }
+    }
+    for e in added { est += 44 + e.name.len() + e.blob.len() }
+    let b: Vec<u8> = Vec.with_capacity(est)
+    w64(mut b, EXT_MAGIC)
+    w64(mut b, SNAP_VERSION)
+    w32(mut b, count.to_u32())
+    for i in 0..old_slots.len {
+        if !replaced[i] {
+            let s = old_slots[i]
+            w32(mut b, s.name_len.to_u32())
+            b.push_bytes(old_bytes[s.name_at..s.name_at + s.name_len])
+            w32(mut b, s.lang.to_u32())
+            w64(mut b, s.size)
+            w64(mut b, pos(s.mtime))
+            w64(mut b, pos(s.stamp))
+            w64(mut b, s.key)
+            w32(mut b, s.blob_len.to_u32())
+            b.push_bytes(old_bytes[s.blob_at..s.blob_at + s.blob_len])
+        }
+    }
+    for e in added {
+        wstr(mut b, e.name)
+        w32(mut b, e.lang.to_u32())
+        w64(mut b, e.size)
+        w64(mut b, pos(e.mtime))
+        w64(mut b, pos(e.stamp))
+        w64(mut b, e.key)
+        w32(mut b, e.blob.len().to_u32())
+        b.push_bytes(e.blob)
+    }
+    let sum = std.hash.wyhash(b, 3)
+    w64(mut b, sum)
+    let f = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(shard_path), 420u32) ?? return
+    let ok = (try std.sys.AtomicFile.write_all(f, b)).is_ok()
+    if ok { let _ = try std.sys.AtomicFile.commit_with(move f, .None) } else { std.sys.AtomicFile.abort(move f) }
+}
+
+/// Loads or parses external `paths` on every core, sharing per-directory shards across repos.
+pub fn parse_ext_all(paths: [str], cache_dir: str, hold: Hold) -> Vec<Parsed> needs { std.sys.Fs, std.tasks.Tasks } {
+    if cache_dir == "" || paths.len == 0 { return parse_all(paths, hold) }
+    let by_dir: Map<str, u64> = Map.new()
+    let groups: Vec<(str, Vec<str>)> = []
+    for p in paths {
+        let d = dir_of(p)
+        if by_dir.lookup_str(d) is .Some(i) { groups[i].1.push(p.clone()) }
+        else { by_dir.insert(d.clone(), groups.len()); groups.push((d, [p.clone()])) }
+    }
+    let parts = std.tasks.par_map_dynamic(groups.view_of(), 1, { g =>
+        let (dir, ps) = g
+        let shard_path = "$cache_dir/${ext_dir_hash(dir)}.ext"
+        let m: Option<std.ReadMap> = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(shard_path))
+        let map = if move m is .Some(rm) { rm } else { std.ReadMap.empty() }
+        let raw_shard = map.view_of()
+        let slots: Vec<ExtSlot> = []
+        let by_name: Map<u64, u64> = Map.new()
+        if raw_shard.len > 0 {
+            if decode_ext_slots(raw_shard) is .Some(es) {
+                slots = es
+                for i in 0..slots.len() {
+                    let s = slots[i]
+                    by_name.insert(std.hash.wyhash(raw_shard[s.name_at..s.name_at + s.name_len], 17), i)
+                }
+            }
+        }
+        let replaced: Vec<bool> = Vec.filled<bool>(slots.len(), false)
+        let added: Vec<ExtEntry> = []
+        let sc = Scratch.new()
+        let buf = std.bytes.Bytes.new()
+        let out: Vec<Parsed> = Vec.with_capacity(ps.len())
+        let dirty = false
+        for path in ps {
+            let name = base_of(path)
+            let name_bytes = std.bytes.of_str(name)
+            let nh = std.hash.wyhash(name_bytes, 17)
+            let matched_slot: Option<u64> = .None
+            if by_name.lookup(nh) is .Some(idx) {
+                let s = slots[idx]
+                if std.bytes.eq(raw_shard[s.name_at..s.name_at + s.name_len], name_bytes) {
+                    matched_slot = .Some(idx)
+                    if (try std.sys.Fs.stat(path)) is .Ok(st) {
+                        let st_stamp = stamp_of(st)
+                        if st.len == s.size && st.modified.ns == s.mtime && st_stamp == s.stamp {
+                            if found_lang(name) is .Some(lang) && lang.id() == s.lang {
+                                if decode_file(raw_shard[s.blob_at..s.blob_at + s.blob_len], lang) is .Some(f) {
+                                    out.push(Parsed { path: path.clone(), file: f, key: s.key, stamp: st_stamp, reused: true })
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            buf.clear()
+            let st = read_source(path, mut buf) ?? continue
+            let lang = detect_text(name, buf) ?? continue
+            let key = std.hash.wyhash(buf, lang.id().to_u64())
+            let file = parse(lang, buf, false, mut sc)
+            let blob: Vec<u8> = []
+            encode_file(file, mut blob)
+            let st_stamp = stamp_of(st)
+            let ent = ExtEntry { name: name.clone(), lang: lang.id(), size: st.len, mtime: st.modified.ns, stamp: st_stamp, key, blob }
+            if matched_slot is .Some(idx) { replaced[idx] = true }
+            added.push(ent)
+            dirty = true
+            out.push(Parsed { path: path.clone(), file, key, stamp: st_stamp, raw: hold.take(buf) })
+        }
+        if dirty { write_ext_shard_merged(cache_dir, shard_path, raw_shard, slots.view_of(), replaced.view_of(), added.view_of()) }
+        let _ = try std.ReadMap.close(move map)
+        out
+    })
+    let all: Vec<Parsed> = Vec.with_capacity(paths.len)
+    for p in move parts { all.append_move(move p) }
+    all
+}
