@@ -6,6 +6,42 @@ enum McpIn {
     Eof
 }
 
+/// Resolves the target workspace root for an MCP `debug_*` tool call.
+/// Empty or whitespace-only `arg_root` falls back to `default_root`; relative paths
+/// are resolved against `default_root`.
+pub fn resolve_mcp_debug_target_root(default_root: str, arg_root: str) -> str {
+    let trimmed = arg_root.trim()
+    if trimmed == "" { return langserve.normal(default_root) }
+    if trimmed.starts_with("/") { return langserve.normal(trimmed) }
+    if default_root == "" { return langserve.normal(trimmed) }
+    langserve.normal("$default_root/$trimmed")
+}
+
+/// Returns true when `resolved_root` points to a different workspace than `default_root`.
+pub fn mcp_debug_needs_other_workspace(default_root: str, resolved_root: str) -> bool {
+    let target = resolved_root.trim()
+    if target == "" { return false }
+    langserve.normal(target) != langserve.normal(default_root)
+}
+
+/// Opens or reuses a cached `Tools` workspace in `more` for `other` (keeping at most 4).
+fn open_or_reuse_tools(
+    other: str,
+    mode: langserve.Mode,
+    program: u64,
+    mut more: Vec<Tools>,
+) -> u64 needs { std.sys.Host, std.tasks.Tasks } {
+    let at = more.len()
+    for i in 0..more.len() { if more[i].ws.root == other { at = i } }
+    if at == more.len() {
+        // A few at a time: each holds a whole index.
+        if at == 4 { let _ = try more.remove(0); at = 3 }
+        more.push(Tools.open(other, mode, adapters.read_config(other), program))
+        let _ = more[at].ws.save()
+    }
+    at
+}
+
 fn handle_mcp_event(
     move event: mcp.Event,
     root: str,
@@ -22,11 +58,25 @@ fn handle_mcp_event(
             let args: Option<std.json.Value> = try call.decode<std.json.Value>()
             let r = if args is .Some(a) {
                 if call.name.starts_with("debug_") {
-                    let payload = if call.name == "debug_launch" {
-                        enrich_java_launch(root, conf, t.ws.w.proj.classpath.view_of(), t.ws.w.proj.mods.view_of(), t.ws.manifests.view_of(), a.encode())
-                    } else { a.encode() }
-                    let x = d.call(call.name, payload)
-                    (x.ok, x.text.clone())
+                    let raw_root = jstr(a, "root").trim().clone()
+                    let other = if raw_root != "" {
+                        let target = resolve_mcp_debug_target_root(t.ws.root, raw_root)
+                        std.sys.Fs.resolve(target) ?? ""
+                    } else { "" }
+                    if raw_root != "" && other == "" {
+                        (false, "no such directory: $raw_root")
+                    } else {
+                        let payload = if call.name == "debug_launch" {
+                            if mcp_debug_needs_other_workspace(t.ws.root, other) {
+                                let at = open_or_reuse_tools(other, mode, program, mut more)
+                                enrich_java_launch(other, more[at].conf, more[at].ws.w.proj.classpath.view_of(), more[at].ws.w.proj.mods.view_of(), more[at].ws.manifests.view_of(), a.encode())
+                            } else {
+                                enrich_java_launch(root, conf, t.ws.w.proj.classpath.view_of(), t.ws.w.proj.mods.view_of(), t.ws.manifests.view_of(), a.encode())
+                            }
+                        } else { a.encode() }
+                        let x = d.call(call.name, payload)
+                        (x.ok, x.text.clone())
+                    }
                 }
                 else {
                     let other = jstr(a, "root")
@@ -34,14 +84,7 @@ fn handle_mcp_event(
                     if jstr(a, "root") != "" && other == "" { (false, "no such directory: ${jstr(a, "root")}") }
                     else if other == "" || other == t.ws.root { t.call(call.name, a) }
                     else {
-                        let at = more.len()
-                        for i in 0..more.len() { if more[i].ws.root == other { at = i } }
-                        if at == more.len() {
-                            // A few at a time: each holds a whole index.
-                            if at == 4 { let _ = try more.remove(0); at = 3 }
-                            more.push(Tools.open(other, mode, adapters.read_config(other), program))
-                            let _ = more[at].ws.save()
-                        }
+                        let at = open_or_reuse_tools(other, mode, program, mut more)
                         more[at].call(call.name, a)
                     }
                 }
@@ -53,6 +96,7 @@ fn handle_mcp_event(
 }
 
 pub fn serve_mcp(root: str, mode: langserve.Mode, conf: adapters.Config, program: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    adapters.reset_active_tools_shutdown()
     let t = Tools.open(root, mode, conf, program)
     let _ = t.ws.save()
     let d = debugger.Debugger.new(root, debuggers(conf))
@@ -155,6 +199,7 @@ pub fn serve_mcp(root: str, mode: langserve.Mode, conf: adapters.Config, program
             mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("langserve: $message"); 1 }
         }
         d.close()
+        let _ = adapters.kill_active_tools()
         if !eof { std.sys.Process.exit(code) }
         let _ = std.tasks.Task.join(move reader)
     }
@@ -174,12 +219,90 @@ fn debuggers(conf: adapters.Config) -> Vec<debugger.Adapter> needs { std.sys.Std
     out
 }
 
+/// Standard build manifest filenames scanned by `debug_shell` before enriching Java launches.
+pub fn debug_shell_manifest_names() -> Vec<str> {
+    [
+        "MODULE.bazel",
+        "WORKSPACE",
+        "WORKSPACE.bazel",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.gradle",
+        "build.gradle.kts",
+        "pom.xml",
+        "Cargo.toml",
+        "go.mod",
+        "pyproject.toml",
+    ]
+}
+
+/// Returns true if `name` is a recognized build manifest filename for `debug_shell`.
+pub fn is_debug_shell_manifest_name(name: str) -> bool {
+    for n in debug_shell_manifest_names() {
+        if name == n { return true }
+    }
+    false
+}
+
+/// Returns true if directory `name` should be skipped during `debug_shell` manifest discovery.
+pub fn is_debug_shell_skip_dir(name: str) -> bool {
+    name.starts_with(".") || name == "build" || name == "target" || name == "node_modules" || name == "vendor" || name == "__pycache__" || name.starts_with("bazel-")
+}
+
+/// Pure filter: selects recognized build manifests from `rel_paths` under `root`,
+/// skipping ignored directories and deduplicating normalized full paths.
+pub fn filter_debug_shell_manifests(root: str, rel_paths: [str]) -> Vec<str> {
+    let base_root = langserve.normal(root)
+    let out: Vec<str> = []
+    for rel in rel_paths {
+        let norm_rel = langserve.normal(rel)
+        if norm_rel == "" { continue }
+        let parts = std.text.split(norm_rel, "/")
+        let n_parts = parts.len()
+        if n_parts == 0 { continue }
+        let skip = false
+        for i in 0..(n_parts - 1) {
+            if is_debug_shell_skip_dir(parts[i]) { skip = true; break }
+        }
+        if skip { continue }
+        let fname = parts[n_parts - 1]
+        if !is_debug_shell_manifest_name(fname) { continue }
+        let full = if base_root == "" || norm_rel.starts_with("/") { norm_rel.clone() } else { langserve.normal("$base_root/$norm_rel") }
+        if !out.contains(full) { out.push(full) }
+    }
+    out
+}
+
+/// Discovers build manifests at `root` (bounded BFS, depth <= 3) for `debug_shell`.
+pub fn collect_debug_shell_manifests(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let queue: Vec<(str, u32)> = [(root.clone(), 0)]
+    let head: u64 = 0
+    while head < queue.len() && queue.len() < 400 {
+        let dir = queue[head].0.clone()
+        let depth = queue[head].1
+        head += 1
+        for e in std.sys.Fs.list(dir) ?? [] {
+            let name = e.name.clone()
+            let path = "$dir/$name"
+            if is_debug_shell_manifest_name(name) {
+                out.push(path)
+            } else if depth < 3 && e.kind is .Dir && !is_debug_shell_skip_dir(name) {
+                queue.push((path, depth + 1))
+            }
+        }
+    }
+    out
+}
+
 /// Debugging from a terminal: one tool a line, a name and its JSON arguments.
 pub fn debug_shell(root: str, conf: adapters.Config) -> u8 needs { std.sys.Host } {
     let d = debugger.Debugger.new(root, debuggers(conf))
     let buf = std.bytes.Bytes.new()
     let bad = false
     let text = ""
+    let manifests: Vec<str> = []
+    let manifests_loaded = false
     loop {
         let at = text.find("\n") ?? text.len()
         if at < text.len() {
@@ -190,10 +313,13 @@ pub fn debug_shell(root: str, conf: adapters.Config) -> u8 needs { std.sys.Host 
             let cmd = l[..sp]
             let raw = l[sp..].clone()
             if cmd == "launch" || cmd == "debug_launch" {
+                if !manifests_loaded {
+                    manifests = collect_debug_shell_manifests(root)
+                    manifests_loaded = true
+                }
                 let no_cp: Vec<str> = []
                 let no_mods: Vec<langserve.Module> = []
-                let no_ms: Vec<str> = []
-                raw = enrich_java_launch(root, conf, no_cp.view_of(), no_mods.view_of(), no_ms.view_of(), raw)
+                raw = enrich_java_launch(root, conf, no_cp.view_of(), no_mods.view_of(), manifests.view_of(), raw)
             }
             let r = d.call(cmd, raw)
             bad = !r.ok
