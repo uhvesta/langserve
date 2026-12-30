@@ -1,0 +1,151 @@
+/// Pure helpers for LSP rename validation, external-symbol gating, folder eviction,
+/// multi-root workspace extraction, and watched-file globs (Bugs #23, #24, #25, #26, #30).
+namespace app
+
+/// Glob matching all watched source, build, config, and documentation files.
+pub const WATCH_GLOB_SOURCES: str = "**/*.{go,java,py,pyi,rs,bzl,scl,bazel,star,toml,mod,sum,lock,xml,gradle,kts,yaml,yml,tpl,json,jsonc,sh,bash,bats,tf,tfvars,hcl,md,markdown,proto,c,h,cc,cpp,cxx,hpp,hh,m,mm,swift,txt,cfg,ini}"
+
+/// Glob matching watched build and project manifest filenames.
+pub const WATCH_GLOB_MANIFESTS: str = "**/{BUILD,BUILD.bazel,WORKSPACE,WORKSPACE.bazel,MODULE.bazel,go.work,Cargo.lock,go.sum,requirements.txt,langserve.toml}"
+
+/// Returns `true` when `b` (a file basename) is a watched build/project manifest.
+pub fn is_watched_manifest_name(b: str) -> bool {
+    if langserve.is_manifest(b) { return true }
+    match b {
+        "MODULE.bazel" | "WORKSPACE" | "WORKSPACE.bazel" | "BUILD" | "BUILD.bazel"
+        | "Cargo.lock" | "go.sum" | "requirements.txt" | "langserve.toml" => true,
+        _ => false,
+    }
+}
+
+priv fn is_ident_start(b: u8, allow_dollar: bool) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (allow_dollar && b == '$')
+}
+
+priv fn is_ident_cont(b: u8, allow_dollar: bool) -> bool {
+    is_ident_start(b, allow_dollar) || (b >= '0' && b <= '9')
+}
+
+priv fn is_lang_keyword(lang: langserve.Lang, name: str) -> bool {
+    match lang {
+        .Go => match name {
+            "break" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else"
+            | "fallthrough" | "for" | "func" | "go" | "goto" | "if" | "import" | "interface"
+            | "map" | "package" | "range" | "return" | "select" | "struct" | "switch" | "type"
+            | "var" => true,
+            _ => false,
+        },
+        .Rust => match name {
+            "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else"
+            | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop"
+            | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self" | "Self"
+            | "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe" | "use"
+            | "where" | "while" => true,
+            _ => false,
+        },
+        .Python => match name {
+            "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
+            | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
+            | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal"
+            | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with"
+            | "yield" => true,
+            _ => false,
+        },
+        .Java => match name {
+            "abstract" | "assert" | "boolean" | "break" | "byte" | "case" | "catch" | "char"
+            | "class" | "const" | "continue" | "default" | "do" | "double" | "else" | "enum"
+            | "extends" | "false" | "final" | "finally" | "float" | "for" | "goto" | "if"
+            | "implements" | "import" | "instanceof" | "int" | "interface" | "long" | "native"
+            | "new" | "null" | "package" | "private" | "protected" | "public" | "return"
+            | "short" | "static" | "strictfp" | "super" | "switch" | "synchronized" | "this"
+            | "throw" | "throws" | "transient" | "true" | "try" | "void" | "volatile"
+            | "while" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Validates a rename target identifier for `lang`, rejecting empty/whitespace names,
+/// malformed identifiers, language keywords, and names already defined in `existing_in_scope`.
+/// Returns `.Some(error_msg)` if invalid, `.None` if valid.
+pub fn validate_rename_name(lang: langserve.Lang, new_name: str, existing_in_scope: Vec<str>) -> Option<str> {
+    if new_name.trim() == "" {
+        return .Some("new name cannot be empty")
+    }
+    let bs = std.bytes.of_str(new_name)
+    let allow_dollar = lang is .Java
+    if !is_ident_start(bs[0], allow_dollar) {
+        return .Some("'$new_name' is not a valid identifier")
+    }
+    for i in 1..bs.len() {
+        if !is_ident_cont(bs[i], allow_dollar) {
+            return .Some("'$new_name' is not a valid identifier")
+        }
+    }
+    if is_lang_keyword(lang, new_name) {
+        return .Some("'$new_name' is a reserved keyword")
+    }
+    for existing in existing_in_scope {
+        if existing == new_name {
+            return .Some("'$new_name' is already defined in this scope")
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `r` refers to a symbol in an external/library file.
+pub fn is_external_ref(w: langserve.World, r: langserve.Ref) -> bool {
+    r.file.to_u64() < w.x.files.len() && w.x.files[r.file.to_u64()].external
+}
+
+/// Returns `true` when `r` refers to a renameable in-workspace symbol (valid file id and not external).
+pub fn can_rename_target(w: langserve.World, r: langserve.Ref) -> bool {
+    r.file.to_u64() < w.x.files.len() && !w.x.files[r.file.to_u64()].external
+}
+
+/// Returns every path `p` in `all_paths` that equals `dir` or is inside `dir` (after normalizing trailing `/`).
+pub fn paths_under_dir(all_paths: Vec<str>, dir: str) -> Vec<str> {
+    if dir == "" { return [] }
+    let d = dir.clone()
+    while d.len() > 1 && d.ends_with("/") {
+        d = d[0..d.len() - 1].clone()
+    }
+    let prefix = if d == "/" { "/" } else { "$d/" }
+    let out: Vec<str> = []
+    for p in all_paths {
+        if p == d || p.starts_with(prefix) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn normalize_workspace_root(raw: str) -> str {
+    if raw == "" { return "" }
+    let r = path_of(raw)
+    while r.len() > 1 && r.ends_with("/") {
+        r = r[0..r.len() - 1].clone()
+    }
+    r
+}
+
+/// Extracts all unique workspace root paths from an LSP `initialize` params object:
+/// reads every `workspaceFolders[i].uri`, falling back to `rootUri`, then `rootPath`, then `fallback`.
+pub fn extract_workspace_roots(p: std.json.Value, fallback: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for f in jlist(p, "workspaceFolders") {
+        let r = normalize_workspace_root(jstr(f, "uri"))
+        if r != "" && !seen.contains(r) {
+            let _ = seen.insert(r.clone())
+            out.push(r)
+        }
+    }
+    if !out.is_empty() { return out }
+    let r = normalize_workspace_root(jstr(p, "rootUri"))
+    if r == "" { r = normalize_workspace_root(jstr(p, "rootPath")) }
+    if r == "" { r = normalize_workspace_root(fallback) }
+    if r != "" { out.push(r) }
+    out
+}
