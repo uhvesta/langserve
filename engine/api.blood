@@ -58,6 +58,16 @@ pub struct Workspace {
     ext_dir: str = ""
     /// Content-addressed parse cache directory; empty when caching is disabled (`program == 0`).
     cas_root: str = ""
+    /// Per-jar binary signature cache directory; empty when caching is disabled.
+    jar_cache: str = ""
+    /// Per-wheel binary cache directory; empty when caching is disabled.
+    wheel_cache: str = ""
+    /// Pre-baked stdlib image directory; empty when caching is disabled.
+    stdlib_dir: str = ""
+    /// Optional pre-baked Python typeshed `StdlibImage` (v2, zero-copy).
+    py_stdlib_img: Option<StdlibImage> = .None
+    /// Optional pre-baked Go GOROOT `StdlibImage` (v2, zero-copy).
+    go_stdlib_img: Option<StdlibImage> = .None
     /// What answers took from outside the index, and how it was then; see `mark`.
     seen: Map<str, i64> = Map.new()
     /// Members that interfaces outside the workspace ask for, as far as an earlier run saw.
@@ -862,6 +872,12 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u16, program: u64 = 0, hold:
     ws.program = program
     ws.ext_dir = ext_cache_dir(program)
     ws.cas_root = if program != 0 { cas_dir() } else { "" }
+    ws.jar_cache = if program != 0 { jar_cache_dir() } else { "" }
+    ws.wheel_cache = if program != 0 { wheel_cache_dir() } else { "" }
+    ws.stdlib_dir = if program != 0 {
+        let root_c = cache_root()
+        if root_c != "" { "$root_c/stdlib" } else { "" }
+    } else { "" }
     let kept = if program != 0 { snap_dir(root, program) } else { "" }
     ws.hold = hold
     let room = Hold.new(hold)
@@ -888,6 +904,8 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u16, program: u64 = 0, hold:
     let t3 = std.perf.now_ns()
     ws.stats.index_ns = t3 - t2
     if builds { ws.rescan_from(move early) }
+    ws.load_stdlib_images()
+    if ws.w.proj.py_wheels.len() > 0 { let _ = ws.mount_project_wheels() }
     ws.stats.project_ns = std.perf.now_ns() - t3
     ws
 }
@@ -996,15 +1014,101 @@ priv fn Workspace.external(ws: Workspace, path: str) -> bool {
     path.ends_with(".rs") && ws.w.proj.owner(.Rust, path) is .Some(m) && ws.w.proj.mods[m].external
 }
 
+/// Mounts a pre-baked `StdlibImage` (v2) directly in memory for `lang`.
+pub fn Workspace.mount_stdlib_image(mut ws: Workspace, lang: Lang, move img: StdlibImage) {
+    match lang {
+        .Python => ws.py_stdlib_img = .Some(move img),
+        .Go => ws.go_stdlib_img = .Some(move img),
+        _ => {}
+    }
+}
+
+/// Attempts to load cached `StdlibImage` v2 archives from `ws.stdlib_dir` (no-op on miss/mismatch).
+priv fn Workspace.load_stdlib_images(mut ws: Workspace) needs { std.sys.Fs } {
+    if ws.stdlib_dir == "" { return }
+    let py_fp = stdlib_fingerprint("typeshed:${SNAP_VERSION}")
+    let py_path = "${ws.stdlib_dir}/python-${py_fp}.lsim"
+    if StdlibImage.load(py_path, py_fp) is .Some(img) {
+        ws.py_stdlib_img = .Some(move img)
+    }
+    if ws.w.proj.goroot != "" {
+        let go_fp = stdlib_fingerprint("go:${ws.w.proj.go_minor}:${ws.w.proj.goroot}")
+        let go_path = "${ws.stdlib_dir}/go-${go_fp}.lsim"
+        if StdlibImage.load(go_path, go_fp) is .Some(img) {
+            ws.go_stdlib_img = .Some(move img)
+        }
+    }
+}
+
+/// Mounts `.py` and `.pyi` files from a single `.whl` archive into the workspace as external files.
+pub fn Workspace.mount_wheel(mut ws: Workspace, whl_path: str) -> u64 needs { std.sys.Fs } {
+    let entries = wheel_open_with_cache(whl_path, ws.wheel_cache) ?? return 0
+    let added: u64 = 0
+    let sc = Scratch.new()
+    for e in entries {
+        let vpath = "$whl_path!/${e.0}"
+        if ws.w.x.find(vpath) is .Some(_) { continue }
+        let bytes: Vec<u8> = std.bytes.of_str(e.1)
+        let f = parse(.Python, bytes, false, mut sc)
+        let _ = ws.w.x.put(vpath, move f, true, .Some(bytes), 0, 0)
+        added += 1
+    }
+    added
+}
+
+/// Mounts `.whl` archives from `ws.w.proj.py_wheels` in parallel using `wheel_open_with_cache`.
+pub fn Workspace.mount_project_wheels(mut ws: Workspace) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    if ws.w.proj.py_wheels.len() == 0 { return 0 }
+    let wheels = ws.w.proj.py_wheels.clone()
+    let wc = ws.wheel_cache.clone()
+    let opened = std.tasks.par_map_dynamic(wheels.view_of(), 1, { w => (w.clone(), wheel_open_with_cache(w, wc)) })
+    let added: u64 = 0
+    let sc = Scratch.new()
+    for item in move opened {
+        let (whl_path, maybe_entries) = move item
+        if move maybe_entries is .Some(entries) {
+            for e in entries {
+                let vpath = "$whl_path!/${e.0}"
+                if ws.w.x.find(vpath) is .Some(_) { continue }
+                let bytes: Vec<u8> = std.bytes.of_str(e.1)
+                let f = parse(.Python, bytes, false, mut sc)
+                let _ = ws.w.x.put(vpath, move f, true, .Some(bytes), 0, 0)
+                added += 1
+            }
+        }
+    }
+    added
+}
+
 /// Reads one file into the index if it exists and is not there yet.
 pub fn Workspace.load_file(mut ws: Workspace, path: str) -> bool needs { std.sys.Fs } {
     if ws.w.x.find(path) is .Some(_) { return true }
     if path.starts_with("langserve:/stdlib/") {
-        let text = shed_text(path[18..path.len() - 4]) ?? return false
+        let rel = path[18..path.len() - 4]
+        if ws.py_stdlib_img is .Some(img) {
+            if img.get_file(rel, .Python) is .Some(f) {
+                let text = shed_text(rel) ?? []
+                ws.stats.cached += 1
+                let _ = ws.w.x.put(path, move f, true, .Some(text), 0, 0)
+                return true
+            }
+        }
+        let text = shed_text(rel) ?? return false
         let sc = Scratch.new()
         let f = parse(.Python, text, false, mut sc)
         let _ = ws.w.x.put(path, move f, true, .Some(text), 0, 0)
         return true
+    }
+    if ws.go_stdlib_img is .Some(img) && ws.w.proj.goroot != "" {
+        let prefix = "${ws.w.proj.goroot}/"
+        if path.starts_with(prefix) && path.ends_with(".go") {
+            let rel = path[prefix.len()..]
+            if img.get_file(rel, .Go) is .Some(f) {
+                ws.stats.cached += 1
+                let _ = ws.w.x.put(path, move f, true, .None, 0, 0)
+                return true
+            }
+        }
     }
     if path.starts_with(PB_MADE) {
         let p = pb_made_of(path)
@@ -1080,10 +1184,19 @@ priv fn Workspace.load_many(mut ws: Workspace, wants: Vec<Want>) needs { std.sys
     let room = Hold.new(ws.hold)
     let local_paths: Vec<str> = []
     let ext_paths: Vec<str> = []
-    if ws.ext_dir != "" {
-        for p in paths { if ws.external(p) { ext_paths.push(p.clone()) } else { local_paths.push(p.clone()) } }
-    } else {
-        for p in paths { local_paths.push(p.clone()) }
+    let go_prefix = if ws.go_stdlib_img is .Some(_) && ws.w.proj.goroot != "" { "${ws.w.proj.goroot}/" } else { "" }
+    for p in paths {
+        if go_prefix != "" && p.starts_with(go_prefix) && p.ends_with(".go") {
+            if ws.go_stdlib_img is .Some(img) {
+                let rel = p[go_prefix.len()..]
+                if img.get_file(rel, .Go) is .Some(f) {
+                    ws.stats.cached += 1
+                    let _ = ws.w.x.put(p.clone(), move f, true, .None, 0, 0)
+                    continue
+                }
+            }
+        }
+        if ws.ext_dir != "" && ws.external(p) { ext_paths.push(p.clone()) } else { local_paths.push(p.clone()) }
     }
     let parsed = if local_paths.len() > 0 { parse_all(local_paths.view_of(), room) } else { [] }
     if ext_paths.len() > 0 { parsed.append_move(move parse_ext_all(ext_paths.view_of(), ws.ext_dir, room)) }
@@ -1244,7 +1357,11 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
             }
             .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { if at >> 32 == PB_JAR { ws.pb_make_java((at & 0xffffffff).to_u32()) } else { ws.put_class(read_class(ws.jars, at)) } } }
             .Jars => {
-                for p in jar_paths(ws.w.proj) { ws.add_jar(Jar.open(p)) }
+                let jc = ws.jar_cache.clone()
+                for p in jar_paths(ws.w.proj) {
+                    let j = if jc != "" { Jar.open_with_cache(p, jc) } else { Jar.open(p) }
+                    ws.add_jar(move j)
+                }
                 if jdk_image(ws.w.proj) is .Some(m) { for n in JDK_MODULES { ws.add_jar(m.jar(n)) } }
                 ws.w.jars_known = true
                 ws.pb_offer_java()
@@ -1454,7 +1571,8 @@ fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>, bell: Option<view Bel
             ws.w.tried.insert(n.clone())
         } else if n is .Jars {
             let paths = jar_paths(ws.w.proj)
-            let js = std.tasks.par_map_dynamic(paths.view_of(), 1, { p => Jar.open(p) })
+            let jc = ws.jar_cache.clone()
+            let js = std.tasks.par_map_dynamic(paths.view_of(), 1, { p => if jc != "" { Jar.open_with_cache(p, jc) } else { Jar.open(p) } })
             for j in move js { ws.add_jar(move j) }
             if jdk_image(ws.w.proj) is .Some(m) {
                 let ms = std.tasks.par_map_dynamic(JDK_MODULES[..], 1, { n => m.jar(n) })
