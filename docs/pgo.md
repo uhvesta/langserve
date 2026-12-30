@@ -30,7 +30,7 @@ BLOOD_CMD="blood" ./tools/build_pgo.sh --lto thin -o build/langserve-pgo
 
 ## How It Works
 
-1. **Instrumented build**: Compiles `app.main` with `--release --pgo=generate=<profraw_dir>`.
+1. **Instrumented build**: Compiles `app.main` with `--release --lto=<mode> --pgo=generate=<profraw_dir>` (matching the `--lto` mode of step 4 so LLVM IR/CFG hashes match).
 2. **Multi-language training**: Runs `check --root <repo>` with `LANGSERVE_NO_CACHE=1` across available OSS repositories (`kubernetes`, `guava`, `tokio`, `django`). In `--ci` mode (or when none are present in `--oss-dir`), the script trains on the repository's built-in multi-language spec corpus (`tests/spec/{go,java,rust,python,starlark}`) plus `engine/`.
 3. **Profile merge**: Merges all generated `.profraw` files into a single `langserve.profdata` using `llvm-profdata merge`. If `llvm-profdata` is unavailable on a runner, the script gracefully falls back to `--release --lto=<mode>` without failing the build.
 4. **Optimized build**: Compiles the final binary with `--release --lto=<mode> --pgo=use=<profdata>`.
@@ -56,5 +56,5 @@ Measured on macOS comparing standard `--release` (`main-5e6f35ef`, 23 MiB) again
 
 ## Notes
 
-- **Stale function warnings**: When `--pgo=generate` is built without `--lto=thin` and `--pgo=use` is built with `--lto=thin`, `blood build` may report stale/unprofiled functions where cross-module inlining alters CFG hashes; the remaining profile data still delivers 7–21% CPU and 13–31% wall-clock speedups.
+- **Matching LTO mode**: Both `--pgo=generate` (step 1) and `--pgo=use` (step 4) are compiled with the same `--lto=<mode>` flag so LLVM IR/CFG hashes match and `blood build` reports `0 stale fn(s)`.
 - **macOS toolchain**: On macOS, `llvm-profdata` is not on the default `PATH` and is resolved automatically via `xcrun --find llvm-profdata`.
