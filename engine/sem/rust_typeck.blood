@@ -78,6 +78,8 @@ pub struct Tc {
     pub unions: Vec<u32> = []
     /// Patterns that must cover the type of what they match: the `match` or the pattern, and that type.
     pub covers: Vec<(u32, u32)> = []
+    /// Whether we are typechecking a `match` arm guard (where `if let ... && ...` is allowed before 2024).
+    pub in_guard: bool = false
 }
 
 /// Notes that the place `e` is written, where control reaches.
@@ -1394,7 +1396,10 @@ priv fn Q.tc_to_with(mut q: Q, d: Doc, mut c: Tc, e: u32, want: u32, hint: u32) 
     }
     if n.k == E_IF && n.c != NONE {
         let mark = c.scope.len()
+        let was_g = c.in_guard
+        c.in_guard = false
         q.tc_cond(d, mut c, n.a)
+        c.in_guard = was_g
         let before = c.div
         let _ = q.tc_to_with(d, mut c, n.b, want, hint)
         let one = c.div
@@ -1439,7 +1444,7 @@ priv fn Q.tc_mismatch(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32, got: u3
 /// A condition: `bool`, or `let`s joined by `&&`, whose names stay in scope for the caller.
 priv fn Q.tc_cond(mut q: Q, d: Doc, mut c: Tc, e: u32) needs { Stop } {
     let n = c.ast.at(e)
-    if n.k == E_BIN && n.op == pk("&&") && c.org.len() == 0 {
+    if !c.in_guard && n.k == E_BIN && n.op == pk("&&") && c.org.len() == 0 {
         for k in [n.a, n.b] { if k != NONE && c.ast.at(k).k == E_LET { let y = q.rust_edition(d.file); if y > 0 && y < 2024 { c.say(d, c.ast.at(k).t0, "let-chain", "`let` chains are only allowed in the 2024 edition and later") } } }
     }
     if n.k == E_LET || n.k == E_BIN && n.op == pk("&&") { let _ = q.tc_expr(d, mut c, e, RS_T_BOOL); return }
@@ -1467,8 +1472,13 @@ priv fn Q.tc_now(mut q: Q, d: Doc, mut c: Tc, e: u32, want: u32) -> u32 needs { 
         E_UN => q.tc_unary(d, mut c, n, want)
         E_BIN => q.tc_binary(d, mut c, n, want)
         E_ASSIGN => {
-            let l = q.tc_expr(d, mut c, n.a, T_UNK)
-            let _ = q.tc_to(d, mut c, n.b, l)
+            if rs_has_rest_lhs(c.ast, n.a, 0) {
+                let r = q.tc_expr(d, mut c, n.b, T_UNK)
+                q.tc_destr_assign(d, mut c, n.a, r, 0)
+            } else {
+                let l = q.tc_expr(d, mut c, n.a, T_UNK)
+                let _ = q.tc_to(d, mut c, n.b, l)
+            }
             if !rs_place(c.ast, n.a, true, 0) { c.say(d, n.t0, "E0070", "invalid left-hand side of assignment") } else { c.write(n.a, n.t0, 0, true) }
             T_UNIT
         }
@@ -1514,7 +1524,10 @@ priv fn Q.tc_now(mut q: Q, d: Doc, mut c: Tc, e: u32, want: u32) -> u32 needs { 
             let mark = c.scope.len()
             let was = c.div
             c.loops.push(RsLoop { label: rs_label(d, c, n.op), ty: T_UNIT, kind: LOOP_WHILE })
+            let was_g = c.in_guard
+            c.in_guard = false
             q.tc_cond(d, mut c, n.a)
+            c.in_guard = was_g
             c.loops.truncate(c.loops.len() - 1)
             q.tc_loop_body(d, mut c, n, n.b)
             c.div = was
@@ -1695,6 +1708,92 @@ fn rs_place(a: RsAst, e: u32, apart: bool, depth: u32) -> bool {
     apart && (n.k == E_TUPLE || n.k == E_ARRAY || n.k == E_STRUCT || n.k == E_CALL && a.at(n.a).k == E_PATH || n.k == E_RANGE)
 }
 
+/// Whether a destructuring assignment LHS contains a `..` rest element inside a tuple or slice/array.
+fn rs_has_rest_lhs(a: RsAst, e: u32, depth: u32) -> bool {
+    if e == NONE || depth > 20 { return false }
+    let n = a.at(e)
+    if n.k == E_PAREN { return rs_has_rest_lhs(a, n.a, depth + 1) }
+    if n.k == E_TUPLE || n.k == E_ARRAY {
+        for i in 0..n.n {
+            let k = a.kid(n, i)
+            let kn = a.at(k)
+            if kn.k == E_RANGE && kn.a == NONE && kn.b == NONE { return true }
+            if rs_has_rest_lhs(a, k, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+/// Typechecks a destructuring assignment LHS containing `..` against RHS type `rhs`.
+priv fn Q.tc_destr_assign(mut q: Q, d: Doc, mut c: Tc, lhs: u32, rhs: u32, depth: u32) needs { Stop } {
+    if lhs == NONE || depth > 20 { return }
+    let n = c.ast.at(lhs)
+    if n.k == E_PAREN { q.tc_destr_assign(d, mut c, n.a, rhs, depth + 1); return }
+    if n.k == E_RANGE && n.a == NONE && n.b == NONE { return }
+    let r = q.rs.tab.res(rhs)
+    let rk = q.rs.tab.kind(r)
+    if n.k == E_TUPLE {
+        let rest: u32 = NONE
+        for i in 0..n.n {
+            let kn = c.ast.at(c.ast.kid(n, i))
+            if kn.k == E_RANGE && kn.a == NONE && kn.b == NONE { rest = i; break }
+        }
+        if rk == R_TUPLE {
+            let rn = q.rs.tab.at(r).n
+            if rest != NONE {
+                if n.n - 1 > rn {
+                    let g = q.rs_show(r)
+                    c.say(d, n.t0, "E0308", "mismatched types: tuple has $rn elements, pattern requires at least ${n.n - 1} (`$g`)")
+                    return
+                }
+                for i in 0..n.n {
+                    if i == rest { continue }
+                    let j = if i > rest { rn + i - n.n } else { i }
+                    q.tc_destr_assign(d, mut c, c.ast.kid(n, i), q.rs.tab.arg(r, j), depth + 1)
+                }
+                return
+            }
+            if n.n == rn {
+                for i in 0..n.n { q.tc_destr_assign(d, mut c, c.ast.kid(n, i), q.rs.tab.arg(r, i), depth + 1) }
+                return
+            }
+        }
+        for i in 0..n.n {
+            let k = c.ast.kid(n, i)
+            let kn = c.ast.at(k)
+            if !(kn.k == E_RANGE && kn.a == NONE && kn.b == NONE) { let _ = q.tc_expr(d, mut c, k, T_UNK) }
+        }
+        if r != T_UNK && !q.rs.tab.open(r) {
+            let g = q.rs_show(r)
+            c.say(d, n.t0, "E0308", "mismatched types: expected tuple, found `$g`")
+        }
+        return
+    }
+    if n.k == E_ARRAY {
+        let el = if rk == R_ARRAY || rk == R_SLICE { q.rs.tab.arg(r, 0) } else { T_UNK }
+        for i in 0..n.n {
+            let k = c.ast.kid(n, i)
+            let kn = c.ast.at(k)
+            if kn.k == E_RANGE && kn.a == NONE && kn.b == NONE { continue }
+            q.tc_destr_assign(d, mut c, k, el, depth + 1)
+        }
+        if r != T_UNK && !q.rs.tab.open(r) && rk != R_ARRAY && rk != R_SLICE {
+            let g = q.rs_show(r)
+            c.say(d, n.t0, "E0308", "mismatched types: expected array or slice, found `$g`")
+        }
+        return
+    }
+    let l = q.tc_expr(d, mut c, lhs, r)
+    if r == T_UNK { return }
+    let m = q.rs.tab.mark()
+    if !q.rs_coerce(r, l) {
+        q.rs.tab.undo(m)
+        q.tc_settle(d, mut c)
+        let m2 = q.rs.tab.mark()
+        if !q.rs_coerce(r, l) { q.rs.tab.undo(m2); q.tc_mismatch(d, mut c, n, l, r) }
+    }
+}
+
 priv fn Q.rs_elem_hint(q: Q, want: u32) -> u32 {
     let w = q.rs.tab.res(want)
     let k = q.rs.tab.kind(w)
@@ -1807,7 +1906,10 @@ priv fn Q.tc_block(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32) -> u32 nee
 
 priv fn Q.tc_if(mut q: Q, d: Doc, mut c: Tc, n: RsNode, want: u32) -> u32 needs { Stop } {
     let mark = c.scope.len()
+    let was_g = c.in_guard
+    c.in_guard = false
     q.tc_cond(d, mut c, n.a)
+    c.in_guard = was_g
     let before = c.div
     let w = q.rs.tab.res(want)
     if n.c == NONE {
@@ -1846,7 +1948,7 @@ priv fn Q.tc_match(mut q: Q, d: Doc, mut c: Tc, e: u32, n: RsNode, to: u32) -> u
         let a = c.ast.at(c.ast.kid(n, i))
         let mark = c.scope.len()
         q.tc_pattern(d, mut c, a.a, on)
-        if a.b != NONE { q.tc_cond(d, mut c, a.b) }
+        if a.b != NONE { let was_g = c.in_guard; c.in_guard = true; q.tc_cond(d, mut c, a.b); c.in_guard = was_g }
         c.div = before
         if a.c != NONE {
             if to != T_UNK { let _ = q.tc_to(d, mut c, a.c, to) }
@@ -3449,9 +3551,20 @@ priv fn Q.tc_format(mut q: Q, d: Doc, c: Tc, n: RsNode, ts: [u32], first: u32) {
     if f.k != E_LIT || f.aux != LIT_STR { return }
     let t = d.toks[f.a.to_u64()]
     let s = d.src[t.at.to_u64()..t.end.to_u64()]
+    let raw = s.len() > 0 && s[0] == 'r' || s.len() > 1 && (s[0] == 'b' || s[0] == 'c') && s[1] == 'r'
     let next: u64 = 0
     let i: u64 = 0
     while i < s.len() {
+        if !raw && s[i] == '\\' {
+            if i + 2 < s.len() && s[i + 1] == 'u' && s[i + 2] == '{' {
+                i += 3
+                while i < s.len() && s[i] != '}' { i += 1 }
+                if i < s.len() { i += 1 }
+                continue
+            }
+            i += 2
+            continue
+        }
         if s[i] != '{' { i += 1; continue }
         if i + 1 < s.len() && s[i + 1] == '{' { i += 2; continue }
         let e = i + 1
