@@ -1277,25 +1277,17 @@ pub fn Workspace.load_file(mut ws: Workspace, path: str) -> bool needs { std.sys
     if (try std.sys.Fs.read_into(path, mut b)).is_err() || b.len() > MAX_FILE { return false }
     let lang = detect_text(name, b) ?? return false
     let ext = ws.external(path)
-    let stripped = false
     let sc = Scratch.new()
     let use_cas = ws.program != 0 && ws.cas_root != ""
     let f = if use_cas && cas_lookup_file(ws.cas_root, b, lang) is .Some(cached) {
         ws.stats.cached += 1
         move cached
     } else {
-        let parsed = if ext && (lang is .Go || lang is .Java || lang is .Rust) {
-            stripped = true
-            let sb = strip_external_bodies(lang, b)
-            parse(lang, sb, false, mut sc)
-        } else {
-            parse(lang, b, false, mut sc)
-        }
-        if use_cas && !stripped { let _ = cas_store_file(ws.cas_root, b, parsed) }
+        let parsed = parse(lang, b, false, mut sc)
+        if use_cas { let _ = cas_store_file(ws.cas_root, b, parsed) }
         move parsed
     }
-    let id = ws.w.x.put(path, move f, ext, .None, 0, 0)
-    if stripped { let _ = ws.header_only.insert(id) }
+    let _ = ws.w.x.put(path, move f, ext, .None, 0, 0)
     true
 }
 
@@ -1310,28 +1302,6 @@ pub fn Workspace.forget_path(mut ws: Workspace, path: str) needs { std.sys.Fs } 
     let _ = ws.w.here.remove(path)
     let _ = ws.w.raw_files.remove(path)
     if ws.w.x.find(path) is .Some(_) { ws.refresh(path) } else { let _ = ws.load_file(path) }
-}
-
-priv fn is_header_strip_ext(name: str) -> bool {
-    match detect(name) {
-        .Some(.Go) | .Some(.Java) | .Some(.Rust) => true
-        _ => false
-    }
-}
-
-priv fn parse_ext_header_only(path: str) -> Option<(str, File)> needs { std.sys.Fs } {
-    let name = base_of(path)
-    let b = std.bytes.Bytes.new()
-    if (try std.sys.Fs.read_into(path, mut b)).is_err() || b.len() > MAX_FILE { return .None }
-    let lang = detect_text(name, b) ?? return .None
-    let sc = Scratch.new()
-    let f = if lang is .Go || lang is .Java || lang is .Rust {
-        let sb = strip_external_bodies(lang, b)
-        parse(lang, sb, false, mut sc)
-    } else {
-        parse(lang, b, false, mut sc)
-    }
-    .Some((path.clone(), move f))
 }
 
 /// Loads many wants at once, parsing files on every core.
@@ -1362,7 +1332,6 @@ priv fn Workspace.load_many(mut ws: Workspace, wants: Vec<Want>) needs { std.sys
     let room = Hold.new(ws.hold)
     let local_paths: Vec<str> = []
     let ext_paths: Vec<str> = []
-    let hdr_ext_paths: Vec<str> = []
     let go_prefix = if ws.go_stdlib_img is .Some(_) && ws.w.proj.goroot != "" { "${ws.w.proj.goroot}/" } else { "" }
     for p in paths {
         if go_prefix != "" && p.starts_with(go_prefix) && p.ends_with(".go") {
@@ -1377,8 +1346,6 @@ priv fn Workspace.load_many(mut ws: Workspace, wants: Vec<Want>) needs { std.sys
         }
         if ws.ext_dir != "" && ws.external(p) {
             ext_paths.push(p.clone())
-        } else if ws.external(p) && is_header_strip_ext(base_of(p)) {
-            hdr_ext_paths.push(p.clone())
         } else {
             local_paths.push(p.clone())
         }
@@ -1390,16 +1357,6 @@ priv fn Workspace.load_many(mut ws: Workspace, wants: Vec<Want>) needs { std.sys
         let ext = ws.external(path)
         let id = ws.w.x.put(path, move file, ext, .None, 0, 0)
         ws.w.x.files[id.to_u64()].raw = raw
-    }
-    if hdr_ext_paths.len() > 0 {
-        let hdr_parsed = std.tasks.par_map_dynamic(hdr_ext_paths.view_of(), 8, { p => parse_ext_header_only(p) })
-        for item in move hdr_parsed {
-            if item is .Some(pair) {
-                let (path, file) = move pair
-                let id = ws.w.x.put(path, move file, true, .None, 0, 0)
-                let _ = ws.header_only.insert(id)
-            }
-        }
     }
     ws.hold = room.rest()
     for p in paths[0..files] {
@@ -1986,81 +1943,104 @@ priv fn Workspace.link_java(mut ws: Workspace, bell: Option<view Bell>) needs { 
     }
 }
 
-/// Preloads direct external Java classes referenced by `f.imports` (and `java.lang` types
-/// referenced in `f.uses`) for all Java files in `todo` in a single parallel batch before
-/// checking starts, avoiding repeated demand-loading rounds and re-checked files.
+/// Preloads direct and transitive (up to 2 extra hops) external Java classes referenced by
+/// `f.imports` (and `java.lang` types referenced in `f.uses`) for all Java files in `todo` in
+/// parallel batches before checking starts, avoiding repeated demand-loading rounds and re-checked files.
 priv fn Workspace.preload_java_imports(mut ws: Workspace, todo: Vec<Todo>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
     if ws.w.closed || !ws.w.jars_known { return }
-    let wants: Vec<Want> = []
     let seen: Set<u64> = Set.new()
-    for t in todo {
-        let f = ws.w.x.files[t.file.to_u64()].file
-        if !(f.lang is .Java) { continue }
-        for m in f.imports {
-            if m.flags & I_STATIC != 0 {
-                let p = f.bytes(m.path)
-                let dot = p.len
-                while dot > 0 && p[dot - 1] != '.' { dot -= 1 }
-                if dot > 1 {
-                    let ph = hash(p[0..dot - 1])
-                    let nh = hash(p[dot..])
+    let wave: Vec<u32> = []
+    for t in todo { wave.push(t.file) }
+    for _hop in 0..3 {
+        if wave.is_empty() { break }
+        if bell is .Some(b) && b.waits() { break }
+        let wants: Vec<Want> = []
+        for fid in wave {
+            let f = ws.w.x.files[fid.to_u64()].file
+            if !(f.lang is .Java) { continue }
+            for m in f.imports {
+                if m.flags & I_STATIC != 0 {
+                    let p = f.bytes(m.path)
+                    let dot = p.len
+                    while dot > 0 && p[dot - 1] != '.' { dot -= 1 }
+                    if dot > 1 {
+                        let ph = hash(p[0..dot - 1])
+                        let nh = hash(p[dot..])
+                        let k = class_key(ph, nh)
+                        if !seen.contains(k) && ws.w.jar_classes.contains(k) && !ws.w.tried.contains(.Class(k)) && ws.w.x.java_tops(ph, nh).is_empty() {
+                            seen.insert(k)
+                            wants.push(.Class(k))
+                        }
+                    }
+                } else if m.flags & I_STAR == 0 {
+                    let ph = hash(f.bytes(m.path))
+                    let nh = hash(f.bytes(m.name))
                     let k = class_key(ph, nh)
                     if !seen.contains(k) && ws.w.jar_classes.contains(k) && !ws.w.tried.contains(.Class(k)) && ws.w.x.java_tops(ph, nh).is_empty() {
                         seen.insert(k)
                         wants.push(.Class(k))
                     }
                 }
-            } else if m.flags & I_STAR == 0 {
-                let ph = hash(f.bytes(m.path))
-                let nh = hash(f.bytes(m.name))
-                let k = class_key(ph, nh)
-                if !seen.contains(k) && ws.w.jar_classes.contains(k) && !ws.w.tried.contains(.Class(k)) && ws.w.x.java_tops(ph, nh).is_empty() {
+            }
+            for h in f.uses {
+                let k = class_key(JAVA_LANG, h)
+                if !seen.contains(k) && ws.w.jar_classes.contains(k) && !ws.w.tried.contains(.Class(k)) && ws.w.x.java_tops(JAVA_LANG, h).is_empty() {
                     seen.insert(k)
                     wants.push(.Class(k))
                 }
             }
         }
-        for h in f.uses {
-            let k = class_key(JAVA_LANG, h)
-            if !seen.contains(k) && ws.w.jar_classes.contains(k) && !ws.w.tried.contains(.Class(k)) && ws.w.x.java_tops(JAVA_LANG, h).is_empty() {
-                seen.insert(k)
-                wants.push(.Class(k))
-            }
-        }
+        if wants.is_empty() { break }
+        let before = ws.w.x.files.len()
+        ws.load_all(wants, bell)
+        let after = ws.w.x.files.len()
+        if after <= before { break }
+        wave = []
+        for i in before..after { wave.push(i.to_u32()) }
     }
-    if !wants.is_empty() { ws.load_all(wants, bell) }
 }
 
-/// Preloads direct external Go package directories referenced by `f.imports` for all Go files
-/// in `gos` in a single parallel `load_all` wave before Round 1, avoiding serial demand-loading rounds.
+/// Preloads direct and 2nd-hop external Go package directories referenced by `f.imports` for all Go
+/// files in `gos` in parallel `load_all` waves before Round 1, avoiding serial demand-loading rounds.
 priv fn Workspace.preload_go_imports(mut ws: Workspace, gos: Vec<u32>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
     if ws.w.closed || gos.is_empty() { return }
     let seen_paths: Set<str> = Set.new()
     let seen_wants: Set<Want> = Set.new()
-    let wants: Vec<Want> = []
-    let q = Q.new(ws.w)
-    for f in gos {
-        let file = ws.w.x.files[f.to_u64()].file
-        if !(file.lang is .Go) { continue }
-        q.near = ws.w.x.path(f)
-        for m in file.imports {
-            let path = ws.w.x.str_of(f, m.path)
-            if path == "" || path == "C" || seen_paths.contains(path) { continue }
-            seen_paths.insert(path.clone())
-            let _ = q.go_dir(f, path)
+    let wave = gos.clone()
+    for _hop in 0..2 {
+        if wave.is_empty() { break }
+        if bell is .Some(b) && b.waits() { break }
+        let wants: Vec<Want> = []
+        let q = Q.new(ws.w)
+        for f in wave {
+            let file = ws.w.x.files[f.to_u64()].file
+            if !(file.lang is .Go) { continue }
+            q.near = ws.w.x.path(f)
+            for m in file.imports {
+                let path = ws.w.x.str_of(f, m.path)
+                if path == "" || path == "C" || seen_paths.contains(path) { continue }
+                seen_paths.insert(path.clone())
+                let _ = q.go_dir(f, path)
+            }
         }
-    }
-    for n in q.want {
-        if !seen_wants.contains(n) {
-            seen_wants.insert(n.clone())
-            wants.push(n.clone())
+        for n in q.want {
+            if !seen_wants.contains(n) {
+                seen_wants.insert(n.clone())
+                wants.push(n.clone())
+            }
         }
+        if wants.is_empty() { break }
+        let before = ws.w.x.files.len()
+        ws.load_all(wants, bell)
+        let after = ws.w.x.files.len()
+        if after <= before { break }
+        wave = []
+        for i in before..after { wave.push(i.to_u32()) }
     }
-    if !wants.is_empty() { ws.load_all(wants, bell) }
 }
 
-/// Preloads direct external Python modules (`.py`/`.pyi` and stdlib stubs) referenced by
-/// `f.imports` for all Python files in `ids` in a single parallel `load_all` wave before Round 1.
+/// Preloads direct and 2nd-hop external Python modules (`.py`/`.pyi` and stdlib stubs) referenced
+/// by `f.imports` for all Python files in `ids` in parallel `load_all` waves before Round 1.
 priv fn Workspace.preload_py_imports(mut ws: Workspace, ids: Vec<u32>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
     if ws.w.closed || ids.is_empty() { return }
     let ext_roots: Vec<str> = []
@@ -2071,50 +2051,61 @@ priv fn Workspace.preload_py_imports(mut ws: Workspace, ids: Vec<u32>, bell: Opt
     }
     let seen_mods: Set<str> = Set.new()
     let seen_wants: Set<Want> = Set.new()
-    let wants: Vec<Want> = []
-    for f in ids {
-        let file = ws.w.x.files[f.to_u64()].file
-        if !(file.lang is .Python) { continue }
-        for m in file.imports {
-            let raw_path = ws.w.x.str_of(f, m.path)
-            if raw_path == "" || raw_path.starts_with(".") { continue }
-            if seen_mods.contains(raw_path) { continue }
-            seen_mods.insert(raw_path.clone())
-            let rel = std.text.replace(raw_path, ".", "/")
-            let std_file = "langserve:/stdlib/${rel}.pyi"
-            let std_init = "langserve:/stdlib/${rel}/__init__.pyi"
-            if shed_text(rel) is .Some(_) {
-                let w = Want.File(std_file.clone())
-                if ws.w.x.find(std_file) is .None && !ws.w.tried.contains(w) && !seen_wants.contains(w) {
-                    seen_wants.insert(w.clone())
-                    wants.push(w)
-                }
-                continue
-            }
-            if shed_text("${rel}/__init__") is .Some(_) {
-                let w = Want.File(std_init.clone())
-                if ws.w.x.find(std_init) is .None && !ws.w.tried.contains(w) && !seen_wants.contains(w) {
-                    seen_wants.insert(w.clone())
-                    wants.push(w)
-                }
-                continue
-            }
-            for dir in ext_roots {
-                let cands: [str; 4] = ["${dir}/${rel}.pyi", "${dir}/${rel}.py", "${dir}/${rel}/__init__.pyi", "${dir}/${rel}/__init__.py"]
-                for cand in cands {
-                    if ws.w.x.find(cand) is .Some(_) { break }
-                    let w = Want.File(cand.clone())
-                    if ws.w.tried.contains(w) || seen_wants.contains(w) { continue }
-                    if std.sys.Fs.exists(cand) ?? false {
+    let wave = ids.clone()
+    for _hop in 0..2 {
+        if wave.is_empty() { break }
+        if bell is .Some(b) && b.waits() { break }
+        let wants: Vec<Want> = []
+        for f in wave {
+            let file = ws.w.x.files[f.to_u64()].file
+            if !(file.lang is .Python) { continue }
+            for m in file.imports {
+                let raw_path = ws.w.x.str_of(f, m.path)
+                if raw_path == "" || raw_path.starts_with(".") { continue }
+                if seen_mods.contains(raw_path) { continue }
+                seen_mods.insert(raw_path.clone())
+                let rel = std.text.replace(raw_path, ".", "/")
+                let std_file = "langserve:/stdlib/${rel}.pyi"
+                let std_init = "langserve:/stdlib/${rel}/__init__.pyi"
+                if shed_text(rel) is .Some(_) {
+                    let w = Want.File(std_file.clone())
+                    if ws.w.x.find(std_file) is .None && !ws.w.tried.contains(w) && !seen_wants.contains(w) {
                         seen_wants.insert(w.clone())
                         wants.push(w)
-                        break
+                    }
+                    continue
+                }
+                if shed_text("${rel}/__init__") is .Some(_) {
+                    let w = Want.File(std_init.clone())
+                    if ws.w.x.find(std_init) is .None && !ws.w.tried.contains(w) && !seen_wants.contains(w) {
+                        seen_wants.insert(w.clone())
+                        wants.push(w)
+                    }
+                    continue
+                }
+                for dir in ext_roots {
+                    let cands: [str; 4] = ["${dir}/${rel}.pyi", "${dir}/${rel}.py", "${dir}/${rel}/__init__.pyi", "${dir}/${rel}/__init__.py"]
+                    for cand in cands {
+                        if ws.w.x.find(cand) is .Some(_) { break }
+                        let w = Want.File(cand.clone())
+                        if ws.w.tried.contains(w) || seen_wants.contains(w) { continue }
+                        if std.sys.Fs.exists(cand) ?? false {
+                            seen_wants.insert(w.clone())
+                            wants.push(w)
+                            break
+                        }
                     }
                 }
             }
         }
+        if wants.is_empty() { break }
+        let before = ws.w.x.files.len()
+        ws.load_all(wants, bell)
+        let after = ws.w.x.files.len()
+        if after <= before { break }
+        wave = []
+        for i in before..after { wave.push(i.to_u32()) }
     }
-    if !wants.is_empty() { ws.load_all(wants, bell) }
 }
 
 /// Preloads direct external Rust crate root files referenced by workspace `.rs` files
