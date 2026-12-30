@@ -1,0 +1,272 @@
+/// Non-blocking background test/benchmark/debug execution and `$/cancelRequest` support
+/// for langserve's LSP server.
+namespace app
+
+/// Default timeout for background test runs (300 seconds); `0` disables the hard cutoff.
+pub const DEFAULT_TEST_TIMEOUT_NS: u64 = 300000000000
+
+/// Polling interval while waiting on a spawned test child process (50 ms) so `$/cancelRequest`
+/// terminates the child process group promptly without busy-spinning.
+priv const TEST_POLL_STEP_NS: u64 = 50000000
+
+/// A queued background test, benchmark, or debug job dispatched from the LSP main loop.
+pub struct TestJob {
+    /// The LSP JSON-RPC request ID to reply to.
+    pub id: std.json.Value
+    /// Normalized string key of `id` for `$/cancelRequest` lookup.
+    pub id_key: str
+    /// Human-readable title for `$/progress` notifications.
+    pub title: str
+    /// Planned command line (`argv[0]` is the executable).
+    pub argv: Vec<str>
+    /// Working directory for the spawned process.
+    pub cwd: str
+    /// Maximum runtime in nanoseconds (`0` = no hard cutoff).
+    pub timeout_ns: u64 = DEFAULT_TEST_TIMEOUT_NS
+    /// Whether this job is a debug-test launch rather than a normal test/bench run.
+    pub is_debug: bool = false
+    /// Debugger or tool name for debug runs (e.g. `"dlv"`, `"codelldb"`, `"debugpy"`, `"jdb"`).
+    pub tool_name: str = ""
+    /// Short summary string included in debug payloads.
+    pub summary: str = ""
+}
+
+/// Completed result of a background `TestJob`, sent back to the LSP main loop for replying.
+pub struct TestDone {
+    /// The LSP JSON-RPC request ID to reply to.
+    pub id: std.json.Value
+    /// Normalized string key of `id`.
+    pub id_key: str
+    /// Whether the test process exited with code 0 without timing out or being cancelled.
+    pub ok: bool
+    /// Whether the request was cancelled via `$/cancelRequest`.
+    pub cancelled: bool = false
+    /// Space-joined command string for display.
+    pub command: str
+    /// Combined stdout/stderr (or error/timeout message).
+    pub output: str
+    /// Whether this result is from a debug-test run.
+    pub is_debug: bool = false
+    /// Debugger or tool name for debug runs.
+    pub tool_name: str = ""
+    /// Short summary string for debug runs.
+    pub summary: str = ""
+}
+
+/// Pure cancellation state backing `TestCancelRegistry` so mark/check/clear logic is testable
+/// without touching synchronization atomics.
+pub struct TestCancelState {
+    cancelled: Set<str>
+}
+
+pub fn TestCancelState.new() -> TestCancelState {
+    TestCancelState { cancelled: Set.new() }
+}
+
+/// Records `id_key` as cancelled. Empty keys are ignored.
+pub fn TestCancelState.cancel(mut s: TestCancelState, id_key: str) {
+    if id_key == "" { return }
+    let _ = s.cancelled.insert(id_key.clone())
+}
+
+/// Records a JSON-RPC request ID as cancelled using `lsp_id_key`.
+pub fn TestCancelState.cancel_id(mut s: TestCancelState, id: std.json.Value) {
+    s.cancel(lsp_id_key(id))
+}
+
+/// Returns true if `id_key` has been marked cancelled.
+pub fn TestCancelState.is_cancelled(s: TestCancelState, id_key: str) -> bool {
+    if id_key == "" { return false }
+    s.cancelled.contains_str(id_key)
+}
+
+/// Removes `id_key` from the cancelled set once its job has finished.
+pub fn TestCancelState.clear(mut s: TestCancelState, id_key: str) {
+    if id_key == "" { return }
+    let _ = s.cancelled.remove(id_key)
+}
+
+/// Number of currently tracked cancelled IDs.
+pub fn TestCancelState.len(s: TestCancelState) -> u64 {
+    s.cancelled.len()
+}
+
+/// Thread-safe registry of cancelled LSP request IDs shared between the LSP main loop
+/// (which handles `$/cancelRequest`) and background test worker tasks.
+pub struct TestCancelRegistry {
+    state: std.sync.Mutex<TestCancelState>
+}
+
+pub fn TestCancelRegistry.new() -> TestCancelRegistry {
+    TestCancelRegistry { state: std.sync.Mutex.new(TestCancelState.new()) }
+}
+
+pub fn TestCancelRegistry.close(move r: TestCancelRegistry) {
+    let TestCancelRegistry { state } = move r
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Records `id_key` as cancelled. Empty keys are ignored.
+pub fn TestCancelRegistry.cancel(r: TestCancelRegistry, id_key: str) {
+    if id_key == "" { return }
+    r.state.with({ s => s.cancel(id_key) })
+}
+
+/// Records a JSON-RPC request ID as cancelled using `lsp_id_key`.
+pub fn TestCancelRegistry.cancel_id(r: TestCancelRegistry, id: std.json.Value) {
+    r.cancel(lsp_id_key(id))
+}
+
+/// Returns true if `id_key` has been marked cancelled.
+pub fn TestCancelRegistry.is_cancelled(r: TestCancelRegistry, id_key: str) -> bool {
+    if id_key == "" { return false }
+    r.state.with({ s => s.is_cancelled(id_key) })
+}
+
+/// Removes `id_key` from the cancelled set once its job has finished.
+pub fn TestCancelRegistry.clear(r: TestCancelRegistry, id_key: str) {
+    if id_key == "" { return }
+    r.state.with({ s => s.clear(id_key) })
+}
+
+/// Number of currently tracked cancelled IDs.
+pub fn TestCancelRegistry.len(r: TestCancelRegistry) -> u64 {
+    r.state.with({ s => s.len() })
+}
+
+/// Normalizes an LSP JSON-RPC request ID (`number | string | null`) to a lookup key string.
+/// Integer/number IDs like `42` map to `"42"`, string IDs like `"req-1"` map to `"req-1"`,
+/// and `null` maps to `""`.
+pub fn lsp_id_key(id: std.json.Value) -> str {
+    match id {
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        .Null => "",
+        _ => id.encode(),
+    }
+}
+
+/// Formats the LSP `result` JSON payload for a completed `TestDone` (expected by `ycode`).
+/// - Normal run: `{"ok":..., "passed":..., "command":..., "output":...}`
+/// - Debug run:  `{"ok":..., "passed":..., "debug":true, "tool":..., "command":..., "summary":..., "output":...}`
+pub fn format_test_done_json(d: TestDone) -> str {
+    if d.is_debug {
+        "{\"ok\":${d.ok},\"passed\":${d.ok},\"debug\":true,\"tool\":${std.json.encode(d.tool_name)},\"command\":${std.json.encode(d.command)},\"summary\":${std.json.encode(d.summary)},\"output\":${std.json.encode(d.output)}}"
+    } else {
+        "{\"ok\":${d.ok},\"passed\":${d.ok},\"command\":${std.json.encode(d.command)},\"output\":${std.json.encode(d.output)}}"
+    }
+}
+
+/// Formats the full JSON-RPC 2.0 response for a `TestDone`.
+/// Cancelled requests return LSP error code `-32800` ("Request cancelled").
+pub fn format_test_reply(d: TestDone) -> str {
+    if d.cancelled {
+        "{\"jsonrpc\":\"2.0\",\"id\":${d.id.encode()},\"error\":{\"code\":-32800,\"message\":\"Request cancelled\"}}"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"id\":${d.id.encode()},\"result\":${format_test_done_json(d)}}"
+    }
+}
+
+priv fn make_test_done(job: TestJob, ok: bool, cancelled: bool, command: str, output: str) -> TestDone {
+    TestDone {
+        id: job.id.clone(),
+        id_key: job.id_key.clone(),
+        ok,
+        cancelled,
+        command,
+        output,
+        is_debug: job.is_debug,
+        tool_name: job.tool_name.clone(),
+        summary: job.summary.clone(),
+    }
+}
+
+priv fn combine_output(stdout: str, stderr: str, timed_out: bool, timeout_ns: u64) -> str {
+    let out = ""
+    if stdout != "" { out.push(stdout) }
+    if stderr != "" {
+        if out != "" && !out.ends_with("\n") { out.push("\n") }
+        out.push(stderr)
+    }
+    if timed_out {
+        if out != "" && !out.ends_with("\n") { out.push("\n") }
+        out.push("timed out after ${timeout_ns / 1000000000} s")
+    }
+    out
+}
+
+/// Executes `job` in its own process group, polling `cancels` every 50 ms so `$/cancelRequest`
+/// immediately aborts the child process group via `IoChild.abort` and returns `cancelled: true`.
+pub fn run_test_job_cancelable(job: TestJob, cancels: view TestCancelRegistry) -> TestDone needs { std.sys.Process, std.sys.Clock } {
+    let cmd_s = std.text.join(job.argv, " ")
+    if job.id_key != "" && cancels.is_cancelled(job.id_key) {
+        cancels.clear(job.id_key)
+        return make_test_done(job, false, true, cmd_s, "")
+    }
+    if job.argv.is_empty() {
+        cancels.clear(job.id_key)
+        return make_test_done(job, false, false, "", "could not plan a test command for this target")
+    }
+    let c = std.sys.command(job.argv[0].clone())
+    for i in 1..job.argv.len() { c.args.push(job.argv[i].clone()) }
+    if job.cwd != "" { c.cwd = job.cwd.clone() }
+    if job.timeout_ns > 0 { c.timeout_ns = job.timeout_ns }
+    let started: Option<std.sys.IoChild> = (try std.sys.spawn_io(c, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    })).ok()
+    let Some(k) = move started else {
+        cancels.clear(job.id_key)
+        return make_test_done(job, false, false, cmd_s, "${job.argv[0]}: could not be started")
+    }
+    let start_ns = std.sys.Clock.now()
+    let timed_out = false
+    let was_cancelled = false
+    loop {
+        if job.id_key != "" && cancels.is_cancelled(job.id_key) {
+            was_cancelled = true
+            break
+        }
+        let step = TEST_POLL_STEP_NS
+        if job.timeout_ns > 0 {
+            let now = std.sys.Clock.now()
+            let elapsed = if now >= start_ns { now - start_ns } else { 0 }
+            if elapsed >= job.timeout_ns {
+                timed_out = true
+                break
+            }
+            let rem = job.timeout_ns - elapsed
+            if rem < step { step = rem }
+        }
+        let w: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.wait_within(mut k, step)
+        match w {
+            .Ok(.Some(_)) => { break },
+            .Ok(.None) => {},
+            .Err(e) => {
+                if e.kind is .TimedOut { timed_out = true }
+                break
+            },
+        }
+    }
+    if was_cancelled || (job.id_key != "" && cancels.is_cancelled(job.id_key)) {
+        std.sys.IoChild.abort(move k)
+        cancels.clear(job.id_key)
+        return make_test_done(job, false, true, cmd_s, "")
+    }
+    if timed_out {
+        std.sys.IoChild.abort(move k)
+        cancels.clear(job.id_key)
+        return make_test_done(job, false, false, cmd_s, "timed out after ${job.timeout_ns / 1000000000} s")
+    }
+    let closed = (try std.sys.IoChild.close(move k)).ok()
+    cancels.clear(job.id_key)
+    if closed is .Some(o) {
+        let out = combine_output(o.stdout, o.stderr, o.timed_out, job.timeout_ns)
+        let ok = (o.status is std.sys.Exit.Code { code: 0 }) && !o.timed_out
+        return make_test_done(job, ok, false, cmd_s, out)
+    }
+    make_test_done(job, false, false, cmd_s, "${job.argv[0]}: failed to collect output")
+}
