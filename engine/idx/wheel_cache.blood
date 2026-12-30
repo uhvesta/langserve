@@ -1,0 +1,187 @@
+/// Direct `.whl` (ZIP) reader and per-wheel flat binary cache.
+///
+/// Extracts `.py` and `.pyi` source entries directly from `.whl` archives without unpacking to
+/// disk or invoking an external installer, and caches extracted entries under
+/// `<cache_root>/wheels/v<ver>/<path_hash>.widx`. Freshness is validated by `(size, mtime_ns)`
+/// and a wyhash checksum; writes are atomic via `AtomicFile`.
+namespace langserve
+
+const WIDX_MAGIC: u32 = 0x58444957
+pub const WIDX_VERSION: u32 = 1
+
+pub struct WheelCacheData {
+    pub size: u64
+    pub mtime: i64
+    pub files: Vec<(str, str)>
+}
+
+pub fn wheel_path_hash(path: str) -> u64 { std.hash.wyhash(std.bytes.of_str(path), 43) }
+
+pub fn wheel_cache_dir() -> str needs { std.sys.Env } {
+    if env("LANGSERVE_NO_CACHE") != "" { return "" }
+    let root = cache_root()
+    if root == "" { "" } else { "$root/wheels/v$WIDX_VERSION" }
+}
+
+pub fn wheel_cache_file(cache_dir: str, real_path: str) -> str {
+    "$cache_dir/${wheel_path_hash(real_path)}.widx"
+}
+
+/// Extracts `.py` and `.pyi` entries directly from the raw bytes of a `.whl` (ZIP) archive.
+pub fn wheel_read_bytes(b: [u8]) -> Option<Vec<(str, str)>> {
+    if b.len < 22 { return .None }
+    let min_i: u64 = if b.len > 65557 { b.len - 65557 } else { 0 }
+    let i = b.len - 22
+    while le32(b, i) != 0x06054b50 {
+        if i == min_i { return .None }
+        i -= 1
+    }
+    let cd_len = le32(b, i + 12)
+    let cd_off = le32(b, i + 16)
+    if cd_off + cd_len > b.len { return .None }
+    let out: Vec<(str, str)> = []
+    let p = cd_off
+    let cd_end = cd_off + cd_len
+    while p + 46 <= cd_end && le32(b, p) == 0x02014b50 {
+        let name_len = le16(b, p + 28)
+        let extra_len = le16(b, p + 30)
+        let comment_len = le16(b, p + 32)
+        let next = p + 46 + name_len + extra_len + comment_len
+        if next > cd_end { break }
+        let name = b[p + 46..p + 46 + name_len]
+        let is_py = name_len > 3 && std.bytes.eq(name[name_len - 3..], b".py")
+        let is_pyi = name_len > 4 && std.bytes.eq(name[name_len - 4..], b".pyi")
+        if is_py || is_pyi {
+            let method = le16(b, p + 10)
+            let csize = le32(b, p + 20)
+            let usize = le32(b, p + 24)
+            let loc_off = le32(b, p + 42)
+            if csize <= 16000000 && usize <= 64000000 && loc_off + 30 <= b.len && le32(b, loc_off) == 0x04034b50 {
+                let data_off = loc_off + 30 + le16(b, loc_off + 26) + le16(b, loc_off + 28)
+                if data_off + csize <= b.len {
+                    let raw = b[data_off..data_off + csize]
+                    let text = if method == 0 {
+                        std.text.from_utf8_lossy(raw)
+                    } else if method == 8 {
+                        let r = try std.compress.deflate.inflate_consumed(
+                            raw,
+                            std.compress.deflate.Options { max_out: usize, size_hint: usize },
+                            std.compress.deflate.WINDOW
+                        )
+                        if move r is .Ok(x) { std.text.from_utf8_lossy(x.bytes) } else { "" }
+                    } else {
+                        ""
+                    }
+                    if method == 0 || method == 8 {
+                        out.push((std.text.from_utf8_lossy(name), text))
+                    }
+                }
+            }
+        }
+        p = next
+    }
+    .Some(out)
+}
+
+/// Reads `.py` and `.pyi` entries from a `.whl` file on disk without consulting the cache.
+pub fn wheel_open_uncached(path: str) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(path, mut raw)).is_err() { return .None }
+    wheel_read_bytes(raw)
+}
+
+/// Encodes a wheel cache entry into the checksummed `WIDX` binary format.
+pub fn encode_wheel_cache(data: WheelCacheData) -> Vec<u8> {
+    let b: Vec<u8> = []
+    w32(mut b, WIDX_MAGIC)
+    w32(mut b, WIDX_VERSION)
+    w64(mut b, SNAP_VERSION)
+    w64(mut b, data.size)
+    w64(mut b, pos(data.mtime))
+    w32(mut b, data.files.len().to_u32())
+    for f in data.files {
+        wstr(mut b, f.0)
+        wstr(mut b, f.1)
+    }
+    let sum = std.hash.wyhash(b, 7)
+    w64(mut b, sum)
+    b
+}
+
+priv fn decode_wheel_cache_inner(b: [u8], check_stat: bool, want_size: u64, want_mtime: i64) -> Option<WheelCacheData> {
+    if b.len < 44 { return .None }
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u32() != WIDX_MAGIC || r.u32() != WIDX_VERSION || r.u64() != SNAP_VERSION { return .None }
+    let size = r.u64()
+    let mtime = (r.u64() & 0x7fffffffffffffff).to_i64()
+    if check_stat && (size != want_size || mtime != want_mtime) { return .None }
+    let body_end = b.len - 8
+    let sum_r = SnapRd { b, i: body_end, bad: false }
+    let want_sum = sum_r.u64()
+    if sum_r.bad || std.hash.wyhash(b[0..body_end], 7) != want_sum { return .None }
+    let nf = r.count(8)
+    let files: Vec<(str, str)> = Vec.with_capacity(nf)
+    for _i in 0..nf {
+        let p = r.str()
+        let src = r.str()
+        if r.bad { return .None }
+        files.push((p, src))
+    }
+    if r.bad || r.i != body_end { .None } else { .Some(WheelCacheData { size, mtime, files }) }
+}
+
+pub fn decode_wheel_cache(b: [u8]) -> Option<WheelCacheData> {
+    decode_wheel_cache_inner(b, false, 0, 0)
+}
+
+pub fn decode_wheel_cache_checked(b: [u8], size: u64, mtime: i64) -> Option<WheelCacheData> {
+    decode_wheel_cache_inner(b, true, size, mtime)
+}
+
+pub fn wheel_cache_load(cache_dir: str, real_path: str, size: u64, mtime: i64) -> Option<WheelCacheData> needs { std.sys.Fs } {
+    if cache_dir == "" { return .None }
+    let raw = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(wheel_cache_file(cache_dir, real_path), mut raw)).is_err() { return .None }
+    decode_wheel_cache_checked(raw, size, mtime)
+}
+
+pub fn wheel_cache_save(cache_dir: str, real_path: str, data: WheelCacheData) needs { std.sys.Fs } {
+    if cache_dir == "" { return }
+    if (try std.sys.Fs.make_dir_all(cache_dir)).is_err() { return }
+    let encoded = encode_wheel_cache(data)
+    let path = wheel_cache_file(cache_dir, real_path)
+    let f = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420u32) ?? return
+    let ok = (try std.sys.AtomicFile.write_all(f, encoded)).is_ok()
+    if ok { let _ = try std.sys.AtomicFile.commit_with(move f, .None) } else { std.sys.AtomicFile.abort(move f) }
+}
+
+/// Opens a `.whl` using an explicit cache directory (empty string disables caching).
+pub fn wheel_open_with_cache(path: str, cache_dir: str) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? return .None
+    let st = std.sys.Fs.stat(real) ?? return .None
+    if cache_dir != "" {
+        if move wheel_cache_load(cache_dir, real, st.len, st.modified.ns) is .Some(data) {
+            return .Some(data.files)
+        }
+    }
+    let files = wheel_open_uncached(real) ?? return .None
+    if cache_dir != "" {
+        wheel_cache_save(cache_dir, real, WheelCacheData { size: st.len, mtime: st.modified.ns, files: files.clone() })
+    }
+    .Some(files)
+}
+
+/// Prefers existing venv `site-packages` over cached `.whl` archives; when no venv sites exist
+/// (e.g. a fresh checkout or after `clean`), falls back to the cached `.whl` paths.
+pub fn prefer_venv_over_wheels(venv_sites: Vec<str>, wheel_paths: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let sites: Vec<str> = []
+    for s in venv_sites {
+        if s != "" && !sites.contains(s) { sites.push(s.clone()) }
+    }
+    if sites.len() > 0 { return (sites, []) }
+    let wheels: Vec<str> = []
+    for w in wheel_paths {
+        if w != "" && !wheels.contains(w) { wheels.push(w.clone()) }
+    }
+    ([], wheels)
+}
