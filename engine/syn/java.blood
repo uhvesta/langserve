@@ -119,6 +119,9 @@ priv fn java_import(mut p: P) {
         fl = I_STATIC
         p.bump()
     }
+    // `import module java.base;` (JLS 7.5.5): like the packages it exports, each with a `*`.
+    let whole = p.tok().kind == T_IDENT && p.tok().h == hash(b"module") && p.peek(1).kind == T_IDENT
+    if whole { p.bump(); fl = I_STAR }
     let a = p.i
     let last = p.i
     while p.tok().kind == T_IDENT || p.at_p(DOT) || p.at_p(STAR) {
@@ -131,7 +134,7 @@ priv fn java_import(mut p: P) {
     let nt = p.toks[last]
     if fl & I_STAR != 0 {
         let path = p.span(a, last + 1)
-        p.f.imports.push(Imp { path, alias_h: 0, at: p.toks[a].at, end: p.toks[e - 1].end, flags: fl })
+        p.f.imports.push(Imp { path, alias_h: 0, at: p.toks[a].at, end: p.toks[e - 1].end, flags: fl, level: if whole { 1 } else { 0 } })
     } else {
         let path = if last > a + 1 { p.span(a, last - 1) } else { Txt {} }
         let name = p.span(last, last + 1)
@@ -381,6 +384,15 @@ priv fn java_member(mut p: P, parent: u32) {
         let s = p.sym(t2, K_CTOR, parent, start)
         p.f.syms[s.to_u64()].flags = fl
         p.f.syms[s.to_u64()].tparams = tp
+        if is_punct(p.tok(), LC) && p.f.syms[parent.to_u64()].flags & S_RECORD != 0 {
+            // A compact one takes the components; the last of them may stand for several arguments (JLS 8.10.4.2).
+            let last: u64 = 0
+            for k in parent.to_u64() + 1..s.to_u64() { if p.f.syms[k].parent == parent && p.f.syms[k].kind == K_FIELD && p.f.syms[k].flags & S_STATIC == 0 { last = k } }
+            java_callable(mut p, s)
+            if last != 0 && p.f.str_of(p.f.syms[last].ty).ends_with("...") { p.f.syms[s.to_u64()].pmax = 255 }
+            p.close_scope(p.prev_end())
+            return
+        }
         java_callable(mut p, s)
         p.close_scope(p.prev_end())
         return
@@ -990,7 +1002,10 @@ priv fn java_decl(mut p: P, how: u8) -> bool {
             // `for (T x : x)` loops over another x.
             if is_punct(p.toks[s - 1], COLON) { l.from = p.pos() }
             p.local(l)
+            let first = p.f.locals.len()
             java_exprs(mut p, s, p.i, NONE)
+            let last = p.f.locals.len()
+            java_bound(mut p, first, last, s, p.i, 0, 0)
         } else { p.local(l) }
         if p.at_p(COMMA) && p.peek(1).kind == T_IDENT && how == L_PLAIN {
             p.bump()
@@ -1070,6 +1085,7 @@ priv fn java_stmt(mut p: P) {
             // Pattern bindings of `if (!(x instanceof T t)) return;` outlive the statement, so an
             // `if` binds in the enclosing scope.
             let scoped = hdr != JV_IF && hdr != JV_WHILE
+            let first = p.f.locals.len()
             if scoped { p.open_scope() }
             p.bump()
             while p.i + 1 < e {
@@ -1085,8 +1101,9 @@ priv fn java_stmt(mut p: P) {
                 if p.i == before { p.bump() }
             }
             p.i = e
+            let bound = p.f.locals.len()
             if hdr == JV_SWITCH && p.at_p(LC) { java_block(mut p) } else { java_whole_stmt(mut p) }
-            if scoped { p.close_scope(p.prev_end()) }
+            if scoped { p.close_scope(p.prev_end()) } else { java_bound(mut p, first, bound, a + 1, e - 1, e, hdr) }
             if hdr == JV_FOR {
                 // `for (; !(x instanceof T t); )` leaves t to what follows.
                 let is_ = false
@@ -1141,8 +1158,162 @@ priv fn java_stmt(mut p: P) {
             if is_punct(pr, RP) || is_punct(pr, RB) || is_punct(pr, ARROW) || is_punct(pr, GT) { p.skip_group() } else { break }
         }
     }
+    let first = p.f.locals.len()
     java_exprs(mut p, s, p.i, NONE)
+    let last = p.f.locals.len()
+    java_bound(mut p, first, last, s, p.i, 0, 0)
     let _ = p.eat_p(SEMI)
+}
+
+/// Ends the pattern bindings among locals `[first, last)`, which stand in expression `[a, b)`, where they do (JLS 6.3.1): with
+/// the operand they stand in, or, in the condition of an `if` or `while` whose body begins at `then` and ends here, with that
+/// body, its `else`, or the block around.
+priv fn java_bound(mut p: P, first: u64, last: u64, a: u64, b: u64, then: u64, hdr: u32) {
+    for i in first..last {
+        let l = p.f.locals[i]
+        if l.how != L_BIND || l.to != NONE { continue }
+        let k = a
+        while k < b && p.toks[k].at < l.at { k += 1 }
+        if k >= b { continue }
+        let end: u64 = b
+        let when = java_when(p.toks, a, b, k, mut end, 0)
+        if when == 3 { continue }
+        let stop = p.toks[end - 1].end
+        if when != 0 && then > 0 {
+            stop = p.prev_end()
+            if when == 2 {
+                // Where it did not match. An `else` comes after this.
+                if hdr == JV_WHILE {
+                    // A `break` leaves the loop without it.
+                    let (out, more) = (false, false)
+                    for m in then..p.i { let h = p.toks[m].h; if p.toks[m].kind == T_IDENT { if h == hash(b"break") { out = true } else if h == JV_WHILE || h == JV_FOR || h == JV_SWITCH || h == JV_DO { more = true } } }
+                    if out && !more { p.f.locals[i].to = stop }
+                    continue
+                }
+                if p.tok().kind == T_IDENT && p.tok().h == JV_ELSE || java_stops(p.toks, then, p.i) != 1 { continue }
+            }
+        }
+        p.f.locals[i].to = stop
+    }
+}
+
+/// When the pattern at `k` binds, for what follows expression `[a, b)`: 1 where that is true, 2 where it is false, 0 nowhere,
+/// with the end of what sees it, 3 when that is not told.
+priv fn java_when(toks: [Tok], a0: u64, b: u64, k: u64, mut end: u64, depth: u32) -> u8 {
+    if depth > 60 { return 3 }
+    // A statement's keyword before a parenthesis makes no call of it.
+    let a = a0
+    if a + 1 < k && toks[a].kind == T_IDENT && (toks[a].h == hash(b"return") || toks[a].h == hash(b"throw") || toks[a].h == hash(b"yield") || toks[a].h == hash(b"assert")) { a += 1 }
+    // The weakest of `?:`, `||` and `&&` there is.
+    let level: u8 = 9
+    let i = a
+    while i < b {
+        let t = toks[i]
+        if t.kind == T_PUNCT {
+            if is_open(t) { i = past_group(toks, i); continue }
+            let l: u8 = if t.h == QUES && !(i > a && (is_punct(toks[i - 1], LT) || is_punct(toks[i - 1], COMMA))) { 2 } else if t.h == pk("||") { 3 } else if t.h == pk("&&") { 4 } else if t.h == EQ || t.h == ARROW { 1 } else { 9 }
+            if l < level { level = l }
+        } else if t.h == JV_SWITCH { return 3 }
+        i += 1
+    }
+    if level == 1 {
+        let at = a
+        i = a
+        while i < k { if is_open(toks[i]) { i = past_group(toks, i); continue }; if is_punct(toks[i], ARROW) { return 3 }; if is_punct(toks[i], EQ) { at = i + 1 }; i += 1 }
+        if at == a { return 3 }
+        let w = java_when(toks, at, b, k, mut end, depth + 1)
+        return if w == 3 { 3 } else { 0 }
+    }
+    if level == 9 {
+        if is_punct(toks[a], BANG) {
+            let w = java_when(toks, a + 1, b, k, mut end, depth + 1)
+            return if w == 1 { 2 } else if w == 2 { 1 } else { w }
+        }
+        i = a
+        while i < b {
+            if is_open(toks[i]) {
+                let e = past_group(toks, i)
+                if k > i && k < e {
+                    if i == a && e == b && is_punct(toks[i], LP) { return java_when(toks, a + 1, b - 1, k, mut end, depth + 1) }
+                    // The components of a record pattern.
+                    let m = i
+                    while m > a && !(toks[m].kind == T_IDENT && toks[m].h == JV_INSTANCEOF) { m -= 1 }
+                    if m > a && is_punct(toks[i], LP) && toks[i - 1].kind != T_PUNCT || m > a && is_punct(toks[i - 1], GT) { return 1 }
+                    if !is_punct(toks[i], LP) { return 3 }
+                    let (x, z) = (i + 1, i + 1)
+                    while z < e - 1 && !(z > k && is_punct(toks[z], COMMA)) { if is_open(toks[z]) { z = past_group(toks, z); continue }; if is_punct(toks[z], COMMA) { x = z + 1 }; z += 1 }
+                    end = z
+                    let w = java_when(toks, x, z, k, mut end, depth + 1)
+                    return if w == 3 { 3 } else { 0 }
+                }
+                i = e
+                continue
+            }
+            if toks[i].kind == T_IDENT && toks[i].h == JV_INSTANCEOF { return 1 }
+            i += 1
+        }
+        return 3
+    }
+    // Its operand of that operator.
+    let (x, z) = (a, a)
+    let h = if level == 2 { QUES } else if level == 3 { pk("||") } else { pk("&&") }
+    if level == 2 {
+        while !is_punct(toks[z], QUES) { if is_open(toks[z]) { z = past_group(toks, z) } else { z += 1 } }
+        if k < z {
+            let w = java_when(toks, a, z, k, mut end, depth + 1)
+            if w == 0 || w == 3 { return w }
+            end = b
+            if w == 1 {
+                let d: u64 = 0
+                let m = z + 1
+                while m < b { if is_open(toks[m]) { m = past_group(toks, m); continue }; if is_punct(toks[m], QUES) { d += 1 } else if is_punct(toks[m], COLON) { if d == 0 { end = m; break }; d -= 1 }; m += 1 }
+            }
+            return 0
+        }
+        let d: u64 = 0
+        x = z + 1
+        z = x
+        while z < b { if is_open(toks[z]) { z = past_group(toks, z); continue }; if is_punct(toks[z], QUES) { d += 1 } else if is_punct(toks[z], COLON) { if d == 0 { break }; d -= 1 }; z += 1 }
+        if k > z { x = z + 1; z = b }
+        end = z
+        let w = java_when(toks, x, z, k, mut end, depth + 1)
+        return if w == 3 { 3 } else { 0 }
+    }
+    while z < b {
+        if is_open(toks[z]) { z = past_group(toks, z); continue }
+        if is_punct(toks[z], h) { if z > k { break }; x = z + 1 }
+        z += 1
+    }
+    end = z
+    let w = java_when(toks, x, z, k, mut end, depth + 1)
+    if w == 0 || w == 3 { return w }
+    if (level == 3) == (w == 2) { end = b; return w }
+    end = z
+    0
+}
+
+/// Whether what follows statement `[a, b)` is reached from it: 1 it is, 0 it is not, 2 not told.
+priv fn java_stops(toks: [Tok], a: u64, b: u64) -> u8 {
+    if a >= b { return 2 }
+    let s = a
+    if is_punct(toks[a], LC) {
+        if b == a + 2 { return 1 }
+        if !is_punct(toks[b - 2], SEMI) { return 2 }
+        // The last statement of the block.
+        let i = b - 2
+        while i > a + 1 {
+            let t = toks[i - 1]
+            if is_punct(t, SEMI) || is_punct(t, LC) { break }
+            if is_punct(t, RC) { return 2 }
+            if is_close(t) { i = back_group(toks, i - 1); continue }
+            i -= 1
+        }
+        s = i
+    }
+    let t = toks[s]
+    if t.kind != T_IDENT { return 1 }
+    if t.h == hash(b"return") || t.h == hash(b"throw") || t.h == hash(b"break") || t.h == hash(b"continue") || t.h == hash(b"yield") { return 0 }
+    if t.h == JV_ELSE || t.h == JV_WHILE || t.h == JV_DO || t.h == JV_FOR || is_punct(toks[s + 1], COLON) || s == a && t.h == JV_IF { 2 } else { 1 }
 }
 
 priv fn java_catch(mut p: P, e: u64) {
