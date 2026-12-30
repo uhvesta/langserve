@@ -1,0 +1,741 @@
+/// Pure universal test & benchmark discovery across Go, Rust, Java, and Python.
+///
+/// Works directly on a parsed `File` and its source bytes without hardcoding
+/// individual test frameworks.
+namespace langserve
+
+@derive(Copy, Eq, Show)
+pub enum TestKind { Test, Benchmark, Fuzz, Suite }
+
+pub struct TestItem {
+    pub name: str
+    pub qualified: str
+    pub kind: TestKind
+    pub at: u32
+    pub end: u32
+    pub line: u32
+    pub lang: Lang
+}
+
+pub struct PyTestConfig {
+    pub fn_prefix: str = "test_"
+    pub cls_prefix: str = "Test"
+}
+
+/// Discover tests, benchmarks, fuzz targets, and test suites in a parsed file.
+pub fn discover_tests(f: File, src: view [u8]) -> Vec<TestItem> {
+    match f.lang {
+        .Go => td_discover_go(f, src),
+        .Rust => td_discover_rust(f, src),
+        .Java => td_discover_java(f, src, []),
+        .Python => td_discover_python(f, src, PyTestConfig {}),
+        _ => [],
+    }
+}
+
+/// Discover Java tests with additional cross-file meta-annotations (e.g. annotations
+/// resolved from an `Index` as being meta-annotated with `@Testable` or `@Test`).
+pub fn discover_tests_java_with_meta(f: File, src: view [u8], meta_test_anns: [str]) -> Vec<TestItem> {
+    td_discover_java(f, src, meta_test_anns)
+}
+
+/// Discover Python tests with custom pytest prefix configuration.
+pub fn discover_tests_py(f: File, src: view [u8], cfg: PyTestConfig) -> Vec<TestItem> {
+    td_discover_python(f, src, cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn td_line(src: [u8], pos: u32) -> u32 {
+    let lim = pos.to_u64()
+    let n = if lim < src.len { lim } else { src.len }
+    let ln: u32 = 1
+    let i: u64 = 0
+    while i < n {
+        if src[i] == '\n' { ln += 1 }
+        i += 1
+    }
+    ln
+}
+
+priv fn td_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn td_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn td_starts_with_bytes(hay: [u8], pre: [u8]) -> bool {
+    if hay.len < pre.len { return false }
+    let i: u64 = 0
+    while i < pre.len {
+        if hay[i] != pre[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn td_ends_with_bytes(hay: [u8], suf: [u8]) -> bool {
+    if hay.len < suf.len { return false }
+    let off = hay.len - suf.len
+    let i: u64 = 0
+    while i < suf.len {
+        if hay[off + i] != suf[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn td_eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn td_contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 { return true }
+    if hay.len < needle.len { return false }
+    std.bytes.find(hay, 0, hay.len, needle) < hay.len
+}
+
+priv fn td_cap_prefix(name: [u8], pre: [u8], allow_exact: bool) -> bool {
+    if !td_starts_with_bytes(name, pre) { return false }
+    if name.len == pre.len { return allow_exact }
+    let next = name[pre.len]
+    !(next >= 'a' && next <= 'z')
+}
+
+// ---------------------------------------------------------------------------
+// Go discovery (semantic parameter-type verification)
+// ---------------------------------------------------------------------------
+
+/// Extract the parameter list bytes inside `(...)` immediately after a Go function's name.
+priv fn td_go_params(src: [u8], s: Sym) -> [u8] {
+    let i = s.at.to_u64()
+    let lim = if s.end.to_u64() <= src.len { s.end.to_u64() } else { src.len }
+    while i < lim && td_is_ident_char(src[i]) { i += 1 }
+    while i < lim && td_is_space(src[i]) { i += 1 }
+    // Skip optional generic type parameters `[...]`
+    if i < lim && src[i] == '[' {
+        let d: u32 = 1
+        i += 1
+        while i < lim && d > 0 {
+            if src[i] == '[' { d += 1 } else if src[i] == ']' { d -= 1 }
+            i += 1
+        }
+        while i < lim && td_is_space(src[i]) { i += 1 }
+    }
+    if i >= lim || src[i] != '(' { return b"" }
+    let start = i + 1
+    let d: u32 = 1
+    let j = start
+    while j < lim && d > 0 {
+        if src[j] == '(' { d += 1 } else if src[j] == ')' { d -= 1 }
+        if d > 0 { j += 1 }
+    }
+    if d == 0 { src[start..j] } else { b"" }
+}
+
+priv fn td_go_params_empty(params: [u8]) -> bool {
+    let i: u64 = 0
+    while i < params.len {
+        if !td_is_space(params[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Check that a Go parameter list has a single parameter of pointer-to-testing type
+/// (`*testing.T`, `*testing.B`, `*testing.F`, or aliased `*pkg.T`).
+priv fn td_go_has_testing_param(params: [u8], suffix_char: u8) -> bool {
+    // Reject multiple parameters (comma at top level).
+    let i: u64 = 0
+    while i < params.len {
+        if params[i] == ',' { return false }
+        i += 1
+    }
+    // Trim trailing whitespace.
+    let end = params.len
+    while end > 0 && td_is_space(params[end - 1]) { end -= 1 }
+    if end < 3 { return false }
+    // Must end with `.T` / `.B` / `.F` preceded by `*<pkg>`.
+    if params[end - 1] != suffix_char || params[end - 2] != '.' { return false }
+    let k = end - 2
+    while k > 0 && td_is_ident_char(params[k - 1]) { k -= 1 }
+    if k == end - 2 || k == 0 { return false }
+    while k > 0 && td_is_space(params[k - 1]) { k -= 1 }
+    k > 0 && params[k - 1] == '*'
+}
+
+priv fn td_go_classify_func(name: [u8], params: [u8]) -> Option<TestKind> {
+    if td_eq_bytes(name, b"TestMain") { return .None }
+    if td_cap_prefix(name, b"Test", false) {
+        if td_go_has_testing_param(params, 'T') { return .Some(.Test) }
+        return .None
+    }
+    if td_cap_prefix(name, b"Benchmark", false) {
+        if td_go_has_testing_param(params, 'B') { return .Some(.Benchmark) }
+        return .None
+    }
+    if td_cap_prefix(name, b"Fuzz", false) {
+        if td_go_has_testing_param(params, 'F') { return .Some(.Fuzz) }
+        return .None
+    }
+    if td_cap_prefix(name, b"Example", true) {
+        if td_go_params_empty(params) { return .Some(.Test) }
+        return .None
+    }
+    .None
+}
+
+priv fn td_go_classify_method(name: [u8], params: [u8]) -> Option<TestKind> {
+    if td_cap_prefix(name, b"Test", false) {
+        if td_go_params_empty(params) || td_go_has_testing_param(params, 'T') { return .Some(.Test) }
+        return .None
+    }
+    if td_cap_prefix(name, b"Benchmark", false) {
+        if td_go_params_empty(params) || td_go_has_testing_param(params, 'B') { return .Some(.Benchmark) }
+        return .None
+    }
+    if td_cap_prefix(name, b"Fuzz", false) {
+        if td_go_params_empty(params) || td_go_has_testing_param(params, 'F') { return .Some(.Fuzz) }
+        return .None
+    }
+    .None
+}
+
+/// Extract receiver type name from a Go method header `func (s *MySuite) TestX(...)`.
+priv fn td_go_recv_type(src: [u8], s: Sym) -> str {
+    let a = s.start.to_u64()
+    let b = s.at.to_u64()
+    if a >= b || b > src.len { return "" }
+    let i = a
+    while i < b && src[i] != '(' { i += 1 }
+    if i >= b { return "" }
+    let close = i + 1
+    while close < b && src[close] != ')' { close += 1 }
+    if close >= b { return "" }
+    let end = close
+    while end > i + 1 && td_is_space(src[end - 1]) { end -= 1 }
+    if end > i + 1 && src[end - 1] == ']' {
+        let depth: u32 = 1
+        end -= 1
+        while end > i + 1 && depth > 0 {
+            end -= 1
+            if src[end] == ']' { depth += 1 }
+            else if src[end] == '[' { depth -= 1 }
+        }
+        while end > i + 1 && td_is_space(src[end - 1]) { end -= 1 }
+    }
+    let start = end
+    while start > i + 1 && td_is_ident_char(src[start - 1]) { start -= 1 }
+    if start < end { std.text.from_utf8_lossy(src[start..end]) } else { "" }
+}
+
+priv fn td_discover_go(f: File, src: [u8]) -> Vec<TestItem> {
+    let out: Vec<TestItem> = []
+    let suite_owners: Vec<u32> = []
+    for s in f.syms {
+        if (s.flags & S_LOCAL) != 0 { continue }
+        if s.kind == K_METHOD {
+            let nb = f.bytes(s.name)
+            let params = td_go_params(src, s)
+            if td_go_classify_method(nb, params) is .Some(kind) {
+                let name = std.text.from_utf8_lossy(nb)
+                let recv = td_go_recv_type(src, s)
+                let qual = if recv != "" { "${recv}.${name}" } else { name.clone() }
+                if s.own != 0 { suite_owners.push(s.own) }
+                out.push(TestItem {
+                    name,
+                    qualified: qual,
+                    kind,
+                    at: s.at,
+                    end: s.end,
+                    line: td_line(src, s.at),
+                    lang: .Go,
+                })
+            }
+        } else if s.kind == K_FUNC {
+            let nb = f.bytes(s.name)
+            let params = td_go_params(src, s)
+            if td_go_classify_func(nb, params) is .Some(kind) {
+                let name = std.text.from_utf8_lossy(nb)
+                out.push(TestItem {
+                    name: name.clone(),
+                    qualified: name,
+                    kind,
+                    at: s.at,
+                    end: s.end,
+                    line: td_line(src, s.at),
+                    lang: .Go,
+                })
+            }
+        }
+    }
+    for s in f.syms {
+        if (s.flags & S_LOCAL) != 0 { continue }
+        if s.kind == K_STRUCT && suite_owners.any({ h => h == s.h }) {
+            let name = f.str_of(s.name)
+            out.push(TestItem {
+                name: name.clone(),
+                qualified: name,
+                kind: .Suite,
+                at: s.at,
+                end: s.end,
+                line: td_line(src, s.at),
+                lang: .Go,
+            })
+        }
+    }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Rust discovery (token-aware attribute scanner)
+// ---------------------------------------------------------------------------
+
+priv fn td_rust_attr_kind(path: [u8]) -> Option<TestKind> {
+    if td_eq_bytes(path, b"bench") || td_ends_with_bytes(path, b"::bench") {
+        return .Some(.Benchmark)
+    }
+    if td_eq_bytes(path, b"test")
+        || td_ends_with_bytes(path, b"::test")
+        || td_eq_bytes(path, b"rstest")
+        || td_eq_bytes(path, b"test_case")
+        || td_eq_bytes(path, b"proptest")
+        || td_eq_bytes(path, b"wasm_bindgen_test")
+        || td_eq_bytes(path, b"quickcheck")
+    {
+        return .Some(.Test)
+    }
+    .None
+}
+
+/// Scan all `#[...]` attributes in `src[lo..hi]`, ignoring comments and string literals.
+priv fn td_rust_scan_attrs(src: [u8], lo: u64, hi: u64) -> Option<TestKind> {
+    let i = lo
+    let found: Option<TestKind> = .None
+    while i + 2 < hi {
+        if src[i] == '/' && src[i + 1] == '/' {
+            i += 2
+            while i < hi && src[i] != '\n' { i += 1 }
+            continue
+        }
+        if src[i] == '/' && src[i + 1] == '*' {
+            i += 2
+            while i + 1 < hi && !(src[i] == '*' && src[i + 1] == '/') { i += 1 }
+            if i + 1 < hi { i += 2 }
+            continue
+        }
+        if src[i] == '"' {
+            i += 1
+            while i < hi && src[i] != '"' {
+                if src[i] == '\\' && i + 1 < hi { i += 2 } else { i += 1 }
+            }
+            if i < hi { i += 1 }
+            continue
+        }
+        if src[i] == '#' && src[i + 1] == '[' {
+            let j = i + 2
+            while j < hi && td_is_space(src[j]) { j += 1 }
+            let pstart = j
+            while j < hi && (td_is_ident_char(src[j]) || src[j] == ':') { j += 1 }
+            let pend = j
+            if pend > pstart {
+                if td_rust_attr_kind(src[pstart..pend]) is .Some(k) {
+                    found = .Some(k)
+                }
+            }
+            // Advance past matching `]`, skipping strings and comments inside the attribute.
+            let depth: u32 = 1
+            let k = i + 2
+            while k < hi && depth > 0 {
+                if src[k] == '"' {
+                    k += 1
+                    while k < hi && src[k] != '"' {
+                        if src[k] == '\\' && k + 1 < hi { k += 2 } else { k += 1 }
+                    }
+                    if k < hi { k += 1 }
+                    continue
+                }
+                if k + 1 < hi && src[k] == '/' && src[k + 1] == '/' {
+                    k += 2
+                    while k < hi && src[k] != '\n' { k += 1 }
+                    continue
+                }
+                if k + 1 < hi && src[k] == '/' && src[k + 1] == '*' {
+                    k += 2
+                    while k + 1 < hi && !(src[k] == '*' && src[k + 1] == '/') { k += 1 }
+                    if k + 1 < hi { k += 2 }
+                    continue
+                }
+                if src[k] == '[' { depth += 1 }
+                else if src[k] == ']' { depth -= 1 }
+                k += 1
+            }
+            i = k
+            continue
+        }
+        i += 1
+    }
+    found
+}
+
+/// Find the start of the contiguous attribute/comment block immediately before `pos`.
+priv fn td_rust_attr_start(src: [u8], pos: u64) -> u64 {
+    let cur = pos
+    while cur > 0 {
+        let p = cur
+        while p > 0 && td_is_space(src[p - 1]) { p -= 1 }
+        if p == 0 { break }
+        if src[p - 1] == ']' {
+            let depth: u32 = 1
+            let k = p - 1
+            let in_str = false
+            while k > 0 && depth > 0 {
+                k -= 1
+                if src[k] == '"' && (k == 0 || src[k - 1] != '\\') {
+                    in_str = !in_str
+                    continue
+                }
+                if in_str { continue }
+                if src[k] == ']' { depth += 1 }
+                else if src[k] == '[' { depth -= 1 }
+            }
+            if depth == 0 && k > 0 && src[k - 1] == '#' {
+                cur = k - 1
+                continue
+            }
+            break
+        }
+        if p >= 2 && src[p - 1] == '/' && src[p - 2] == '*' {
+            let k = p - 2
+            while k >= 2 && !(src[k - 2] == '/' && src[k - 1] == '*') { k -= 1 }
+            if k >= 2 {
+                cur = k - 2
+                continue
+            }
+            break
+        }
+        let ls = line_start(src, p)
+        let q = ls
+        while q < p && (src[q] == ' ' || src[q] == '\t') { q += 1 }
+        if q + 1 < p && src[q] == '/' && src[q + 1] == '/' {
+            cur = ls
+            continue
+        }
+        break
+    }
+    cur
+}
+
+priv fn td_rust_qualified(f: File, idx: u32) -> str {
+    let parts: Vec<str> = []
+    let cur = idx
+    let guard: u32 = 0
+    while cur != NONE && cur.to_u64() < f.syms.len() && guard < 32 {
+        let s = f.syms[cur.to_u64()]
+        let n = f.str_of(s.name)
+        if n != "" { parts.push(n) }
+        cur = s.parent
+        guard += 1
+    }
+    parts.reverse()
+    std.text.join(parts, "::")
+}
+
+priv fn td_discover_rust(f: File, src: [u8]) -> Vec<TestItem> {
+    let out: Vec<TestItem> = []
+    for i in 0..f.syms.len() {
+        let s = f.syms[i]
+        if (s.flags & S_LOCAL) != 0 { continue }
+        if s.kind != K_FUNC && s.kind != K_METHOD { continue }
+        let start = s.start.to_u64()
+        let at = s.at.to_u64()
+        let hi = if at <= src.len { at } else { src.len }
+        let lo = if start <= hi { td_rust_attr_start(src, start) } else { 0 }
+        if td_rust_scan_attrs(src, lo, hi) is .Some(k) {
+            let name = f.str_of(s.name)
+            out.push(TestItem {
+                name,
+                qualified: td_rust_qualified(f, i.to_u32()),
+                kind: k,
+                at: s.at,
+                end: s.end,
+                line: td_line(src, s.at),
+                lang: .Rust,
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Java discovery (direct + meta-annotation discovery)
+// ---------------------------------------------------------------------------
+
+priv fn td_java_ann_kind(simple: [u8], meta_test_anns: [str]) -> Option<TestKind> {
+    if td_eq_bytes(simple, b"Benchmark") { return .Some(.Benchmark) }
+    if td_eq_bytes(simple, b"Test")
+        || td_eq_bytes(simple, b"ParameterizedTest")
+        || td_eq_bytes(simple, b"RepeatedTest")
+        || td_eq_bytes(simple, b"TestFactory")
+        || td_eq_bytes(simple, b"TestTemplate")
+        || td_ends_with_bytes(simple, b"Test")
+    {
+        return .Some(.Test)
+    }
+    for m in meta_test_anns {
+        let mb = std.bytes.of_str(m)
+        if td_eq_bytes(simple, mb.view_of()) { return .Some(.Test) }
+    }
+    .None
+}
+
+priv fn td_java_is_meta_marker(simple: [u8]) -> bool {
+    td_eq_bytes(simple, b"Testable")
+        || td_eq_bytes(simple, b"Test")
+        || td_eq_bytes(simple, b"ParameterizedTest")
+        || td_eq_bytes(simple, b"RepeatedTest")
+        || td_eq_bytes(simple, b"TestFactory")
+        || td_eq_bytes(simple, b"TestTemplate")
+}
+
+priv fn td_java_header_start(src: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i > 0 {
+        let b = src[i - 1]
+        if b == '{' || b == '}' || b == ';' { break }
+        i -= 1
+    }
+    i
+}
+
+/// Collect `@interface Name` declarations in `f` that are meta-annotated with `@Testable` / `@Test`.
+priv fn td_java_local_meta_anns(f: File, src: [u8]) -> Vec<str> {
+    let meta: Vec<str> = []
+    for s in f.syms {
+        if s.kind != K_INTERFACE { continue }
+        let start = s.start.to_u64()
+        let at = s.at.to_u64()
+        let hi = if at <= src.len { at } else { src.len }
+        let lo = if start <= hi { td_java_header_start(src, start) } else { 0 }
+        // Verify this is an `@interface` declaration and check its annotations.
+        if !td_contains_bytes(src[lo..hi], b"@interface") { continue }
+        let i = lo
+        let is_meta = false
+        while i < hi {
+            if src[i] == '@' {
+                let j = i + 1
+                while j < hi && td_is_space(src[j]) { j += 1 }
+                let last_start = j
+                while j < hi && (td_is_ident_char(src[j]) || src[j] == '.') {
+                    if src[j] == '.' { last_start = j + 1 }
+                    j += 1
+                }
+                if j > last_start && td_java_is_meta_marker(src[last_start..j]) {
+                    is_meta = true
+                    break
+                }
+                i = j
+                continue
+            }
+            i += 1
+        }
+        if is_meta { meta.push(f.str_of(s.name)) }
+    }
+    meta
+}
+
+/// Scan `@Annotation` tokens in `src[lo..hi]` and return the matched `TestKind`, if any.
+priv fn td_java_scan_anns(src: [u8], lo: u64, hi: u64, meta_test_anns: [str]) -> Option<TestKind> {
+    let i = lo
+    let found: Option<TestKind> = .None
+    while i < hi {
+        if i + 1 < hi && src[i] == '/' && src[i + 1] == '/' {
+            i += 2
+            while i < hi && src[i] != '\n' { i += 1 }
+            continue
+        }
+        if i + 1 < hi && src[i] == '/' && src[i + 1] == '*' {
+            i += 2
+            while i + 1 < hi && !(src[i] == '*' && src[i + 1] == '/') { i += 1 }
+            if i + 1 < hi { i += 2 }
+            continue
+        }
+        if src[i] == '"' {
+            i += 1
+            while i < hi && src[i] != '"' {
+                if src[i] == '\\' && i + 1 < hi { i += 2 } else { i += 1 }
+            }
+            if i < hi { i += 1 }
+            continue
+        }
+        if src[i] == '@' {
+            let j = i + 1
+            while j < hi && td_is_space(src[j]) { j += 1 }
+            let seg_start = j
+            let last_start = j
+            while j < hi && (td_is_ident_char(src[j]) || src[j] == '.') {
+                if src[j] == '.' { last_start = j + 1 }
+                j += 1
+            }
+            if j > last_start && j > seg_start {
+                if td_java_ann_kind(src[last_start..j], meta_test_anns) is .Some(k) {
+                    found = .Some(k)
+                }
+            }
+            let k = j
+            while k < hi && td_is_space(src[k]) { k += 1 }
+            if k < hi && src[k] == '(' {
+                let depth: u32 = 1
+                k += 1
+                while k < hi && depth > 0 {
+                    if src[k] == '"' {
+                        k += 1
+                        while k < hi && src[k] != '"' {
+                            if src[k] == '\\' && k + 1 < hi { k += 2 } else { k += 1 }
+                        }
+                        if k < hi { k += 1 }
+                        continue
+                    }
+                    if src[k] == '(' { depth += 1 }
+                    else if src[k] == ')' { depth -= 1 }
+                    k += 1
+                }
+                i = k
+                continue
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn td_java_qualified(f: File, idx: u32) -> str {
+    let s = f.syms[idx.to_u64()]
+    let method = f.str_of(s.name)
+    let classes: Vec<str> = []
+    let cur = s.parent
+    let guard: u32 = 0
+    while cur != NONE && cur.to_u64() < f.syms.len() && guard < 32 {
+        let p = f.syms[cur.to_u64()]
+        let pn = f.str_of(p.name)
+        if pn != "" { classes.push(pn) }
+        cur = p.parent
+        guard += 1
+    }
+    classes.reverse()
+    let cls = std.text.join(classes, ".")
+    let pkg = f.str_of(f.pkg)
+    if pkg != "" && cls != "" { "${pkg}.${cls}#${method}" }
+    else if cls != "" { "${cls}#${method}" }
+    else if pkg != "" { "${pkg}#${method}" }
+    else { method }
+}
+
+priv fn td_discover_java(f: File, src: [u8], extra_meta: [str]) -> Vec<TestItem> {
+    let meta = td_java_local_meta_anns(f, src)
+    for m in extra_meta { meta.push(m.clone()) }
+    let out: Vec<TestItem> = []
+    for i in 0..f.syms.len() {
+        let s = f.syms[i]
+        if (s.flags & S_LOCAL) != 0 { continue }
+        if s.kind != K_METHOD { continue }
+        let start = s.start.to_u64()
+        let at = s.at.to_u64()
+        let hi = if at <= src.len { at } else { src.len }
+        let lo = if start <= hi { td_java_header_start(src, start) } else { 0 }
+        if td_java_scan_anns(src, lo, hi, meta.view_of()) is .Some(kind) {
+            let name = f.str_of(s.name)
+            out.push(TestItem {
+                name,
+                qualified: td_java_qualified(f, i.to_u32()),
+                kind,
+                at: s.at,
+                end: s.end,
+                line: td_line(src, s.at),
+                lang: .Java,
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Python discovery (unittest.TestCase inheritance + custom pytest prefixes)
+// ---------------------------------------------------------------------------
+
+priv fn td_py_qualified(f: File, idx: u32) -> str {
+    let parts: Vec<str> = []
+    let cur = idx
+    let guard: u32 = 0
+    while cur != NONE && cur.to_u64() < f.syms.len() && guard < 32 {
+        let s = f.syms[cur.to_u64()]
+        let n = f.str_of(s.name)
+        if n != "" { parts.push(n) }
+        cur = s.parent
+        guard += 1
+    }
+    parts.reverse()
+    std.text.join(parts, "::")
+}
+
+priv fn td_py_is_testcase_subclass(f: File, s: Sym) -> bool {
+    let bases = f.bytes(s.ty)
+    td_contains_bytes(bases, b"TestCase")
+}
+
+priv fn td_discover_python(f: File, src: [u8], cfg: PyTestConfig) -> Vec<TestItem> {
+    let fn_pre = std.bytes.of_str(cfg.fn_prefix)
+    let cls_pre = std.bytes.of_str(cfg.cls_prefix)
+    let out: Vec<TestItem> = []
+    for i in 0..f.syms.len() {
+        let s = f.syms[i]
+        if (s.flags & S_LOCAL) != 0 { continue }
+        let nb = f.bytes(s.name)
+        if s.kind == K_FUNC || s.kind == K_METHOD {
+            let kind: Option<TestKind> =
+                if fn_pre.len() > 0 && td_starts_with_bytes(nb, fn_pre.view_of()) { .Some(.Test) }
+                else if td_starts_with_bytes(nb, b"bench_") || td_starts_with_bytes(nb, b"benchmark_") { .Some(.Benchmark) }
+                else { .None }
+            if kind is .Some(k) {
+                let name = std.text.from_utf8_lossy(nb)
+                out.push(TestItem {
+                    name,
+                    qualified: td_py_qualified(f, i.to_u32()),
+                    kind: k,
+                    at: s.at,
+                    end: s.end,
+                    line: td_line(src, s.at),
+                    lang: .Python,
+                })
+            }
+        } else if s.kind == K_CLASS {
+            let by_prefix = cls_pre.len() > 0 && td_cap_prefix(nb, cls_pre.view_of(), false)
+            if by_prefix || td_py_is_testcase_subclass(f, s) {
+                let name = std.text.from_utf8_lossy(nb)
+                out.push(TestItem {
+                    name,
+                    qualified: td_py_qualified(f, i.to_u32()),
+                    kind: .Suite,
+                    at: s.at,
+                    end: s.end,
+                    line: td_line(src, s.at),
+                    lang: .Python,
+                })
+            }
+        }
+    }
+    out
+}
