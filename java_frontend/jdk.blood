@@ -1,0 +1,187 @@
+/// Sessions against a real JDK, as `javac --release N` sees it.
+///
+/// A compiler that runs once calls `JavaSession.open`. One that stays opens a `Jdk` for each release, then every compilation
+/// with `JavaSession.open_with`, which only reads the `Jdk`, so that threads can share it, and hands what a compilation read
+/// back with `Jdk.keep` when no other uses it.
+namespace java_frontend
+
+/// One release of a JDK: where its classes are, and those read so far.
+pub struct Jdk { pub layer: langserve.JdkLayer }
+
+/// The JDK at `java_home` as `javac --release` shows release `release`; 0 is the JDK itself without that option. `add_modules`
+/// are those of `--add-modules`. The list of classes is kept in directory `cache`, unless that is "".
+pub fn Jdk.open(java_home: str, release: u32, add_modules: Vec<str> = [], cache: str = "") -> Result<Jdk, str> needs { std.sys.Fs } {
+    .Ok(Jdk { layer: langserve.JdkLayer.open(java_home, release.to_u64(), add_modules, cache, release != 0)? })
+}
+
+/// Reads classes ahead, by binary name (`java/util/List`).
+pub fn Jdk.preload(mut j: Jdk, names: Vec<str>) needs { std.sys.Fs } {
+    for n in names {
+        let i = j.layer.find(class_key_of(n)) ?? continue
+        if j.layer.kept(i) is .Some(_) { continue }
+        let c = j.layer.read(i)
+        j.layer.keep(i, c)
+    }
+}
+
+/// Keeps the classes that `s` read of `j` for the compilations to come.
+pub fn Jdk.keep(mut j: Jdk, s: JavaSession) { j.layer.keep_all(s.ws, s.read) }
+
+/// The binary names of the classes kept, for `Jdk.preload` in another process.
+pub fn Jdk.kept(j: Jdk) -> Vec<str> { j.layer.kept_names() }
+
+fn class_key_of(name: str) -> u64 {
+    let c = name.len()
+    while c > 0 && name.byte(c - 1) != '/' { c -= 1 }
+    let pkg = if c == 0 { "" } else { name[0..c - 1].clone().replace("/", ".") }
+    langserve.class_key(langserve.hash(std.bytes.of_str(pkg)), langserve.hash(std.bytes.of_str(name)[c..]))
+}
+
+/// Checks `units` with `classpath` and the JDK at `java_home`, as `javac --release RELEASE` would. The error says what is wrong
+/// with the JDK.
+pub fn JavaSession.open(units: Vec<JavaUnit>, classpath: Vec<str>, java_home: str, release: u32, cache: str = "") -> Result<JavaSession, str> needs { std.sys.Fs } {
+    let j = Jdk.open(java_home, release, [], cache)?
+    .Ok(JavaSession.open_with(j, units, classpath))
+}
+
+/// The same with a JDK that is open. Everything that the check needs is loaded then, so what follows is pure.
+pub fn JavaSession.open_with(j: Jdk, units: Vec<JavaUnit>, classpath: Vec<str>) -> JavaSession needs { std.sys.Fs } {
+    let ws = langserve.Workspace.for_java(j.layer, classpath, true)
+    let stored: Vec<JavaUnit> = Vec.with_capacity(units.len())
+    let ids: Vec<u32> = []
+    for u in units {
+        let _ = ws.put(u.path, u.source)
+        if ws.w.x.find(u.path) is .Some(id) { ids.push(id) }
+        stored.push(JavaUnit { path: u.path.clone(), source: u.source.clone() })
+    }
+    let read: Vec<(u64, u32)> = []
+    let _ = ws.load_classes(j.layer, ws.w.java_named(ids), mut read)
+    let left: Vec<u64> = []
+    let per: Vec<Vec<JavaDiag>> = []
+    for i in 0..units.len() { left.push(i); per.push([]) }
+    let round: u32 = 0
+    while left.len() > 0 {
+        round += 1
+        if round > 64 { ws.w.closed = true }
+        let (again, wants) = check_round(ws.w, units, left, mut per)
+        if again.len() == 0 { break }
+        // What is asked for and cannot be had is not asked for again.
+        let _ = ws.load_classes(j.layer, wants, mut read)
+        left = again
+    }
+    ws.w.closed = true
+    let found: Vec<JavaDiag> = []
+    for v in move per { for d in move v { found.push(d) } }
+    JavaSession { ws, units: stored, release: j.layer.release.to_u32(), found: .Some(found), read, rounds: round }
+}
+
+/// Checks the units `left` and puts what it finds in `per`. Those that rest on a class that is not loaded yet are for the next
+/// round, and what they want comes along. The next unit gets a new `Q`, since the answers of one rest on each other.
+priv fn check_round(w: langserve.World, units: Vec<JavaUnit>, left: Vec<u64>, mut per: Vec<Vec<JavaDiag>>) -> (Vec<u64>, Vec<langserve.Want>) { provide { langserve.Never } {
+    let again: Vec<u64> = []
+    let wants: Vec<langserve.Want> = []
+    let q = langserve.Q.new(w)
+    for i in left {
+        let id = w.x.find(units[i].path) ?? continue
+        let src = std.bytes.of_str(units[i].source)
+        let lines = langserve.LineIndex.build(src.view_of())
+        let doc = langserve.Doc.open(id, .Java, src.clone())
+        let ds = q.check(doc)
+        if q.want.len() > 0 {
+            again.push(i)
+            for n in q.want { wants.push(n.clone()) }
+            q = langserve.Q.new(w)
+            continue
+        }
+        let out: Vec<JavaDiag> = []
+        for d in ds { out.push(java_diag(units[i].path, src.view_of(), mut lines, d)) }
+        per[i] = out
+    }
+    (again, wants)
+} }
+
+/// Loads the class with this binary name (`java/util/Map`), a top-level one, though no unit named it.
+pub fn JavaSession.load(mut s: JavaSession, j: Jdk, name: str) -> Option<langserve.Ref> needs { std.sys.Fs } {
+    let k = class_key_of(name)
+    let _ = s.ws.load_classes(j.layer, [.Class(k)], mut s.read)
+    s.class(name)
+}
+
+/// The class with this binary name, `java/util/Map$$Entry`, when it is loaded.
+pub fn JavaSession.class(s: JavaSession, name: str) -> Option<langserve.Ref> {
+    let top = name[0..std.text.find(name, "$$") ?? name.len()].clone()
+    let k = class_key_of(top)
+    for r in s.ws.w.x.java_tops((k >> 32).to_u32(), (k & 0xffffffff).to_u32()) {
+        if top.len() == name.len() { return .Some(r) }
+        let e = s.ws.w.x.files[r.file.to_u64()]
+        let at = r.sym
+        let rest = name[top.len() + 1..].clone()
+        for part in std.text.split(rest, "$$") {
+            let h = langserve.hash(std.bytes.of_str(part))
+            let next = langserve.NONE
+            for i in 0..e.file.syms.len() { let y = e.file.syms[i]; if y.parent == at && y.h == h && (y.kind == langserve.K_CLASS || y.kind == langserve.K_INTERFACE || y.kind == langserve.K_ENUM) { next = i.to_u32(); break } }
+            if next == langserve.NONE { return .None }
+            at = next
+        }
+        return .Some(langserve.Ref { file: r.file, sym: at })
+    }
+    .None
+}
+
+pub enum JavaConst {
+    /// `int` and what is smaller; a `boolean` is 0 or 1.
+    Int(i32)
+    Long(i64)
+    /// The raw bits.
+    Float(u32)
+    Double(u64)
+    /// Modified UTF-8, as in a class file.
+    Text(Vec<u8>)
+}
+
+/// What the class file says of a class, or of a member of one, that is not in a source.
+pub struct JavaFact {
+    /// `langserve.JF_*` above the 16 access flags of the JVM (varargs, bridge and synthetic among them).
+    pub flags: u32
+    /// The erased descriptor; of a class its binary name.
+    pub descriptor: str
+    /// The erased exceptions of a method; of a class its superclass, unless it is `java/lang/Object`, and its interfaces.
+    pub names: Vec<str>
+    /// The value that javac puts in the place of a use.
+    pub constant: Option<JavaConst>
+}
+
+priv fn signed(n: u64) -> i64 { if n >> 63 == 0 { n.to_i64() } else { -(n ^ 0xffffffffffffffff).to_i64() - 1 } }
+
+priv fn java_fact(t: langserve.ClassFacts, f: langserve.ClassFact) -> JavaFact {
+    let n = f.number()
+    let constant: Option<JavaConst> = match f.konst {
+        0 => .None
+        's' => .Some(.Text(t.text_of(f).to_vec()))
+        'J' => .Some(.Long(signed(n)))
+        'D' => .Some(.Double(n))
+        'F' => .Some(.Float((n & 0xffffffff).to_u32()))
+        _ => .Some(.Int(signed(n).to_i32()))
+    }
+    JavaFact { flags: f.flags, descriptor: t.desc(f), names: t.names(f), constant }
+}
+
+/// None for what a source declares.
+pub fn JavaSession.fact(s: JavaSession, r: langserve.Ref) -> Option<JavaFact> {
+    let t = s.ws.w.class_facts.get_view(r.file) ?? return .None
+    .Some(java_fact(t, t.get(r.sym) ?? return .None))
+}
+
+/// The bridges and other synthetic methods of class `r`, by name.
+pub fn JavaSession.hidden(s: JavaSession, r: langserve.Ref) -> Vec<(str, JavaFact)> {
+    let out: Vec<(str, JavaFact)> = []
+    let t = s.ws.w.class_facts.get_view(r.file) ?? return out
+    for h in t.hidden_of(r.sym) { out.push((h.0.clone(), java_fact(t, h.1))) }
+    out
+}
+
+/// The components of record `r`, name and descriptor.
+pub fn JavaSession.components(s: JavaSession, r: langserve.Ref) -> Vec<(str, str)> {
+    let t = s.ws.w.class_facts.get_view(r.file) ?? return []
+    t.components(t.get(r.sym) ?? return [])
+}
