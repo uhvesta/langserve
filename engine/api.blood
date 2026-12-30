@@ -140,19 +140,34 @@ pub fn Workspace.put(mut ws: Workspace, path: str, text: str) -> bool { ws.put_b
 
 pub fn Workspace.put_bytes(mut ws: Workspace, path: str, move text: Vec<u8>, version: i64) -> bool {
     let lang = detect_text(base_of(path), text) ?? return false
+    let existing = ws.w.x.find(path)
     // What is on the disk, now shown in an editor, is nothing new.
-    if ws.w.x.find(path) is .Some(o) && !ws.header_only.contains(o) && ws.w.x.files[o.to_u64()].same_as(lang, text) {
+    if existing is .Some(o) && !ws.header_only.contains(o) && ws.w.x.files[o.to_u64()].same_as(lang, text) {
         ws.w.x.files[o.to_u64()].text = .Some(text)
         ws.w.x.files[o.to_u64()].version = version
         return true
     }
+    let body_only = false
+    if existing is .Some(o) && !ws.header_only.contains(o) && ws.w.x.files[o.to_u64()].file.size > 0 && ws.w.x.files[o.to_u64()].file.lang == lang && !(lang is .Python && ws.w.py_all) && !(lang is .Proto) {
+        if ws.w.x.files[o.to_u64()].text is .Some(old_src) {
+            if detect_body_only_edit(ws.w.x.files[o.to_u64()].file, old_src, text) is .Some(_) {
+                body_only = true
+            }
+        }
+    }
     let sc = Scratch.new()
     let f = parse(lang, text, false, mut sc)
-    let new_sig = file_sig_hash(f)
-    let same = false
-    let cutoff = false
+    let new_sig = if body_only && existing is .Some(o) {
+        ws.sig_hashes.lookup(o) ?? file_sig_hash(f)
+    } else {
+        file_sig_hash(f)
+    }
+    let same = body_only
+    let cutoff = body_only
     if ws.track {
-        if ws.w.x.find(path) is .Some(o) && ws.w.x.files[o.to_u64()].file.size > 0 && ws.w.x.files[o.to_u64()].file.lang == lang {
+        if body_only && existing is .Some(o) {
+            let _ = ws.known.remove(o)
+        } else if existing is .Some(o) && ws.w.x.files[o.to_u64()].file.size > 0 && ws.w.x.files[o.to_u64()].file.lang == lang {
             let old_sig = ws.sig_hashes.lookup(o) ?? file_sig_hash(ws.w.x.files[o.to_u64()].file)
             if old_sig == new_sig && !(lang is .Python && ws.w.py_all) && !(lang is .Proto) {
                 same = true
@@ -170,16 +185,38 @@ pub fn Workspace.put_bytes(mut ws: Workspace, path: str, move text: Vec<u8>, ver
     // Where every type is asked for, bodies tell results.
     if ws.track && !cutoff && lang is .Python && ws.w.py_all {
         ws.note(bodies_of(f))
-        if ws.w.x.find(path) is .Some(o) { let ns = bodies_of(ws.w.x.files[o.to_u64()].file); ws.note(ns) }
+        if existing is .Some(o) { let ns = bodies_of(ws.w.x.files[o.to_u64()].file); ws.note(ns) }
     }
-    if lang is .Python { if ws.w.x.find(path) is .None { ws.py_anew() }; ws.w.py_stale() }
-    let id = ws.w.x.put(path, move f, false, .Some(text), version, 0)
+    if lang is .Python { if existing is .None { ws.py_anew() }; ws.w.py_stale() }
+    let id = if existing is .Some(o) && !ws.w.x.files[o.to_u64()].external {
+        let idx = o.to_u64()
+        let ch = std.hash.wyhash(text, 0x9e3779b97f4a7c15)
+        ws.w.x.files[idx].text = .Some(text)
+        ws.w.x.files[idx].version = version
+        ws.w.x.files[idx].key = 0
+        ws.w.x.files[idx].content_hash = ch
+        ws.w.x.patch_file(o, move f)
+        o
+    } else {
+        ws.w.x.put(path, move f, false, .Some(text), version, 0)
+    }
     let _ = ws.header_only.remove(id)
     ws.sig_hashes.insert(id, new_sig)
     if lang is .Rust { if !same { ws.w.made.era += 1 }; ws.rust_unmake(id) }
     ws.stirred(if same { id } else { NONE })
     if !same && (lang is .Java) { ws.w.unlink() }
     true
+}
+
+/// Returns the sorted file IDs in this workspace affected by an edit to `file_id` from
+/// `old_file` to `new_file`, using `diff_exported_names` + `DepGraph` (128-bit Bloom pre-filter
+/// backed by exact `uses`/`feeds` confirmation).
+pub fn Workspace.affected_by_edit(ws: Workspace, file_id: u32, old_file: File, new_file: File) -> Vec<u32> {
+    let changed_names = diff_exported_names(old_file, new_file)
+    let files: Vec<File> = Vec.with_capacity(ws.w.x.files.len())
+    for e in ws.w.x.files { files.push(e.file.clone()) }
+    let g = DepGraph.build(files.view_of())
+    g.affected_files(file_id, changed_names.view_of(), files.view_of())
 }
 
 /// Drops the items of calls that file `f` has no more.
@@ -1880,6 +1917,51 @@ priv fn Workspace.link_java(mut ws: Workspace, bell: Option<view Bell>) needs { 
     }
 }
 
+/// Preloads direct external Java classes referenced by `f.imports` (and `java.lang` types
+/// referenced in `f.uses`) for all Java files in `todo` in a single parallel batch before
+/// checking starts, avoiding repeated demand-loading rounds and re-checked files.
+priv fn Workspace.preload_java_imports(mut ws: Workspace, todo: Vec<Todo>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if ws.w.closed || !ws.w.jars_known { return }
+    let wants: Vec<Want> = []
+    let seen: Set<u64> = Set.new()
+    for t in todo {
+        let f = ws.w.x.files[t.file.to_u64()].file
+        if !(f.lang is .Java) { continue }
+        for m in f.imports {
+            if m.flags & I_STATIC != 0 {
+                let p = f.bytes(m.path)
+                let dot = p.len
+                while dot > 0 && p[dot - 1] != '.' { dot -= 1 }
+                if dot > 1 {
+                    let ph = hash(p[0..dot - 1])
+                    let nh = hash(p[dot..])
+                    let k = class_key(ph, nh)
+                    if !seen.contains(k) && ws.w.jar_classes.contains(k) && !ws.w.tried.contains(.Class(k)) && ws.w.x.java_tops(ph, nh).is_empty() {
+                        seen.insert(k)
+                        wants.push(.Class(k))
+                    }
+                }
+            } else if m.flags & I_STAR == 0 {
+                let ph = hash(f.bytes(m.path))
+                let nh = hash(f.bytes(m.name))
+                let k = class_key(ph, nh)
+                if !seen.contains(k) && ws.w.jar_classes.contains(k) && !ws.w.tried.contains(.Class(k)) && ws.w.x.java_tops(ph, nh).is_empty() {
+                    seen.insert(k)
+                    wants.push(.Class(k))
+                }
+            }
+        }
+        for h in f.uses {
+            let k = class_key(JAVA_LANG, h)
+            if !seen.contains(k) && ws.w.jar_classes.contains(k) && !ws.w.tried.contains(.Class(k)) && ws.w.x.java_tops(JAVA_LANG, h).is_empty() {
+                seen.insert(k)
+                wants.push(.Class(k))
+            }
+        }
+    }
+    if !wants.is_empty() { ws.load_all(wants, bell) }
+}
+
 /// The text of an indexed file: an open buffer's, else the disk's.
 pub fn Workspace.text(ws: Workspace, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if ws.w.x.find(path) is .Some(f) && ws.w.x.files[f.to_u64()].text is .Some(t) { return .Some(t.clone()) }
@@ -1940,7 +2022,19 @@ pub fn Workspace.refresh(mut ws: Workspace, path: str) needs { std.sys.Fs } {
         }
     }
     let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-    let id = ws.w.x.put(path, move f, ext, .None, if st is .Some(t) { stamp_of(t) } else { 1 }, std.hash.wyhash(b, lang.id().to_u64()))
+    let stamp = if st is .Some(t) { stamp_of(t) } else { 1 }
+    let fkey = std.hash.wyhash(b, lang.id().to_u64())
+    let id = if old != NONE && ws.w.x.files[old.to_u64()].external == ext {
+        let idx = old.to_u64()
+        ws.w.x.files[idx].text = .None
+        ws.w.x.files[idx].version = stamp
+        ws.w.x.files[idx].key = fkey
+        ws.w.x.files[idx].content_hash = fkey
+        ws.w.x.patch_file(old, move f)
+        old
+    } else {
+        ws.w.x.put(path, move f, ext, .None, stamp, fkey)
+    }
     ws.sig_hashes.insert(id, new_sig)
     if cutoff {
         ws.stirred(id)
@@ -2257,7 +2351,11 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         if ws.w.x.files[f.to_u64()].file.lang is .Java { java = true }
     } }
     // For a few files it is cheaper to work out the supertypes they need.
-    if java && (ws.w.linked > 0 || paths.len() > 8) { ws.link_java(bell); ws.bloom_java() }
+    if java && (ws.w.linked > 0 || paths.len() > 8) {
+        ws.link_java(bell)
+        ws.bloom_java()
+        ws.preload_java_imports(todo, bell)
+    }
     let ids: Vec<u32> = []
     for t in todo { ids.push(t.file) }
     let raw: Vec<u32> = []
