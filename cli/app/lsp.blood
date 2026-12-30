@@ -98,6 +98,14 @@ pub struct Server {
     pub build_refresh: BuildRefreshState = .Idle
     /// Last invalid `diffBase` value we warned the editor about, to avoid spamming on every keystroke.
     last_bad_diff_base: str = ""
+    /// All resolved workspace roots from `initialize` (`workspaceFolders` / `rootUri` / `rootPath`).
+    pub roots: Vec<str> = []
+    /// When true (set by `serve_lsp`), test/bench/debug commands queue `TestJob`s for background execution.
+    pub async_tests: bool = false
+    /// Queued background test/bench/debug jobs to be dispatched by `serve_lsp`.
+    pub test_jobs: Vec<TestJob> = []
+    /// Cancelled LSP request IDs recorded on `$/cancelRequest` for `serve_lsp`'s `TestCancelRegistry`.
+    pub cancel_ids: Vec<str> = []
 }
 
 pub fn Server.new(root: str, mode: langserve.Mode) -> Server {
@@ -392,16 +400,20 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
         "textDocument/signatureHelp" => s.signature_help(id, p)
         "textDocument/prepareRename" => {
             let r = "null"
-            if s.where_at(p) is .Some(w) && s.markdown_at(w.0) is .Some(f) {
-                let at = w.1
-                if s.t.ws.settle({ q => q.md_renames(f, at) }) is .Some(m) { let src = s.t.ws.text(w.0) ?? []; r = s.span(src, Lines.new(src), m.0, m.1) }
-            } else if s.where_at(p) is .Some(w) && s.t.ws.uses_here(w.0, w.1).len() > 0 {
-                let src = s.t.ws.text(w.0) ?? []
-                let a = w.1.to_u64()
-                while a > 0 && langserve.ident_byte(src[a - 1]) { a -= 1 }
-                let b = w.1.to_u64()
-                while b < src.len() && langserve.ident_byte(src[b]) { b += 1 }
-                r = s.span(src, Lines.new(src), a.to_u32(), b.to_u32())
+            if s.where_at(p) is .Some(w) {
+                if s.t.ws.symbol_at(w.0, w.1) is .Some(sym_ref) && !can_rename_target(s.t.ws.w, sym_ref) {
+                    // External/library symbol cannot be renamed.
+                } else if s.markdown_at(w.0) is .Some(f) {
+                    let at = w.1
+                    if s.t.ws.settle({ q => q.md_renames(f, at) }) is .Some(m) { let src = s.t.ws.text(w.0) ?? []; r = s.span(src, Lines.new(src), m.0, m.1) }
+                } else if s.t.ws.uses_here(w.0, w.1).len() > 0 {
+                    let src = s.t.ws.text(w.0) ?? []
+                    let a = w.1.to_u64()
+                    while a > 0 && langserve.ident_byte(src[a - 1]) { a -= 1 }
+                    let b = w.1.to_u64()
+                    while b < src.len() && langserve.ident_byte(src[b]) { b += 1 }
+                    r = s.span(src, Lines.new(src), a.to_u32(), b.to_u32())
+                }
             }
             s.reply(id, r)
         }
@@ -512,16 +524,33 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
                     langserve.found_lang(full_path) ?? .Go
                 }
                 let build_kind = detect_build_kind(s.t.ws.manifests, lang)
-                let cwd = pick_test_cwd(lang, full_path, s.t.ws.root, s.t.ws.manifests)
+                let has_wrapper = has_build_wrapper(s.t.ws.root, build_kind)
+                let bazel_target = if build_kind == "bazel" { resolve_bazel_target(full_path, s.t.ws.root) } else { "" }
+                let crate_name = if lang is .Rust { rust_crate_for_file(full_path, s.t.ws.root, s.t.ws.manifests) } else { "" }
+                let cwd = if lang is .Java && build_kind != "bazel" && has_wrapper {
+                    s.t.ws.root.clone()
+                } else {
+                    pick_test_cwd(lang, full_path, s.t.ws.root, s.t.ws.manifests)
+                }
                 let venv_py = jstr(a, "venv_python")
                 if venv_py == "" && lang is .Python { venv_py = find_workspace_venv(s.t.ws.root) }
                 let progress_lbl = if is_bench { "Benchmarking $test_name" } else { "Running $test_name" }
                 s.progress_begin("langserve/test", progress_lbl)
-                let argv = plan_test_command(lang, full_path, test_name, is_bench, cwd, build_kind, venv_py)
-                let (ok_r, out_r) = run_test_command(argv, cwd)
-                s.progress_end("langserve/test", if ok_r { "$test_name passed" } else { "$test_name failed" })
-                let cmd_s = std.text.join(argv, " ")
-                s.reply(id, "{\"ok\":$ok_r,\"command\":${std.json.encode(cmd_s)},\"output\":${std.json.encode(out_r)}}")
+                let argv = plan_test_command(lang, full_path, test_name, is_bench, cwd, build_kind, venv_py, crate_name, s.t.ws.manifests, bazel_target, has_wrapper)
+                if s.async_tests {
+                    s.test_jobs.push(TestJob {
+                        id: id.clone(),
+                        id_key: lsp_id_key(id),
+                        title: progress_lbl,
+                        argv,
+                        cwd,
+                    })
+                } else {
+                    let (ok_r, out_r) = run_test_command(argv, cwd)
+                    s.progress_end("langserve/test", if ok_r { "$test_name passed" } else { "$test_name failed" })
+                    let cmd_s = std.text.join(argv, " ")
+                    s.reply(id, "{\"ok\":$ok_r,\"passed\":$ok_r,\"command\":${std.json.encode(cmd_s)},\"output\":${std.json.encode(out_r)}}")
+                }
             }
             else if c == "langserve.debugTest" {
                 let args = jlist(p, "arguments")
@@ -546,10 +575,23 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
                 let attach = jbool(a, "attach")
                 s.progress_begin("langserve/test", "Debugging $test_name")
                 let plan = plan_debug_test(lang, full_path, test_name, cwd, build_kind, venv_py, attach)
-                let (ok_r, out_r) = run_debug_test(plan, cwd)
-                s.progress_end("langserve/test", if ok_r { "Debug $test_name passed" } else { "Debug $test_name failed" })
-                let cmd_s = std.text.join(plan.argv, " ")
-                s.reply(id, "{\"ok\":$ok_r,\"passed\":$ok_r,\"debug\":true,\"tool\":${std.json.encode(plan.tool)},\"command\":${std.json.encode(cmd_s)},\"summary\":${std.json.encode(plan.summary)},\"output\":${std.json.encode(out_r)}}")
+                if s.async_tests {
+                    s.test_jobs.push(TestJob {
+                        id: id.clone(),
+                        id_key: lsp_id_key(id),
+                        title: "Debugging $test_name",
+                        argv: plan.argv,
+                        cwd,
+                        is_debug: true,
+                        tool_name: plan.tool,
+                        summary: plan.summary,
+                    })
+                } else {
+                    let (ok_r, out_r) = run_debug_test(plan, cwd)
+                    s.progress_end("langserve/test", if ok_r { "Debug $test_name passed" } else { "Debug $test_name failed" })
+                    let cmd_s = std.text.join(plan.argv, " ")
+                    s.reply(id, "{\"ok\":$ok_r,\"passed\":$ok_r,\"debug\":true,\"tool\":${std.json.encode(plan.tool)},\"command\":${std.json.encode(cmd_s)},\"summary\":${std.json.encode(plan.summary)},\"output\":${std.json.encode(out_r)}}")
+                }
             }
             else { s.refuse(id, -32602, "unknown command '$c'") }
         }
@@ -578,12 +620,13 @@ fn Server.call_item(s: Server, r: langserve.Ref) -> str needs { std.sys.Fs, std.
 }
 
 fn Server.initialize(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
-    let root = ""
-    let folders = jlist(p, "workspaceFolders")
-    if folders.len() > 0 { root = path_of(jstr(folders[0], "uri")) }
-    if root == "" { root = path_of(jstr(p, "rootUri")) }
-    if root == "" { root = jstr(p, "rootPath") }
-    if root == "" { root = s.fallback.clone() }
+    let all_roots = extract_workspace_roots(p, s.fallback)
+    let root = if !all_roots.is_empty() { all_roots[0].clone() } else { s.fallback.clone() }
+    let resolved_roots: Vec<str> = []
+    for r0 in all_roots {
+        resolved_roots.push(std.sys.Fs.resolve(r0) ?? r0.clone())
+    }
+    s.roots = resolved_roots
     let real = std.sys.Fs.resolve(root) ?? root
     while root.len() > 1 && root.ends_with("/") { root = root[0..root.len() - 1].clone() }
     s.linked = if real == root { "" } else { root.clone() }
@@ -805,8 +848,27 @@ pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) ->
         for r in found { if r.0 == p { still = true } }
         if !still { s.shown.remove(p); s.publish(p, none) }
     }
+    let diff_opt: Option<langserve.Diff> = .None
+    if !found.is_empty() && s.t.conf.diff_base != "" {
+        let base_ref = s.t.conf.diff_base.clone()
+        match adapters.against(s.t.ws.root, base_ref) {
+            .Ok(g) => {
+                s.last_bad_diff_base = ""
+                let noise = s.t.conf.noise
+                let ask = langserve.DiffAsk { hints: noise is .All, full: false, reach: false, breaks: noise.includes_breaks(), fails: noise.includes_fails(), unused: noise.includes_dead(), steps: 1, dead: s.t.conf.dead.clone() }
+                diff_opt = .Some(s.t.ws.diff(g.base, g.moved, ask))
+            }
+            .Err(err) => {
+                s.warn_bad_diff_base(base_ref, err)
+            }
+        }
+    }
     for r in found {
-        let ds = filter_diags_by_noise(r.1, s.t.conf.noise)
+        let ds = if diff_opt is .Some(d) {
+            diff_diags_for_file(d, r.0, s.t.conf.noise, s.t.ws.text(r.0) ?? [])
+        } else {
+            filter_diags_by_noise(r.1, s.t.conf.noise)
+        }
         if ds.is_empty() && !s.shown.contains(r.0) { continue }
         if ds.is_empty() { s.shown.remove(r.0) } else { let _ = s.shown.insert(r.0.clone()) }
         s.publish(r.0, ds)
@@ -845,10 +907,14 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
         "initialized" => {
             s.notify("window/logMessage", "{\"type\":3,\"message\":${std.json.encode(s.t.status())}}")
             // Files that change behind the editor's back.
-            s.out.push("{\"jsonrpc\":\"2.0\",\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"watch\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.{go,java,py,pyi,rs,bzl,scl,bazel,star,toml,mod,xml,gradle,kts,yaml,yml,tpl,json,jsonc,sh,bash,bats,tf,tfvars,hcl,md,markdown}\"},{\"globPattern\":\"**/{BUILD,WORKSPACE,go.work}\"}]}}]}}")
+            s.out.push("{\"jsonrpc\":\"2.0\",\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"watch\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":${std.json.encode(WATCH_GLOB_SOURCES)}},{\"globPattern\":${std.json.encode(WATCH_GLOB_MANIFESTS)}}]}}]}}")
             if s.mode is .Auto && has_build_manifest(s.t.ws.manifests) {
                 s.begin_build_refresh()
             }
+        }
+        "$/cancelRequest" => {
+            let key = lsp_id_key(jget(p, "id"))
+            if key != "" { s.cancel_ids.push(key) }
         }
         "textDocument/didOpen" => {
             let raw_bytes: Vec<u8> = std.bytes.of_str(jstr(p, "textDocument.text"))
@@ -892,47 +958,69 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
             if s.t.conf.background { s.queue.push(path) }
             s.affected()
         }
-        "textDocument/didSave" => { s.affected(); if s.mode is .Build || s.mode is .Auto || s.mode is .Redundant { s.want_build = true } }
+        "textDocument/didSave" => {
+            if langserve.base_of(path) == "langserve.toml" {
+                s.reload_project_config()
+            }
+            s.affected()
+            if s.mode is .Build || s.mode is .Auto || s.mode is .Redundant { s.want_build = true }
+        }
         "workspace/didChangeConfiguration" => {
             s.apply_config(p)
         }
         "workspace/didChangeWatchedFiles" => {
             let builds = false
+            let indexed_paths: Vec<str> = []
+            for fi in s.t.ws.w.x.files {
+                if !fi.external && fi.path != "" { indexed_paths.push(fi.path.clone()) }
+            }
             for c in jlist(p, "changes") {
                 let f = s.path_in(jstr(c, "uri"))
-                if s.open.contains(f) { continue }
                 let b = langserve.base_of(f)
-                if langserve.is_manifest(b) || b == "MODULE.bazel" || b == "WORKSPACE" || b == "WORKSPACE.bazel" || b == "langserve.toml" { builds = true }
+                if s.open.contains(f) && b != "langserve.toml" { continue }
+                if is_watched_manifest_name(b) { builds = true }
+                let change_type = jnum(c, "type") ?? 0
+                if change_type == 3 && s.t.ws.w.x.find(f) is .None {
+                    for p_del in paths_under_dir(indexed_paths, f) {
+                        if is_watched_manifest_name(langserve.base_of(p_del)) { builds = true }
+                        s.t.ws.refresh(p_del)
+                    }
+                }
                 s.t.ws.refresh(f)
             }
             if builds {
-                let perf = s.t.conf.performance.clone()
-                let noise = s.t.conf.noise.clone()
-                let diff_base = s.t.conf.diff_base.clone()
-                s.t.conf = adapters.read_config(s.t.ws.root)
-                if s.fixed { s.t.conf.performance = perf }
-                if s.fixed_noise { s.t.conf.noise = noise }
-                if s.fixed_diff_base { s.t.conf.diff_base = diff_base }
-                if s.hints is .Some(h) { s.t.conf.error_hints = h }
-                if s.type_hints is .Some(b) { s.t.conf.type_hints = b }
-                if s.param_hints is .Some(b) { s.t.conf.param_hints = b }
-                if s.closure_hints is .Some(b) { s.t.conf.closure_hints = b }
-                if s.chain_hints is .Some(b) { s.t.conf.chain_hints = b }
-                s.renew_hints()
-                s.t.ws.w.perf = langserve.Perf.parse(s.t.conf.performance) ?? .Balanced
-                for e in s.t.conf.errors.clone() { s.notify("window/showMessage", "{\"type\":2,\"message\":${std.json.encode(e)}}") }
-                if !(s.t.ws.w.perf is .Instant) { s.t.ws.ahead = langserve.Ahead {} }
-                s.t.ws.w.schemas = schema_globs(s.t.ws.root, s.t.conf)
-                let _ = s.t.ws.sync()
-                s.t.ws.rescan()
-                if s.mode is .Build || s.mode is .Auto || s.mode is .Redundant { s.want_build = true }
-                for o in s.open.items_view() { s.dirty.insert(o.clone()) }
-                s.requeue()
+                s.reload_project_config()
             }
             s.affected()
         }
         _ => ()
     }
+}
+
+/// Reloads `langserve.toml` and build manifests while preserving CLI/editor overrides.
+fn Server.reload_project_config(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let perf = s.t.conf.performance.clone()
+    let noise = s.t.conf.noise.clone()
+    let diff_base = s.t.conf.diff_base.clone()
+    s.t.conf = adapters.read_config(s.t.ws.root)
+    if s.fixed { s.t.conf.performance = perf }
+    if s.fixed_noise { s.t.conf.noise = noise }
+    if s.fixed_diff_base { s.t.conf.diff_base = diff_base }
+    if s.hints is .Some(h) { s.t.conf.error_hints = h }
+    if s.type_hints is .Some(b) { s.t.conf.type_hints = b }
+    if s.param_hints is .Some(b) { s.t.conf.param_hints = b }
+    if s.closure_hints is .Some(b) { s.t.conf.closure_hints = b }
+    if s.chain_hints is .Some(b) { s.t.conf.chain_hints = b }
+    s.renew_hints()
+    s.t.ws.w.perf = langserve.Perf.parse(s.t.conf.performance) ?? .Balanced
+    for e in s.t.conf.errors.clone() { s.notify("window/showMessage", "{\"type\":2,\"message\":${std.json.encode(e)}}") }
+    if !(s.t.ws.w.perf is .Instant) { s.t.ws.ahead = langserve.Ahead {} }
+    s.t.ws.w.schemas = schema_globs(s.t.ws.root, s.t.conf)
+    let _ = s.t.ws.sync()
+    s.t.ws.rescan()
+    if s.mode is .Build || s.mode is .Auto || s.mode is .Redundant { s.want_build = true }
+    for o in s.open.items_view() { s.dirty.insert(o.clone()) }
+    s.requeue()
 }
 
 /// Pure state cleanup for `textDocument/didClose`: removes `path` from open/recent/dirty/shown/line_indices
@@ -1164,7 +1252,7 @@ fn Server.code_lens(mut s: Server, id: std.json.Value, p: std.json.Value) needs 
     let path = s.path_in(jstr(p, "textDocument.uri"))
     let f = s.t.ws.w.x.find(path) ?? { s.reply(id, "[]"); return }
     let src = s.t.ws.text(path) ?? []
-    s.reply(id, code_lenses_json(s.t.ws.w.x.files[f.to_u64()].file, src, path, s.uri_out(path)))
+    s.reply(id, code_lenses_json(s.t.ws.w.x.files[f.to_u64()].file, src, path, s.uri_out(path), s.t.ws.root))
 }
 
 fn Server.document_symbols(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Fs } {
@@ -1353,10 +1441,24 @@ fn Server.rename_changes_json(s: Server, edits: Vec<RenameEdit>) -> str needs { 
 
 fn Server.rename(mut s: Server, id: std.json.Value, p: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let to = jstr(p, "newName")
-    if to == "" { s.refuse(id, -32602, "the new name is empty"); return }
-    for c in std.bytes.of_str(to) { if !langserve.ident_byte(c) { s.refuse(id, -32602, "'$to' is not a name"); return } }
     let w = s.where_at(p) ?? { s.refuse(id, -32602, "nothing to rename here"); return }
-    if s.t.ws.symbol_at(w.0, w.1) is .Some(r) && s.t.ws.w.x.files[r.file.to_u64()].external { s.refuse(id, -32602, "it is declared outside the workspace"); return }
+    let sym_opt = s.t.ws.symbol_at(w.0, w.1)
+    if sym_opt is .Some(sym_ref) && !can_rename_target(s.t.ws.w, sym_ref) { s.refuse(id, -32602, "cannot rename library symbol"); return }
+    let lang = if s.t.ws.w.x.find(w.0) is .Some(fid) { s.t.ws.w.x.files[fid.to_u64()].file.lang } else { langserve.Lang.Go }
+    let existing_in_scope: Vec<str> = []
+    if sym_opt is .Some(sym_ref) && sym_ref.file.to_u64() < s.t.ws.w.x.files.len() {
+        let ef = s.t.ws.w.x.files[sym_ref.file.to_u64()].file
+        if sym_ref.sym.to_u64() < ef.syms.len() {
+            let target_parent = ef.syms[sym_ref.sym.to_u64()].parent
+            for i in 0..ef.syms.len() {
+                if i.to_u32() != sym_ref.sym && ef.syms[i].parent == target_parent {
+                    let nm = ef.sym_name(i.to_u32())
+                    if nm != "" { existing_in_scope.push(nm) }
+                }
+            }
+        }
+    }
+    if validate_rename_name(lang, to, existing_in_scope) is .Some(msg) { s.refuse(id, -32602, msg); return }
     // What is generated would have to be made anew.
     if s.t.ws.symbol_at(w.0, w.1) is .Some(r) && s.t.ws.settle({ q => q.pb_root(r) }) is .Some(p) {
         if p != r { s.refuse(id, -32602, "it is generated from ${s.t.short(s.t.ws.w.x.path(p.file))}: change it there and generate the code again"); return }
@@ -1510,6 +1612,9 @@ pub fn take_frames(mut b: Vec<u8>, mut out: Vec<str>) -> bool {
 pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", noise: str = "", diff_base: str = "") -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let ch: std.sync.Channel<adapters.News> = std.sync.Channel.new(0)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let test_jobs_ch: std.sync.Channel<TestJob> = std.sync.Channel.new(0)
+    let test_done_ch: std.sync.Channel<TestDone> = std.sync.Channel.new(0)
+    let cancels = TestCancelRegistry.new()
     let bell = langserve.Bell.new()
     let manner: std.sync.Mutex<Option<Manner>> = std.sync.Mutex.new(.None)
     let vars = std.sys.Env.snapshot()
@@ -1551,16 +1656,53 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                 }
             }
         }
+        let test_worker = fork {
+            provide { std.sys.Env.Fixed(vars.clone()) } {
+                loop {
+                    let r = try test_jobs_ch.recv()
+                    if move r is .Ok(job) {
+                        let argv_copy = job.argv.clone()
+                        let done = run_test_job_cancelable(job, cancels)
+                        if !done.cancelled && !done.is_debug {
+                            if detect_zero_tests(argv_copy, done.ok, done.output) is .Some(reason) {
+                                if done.output != "" && !done.output.ends_with("\n") { done.output.push("\n") }
+                                done.output.push(reason)
+                                done.ok = false
+                            }
+                        }
+                        let _ = test_done_ch.send(done)
+                        let _ = ch.send(.Opened)
+                    } else { break }
+                }
+            }
+        }
         let s = Server.new(root, mode)
         s.program = program
         s.perf = perf.clone()
         s.noise_cli = noise.clone()
         s.diff_base_cli = diff_base.clone()
+        s.async_tests = true
         let building = false
         // What came in while the project was read, first one first.
         let later: Vec<str> = []
         let next: u64 = 0
         loop {
+            // Drain completed background test/benchmark/debug runs immediately.
+            loop {
+                let td = test_done_ch.try_recv()
+                if move td is .Ok(done) {
+                    let end_msg = if done.cancelled {
+                        "Cancelled"
+                    } else if done.ok {
+                        "Passed"
+                    } else {
+                        "Failed"
+                    }
+                    s.progress_end("langserve/test", end_msg)
+                    s.out.push(format_test_reply(done))
+                    flush(mut s)
+                } else { break }
+            }
             // Answer everything that is waiting before spending time on diagnostics.
             let m: Option<adapters.News> = .None
             if next < later.len() { m = .Some(.In(later[next].clone())); next += 1 } else {
@@ -1599,6 +1741,14 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                         let v: Option<std.json.Value> = try std.json.Value.parse(text)
                         if v is .Some(j) {
                             s.handle(j)
+                            if !s.cancel_ids.is_empty() {
+                                let cids = std.mem.replace<Vec<str>>(mut s.cancel_ids, [])
+                                for cid in move cids { cancels.cancel(cid) }
+                            }
+                            if !s.test_jobs.is_empty() {
+                                let tjobs = std.mem.replace<Vec<TestJob>>(mut s.test_jobs, [])
+                                for tj in move tjobs { let _ = test_jobs_ch.send(tj) }
+                            }
                             flush(mut s)
                             // `initialize` is answered before the workspace is read.
                             if s.pending {
@@ -1634,14 +1784,20 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
             flush(mut s)
             if s.exit { break }
         }
+        // Kill any in-flight external build/test tool processes before exiting.
+        let _ = adapters.kill_active_tools()
         // Ending without `shutdown` is an error by the protocol. The reader may be blocked on
         // stdin, so the process ends here.
         std.sys.Process.exit(if s.down { 0 } else { 1 })
         let _ = std.tasks.Task.join(move reader)
         let _ = std.tasks.Task.join(move builder)
+        let _ = std.tasks.Task.join(move test_worker)
     }
     std.sync.Channel.release(move ch)
     std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move test_jobs_ch)
+    std.sync.Channel.release(move test_done_ch)
+    TestCancelRegistry.close(move cancels)
     langserve.Bell.close(move bell)
     let _ = std.sync.Mutex.into_inner(move manner)
     code

@@ -99,10 +99,11 @@ pub fn find_file_tests(f: langserve.File, src: [u8], path: str = "", root: str =
         match f.lang {
             .Go => {
                 if y.kind != langserve.K_FUNC { continue }
-                if n.starts_with("Benchmark") && n.len() > 9 {
+                let (is_t, is_b) = is_valid_go_test_sig(src, y.at, y.end, n)
+                if is_b {
                     let (line, _) = ls.at(y.at)
                     out.push(TestItem { name: n, line, at: y.at, end: y.end, is_bench: true, kind: "bench" })
-                } else if (n.starts_with("Test") || n.starts_with("Fuzz")) && n.len() > 4 {
+                } else if is_t {
                     let (line, _) = ls.at(y.at)
                     out.push(TestItem { name: n, line, at: y.at, end: y.end, is_bench: false, kind: "test" })
                 }
@@ -110,8 +111,7 @@ pub fn find_file_tests(f: langserve.File, src: [u8], path: str = "", root: str =
             .Rust => {
                 if y.kind != langserve.K_FUNC { continue }
                 let attrs = attrs_before(src, y.start, y.at)
-                let is_b = attrs.contains("#[bench]") || attrs.contains("::bench]") || attrs.contains("::bench(")
-                let is_t = !is_b && (attrs.contains("#[test]") || attrs.contains("::test]") || attrs.contains("::test("))
+                let (is_t, is_b) = is_rust_test_attr(attrs)
                 if is_b || is_t {
                     let mods_rev: Vec<str> = []
                     let cur = y.parent
@@ -248,14 +248,20 @@ priv fn maven_test_filter(name: str) -> str {
 }
 
 /// Pure test/benchmark command planner across Go, Rust, Java (Maven/Gradle), Python (native/venv), and Bazel.
-pub fn plan_test_command(lang: langserve.Lang, path: str, test_name: str, is_bench: bool, root: str, build_kind: str, venv_python: str, crate_name: str = "") -> Vec<str> {
+pub fn plan_test_command(lang: langserve.Lang, path: str, test_name: str, is_bench: bool, root: str, build_kind: str, venv_python: str, crate_name: str = "", manifests: Vec<str> = [], bazel_target: str = "", has_wrapper: bool = true) -> Vec<str> {
     let rel = rel_path(path, root)
     let dir = langserve.dir_of(rel)
     if dir == "." { dir = "" }
 
     if build_kind == "bazel" {
-        let pkg = if dir == "" { "//..." } else { "//$dir/..." }
-        return ["bazel", "test", pkg, "--test_filter=$test_name"]
+        let target = if bazel_target != "" {
+            bazel_target.clone()
+        } else if dir == "" {
+            "//..."
+        } else {
+            "//$dir/..."
+        }
+        return plan_bazel_test_cmd(target, lang, test_name, is_bench)
     }
 
     match lang {
@@ -289,6 +295,9 @@ pub fn plan_test_command(lang: langserve.Lang, path: str, test_name: str, is_ben
             cmd
         }
         .Java => {
+            if !manifests.is_empty() || !has_wrapper {
+                return plan_java_test_cmd(path, test_name, is_bench, root, build_kind, manifests, has_wrapper, maven_test_filter(test_name))
+            }
             if build_kind == "gradle" {
                 if is_bench {
                     ["./gradlew", "jmh", "--tests", test_name.clone()]
@@ -357,7 +366,8 @@ priv fn is_ancestor_dir(dir: str, path: str) -> bool {
 }
 
 /// Finds the longest manifest directory among `manifests` whose basename is in `names` and that is an ancestor of `path`.
-priv fn nearest_manifest_dir(path: str, manifests: Vec<str>, names: [str]) -> str {
+/// Returns `root` as fallback if no matching manifest is found.
+pub fn nearest_manifest_dir(path: str, root: str, manifests: Vec<str>, names: [str]) -> str {
     let best = ""
     for m in manifests {
         let b = langserve.base_of(m)
@@ -367,42 +377,70 @@ priv fn nearest_manifest_dir(path: str, manifests: Vec<str>, names: [str]) -> st
         }
         if !matched { continue }
         let d = langserve.dir_of(m)
+        if d == "" || d == "." { continue }
         if is_ancestor_dir(d, path) && d.len() > best.len() {
             best = d
         }
     }
-    best
+    if best != "" { best } else { root.clone() }
 }
 
 /// Computes the working directory for running tests in multi-module workspaces (Pure).
 pub fn test_cwd(lang: langserve.Lang, path: str, root: str, manifests: Vec<str>) -> str {
     match lang {
-        .Go => {
-            let d = nearest_manifest_dir(path, manifests, ["go.mod"])
-            if d != "" { d } else { root.clone() }
-        }
+        .Go => nearest_manifest_dir(path, root, manifests, ["go.mod"]),
         .Rust => {
             for m in manifests {
                 if langserve.base_of(m) == "Cargo.toml" && langserve.dir_of(m) == root {
                     return root.clone()
                 }
             }
-            let d = nearest_manifest_dir(path, manifests, ["Cargo.toml"])
-            if d != "" { d } else { root.clone() }
+            nearest_manifest_dir(path, root, manifests, ["Cargo.toml"])
         }
-        .Java => {
-            let d = nearest_manifest_dir(path, manifests, ["pom.xml", "build.gradle", "build.gradle.kts"])
-            if d != "" { d } else { root.clone() }
-        }
+        .Java => nearest_manifest_dir(path, root, manifests, ["pom.xml", "build.gradle", "build.gradle.kts"]),
         _ => root.clone(),
     }
 }
 
 /// Returns the crate directory basename for `path` when its nearest `Cargo.toml` is a strict subdirectory of `root` (Pure).
 pub fn rust_crate_for_file(path: str, root: str, manifests: Vec<str>) -> str {
-    let d = nearest_manifest_dir(path, manifests, ["Cargo.toml"])
+    let d = nearest_manifest_dir(path, "", manifests, ["Cargo.toml"])
     if d == "" || d == root || !is_ancestor_dir(root, d) { return "" }
     langserve.base_of(d)
+}
+
+/// Checks whether a Gradle (`./gradlew`) or Maven (`./mvnw`) wrapper script exists at `root`.
+pub fn has_build_wrapper(root: str, build_kind: str) -> bool needs { std.sys.Fs } {
+    if build_kind == "gradle" {
+        std.sys.Fs.exists("$root/gradlew") ?? false
+    } else if build_kind == "maven" {
+        std.sys.Fs.exists("$root/mvnw") ?? false
+    } else {
+        true
+    }
+}
+
+/// Reads the nearest `BUILD.bazel` / `BUILD` file in `full_path`'s directory and resolves its Bazel target.
+pub fn resolve_bazel_target(full_path: str, root: str) -> str needs { std.sys.Fs } {
+    let file_dir = langserve.dir_of(full_path)
+    let file_base = langserve.base_of(full_path)
+    let rel = rel_path(full_path, root)
+    let pkg_dir = langserve.dir_of(rel)
+    if pkg_dir == "." { pkg_dir = "" }
+    let b1 = if file_dir == "" || file_dir == "." { "BUILD.bazel" } else { "$file_dir/BUILD.bazel" }
+    let b2 = if file_dir == "" || file_dir == "." { "BUILD" } else { "$file_dir/BUILD" }
+    let build_bytes: Option<Vec<u8>> = if std.sys.Fs.exists(b1) ?? false {
+        (try std.sys.Fs.read(b1)).ok()
+    } else if std.sys.Fs.exists(b2) ?? false {
+        (try std.sys.Fs.read(b2)).ok()
+    } else {
+        .None
+    }
+    if build_bytes is .Some(bs) {
+        bazel_target_for_file(std.text.from_utf8_lossy(bs), file_base, pkg_dir)
+    } else {
+        ""
+    }
 }
 
 /// Returns true if `out` contains `prefix` followed by a non-zero digit ('1'..'9').
