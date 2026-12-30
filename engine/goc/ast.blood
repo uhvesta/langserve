@@ -134,6 +134,32 @@ pub struct Nd { pub k: u8 = 0, pub op: u8 = 0, pub s: u32 = 0, pub t: u32 = 0, p
 
 pub struct Tree { pub nodes: Vec<Nd>, pub kids: Vec<u32>, pub errs: Vec<(u32, str)>, pub soft: Vec<(u32, str)> }
 
+/// Maximum retained element count per buffer in `GoAstScratch` so giant generated files never pin RSS.
+pub const GO_AST_SCRATCH_CAP: u64 = 65536
+
+/// Reusable scratch buffers for Go parsing (`nodes`, `kids`, `errs`, `soft`, `toks`, `out`).
+/// Reuse across sequential `.go` files via `go_parse_into` / `go_parse_spans_into` to avoid
+/// per-file `Vec` allocations.
+pub struct GoAstScratch {
+    pub nodes: Vec<Nd> = []
+    pub kids: Vec<u32> = []
+    pub errs: Vec<(u32, str)> = []
+    pub soft: Vec<(u32, str)> = []
+    pub toks: Vec<Tok> = []
+    pub out: Vec<u32> = []
+}
+
+pub fn GoAstScratch.new() -> GoAstScratch { GoAstScratch {} }
+
+pub fn GoAstScratch.reset(mut s: GoAstScratch) {
+    if s.nodes.len() > GO_AST_SCRATCH_CAP { s.nodes = [] } else { s.nodes.clear() }
+    if s.kids.len() > GO_AST_SCRATCH_CAP { s.kids = [] } else { s.kids.clear() }
+    if s.errs.len() > 256 { s.errs = [] } else { s.errs.clear() }
+    if s.soft.len() > 256 { s.soft = [] } else { s.soft.clear() }
+    if s.toks.len() > GO_AST_SCRATCH_CAP { s.toks = [] } else { s.toks.clear() }
+    if s.out.len() > GO_AST_SCRATCH_CAP { s.out = [] } else { s.out.clear() }
+}
+
 pub struct Gp { pub src: [u8], pub toks: [Tok], pub i: u64, pub nodes: Vec<Nd>, pub kids: Vec<u32>, pub errs: Vec<(u32, str)>
     /// Errors that leave no doubt about the rest.
     pub soft: Vec<(u32, str)>
@@ -158,13 +184,21 @@ const K_GO: u32 = hash(b"go")
 const NO_TOK: u64 = 1 << 40
 
 pub fn Gp.new(src: [u8], toks: [Tok], flat: bool) -> Gp {
+    Gp.new_with(src, toks, flat, [], [], [], [])
+}
+
+pub fn Gp.new_with(src: [u8], toks: [Tok], flat: bool, move nodes: Vec<Nd>, move kids: Vec<u32>, move errs: Vec<(u32, str)>, move soft: Vec<(u32, str)>) -> Gp {
     let n = toks.len()
-    let nodes: Vec<Nd> = []
-    let kids: Vec<u32> = []
-    nodes.reserve(if flat { n / 8 + 16 } else { n / 2 + 16 })
-    kids.reserve(if flat { n / 16 + 16 } else { n / 4 + 16 })
+    if nodes.len() > GO_AST_SCRATCH_CAP { nodes = [] } else { nodes.clear() }
+    if kids.len() > GO_AST_SCRATCH_CAP { kids = [] } else { kids.clear() }
+    if errs.len() > 256 { errs = [] } else { errs.clear() }
+    if soft.len() > 256 { soft = [] } else { soft.clear() }
+    let want_n = if flat { n / 8 + 16 } else { n / 2 + 16 }
+    let want_k = if flat { n / 16 + 16 } else { n / 4 + 16 }
+    nodes.reserve(want_n)
+    kids.reserve(want_k)
     nodes.push(Nd {})
-    Gp { src, toks, i: 0, nodes, kids, errs: [], soft: [], past: NO_TOK, lev: 0, depth: 0, flat, bad: false }
+    Gp { src, toks, i: 0, nodes, kids, errs, soft, past: NO_TOK, lev: 0, depth: 0, flat, bad: false }
 }
 pub fn Gp.done(move p: Gp) -> Tree {
     let Gp { nodes, kids, errs, soft, .. } = move p
@@ -1410,10 +1444,17 @@ priv fn Gp.func_decl(mut p: Gp) -> u32 {
 /// The declarations of a file, after its package clause.
 pub fn Gp.file(mut p: Gp) -> Vec<u32> {
     let out: Vec<u32> = []
+    p.file_into(mut out)
+    out
+}
+
+/// Parses a file's top-level declarations into reusable buffer `out`.
+pub fn Gp.file_into(mut p: Gp, mut out: Vec<u32>) {
+    out.clear()
     out.reserve(p.toks.len() / 64 + 4)
     if p.tk().kind == T_IDENT && p.tk().h == GO_PACKAGE { p.bump(); let _ = p.ident() } else { p.err("package statement must be first") }
     if !p.semi() { p.err("after package clause") }
-    if p.bad { return out }
+    if p.bad { return }
     let others = false
     while p.tk().kind != T_EOF {
         let b = p.i
@@ -1438,7 +1479,42 @@ pub fn Gp.file(mut p: Gp) -> Vec<u32> {
         p.bad = false
         if p.i == b { p.bump() }
     }
-    out
+}
+
+/// Lexes and parses a Go source file into reusable `GoAstScratch` buffers.
+/// Produces 100% identical `nodes`, `kids`, `errs`, `soft`, and `out` to `go_parse(src, flat)`.
+pub fn go_parse_into(src: [u8], flat: bool, mut sc: GoAstScratch) {
+    sc.reset()
+    lex(.Go, src, mut sc.toks)
+    let nodes = std.mem.replace<Vec<Nd>>(mut sc.nodes, [])
+    let kids = std.mem.replace<Vec<u32>>(mut sc.kids, [])
+    let errs = std.mem.replace<Vec<(u32, str)>>(mut sc.errs, [])
+    let soft = std.mem.replace<Vec<(u32, str)>>(mut sc.soft, [])
+    let p = Gp.new_with(src, sc.toks.view_of(), flat, move nodes, move kids, move errs, move soft)
+    p.file_into(mut sc.out)
+    let Tree { nodes: n2, kids: k2, errs: e2, soft: s2 } = p.done()
+    sc.nodes = n2
+    sc.kids = k2
+    sc.errs = e2
+    sc.soft = s2
+}
+
+/// Parses a Go source file from pre-lexed `TokSpan`s into reusable `GoAstScratch` buffers.
+/// Produces 100% identical `nodes`, `kids`, `errs`, `soft`, and `out` to `go_parse_spans(src, spans, flat)`.
+pub fn go_parse_spans_into(src: [u8], spans: [TokSpan], flat: bool, mut sc: GoAstScratch) {
+    sc.reset()
+    spans_to_toks(spans, src, mut sc.toks)
+    let nodes = std.mem.replace<Vec<Nd>>(mut sc.nodes, [])
+    let kids = std.mem.replace<Vec<u32>>(mut sc.kids, [])
+    let errs = std.mem.replace<Vec<(u32, str)>>(mut sc.errs, [])
+    let soft = std.mem.replace<Vec<(u32, str)>>(mut sc.soft, [])
+    let p = Gp.new_with(src, sc.toks.view_of(), flat, move nodes, move kids, move errs, move soft)
+    p.file_into(mut sc.out)
+    let Tree { nodes: n2, kids: k2, errs: e2, soft: s2 } = p.done()
+    sc.nodes = n2
+    sc.kids = k2
+    sc.errs = e2
+    sc.soft = s2
 }
 
 /// Lexes and parses a Go source file into a full syntax `Tree` and top-level declaration indices.
