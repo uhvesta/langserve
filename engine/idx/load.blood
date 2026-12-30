@@ -7,11 +7,25 @@ pub struct Parsed { pub path: str, pub file: File, pub key: u64, pub stamp: i64 
 
 /// Build files worth reading even though they are not source.
 pub fn is_manifest(name: str) -> bool {
-    name == "go.mod" || name == "go.work" || name == "Cargo.toml" || name == "pom.xml" || name == "build.gradle"
-        || name == "build.gradle.kts" || name == "settings.gradle" || name == "settings.gradle.kts" || name == "pyproject.toml"
-        || name == "setup.py" || name == "setup.cfg" || name == ".bazelrc" || name == "MODULE.bazel.lock" || name == "MODULE.bazel" || name == "WORKSPACE" || name == "WORKSPACE.bazel"
-        || name == "compile_commands.json" || name == "CMakeLists.txt" || name == "build.ninja" || name == "Makefile" || name == "GNUmakefile"
-        || name == "meson.build" || name == "Package.swift" || name == "intro-targets.json"
+    let n = name.len()
+    if n < 6 || n > 21 { return false }
+    let b0 = std.bytes.of_str(name)[0]
+    match b0 {
+        103 => name == "go.mod" || name == "go.work",
+        67 => name == "Cargo.toml" || name == "CMakeLists.txt",
+        112 => name == "pom.xml" || name == "pyproject.toml",
+        98 => name == "build.gradle" || name == "build.gradle.kts" || name == "build.ninja",
+        115 => name == "settings.gradle" || name == "settings.gradle.kts" || name == "setup.py" || name == "setup.cfg",
+        46 => name == ".bazelrc",
+        77 => name == "MODULE.bazel.lock" || name == "MODULE.bazel" || name == "Makefile",
+        87 => name == "WORKSPACE" || name == "WORKSPACE.bazel",
+        99 => name == "compile_commands.json",
+        71 => name == "GNUmakefile",
+        109 => name == "meson.build",
+        80 => name == "Package.swift",
+        105 => name == "intro-targets.json",
+        _ => false,
+    }
 }
 
 pub struct Found {
@@ -49,7 +63,7 @@ priv fn wanted(path: str, langs: u16, mut f: Found, mut script_buf: std.bytes.By
             }
         },
     }
-    if b == "pyvenv.cfg" { f.envs.push(dir_of(path)) }
+    if b.len() == 10 && b == "pyvenv.cfg" { f.envs.push(dir_of(path)) }
     if is_manifest(b) { f.manifests.push(path.clone()) }
 }
 
@@ -63,14 +77,14 @@ priv fn merge_found(mut dst: Found, move src: Found) {
     dst.manifests.append_move(move manifests)
 }
 
-/// Source files and build files under `root`, honouring ignore files. Uses a two-stage parallel
-/// frontier expansion (depth 0..2 serial, depth 2..4 parallel, depth 4+ parallel) so deep
-/// monorepo subtrees (e.g. `staging/src/k8s.io/*`) are split across cores instead of running on
-/// a single thread; the walker reads ancestor ignore files itself.
+/// Source files and build files under `root`, honouring ignore files. Uses a parallel frontier
+/// expansion (depth 0..1 serial, depth 1..3 parallel with narrow-funnel expansion to depth 4,
+/// then depth 3+/4+ parallel) so deep monorepo subtrees (e.g. `staging/src/k8s.io/*`) are split
+/// across cores without creating thousands of redundant `walk.Walk` instances on wide trees.
 pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
     let f = Found { sources: [], manifests: [] }
     let o = walk.Options.new([root.clone()])
-    o.max_depth = 2
+    o.max_depth = 1
     o.sorted = false
     let w = walk.Walk.new(o)
     let stage1: Vec<str> = []
@@ -79,8 +93,9 @@ pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Ta
     while w.next() is .Some(e) {
         if e.kind is .Dir {
             f.dirs.push(e.path.clone())
-            if e.depth == 2 { stage1.push(e.path.clone()) }
-            if base_of(e.path) == "conda-meta" { f.envs.push(dir_of(e.path)) }
+            if e.depth == 1 { stage1.push(e.path.clone()) }
+            let b = base_of(e.path)
+            if b.len() == 10 && b == "conda-meta" { f.envs.push(dir_of(e.path)) }
         } else if e.kind is .File { wanted(e.path, langs, mut f, mut script_buf) }
     }
     // The walk leaves hidden names out. Those that projects keep their settings in come back.
@@ -92,7 +107,7 @@ pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Ta
     if stage1.len() > 0 {
         let mid = std.tasks.par_map_dynamic(stage1.view_of(), 1, { d =>
             let g = Found { sources: [], manifests: [] }
-            let next_deep: Vec<(str, bool)> = []
+            let next_deep: Vec<str> = []
             let sbuf = std.bytes.Bytes.with_capacity(80)
             let o1 = walk.Options.new([d.clone()])
             o1.max_depth = 2
@@ -101,11 +116,34 @@ pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Ta
             while w1.next() is .Some(e) {
                 if e.kind is .Dir {
                     if e.depth > 0 { g.dirs.push(e.path.clone()) }
-                    if e.depth == 2 { next_deep.push((e.path.clone(), false)) }
-                    if base_of(e.path) == "conda-meta" { g.envs.push(dir_of(e.path)) }
+                    if e.depth == 2 { next_deep.push(e.path.clone()) }
+                    let b = base_of(e.path)
+                    if b.len() == 10 && b == "conda-meta" { g.envs.push(dir_of(e.path)) }
                 } else if e.kind is .File { wanted(e.path, langs, mut g, mut sbuf) }
             }
-            (g, next_deep)
+            let out_deep: Vec<(str, bool)> = []
+            if next_deep.len() > 0 && next_deep.len() <= 4 {
+                // Narrow funnel (e.g. `staging/src/k8s.io`): expand one more level to split across cores.
+                for nd in next_deep {
+                    let o_exp = walk.Options.new([nd.clone()])
+                    o_exp.max_depth = 1
+                    o_exp.sorted = false
+                    let w_exp = walk.Walk.new(o_exp)
+                    while w_exp.next() is .Some(e) {
+                        if e.kind is .Dir {
+                            if e.depth > 0 {
+                                g.dirs.push(e.path.clone())
+                                out_deep.push((e.path.clone(), false))
+                            }
+                            let b = base_of(e.path)
+                            if b.len() == 10 && b == "conda-meta" { g.envs.push(dir_of(e.path)) }
+                        } else if e.kind is .File { wanted(e.path, langs, mut g, mut sbuf) }
+                    }
+                }
+            } else {
+                for nd in move next_deep { out_deep.push((nd, false)) }
+            }
+            (g, out_deep)
         })
         for item in move mid {
             let (g, nd) = move item
@@ -124,7 +162,10 @@ pub fn discover(root: str, langs: u16) -> Found needs { std.sys.Fs, std.tasks.Ta
             while w2.next() is .Some(e) {
                 if e.kind is .Dir {
                     if e.depth > 0 { g.dirs.push(e.path.clone()) }
-                    if !hidden && base_of(e.path) == "conda-meta" { g.envs.push(dir_of(e.path)) }
+                    if !hidden {
+                        let b = base_of(e.path)
+                        if b.len() == 10 && b == "conda-meta" { g.envs.push(dir_of(e.path)) }
+                    }
                 }
                 if e.kind is .File {
                     if hidden {

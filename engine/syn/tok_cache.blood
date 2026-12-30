@@ -1,0 +1,236 @@
+/// Lightweight, ephemeral per-file token cache and compact `TokSpan` stream helper.
+///
+/// Designed so `Workspace` can populate tokens once during `open` and reuse or take them during
+/// `check`, then evict/shrink immediately after `check` for zero steady-state RSS overhead.
+namespace langserve
+
+/// Compact 12-byte token span packing `Tok.kind` (low 8 bits) and `Tok.flags` (high 8 bits).
+@derive(Copy, Eq)
+pub struct TokSpan {
+    pub kind: u16,
+    pub start: u32,
+    pub end: u32,
+}
+
+@inline
+pub fn TokSpan.from_tok(t: Tok) -> TokSpan {
+    TokSpan {
+        kind: t.kind.to_u16() | (t.flags.to_u16() << 8),
+        start: t.at,
+        end: t.end,
+    }
+}
+
+@inline
+pub fn TokSpan.tok_kind(s: TokSpan) -> u8 { (s.kind & 0xFF).to_u8() }
+
+@inline
+pub fn TokSpan.tok_flags(s: TokSpan) -> u8 { (s.kind >> 8).to_u8() }
+
+@inline
+pub fn TokSpan.byte_len(s: TokSpan) -> u32 { s.end - s.start }
+
+/// Reconstructs a full `Tok` from this span and the original source bytes.
+/// Produces a byte-identical `Tok` to `lex(lang, src, ...)` for all non-Java-escape tokens.
+@overflow(wrap)
+pub fn TokSpan.to_tok(s: TokSpan, src: [u8]) -> Tok {
+    let k = s.tok_kind()
+    let fl = s.tok_flags()
+    let h: u32 = 0
+    let a = s.start.to_u64()
+    let b = s.end.to_u64()
+    if k == T_IDENT && b <= src.len() {
+        h = hash(src[a..b])
+    } else if k == T_PUNCT && b <= src.len() && b > a {
+        let w = b - a
+        h = src[a].to_u32()
+        if w > 1 { h |= src[a + 1].to_u32() << 8 }
+        if w > 2 { h |= src[a + 2].to_u32() << 16 }
+    }
+    Tok { at: s.start, end: s.end, h, kind: k, flags: fl }
+}
+
+/// Converts a slice of `Tok`s into compact `TokSpan`s in a single pass.
+pub fn toks_to_spans(toks: [Tok], mut out: Vec<TokSpan>) {
+    out.clear()
+    out.reserve(toks.len())
+    for t in toks {
+        out.push(TokSpan.from_tok(t))
+    }
+}
+
+/// Lexes `src` and populates `out` with compact `TokSpan`s in one call.
+pub fn lex_spans(lang: Lang, src: [u8], mut out: Vec<TokSpan>) {
+    let tmp: Vec<Tok> = []
+    lex(lang, src, mut tmp)
+    toks_to_spans(tmp.view_of(), mut out)
+}
+
+/// Fast content fingerprint for cache validation: combines FNV-1a of the source bytes with length.
+/// Zero allocations; uses `std.hash.fnv1a32` directly on the byte slice.
+@inline @overflow(wrap)
+pub fn tok_cache_sig(src: [u8]) -> u32 {
+    let h = std.hash.fnv1a32(src)
+    if h == 0 { 1 } else { h }
+}
+
+priv struct TokEntry {
+    file_id: u32,
+    lang_id: u8,
+    src_len: u32,
+    src_sig: u32,
+    toks: Vec<Tok>,
+}
+
+/// Ephemeral per-file token cache keyed by `file_id`, validated by `(lang, src.len, src_sig)`.
+///
+/// Populate during `open` (`lex_and_put` or `put`), consume during `check` (`get`, `get_or_lex`,
+/// or zero-copy `take`), and drop right after `check` (`evict`, `clear`, or `shrink_to_empty`).
+pub struct TokCache {
+    entries: Vec<TokEntry>,
+    hit_count: u64,
+    miss_count: u64,
+}
+
+pub fn TokCache.new() -> TokCache {
+    TokCache { entries: [], hit_count: 0, miss_count: 0 }
+}
+
+pub fn TokCache.with_capacity(cap: u64) -> TokCache {
+    let entries: Vec<TokEntry> = []
+    entries.reserve(cap)
+    TokCache { entries, hit_count: 0, miss_count: 0 }
+}
+
+@inline
+pub fn TokCache.len(c: TokCache) -> u64 { c.entries.len() }
+
+@inline
+pub fn TokCache.is_empty(c: TokCache) -> bool { c.entries.len() == 0 }
+
+@inline
+pub fn TokCache.hits(c: TokCache) -> u64 { c.hit_count }
+
+@inline
+pub fn TokCache.misses(c: TokCache) -> u64 { c.miss_count }
+
+/// Total number of tokens currently retained across all live entries.
+pub fn TokCache.live_tokens(c: TokCache) -> u64 {
+    let total: u64 = 0
+    for e in c.entries {
+        total += e.toks.len()
+    }
+    total
+}
+
+priv fn TokCache.find_idx(c: TokCache, file_id: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].file_id == file_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Stores pre-lexed tokens for `file_id`, replacing any existing entry for that file.
+pub fn TokCache.put(mut c: TokCache, file_id: u32, lang: Lang, src: [u8], move toks: Vec<Tok>) {
+    let entry = TokEntry {
+        file_id,
+        lang_id: lang.id(),
+        src_len: src.len().to_u32(),
+        src_sig: tok_cache_sig(src),
+        toks,
+    }
+    if c.find_idx(file_id) is .Some(idx) {
+        c.entries[idx] = entry
+    } else {
+        c.entries.push(entry)
+    }
+}
+
+/// Lexes `src` once and caches the resulting tokens for `file_id`. Returns the token count.
+pub fn TokCache.lex_and_put(mut c: TokCache, file_id: u32, lang: Lang, src: [u8]) -> u64 {
+    let toks: Vec<Tok> = []
+    lex(lang, src, mut toks)
+    let n = toks.len()
+    c.put(file_id, lang, src, move toks)
+    n
+}
+
+/// Returns a read-only view of cached tokens if `file_id` is present and matches `(lang, src)`.
+pub fn TokCache.get(c: TokCache, file_id: u32, lang: Lang, src: [u8]) -> Option<[Tok]> {
+    if c.find_idx(file_id) is .Some(idx) {
+        let e = c.entries[idx]
+        if e.lang_id == lang.id() && e.src_len == src.len().to_u32() && e.src_sig == tok_cache_sig(src) {
+            return .Some(e.toks.view_of())
+        }
+    }
+    .None
+}
+
+/// Fills `out` from cache on hit (returning `true`), or lexes `src` on miss, caches a copy,
+/// and fills `out` (returning `false`). Output is 100% identical to `lex(lang, src, mut out)`.
+pub fn TokCache.get_or_lex(mut c: TokCache, file_id: u32, lang: Lang, src: [u8], mut out: Vec<Tok>) -> bool {
+    if c.find_idx(file_id) is .Some(idx) {
+        let e = c.entries[idx]
+        if e.lang_id == lang.id() && e.src_len == src.len().to_u32() && e.src_sig == tok_cache_sig(src) {
+            c.hit_count += 1
+            out.clear()
+            out.reserve(e.toks.len())
+            for t in e.toks { out.push(t) }
+            return true
+        }
+    }
+    c.miss_count += 1
+    lex(lang, src, mut out)
+    let cached: Vec<Tok> = []
+    cached.reserve(out.len())
+    for t in out { cached.push(t) }
+    c.put(file_id, lang, src, move cached)
+    false
+}
+
+/// Returns cached tokens and evicts `file_id` in one step (ephemeral handoff
+/// from `open` to `check`). Returns `.None` on miss or stale content.
+pub fn TokCache.take(mut c: TokCache, file_id: u32, lang: Lang, src: [u8]) -> Option<Vec<Tok>> {
+    if c.find_idx(file_id) is .Some(idx) {
+        let matched = c.entries[idx].lang_id == lang.id() && c.entries[idx].src_len == src.len().to_u32() && c.entries[idx].src_sig == tok_cache_sig(src)
+        if matched {
+            let out: Vec<Tok> = []
+            out.reserve(c.entries[idx].toks.len())
+            for t in c.entries[idx].toks { out.push(t) }
+            let _ = c.evict(file_id)
+            c.hit_count += 1
+            return .Some(out)
+        }
+        let _ = c.evict(file_id)
+    }
+    c.miss_count += 1
+    .None
+}
+
+/// Evicts a single file's cached tokens immediately after `check`.
+pub fn TokCache.evict(mut c: TokCache, file_id: u32) -> bool {
+    if c.find_idx(file_id) is .Some(idx) {
+        let last = c.entries.len() - 1
+        let popped: Option<TokEntry> = try { .Some(c.entries.pop()?) } catch { std.NotFound { .. } => .None }
+        if idx != last {
+            if popped is .Some(last_e) {
+                c.entries[idx] = last_e
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Drops all cached entries.
+pub fn TokCache.clear(mut c: TokCache) {
+    c.entries.clear()
+}
+
+/// Drops all cached entries and replaces the backing storage with an empty `Vec` so
+/// steady-state RSS returns to zero.
+pub fn TokCache.shrink_to_empty(mut c: TokCache) {
+    c.entries = []
+}

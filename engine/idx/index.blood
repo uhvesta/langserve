@@ -247,6 +247,31 @@ pub fn Index.put(mut x: Index, path: str, move file: File, external: bool, move 
     id
 }
 
+/// Patches a single existing file in-place: updates only `file_id`'s `Entry` (`file`, `gen`,
+/// `live`, `by_name`, `name_dir`, `bits`, `pkg_h`, `heads`) and appends only its new rows to
+/// its shard's symbol tables, leaving all other files untouched.
+pub fn Index.patch_file(mut x: Index, file_id: u32, move new_file: File) {
+    let e = file_id.to_u64()
+    if new_file.lang is .Go && !go_same_decls(x.files[e], new_file, x.files[e].text) { x.go_decls += 1 }
+    let gen = x.files[e].gen + 1
+    x.edits += 1
+    if !same_decls(x.files[e], new_file, x.files[e].text) { x.decls += 1 }
+    if new_file.lang is .Proto { x.proto_edits += 1 }
+    x.dead += x.files[e].file.syms.len()
+    x.files[e].file = new_file
+    x.files[e].gen = gen
+    x.live[e] = if x.files[e].shown { 0 } else { gen }
+    x.files[e].raw = []
+    if x.files[e].file.lang is .Java {
+        let pkg = x.str_of(file_id, x.files[e].file.pkg)
+        let ph = hash(std.bytes.of_str(pkg))
+        if x.files[e].pkg_h != ph { x.pkgs.push_entry(pkg, file_id) }
+        x.files[e].pkg_h = ph
+    }
+    x.add_rows(file_id)
+    if x.dead > 100000 && x.dead * 2 > x.names.rows.len() + x.ext_names.rows.len() { x.compact() }
+}
+
 /// `put`, but for the tables.
 priv fn Index.enter(mut x: Index, path: str, move file: File, external: bool, move text: Option<Vec<u8>>, version: i64, key: u64) -> u32 {
     let id: u32 = 0
@@ -420,9 +445,7 @@ priv fn File.in_const_impl(f: File, i: u64) -> bool {
 
 priv fn Index.add_rows(mut x: Index, id: u32) {
     let ext = x.files[id.to_u64()].external
-    let by = name_order(x.files[id.to_u64()].file.syms)
-    let dir = name_dir(x.files[id.to_u64()].file.syms, by)
-    let bits = name_bits(x.files[id.to_u64()].file.syms)
+    let (by, dir, bits) = name_index(x.files[id.to_u64()].file.syms)
     x.files[id.to_u64()].by_name = by
     x.files[id.to_u64()].name_dir = dir
     x.files[id.to_u64()].bits = bits
@@ -454,15 +477,12 @@ priv fn Index.put_all_shard(mut x: Index, move ps: Vec<Parsed>, external: bool) 
         x.files[id.to_u64()].raw = raw
         x.add_heads(id)
     }
-    let ids: Vec<u32> = []
+    let ids: Vec<u32> = Vec.with_capacity(x.files.len() - from)
     for i in from..x.files.len() { ids.push(i.to_u32()) }
     {
         let y: Index = x
         let order = std.tasks.par_map_dynamic(ids.view_of(), 64, { i =>
-            let ss = y.files[i.to_u64()].file.syms
-            let by = name_order(ss)
-            let dir = name_dir(ss, by)
-            (by, dir, name_bits(ss))
+            name_index(y.files[i.to_u64()].file.syms)
         })
         let i = from
         for o in move order {
@@ -473,8 +493,7 @@ priv fn Index.put_all_shard(mut x: Index, move ps: Vec<Parsed>, external: bool) 
             i += 1
         }
     }
-    let ks: Vec<u64> = []
-    for k in 0..TABLES { ks.push(k) }
+    let ks: Vec<u64> = [0, 1, 2, 3, 4, 5, 6]
     let total_syms: u64 = 0
     let total_stores: u64 = 0
     let go_syms: u64 = 0
@@ -618,12 +637,28 @@ fn radix_pass_u64(src: [u64], mut dst: Vec<u64>, shift: u64) {
     }
 }
 
-fn name_order(syms: [Sym]) -> Vec<u32> {
+/// Single-pass construction of `(by_name, name_dir, name_bits)` from `syms`:
+/// fuses `NameBits` into the initial key-packing scan and builds `NameDir` directly from the
+/// sorted `(h << 32) | i` keys without indirect lookups back into `syms`.
+fn name_index(syms: [Sym]) -> (Vec<u32>, NameDir, NameBits) {
     let n = syms.len
-    if n == 0 { return [] }
-    if n == 1 { return [0] }
+    if n == 0 { return ([], NameDir {}, NameBits {}) }
+    if n == 1 {
+        let b = NameBits {}
+        let k = name_bit(syms[0].h)
+        let one = 1u64 << (k & 63)
+        if k < 64 { b.a |= one } else if k < 128 { b.b |= one } else if k < 192 { b.c |= one } else { b.d |= one }
+        return ([0], NameDir {}, b)
+    }
     let keys: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n { keys.push((syms[i].h.to_u64() << 32) | i) }
+    let b = NameBits {}
+    for i in 0..n {
+        let h = syms[i].h
+        keys.push((h.to_u64() << 32) | i)
+        let k = name_bit(h)
+        let one = 1u64 << (k & 63)
+        if k < 64 { b.a |= one } else if k < 128 { b.b |= one } else if k < 192 { b.c |= one } else { b.d |= one }
+    }
     if n < 256 {
         keys.sort()
     } else {
@@ -635,19 +670,20 @@ fn name_order(syms: [Sym]) -> Vec<u32> {
     }
     let out: Vec<u32> = Vec.with_capacity(n)
     for k in keys { out.push((k & 0xFFFFFFFF).to_u32()) }
-    out
+    let dir = if n < 512 { NameDir {} } else { name_dir_from_keys(keys) }
+    (out, dir, b)
 }
 
 @inline @overflow(wrap)
 fn dir_slot(h: u32, mask: u64) -> u64 { (((h * 2654435761) >> 16) ^ h).to_u64() & mask }
 
-fn name_dir(syms: [Sym], by_name: [u32]) -> NameDir {
-    let n = by_name.len
+fn name_dir_from_keys(sorted_keys: [u64]) -> NameDir {
+    let n = sorted_keys.len
     if n < 512 { return NameDir {} }
     let distinct: u64 = 1
-    let prev_h = syms[by_name[0].to_u64()].h
+    let prev_h = (sorted_keys[0] >> 32).to_u32()
     for i in 1..n {
-        let h = syms[by_name[i].to_u64()].h
+        let h = (sorted_keys[i] >> 32).to_u32()
         if h != prev_h { distinct += 1; prev_h = h }
     }
     let cap: u64 = 4
@@ -658,10 +694,10 @@ fn name_dir(syms: [Sym], by_name: [u32]) -> NameDir {
     let lens = Vec.filled<u32>(cap, 0)
     let i: u64 = 0
     while i < n {
-        let h = syms[by_name[i].to_u64()].h
+        let h = (sorted_keys[i] >> 32).to_u32()
         let start = i
         i += 1
-        while i < n && syms[by_name[i].to_u64()].h == h { i += 1 }
+        while i < n && (sorted_keys[i] >> 32).to_u32() == h { i += 1 }
         let len = (i - start).to_u32()
         let s = dir_slot(h, mask)
         while lens[s] != 0 { s = (s + 1) & mask }
@@ -802,25 +838,36 @@ pub fn Index.remove(mut x: Index, path: str) {
     }
 }
 
-priv fn Index.compact(mut x: Index) {
-    x.names = Table.new()
-    x.members = Table.new()
-    x.tops = Table.new()
-    x.subs = Table.new()
-    x.stores = Table.new()
-    x.scoped = Table.new()
-    x.assoc = Table.new()
-    x.ext_names = Table.new()
-    x.ext_members = Table.new()
-    x.ext_tops = Table.new()
-    x.ext_subs = Table.new()
-    x.ext_stores = Table.new()
-    x.ext_scoped = Table.new()
-    x.ext_assoc = Table.new()
-    x.dead = 0
-    for i in 0..x.files.len() {
-        x.add_rows(i.to_u32())
+priv fn Index.compact_shard(mut x: Index, external: bool) {
+    let sids = if external { x.ext_ids.view_of() } else { x.ws_ids.view_of() }
+    let total_syms: u64 = 0
+    let total_stores: u64 = 0
+    let go_syms: u64 = 0
+    let rs_syms: u64 = 0
+    let java_syms: u64 = 0
+    let py_syms: u64 = 0
+    for id in sids {
+        let e = x.files[id.to_u64()]
+        let ns = e.file.syms.len()
+        total_syms += ns
+        total_stores += e.file.stores.len()
+        if e.file.lang is .Go { go_syms += ns }
+        else if e.file.lang is .Rust { rs_syms += ns }
+        else if e.file.lang is .Java { java_syms += ns }
+        else if e.file.lang is .Python { py_syms += ns }
     }
+    let caps: Vec<u64> = [total_syms / 2, total_syms / 4, java_syms / 16, py_syms / 16, total_stores, go_syms / 4, rs_syms / 4]
+    for k in 0..TABLES {
+        let t = Table.with_capacity(caps[k])
+        for id in sids { x.fill(k, mut t, id) }
+        let _ = x.swap_table(k, external, t)
+    }
+}
+
+priv fn Index.compact(mut x: Index) {
+    x.dead = 0
+    x.compact_shard(false)
+    if x.ext_ids.len() > 0 { x.compact_shard(true) }
 }
 
 priv fn Index.chain(x: Index, t: Table, h: u32) -> Vec<Ref> {
