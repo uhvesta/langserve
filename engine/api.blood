@@ -179,6 +179,13 @@ pub fn Workspace.put_bytes(mut ws: Workspace, path: str, move text: Vec<u8>, ver
                 if lang is .Terraform && !same { widen(mut ws.changed, tf_dir_name(dir_of(path)), R_NAME) }
                 ws.note(names)
                 ws.touch(o)
+                if !same {
+                    let dep_hit = ws.affected_by_edit(o, ws.w.x.files[o.to_u64()].file, f)
+                    for af in dep_hit {
+                        let _ = ws.known.remove(af)
+                        let _ = ws.affected.insert(ws.w.x.path(af))
+                    }
+                }
             }
         } else { ws.note_file(path); ws.note(names_of(f)) }
     }
@@ -1962,6 +1969,135 @@ priv fn Workspace.preload_java_imports(mut ws: Workspace, todo: Vec<Todo>, bell:
     if !wants.is_empty() { ws.load_all(wants, bell) }
 }
 
+/// Preloads direct external Go package directories referenced by `f.imports` for all Go files
+/// in `gos` in a single parallel `load_all` wave before Round 1, avoiding serial demand-loading rounds.
+priv fn Workspace.preload_go_imports(mut ws: Workspace, gos: Vec<u32>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if ws.w.closed || gos.is_empty() { return }
+    let seen_paths: Set<str> = Set.new()
+    let seen_wants: Set<Want> = Set.new()
+    let wants: Vec<Want> = []
+    let q = Q.new(ws.w)
+    for f in gos {
+        let file = ws.w.x.files[f.to_u64()].file
+        if !(file.lang is .Go) { continue }
+        q.near = ws.w.x.path(f)
+        for m in file.imports {
+            let path = ws.w.x.str_of(f, m.path)
+            if path == "" || path == "C" || seen_paths.contains(path) { continue }
+            seen_paths.insert(path.clone())
+            let _ = q.go_dir(f, path)
+        }
+    }
+    for n in q.want {
+        if !seen_wants.contains(n) {
+            seen_wants.insert(n.clone())
+            wants.push(n.clone())
+        }
+    }
+    if !wants.is_empty() { ws.load_all(wants, bell) }
+}
+
+/// Preloads direct external Python modules (`.py`/`.pyi` and stdlib stubs) referenced by
+/// `f.imports` for all Python files in `ids` in a single parallel `load_all` wave before Round 1.
+priv fn Workspace.preload_py_imports(mut ws: Workspace, ids: Vec<u32>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if ws.w.closed || ids.is_empty() { return }
+    let ext_roots: Vec<str> = []
+    for m in ws.w.proj.mods {
+        if m.lang is .Python && m.external && m.dir != "" && !ext_roots.contains(m.dir) {
+            ext_roots.push(m.dir.clone())
+        }
+    }
+    let seen_mods: Set<str> = Set.new()
+    let seen_wants: Set<Want> = Set.new()
+    let wants: Vec<Want> = []
+    for f in ids {
+        let file = ws.w.x.files[f.to_u64()].file
+        if !(file.lang is .Python) { continue }
+        for m in file.imports {
+            let raw_path = ws.w.x.str_of(f, m.path)
+            if raw_path == "" || raw_path.starts_with(".") { continue }
+            if seen_mods.contains(raw_path) { continue }
+            seen_mods.insert(raw_path.clone())
+            let rel = std.text.replace(raw_path, ".", "/")
+            let std_file = "langserve:/stdlib/${rel}.pyi"
+            let std_init = "langserve:/stdlib/${rel}/__init__.pyi"
+            if shed_text(rel) is .Some(_) {
+                let w = Want.File(std_file.clone())
+                if ws.w.x.find(std_file) is .None && !ws.w.tried.contains(w) && !seen_wants.contains(w) {
+                    seen_wants.insert(w.clone())
+                    wants.push(w)
+                }
+                continue
+            }
+            if shed_text("${rel}/__init__") is .Some(_) {
+                let w = Want.File(std_init.clone())
+                if ws.w.x.find(std_init) is .None && !ws.w.tried.contains(w) && !seen_wants.contains(w) {
+                    seen_wants.insert(w.clone())
+                    wants.push(w)
+                }
+                continue
+            }
+            for dir in ext_roots {
+                let cands: [str; 4] = ["${dir}/${rel}.pyi", "${dir}/${rel}.py", "${dir}/${rel}/__init__.pyi", "${dir}/${rel}/__init__.py"]
+                for cand in cands {
+                    if ws.w.x.find(cand) is .Some(_) { break }
+                    let w = Want.File(cand.clone())
+                    if ws.w.tried.contains(w) || seen_wants.contains(w) { continue }
+                    if std.sys.Fs.exists(cand) ?? false {
+                        seen_wants.insert(w.clone())
+                        wants.push(w)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if !wants.is_empty() { ws.load_all(wants, bell) }
+}
+
+/// Preloads direct external Rust crate root files referenced by workspace `.rs` files
+/// (`f.imports` / `extern crate` / Cargo `deps`) in a single parallel `load_all` wave before Round 1.
+priv fn Workspace.preload_rust_crates(mut ws: Workspace, ids: Vec<u32>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if ws.w.closed || ids.is_empty() { return }
+    let ref_crates: Set<str> = Set.new()
+    for f in ids {
+        let file = ws.w.x.files[f.to_u64()].file
+        if !(file.lang is .Rust) { continue }
+        for m in file.imports {
+            if m.flags & (I_MACRO | I_OFF) != 0 { continue }
+            let p = ws.w.x.str_of(f, m.path)
+            if p == "" { continue }
+            let s = if p.starts_with("::") { p[2..].clone() } else { p }
+            let cut = std.text.find(s, "::") ?? s.len()
+            let head = s[0..cut].clone()
+            if head == "" || head == "crate" || head == "self" || head == "super" { continue }
+            ref_crates.insert(head)
+        }
+    }
+    if ref_crates.is_empty() { return }
+    let target_crates: Set<str> = Set.new()
+    for c in ref_crates.items_view() { target_crates.insert(c.clone()) }
+    for m in ws.w.proj.mods {
+        if m.lang is .Rust && !m.external {
+            for d in m.deps {
+                if ref_crates.contains(d.name) { target_crates.insert(d.to.clone()) }
+            }
+        }
+    }
+    let wants: Vec<Want> = []
+    let seen: Set<str> = Set.new()
+    for m in ws.w.proj.mods {
+        if !(m.lang is .Rust) || !m.external || m.root == "" { continue }
+        if !target_crates.contains(m.name) { continue }
+        if seen.contains(m.root) || ws.w.x.find(m.root) is .Some(_) { continue }
+        let w = Want.File(m.root.clone())
+        if ws.w.tried.contains(w) { continue }
+        seen.insert(m.root.clone())
+        wants.push(w)
+    }
+    if !wants.is_empty() { ws.load_all(wants, bell) }
+}
+
 /// The text of an indexed file: an open buffer's, else the disk's.
 pub fn Workspace.text(ws: Workspace, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if ws.w.x.find(path) is .Some(f) && ws.w.x.files[f.to_u64()].text is .Some(t) { return .Some(t.clone()) }
@@ -2362,7 +2498,9 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
     for f in ids { if !ws.prepared.contains(f) { raw.push(f) } }
     let holds: std.sync.Mutex<Vec<RustHold>> = std.sync.Mutex.new([])
     if !raw.is_empty() {
+        ws.preload_py_imports(raw, bell)
         ws.py_prepare(raw, bell)
+        ws.preload_rust_crates(raw, bell)
         ws.rust_prepare(raw, bell, holds)
         let stars: Vec<u32> = []
         for f in raw { if ws.w.x.files[f.to_u64()].file.lang is .Starlark { stars.push(f) } }
@@ -2386,7 +2524,10 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
     let others: Vec<Todo> = []
     for t in move todo { if ws.w.x.files[t.file.to_u64()].file.lang is .Go { gos.push(t.file) } else { others.push(t) } }
     todo = others
-    if !gos.is_empty() { ws.go_check_files(gos, bell, mut found, mut undone) }
+    if !gos.is_empty() {
+        ws.preload_go_imports(gos, bell)
+        ws.go_check_files(gos, bell, mut found, mut undone)
+    }
     // What is missing for one file is mostly missing for many, and a file that misses something is
     // looked at again, so a sample goes first.
     let rust: u64 = 0
