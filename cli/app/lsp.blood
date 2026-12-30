@@ -131,9 +131,58 @@ fn span_json(src: [u8], ls: Lines, a: u32, b: u32, utf8: bool) -> str {
     "{\"start\":{\"line\":${p.0},\"character\":${p.1}},\"end\":{\"line\":${q.0},\"character\":${q.1}}}"
 }
 
+/// Converts a byte offset to 0-based `(line, col)` using a lazy SIMD `LineIndex`.
+/// Returns byte column when `utf8` is true, or UTF-16 code units otherwise.
+pub fn lsp_idx_point(mut idx: langserve.LineIndex, src: [u8], pos: u32, utf8: bool) -> (u32, u32) {
+    idx.ensure(src)
+    let p = if pos.to_u64() > src.len { src.len.to_u32() } else { pos }
+    let lo = 0u64
+    let hi = idx.newlines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.newlines[mid] < p { lo = mid + 1 } else { hi = mid }
+    }
+    let line = lo.to_u32()
+    let start = idx.line_start(line).to_u64()
+    if utf8 { return (line, (p.to_u64() - start).to_u32()) }
+    let n: u32 = 0
+    for i in start..p.to_u64() {
+        let c = src[i]
+        if c & 0xc0 != 0x80 { n += if c >= 0xf0 { 2 } else { 1 } }
+    }
+    (line, n)
+}
+
+/// Converts 0-based `(line, col)` to a byte offset using a lazy SIMD `LineIndex`.
+pub fn lsp_idx_offset(mut idx: langserve.LineIndex, src: [u8], line: u32, col: u32, utf8: bool) -> u32 {
+    idx.ensure(src)
+    if line >= idx.line_count() { return src.len.to_u32() }
+    let i = idx.line_start(line).to_u64()
+    let n: u32 = 0
+    while i < src.len && src[i] != '\n' && n < col {
+        if utf8 { n += 1; i += 1; continue }
+        let c = src[i]
+        n += if c >= 0xf0 { 2 } else { 1 }
+        i += 1
+        while i < src.len && src[i] & 0xc0 == 0x80 { i += 1 }
+    }
+    i.to_u32()
+}
+
+fn span_idx_json(mut idx: langserve.LineIndex, src: [u8], a: u32, b: u32, utf8: bool) -> str {
+    let p = lsp_idx_point(mut idx, src, a, utf8)
+    let q = lsp_idx_point(mut idx, src, b, utf8)
+    "{\"start\":{\"line\":${p.0},\"character\":${p.1}},\"end\":{\"line\":${q.0},\"character\":${q.1}}}"
+}
+
+fn Server.span_idx(s: Server, mut idx: langserve.LineIndex, src: [u8], a: u32, b: u32) -> str {
+    span_idx_json(mut idx, src, a, b, s.utf8)
+}
+
 fn Server.loc(s: Server, l: langserve.Loc) -> str needs { std.sys.Fs, std.sys.Env } {
     let src = s.t.ws.text(l.path) ?? []
-    "{\"uri\":${std.json.encode(s.uri_out(real_path(s.t.ws, l.path)))},\"range\":${s.span(src, Lines.new(src), l.at, l.end)}}"
+    let idx = langserve.LineIndex.build(src)
+    "{\"uri\":${std.json.encode(s.uri_out(real_path(s.t.ws, l.path)))},\"range\":${s.span_idx(mut idx, src, l.at, l.end)}}"
 }
 
 /// Where a declaration is.
@@ -162,20 +211,20 @@ fn Server.known_uses(s: Server, path: str, pos: u32, decl: bool) -> Option<str> 
 
 fn Server.locs(s: Server, ls: Vec<langserve.Loc>) -> str needs { std.sys.Fs, std.sys.Env } {
     let o = "["
-    // Many uses share a file; read and split it once.
+    // Many uses share a file; read and index it once lazily via SIMD LineIndex.
     let path = ""
     let src: Vec<u8> = []
-    let lines = Lines { starts: [0] }
+    let idx = langserve.LineIndex.empty()
     let uri = ""
     for l in ls {
         if l.path != path || path == "" {
             path = l.path.clone()
             src = s.t.ws.text(path) ?? []
-            lines = Lines.new(src)
+            idx = langserve.LineIndex.build(src)
             uri = std.json.encode(s.uri_out(real_path(s.t.ws, path)))
         }
         if o.len() > 1 { o.push(",") }
-        o.push("{\"uri\":$uri,\"range\":${s.span(src, lines, l.at, l.end)}}")
+        o.push("{\"uri\":$uri,\"range\":${s.span_idx(mut idx, src, l.at, l.end)}}")
     }
     o.push("]")
     o
@@ -186,7 +235,8 @@ fn Server.where_at(s: Server, params: std.json.Value) -> Option<(str, u32)> need
     let path = s.path_in(jstr(params, "textDocument.uri"))
     if s.t.ws.w.x.find(path) is .None { return .None }
     let src = s.t.ws.text(path) ?? return .None
-    .Some((path, Lines.new(src).offset(src, jnum(params, "position.line") ?? 0, jnum(params, "position.character") ?? 0, s.utf8)))
+    let idx = langserve.LineIndex.build(src)
+    .Some((path, lsp_idx_offset(mut idx, src, jnum(params, "position.line") ?? 0, jnum(params, "position.character") ?? 0, s.utf8)))
 }
 
 fn symbol_kind(k: u8) -> u32 {
@@ -648,13 +698,17 @@ pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) ->
 
 fn Server.publish(mut s: Server, path: str, ds: Vec<langserve.Diag>) needs { std.sys.Fs } {
     let shown_ds = filter_diags_by_noise(ds, s.t.conf.noise)
+    if shown_ds.is_empty() {
+        s.notify("textDocument/publishDiagnostics", "{\"uri\":${std.json.encode(s.uri_out(path))},\"diagnostics\":[]}")
+        return
+    }
     let src = s.t.ws.text(path) ?? []
-    let ls = Lines.new(src)
+    let idx = langserve.LineIndex.build(src)
     let o = "["
     for d in shown_ds {
         if o.len() > 1 { o.push(",") }
         let tags = if (d.code.starts_with("unused") || d.code == "unreachable") { ",\"tags\":[1]" } else { "" }
-        o.push("{\"range\":${s.span(src, ls, d.at, d.end)},\"severity\":${d.sev},\"code\":\"${d.code}\",\"source\":\"${if d.code == "build" { "build" } else { "langserve" }}\",\"message\":${std.json.encode(d.msg)}$tags}")
+        o.push("{\"range\":${s.span_idx(mut idx, src, d.at, d.end)},\"severity\":${d.sev},\"code\":\"${d.code}\",\"source\":\"${if d.code == "build" { "build" } else { "langserve" }}\",\"message\":${std.json.encode(d.msg)}$tags}")
     }
     o.push("]")
     s.notify("textDocument/publishDiagnostics", "{\"uri\":${std.json.encode(s.uri_out(path))},\"diagnostics\":$o}")
