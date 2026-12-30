@@ -1,0 +1,241 @@
+/// Outcome-driven test & benchmark discovery, command planning, execution, and LSP CodeLens.
+namespace app
+
+pub struct TestItem {
+    pub name: str
+    pub line: u32
+    pub at: u32
+    pub end: u32
+    pub is_bench: bool
+    pub kind: str
+}
+
+/// Scans `src` in the window immediately preceding a declaration for attribute/annotation markers.
+priv fn attrs_before(src: [u8], start: u32, at: u32) -> str {
+    let lim = if at.to_u64() <= src.len { at.to_u64() } else { src.len }
+    let s0 = if start.to_u64() < lim { start.to_u64() } else { lim }
+    let lo = if s0 > 256 { s0 - 256 } else { 0 }
+    // Stop at the last block/statement boundary before `s0` so previous declarations don't bleed in.
+    let i = s0
+    while i > lo {
+        i -= 1
+        let c = src[i]
+        if c == '}' || c == ';' || c == '{' {
+            lo = i + 1
+            break
+        }
+    }
+    if lo >= lim { return "" }
+    std.text.from_utf8_lossy(src[lo..lim])
+}
+
+/// Discovers test and benchmark items in a single parsed file (Pure, zero host I/O).
+pub fn find_file_tests(f: langserve.File, src: [u8]) -> Vec<TestItem> {
+    let out: Vec<TestItem> = []
+    let ls = Lines.new(src)
+    for i in 0..f.syms.len() {
+        let y = f.syms[i]
+        if y.flags & langserve.S_LOCAL != 0 { continue }
+        let n = f.sym_name(i.to_u32())
+        if n == "" { continue }
+        match f.lang {
+            .Go => {
+                if y.kind != langserve.K_FUNC { continue }
+                if n.starts_with("Benchmark") && n.len() > 9 {
+                    let (line, _) = ls.at(y.at)
+                    out.push(TestItem { name: n, line, at: y.at, end: y.end, is_bench: true, kind: "bench" })
+                } else if (n.starts_with("Test") || n.starts_with("Fuzz")) && n.len() > 4 {
+                    let (line, _) = ls.at(y.at)
+                    out.push(TestItem { name: n, line, at: y.at, end: y.end, is_bench: false, kind: "test" })
+                }
+            }
+            .Rust => {
+                if y.kind != langserve.K_FUNC { continue }
+                let attrs = attrs_before(src, y.start, y.at)
+                let is_b = attrs.contains("#[bench]") || attrs.contains("::bench]") || attrs.contains("::bench(")
+                let is_t = !is_b && (attrs.contains("#[test]") || attrs.contains("::test]") || attrs.contains("::test("))
+                if is_b || is_t {
+                    let (line, _) = ls.at(y.at)
+                    out.push(TestItem { name: n, line, at: y.at, end: y.end, is_bench: is_b, kind: if is_b { "bench" } else { "test" } })
+                }
+            }
+            .Java => {
+                if y.kind != langserve.K_METHOD { continue }
+                let attrs = attrs_before(src, y.start, y.at)
+                let is_b = attrs.contains("@Benchmark")
+                let is_t = !is_b && (attrs.contains("@Test") || attrs.contains("@ParameterizedTest") || attrs.contains("@RepeatedTest") || attrs.contains("@TestFactory"))
+                if is_b || is_t {
+                    let full_name = if y.parent != langserve.NONE {
+                        "${f.sym_name(y.parent)}.$n"
+                    } else { n }
+                    let (line, _) = ls.at(y.at)
+                    out.push(TestItem { name: full_name, line, at: y.at, end: y.end, is_bench: is_b, kind: if is_b { "bench" } else { "test" } })
+                }
+            }
+            .Python => {
+                if y.kind == langserve.K_CLASS && n.starts_with("Test") {
+                    let (line, _) = ls.at(y.at)
+                    out.push(TestItem { name: n, line, at: y.at, end: y.end, is_bench: false, kind: "test" })
+                } else if y.kind == langserve.K_FUNC || y.kind == langserve.K_METHOD {
+                    let is_b = n.starts_with("bench_")
+                    let is_t = !is_b && n.starts_with("test_")
+                    if is_b || is_t {
+                        let full_name = if y.parent != langserve.NONE && f.syms[y.parent.to_u64()].kind == langserve.K_CLASS {
+                            "${f.sym_name(y.parent)}::$n"
+                        } else { n }
+                        let (line, _) = ls.at(y.at)
+                        out.push(TestItem { name: full_name, line, at: y.at, end: y.end, is_bench: is_b, kind: if is_b { "bench" } else { "test" } })
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Strips `root/` prefix from `path` when present.
+priv fn rel_path(path: str, root: str) -> str {
+    if root != "" && path.starts_with(root) && path.len() > root.len() + 1 && path.byte(root.len()) == '/' {
+        path[root.len() + 1..].clone()
+    } else {
+        path.clone()
+    }
+}
+
+/// Replaces the last `.` with `#` for Maven `-Dtest=Class#method` syntax if `#` is not already present.
+priv fn maven_test_filter(name: str) -> str {
+    if name.contains("#") { return name.clone() }
+    let parts = std.text.split(name, ".")
+    if parts.len() <= 1 { return name.clone() }
+    let head: Vec<str> = []
+    for i in 0..parts.len() - 1 { head.push(parts[i].clone()) }
+    "${std.text.join(head, ".")}#${parts[parts.len() - 1]}"
+}
+
+/// Pure test/benchmark command planner across Go, Rust, Java (Maven/Gradle), Python (native/venv), and Bazel.
+pub fn plan_test_command(lang: langserve.Lang, path: str, test_name: str, is_bench: bool, root: str, build_kind: str, venv_python: str) -> Vec<str> {
+    let rel = rel_path(path, root)
+    let dir = langserve.dir_of(rel)
+    if dir == "." { dir = "" }
+
+    if build_kind == "bazel" {
+        let pkg = if dir == "" { "//..." } else { "//$dir/..." }
+        return ["bazel", "test", pkg, "--test_filter=$test_name"]
+    }
+
+    match lang {
+        .Go => {
+            let pkg = if dir == "" { "." } else { "./$dir" }
+            if is_bench {
+                ["go", "test", "-run=^$", "-bench=^${test_name}$", "-benchmem", pkg]
+            } else {
+                ["go", "test", "-v", "-run=^${test_name}$", pkg]
+            }
+        }
+        .Rust => {
+            if is_bench {
+                ["cargo", "bench", test_name.clone()]
+            } else {
+                ["cargo", "test", test_name.clone(), "--", "--exact", "--nocapture"]
+            }
+        }
+        .Java => {
+            if build_kind == "gradle" {
+                if is_bench {
+                    ["./gradlew", "jmh", "--tests", test_name.clone()]
+                } else {
+                    ["./gradlew", "test", "--tests", test_name.clone()]
+                }
+            } else {
+                ["mvn", "test", "-Dtest=${maven_test_filter(test_name)}"]
+            }
+        }
+        .Python => {
+            if build_kind == "gradle" && venv_python == "" {
+                if test_name != "" {
+                    return ["./gradlew", "pytest", "--file", rel, "--test-substring", test_name.clone()]
+                }
+                return ["./gradlew", "pytest", "--file", rel]
+            }
+            let py = if venv_python != "" { venv_python.clone() } else { "python3" }
+            let node = if test_name != "" { "${rel}::${test_name.replace(".", "::")}" } else { rel }
+            if is_bench {
+                [py, "-m", "pytest", node, "--benchmark-only"]
+            } else {
+                [py, "-m", "pytest", "-v", node]
+            }
+        }
+        _ => []
+    }
+}
+
+/// Detects the build system kind from workspace manifests (Pure).
+pub fn detect_build_kind(manifests: Vec<str>, lang: langserve.Lang) -> str {
+    for m in manifests {
+        let b = langserve.base_of(m)
+        if b == "MODULE.bazel" || b == "WORKSPACE" || b == "WORKSPACE.bazel" || b == "BUILD.bazel" {
+            return "bazel"
+        }
+    }
+    match lang {
+        .Java => {
+            for m in manifests {
+                let b = langserve.base_of(m)
+                if b == "build.gradle" || b == "build.gradle.kts" || b == "settings.gradle" || b == "settings.gradle.kts" {
+                    return "gradle"
+                }
+            }
+            "maven"
+        }
+        .Go => "go",
+        .Rust => "cargo",
+        .Python => {
+            for m in manifests {
+                let b = langserve.base_of(m)
+                if b == "build.gradle" || b == "build.gradle.kts" || b == "settings.gradle" || b == "settings.gradle.kts" {
+                    return "gradle"
+                }
+            }
+            "pytest"
+        }
+        _ => "",
+    }
+}
+
+/// Executes a planned test/benchmark command in `cwd` and returns `(ok, combined_output)`.
+pub fn run_test_command(argv: Vec<str>, cwd: str, timeout_ns: u64 = 120000000000) -> (bool, str) needs { std.sys.Process } {
+    if argv.is_empty() { return (false, "could not plan a test command for this target") }
+    let r = adapters.tool(argv, cwd, timeout_ns)
+    let out = ""
+    if r.out != "" { out.push(r.out) }
+    if r.err != "" {
+        if out != "" && !out.ends_with("\n") { out.push("\n") }
+        out.push(r.err)
+    }
+    if r.timed_out {
+        if out != "" && !out.ends_with("\n") { out.push("\n") }
+        out.push("timed out after ${timeout_ns / 1000000000} s")
+    }
+    (r.ok, out)
+}
+
+/// Builds the LSP `textDocument/codeLens` JSON array for a parsed file (Pure).
+pub fn code_lenses_json(f: langserve.File, src: [u8], path: str, uri: str) -> str {
+    let items = find_file_tests(f, src)
+    let o = "["
+    for item in items {
+        let range = "{\"start\":{\"line\":${item.line},\"character\":0},\"end\":{\"line\":${item.line},\"character\":0}}"
+        let arg = "{\"file\":${std.json.encode(path)},\"test\":${std.json.encode(item.name)},\"uri\":${std.json.encode(uri)},\"bench\":${item.is_bench}}"
+        if item.is_bench {
+            if o.len() > 1 { o.push(",") }
+            o.push("{\"range\":$range,\"command\":{\"title\":\"Run Benchmark\",\"command\":\"langserve.runBench\",\"arguments\":[$arg]}}")
+        } else {
+            if o.len() > 1 { o.push(",") }
+            o.push("{\"range\":$range,\"command\":{\"title\":\"Run Test\",\"command\":\"langserve.runTest\",\"arguments\":[$arg]}}")
+            o.push(",{\"range\":$range,\"command\":{\"title\":\"Debug Test\",\"command\":\"langserve.debugTest\",\"arguments\":[$arg]}}")
+        }
+    }
+    o.push("]")
+    o
+}

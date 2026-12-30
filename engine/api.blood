@@ -9,14 +9,16 @@ pub enum Mode {
     Index
     /// Best effort from the sources, the toolchains on this machine, and build files read as text.
     Source
-    /// Asks the build systems for the real source roots, dependencies and compiler errors.
+    /// Context-only: asks the build systems for metadata, deps, classpaths, venvs, source roots, and generated dirs (no external compiler run).
     Build
-    /// `Source` at once, upgraded by `Build` as its answers arrive.
+    /// Context plus external compiler runs (`cargo check`, `go vet`, `mvn test-compile`, Gradle `testClasses`, etc.).
+    Redundant
+    /// `Source` at once, upgraded by `Build` (context-only) as its answers arrive.
     Auto
 }
 
 pub fn Mode.parse(s: str) -> Option<Mode> {
-    match s { "index" => .Some(.Index), "source" => .Some(.Source), "build" => .Some(.Build), "auto" => .Some(.Auto), _ => .None }
+    match s { "index" => .Some(.Index), "source" => .Some(.Source), "build" => .Some(.Build), "redundant" => .Some(.Redundant), "auto" => .Some(.Auto), _ => .None }
 }
 
 /// A place in a file, in bytes.
@@ -54,6 +56,8 @@ pub struct Workspace {
     pub program: u64 = 0
     /// Cross-repo shared cache directory for external files; empty when disabled.
     ext_dir: str = ""
+    /// Content-addressed parse cache directory; empty when caching is disabled (`program == 0`).
+    cas_root: str = ""
     /// What answers took from outside the index, and how it was then; see `mark`.
     seen: Map<str, i64> = Map.new()
     /// Members that interfaces outside the workspace ask for, as far as an earlier run saw.
@@ -96,6 +100,12 @@ pub struct Workspace {
     docs: Map<u32, Doc> = Map.new()
     /// What questions about Python worked out.
     py_kept: PyKept = PyKept {}
+    /// Whether deeper, more comprehensive checks are enabled (orthogonal to mode; default false).
+    pub comprehensive: bool = false
+    /// Last 64-bit signature hash per file id, for Salsa-style early cutoff on body-only edits.
+    sig_hashes: Map<u32, u64> = Map.new()
+    /// External file IDs currently parsed in header-only mode (upgraded to full-body on demand).
+    pub header_only: Set<u32> = Set.new()
 }
 
 pub struct Stats { pub files: u64 = 0, pub bytes: u64 = 0, pub cached: u64 = 0, pub kept: u64 = 0, pub walk_ns: u64 = 0, pub parse_ns: u64 = 0, pub index_ns: u64 = 0, pub project_ns: u64 = 0
@@ -119,30 +129,41 @@ pub fn Workspace.put(mut ws: Workspace, path: str, text: str) -> bool { ws.put_b
 pub fn Workspace.put_bytes(mut ws: Workspace, path: str, move text: Vec<u8>, version: i64) -> bool {
     let lang = detect_text(base_of(path), text) ?? return false
     // What is on the disk, now shown in an editor, is nothing new.
-    if ws.w.x.find(path) is .Some(o) && ws.w.x.files[o.to_u64()].same_as(lang, text) {
+    if ws.w.x.find(path) is .Some(o) && !ws.header_only.contains(o) && ws.w.x.files[o.to_u64()].same_as(lang, text) {
         ws.w.x.files[o.to_u64()].text = .Some(text)
         ws.w.x.files[o.to_u64()].version = version
         return true
     }
     let sc = Scratch.new()
     let f = parse(lang, text, false, mut sc)
+    let new_sig = file_sig_hash(f)
     let same = false
+    let cutoff = false
     if ws.track {
-        if ws.w.x.find(path) is .Some(o) && ws.w.x.files[o.to_u64()].file.size > 0 {
-            let names = shape_diff(ws.w.x.files[o.to_u64()].file, f)
-            same = names.is_empty() && same_order(ws.w.x.files[o.to_u64()].file, f)
-            if lang is .Terraform && !same { widen(mut ws.changed, tf_dir_name(dir_of(path)), R_NAME) }
-            ws.note(names)
-            ws.touch(o)
+        if ws.w.x.find(path) is .Some(o) && ws.w.x.files[o.to_u64()].file.size > 0 && ws.w.x.files[o.to_u64()].file.lang == lang {
+            let old_sig = ws.sig_hashes.lookup(o) ?? file_sig_hash(ws.w.x.files[o.to_u64()].file)
+            if old_sig == new_sig && !(lang is .Python && ws.w.py_all) && !(lang is .Proto) {
+                same = true
+                cutoff = true
+                let _ = ws.known.remove(o)
+            } else {
+                let names = shape_diff(ws.w.x.files[o.to_u64()].file, f)
+                same = names.is_empty() && same_order(ws.w.x.files[o.to_u64()].file, f)
+                if lang is .Terraform && !same { widen(mut ws.changed, tf_dir_name(dir_of(path)), R_NAME) }
+                ws.note(names)
+                ws.touch(o)
+            }
         } else { ws.note_file(path); ws.note(names_of(f)) }
     }
     // Where every type is asked for, bodies tell results.
-    if ws.track && lang is .Python && ws.w.py_all {
+    if ws.track && !cutoff && lang is .Python && ws.w.py_all {
         ws.note(bodies_of(f))
         if ws.w.x.find(path) is .Some(o) { let ns = bodies_of(ws.w.x.files[o.to_u64()].file); ws.note(ns) }
     }
     if lang is .Python { if ws.w.x.find(path) is .None { ws.py_anew() }; ws.w.py_stale() }
     let id = ws.w.x.put(path, move f, false, .Some(text), version, 0)
+    let _ = ws.header_only.remove(id)
+    ws.sig_hashes.insert(id, new_sig)
     if lang is .Rust { if !same { ws.w.made.era += 1 }; ws.rust_unmake(id) }
     ws.stirred(if same { id } else { NONE })
     if !same && (lang is .Java) { ws.w.unlink() }
@@ -669,6 +690,7 @@ pub fn Workspace.let_go(mut ws: Workspace) {
 /// Runs a question that needs nothing but what is loaded.
 pub fn Workspace.ask<R>(ws: Workspace, f: |mut Q| -> R) -> R {
     let q = Q.new(ws.w)
+    q.comprehensive = ws.comprehensive
     f(mut q)
 }
 
@@ -766,6 +788,7 @@ pub fn Workspace.settle_long<R>(mut ws: Workspace, rounds: u32, f: |mut Q| -> R)
     ws.pb_renew()
     for _round in 0..rounds {
         let q = Q.new(ws.w)
+        q.comprehensive = ws.comprehensive
         ws.go_kept.most = ws.w.perf.go_types()
         std.mem.swap(mut q.go_kept, mut ws.go_kept)
         std.mem.swap(mut q.open, mut ws.open)
@@ -785,13 +808,41 @@ pub fn Workspace.settle_long<R>(mut ws: Workspace, rounds: u32, f: |mut Q| -> R)
         ws.load(want)
     }
     let q = Q.new(ws.w)
+    q.comprehensive = ws.comprehensive
     f(mut q)
+}
+
+/// Fast Pure predicate matching standard test source paths across Go, Java, Python, and Rust.
+pub fn is_test_source_path(path: str) -> bool {
+    if path.contains("/tests/") || path.contains("/test/") || path.contains("/testdata/") || path.starts_with("tests/") || path.starts_with("test/") || path.starts_with("testdata/") {
+        return true
+    }
+    let base = base_of(path)
+    if base.ends_with("_test.go") || base.ends_with("_test.py") || base.ends_with("_test.rs") { return true }
+    if base.ends_with("Test.java") || base.ends_with("Tests.java") { return true }
+    if base.starts_with("test_") && base.ends_with(".py") { return true }
+    false
+}
+
+/// Returns true when `paths` is non-empty and none of the queried/changed paths is a test file.
+pub fn should_skip_tests_for_paths(paths: [str]) -> bool {
+    if paths.len == 0 { return false }
+    for p in paths {
+        if is_test_source_path(p) { return false }
+    }
+    true
+}
+
+/// Opens a workspace for a single-file `hover`/`definition` or narrow `diff` query, skipping
+/// test-file parsing when none of the queried/changed paths is a test file.
+pub fn Workspace.open_for_query(root: str, mode: Mode, langs: u16, query_paths: [str], program: u64 = 0, hold: u64 = 0) -> Workspace needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+    Workspace.open(root, mode, langs, program, hold, should_skip_tests_for_paths(query_paths))
 }
 
 /// Finds and indexes everything under `root`. What was parsed is taken from the cache on disk, if
 /// `program` says which build is running. Up to `hold` bytes of source stay in memory, for one check
-/// right away.
-pub fn Workspace.open(root: str, mode: Mode, langs: u16, program: u64 = 0, hold: u64 = 0) -> Workspace needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+/// right away. When `skip_tests` is true, test files matched by `is_test_source_path` are deferred.
+pub fn Workspace.open(root: str, mode: Mode, langs: u16, program: u64 = 0, hold: u64 = 0, skip_tests: bool = false) -> Workspace needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
     let ws = Workspace.new()
     ws.w.closed = false
     ws.rust_wide = true
@@ -805,8 +856,12 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u16, program: u64 = 0, hold:
     let t1 = std.perf.now_ns()
     ws.stats.walk_ns = t1 - t0
     let Found { sources, manifests, .. } = move found
+    if skip_tests {
+        sources.retain({ p => !is_test_source_path(p) })
+    }
     ws.program = program
     ws.ext_dir = ext_cache_dir(program)
+    ws.cas_root = if program != 0 { cas_dir() } else { "" }
     let kept = if program != 0 { snap_dir(root, program) } else { "" }
     ws.hold = hold
     let room = Hold.new(hold)
@@ -970,7 +1025,15 @@ pub fn Workspace.load_file(mut ws: Workspace, path: str) -> bool needs { std.sys
     let lang = detect_text(name, b) ?? return false
     let sc = Scratch.new()
     let was = ws.w.x.find(path) is .Some(_)
-    let f = parse(lang, b, false, mut sc)
+    let use_cas = ws.program != 0 && ws.cas_root != ""
+    let f = if use_cas && cas_lookup_file(ws.cas_root, b, lang) is .Some(cached) {
+        ws.stats.cached += 1
+        move cached
+    } else {
+        let parsed = parse(lang, b, false, mut sc)
+        if use_cas { let _ = cas_store_file(ws.cas_root, b, parsed) }
+        move parsed
+    }
     let ext = ws.external(path)
     let _ = ws.w.x.put(path, move f, ext, .None, 0, 0)
     true
@@ -1626,37 +1689,58 @@ pub fn Workspace.refresh(mut ws: Workspace, path: str) needs { std.sys.Fs } {
         }
         b.clear()
     }
-    ws.stirred()
     if ws.external(path) { ws.look("f$path") }
     if ws.w.x.find(path) is .Some(f) { let _ = ws.w.texts.remove(f) }
-    if (try std.sys.Fs.read_into(path, mut b)).is_err() || b.len() > MAX_FILE { if ws.track { ws.note_file(path) }; ws.w.x.remove(path); ws.w.unlink(); ws.py_anew(); return }
-    let lang = detect_text(name, b) ?? { if ws.track { ws.note_file(path) }; if ws.w.x.find(path) is .Some(_) { ws.w.x.remove(path); ws.w.unlink(); ws.py_anew() }; return }
+    if (try std.sys.Fs.read_into(path, mut b)).is_err() || b.len() > MAX_FILE { ws.stirred(); if ws.track { ws.note_file(path) }; ws.w.x.remove(path); ws.w.unlink(); ws.py_anew(); return }
+    let lang = detect_text(name, b) ?? { ws.stirred(); if ws.track { ws.note_file(path) }; if ws.w.x.find(path) is .Some(_) { ws.w.x.remove(path); ws.w.unlink(); ws.py_anew() }; return }
     let sc = Scratch.new()
     let was = ws.w.x.find(path) is .Some(_)
-    let f = parse(lang, b, false, mut sc)
+    let use_cas = ws.program != 0 && ws.cas_root != ""
+    let f = if use_cas && cas_lookup_file(ws.cas_root, b, lang) is .Some(cached) {
+        ws.stats.cached += 1
+        move cached
+    } else {
+        let parsed = parse(lang, b, false, mut sc)
+        if use_cas { let _ = cas_store_file(ws.cas_root, b, parsed) }
+        move parsed
+    }
+    let new_sig = file_sig_hash(f)
     let ext = ws.external(path)
+    let old = if ws.w.x.find(path) is .Some(o) && ws.w.x.files[o.to_u64()].file.size > 0 && ws.w.x.files[o.to_u64()].file.lang == lang { o } else { NONE }
+    let cutoff = false
+    if old != NONE && !ws.w.x.files[old.to_u64()].external && !(lang is .Python && ws.w.py_all) && !(lang is .Proto) {
+        let old_sig = ws.sig_hashes.lookup(old) ?? file_sig_hash(ws.w.x.files[old.to_u64()].file)
+        if old_sig == new_sig { cutoff = true }
+    }
     if ws.track {
-        // The file was there: only what it declares differently now is news.
-        let old = if ws.w.x.find(path) is .Some(o) && ws.w.x.files[o.to_u64()].file.size > 0 && ws.w.x.files[o.to_u64()].file.lang == lang { o } else { NONE }
-        if old != NONE && !ws.w.x.files[old.to_u64()].external {
+        if cutoff {
+            let _ = ws.known.remove(old)
+        } else if old != NONE && !ws.w.x.files[old.to_u64()].external {
             let ns = shape_diff(ws.w.x.files[old.to_u64()].file, f)
             if lang is .Terraform { widen(mut ws.changed, tf_dir_name(dir_of(path)), R_NAME) }
             ws.note(ns)
             ws.touch(old)
         } else { ws.note_file(path); let ns = names_of(f); ws.note(ns) }
-        if lang is .Python && ws.w.py_all {
+        if !cutoff && lang is .Python && ws.w.py_all {
             ws.note(bodies_of(f))
             if old != NONE { let bs = bodies_of(ws.w.x.files[old.to_u64()].file); ws.note(bs) }
         }
     }
     let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-    let _ = ws.w.x.put(path, move f, ext, .None, if st is .Some(t) { stamp_of(t) } else { 1 }, std.hash.wyhash(b, lang.id().to_u64()))
-    // Something that was missing may exist now.
-    ws.w.lists = Map.new()
-    ws.w.links = Map.new()
-    ws.w.tried.clear()
-    if was { ws.w.py_stale() } else { ws.py_anew() }
-    ws.w.unlink()
+    let id = ws.w.x.put(path, move f, ext, .None, if st is .Some(t) { stamp_of(t) } else { 1 }, std.hash.wyhash(b, lang.id().to_u64()))
+    ws.sig_hashes.insert(id, new_sig)
+    if cutoff {
+        ws.stirred(id)
+        if lang is .Python { ws.w.py_stale() }
+    } else {
+        ws.stirred()
+        // Something that was missing may exist now.
+        ws.w.lists = Map.new()
+        ws.w.links = Map.new()
+        ws.w.tried.clear()
+        if was { ws.w.py_stale() } else { ws.py_anew() }
+        ws.w.unlink()
+    }
 }
 
 /// `prose`: also what Markdown files say, which is never sure.
@@ -1763,6 +1847,7 @@ fn Workspace.uses_among(mut ws: Workspace, move todo: Vec<u32>, targets: Vec<(u3
             let f = todo[k]
             let q = Q.new(w)
             q.inherit(mut last)
+            reuse_q_scratch(mut q, mut last)
             q.near = w.x.path(f)
             let uses: Vec<Use> = []
             let e = w.x.files[f.to_u64()]
@@ -1828,13 +1913,69 @@ pub fn Workspace.complete(mut ws: Workspace, f: u32, pos: u32) -> Vec<Item> need
     ws.settle({ q => q.complete(f, pos) })
 } }
 
+/// Marks an indexed external file as header-only so stepping inside it upgrades to a full-body parse on demand.
+pub fn Workspace.mark_header_only(mut ws: Workspace, path: str) {
+    if ws.w.x.find(path) is .Some(f) && ws.w.x.files[f.to_u64()].external {
+        let _ = ws.header_only.insert(f)
+    }
+}
+
+/// Whether `path` is an external file currently indexed in header-only mode.
+pub fn Workspace.is_header_only(ws: Workspace, path: str) -> bool {
+    if ws.w.x.find(path) is .Some(f) { ws.header_only.contains(f) } else { false }
+}
+
+/// Upgrades a header-only external file to a full-body parse using its in-memory text/raw buffer (no disk I/O).
+pub fn Workspace.ensure_full_external_in_memory(mut ws: Workspace, path: str) -> bool {
+    let f = ws.w.x.find(path) ?? return false
+    if !ws.header_only.contains(f) { return false }
+    let e = ws.w.x.files[f.to_u64()]
+    if !e.external { let _ = ws.header_only.remove(f); return false }
+    let lang = e.file.lang
+    let version = e.version
+    let key = e.key
+    let kept_text: Option<Vec<u8>> = .None
+    let src: Vec<u8> = []
+    if e.text is .Some(t) { src = t.clone(); kept_text = .Some(t.clone()) }
+    else if !e.raw.is_empty() { src = e.raw.clone() }
+    else { return false }
+    let sc = Scratch.new()
+    let parsed = parse(lang, src, false, mut sc)
+    let id = ws.w.x.put(path, move parsed, true, move kept_text, version, key)
+    let _ = ws.header_only.remove(id)
+    ws.stirred(id)
+    true
+}
+
+/// Upgrades a header-only external file to a full-body parse on demand (from memory or disk).
+pub fn Workspace.ensure_full_external(mut ws: Workspace, path: str) -> bool needs { std.sys.Fs } {
+    let f = ws.w.x.find(path) ?? return false
+    if !ws.header_only.contains(f) { return false }
+    if ws.ensure_full_external_in_memory(path) { return true }
+    let e = ws.w.x.files[f.to_u64()]
+    if !e.external { let _ = ws.header_only.remove(f); return false }
+    let lang = e.file.lang
+    let version = e.version
+    let key = e.key
+    let b = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(path, mut b)).is_err() || b.len() > MAX_FILE { return false }
+    let sc = Scratch.new()
+    let parsed = parse(lang, b, false, mut sc)
+    let id = ws.w.x.put(path, move parsed, true, .None, version, key)
+    let _ = ws.header_only.remove(id)
+    ws.stirred(id)
+    true
+}
+
 pub fn Workspace.definition(mut ws: Workspace, path: str, pos: u32) -> Vec<Loc> needs { std.sys.Fs } { provide { Never } {
+    let _ = ws.ensure_full_external(path)
     let f = ws.w.x.find(path) ?? return []
     if ws.ahead.at(f, pos) is .Some(t) { return t.locs.clone() }
     ws.settle_in(f, { q => q.definition(f, pos) })
 } }
 
 pub fn Workspace.hover(mut ws: Workspace, path: str, pos: u32) -> Option<Hover> needs { std.sys.Fs } { provide { Never } {
+    let _ = ws.ensure_full_external(path)
     let f = ws.w.x.find(path) ?? return .None
     if ws.ahead.at(f, pos) is .Some(t) { return t.hover.clone() }
     ws.settle_in(f, { q => q.hover(f, pos) })
@@ -1966,17 +2107,25 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         let lent = Lent {}
         ws.lend(mut lent)
         let w: World = ws.w
+        // LPT scheduling: sort worklist by descending file size (deterministic tie-break on file ID)
+        // so large files start immediately and eliminate tail stragglers across cores.
+        todo.sort_by { a, b =>
+            let sa = w.x.files[a.file.to_u64()].file.size
+            let sb = w.x.files[b.file.to_u64()].file.size
+            if sa != sb { sb.cmp(sa) } else { a.file.cmp(b.file) }
+        }
         // Neighbours use the same declarations, so one after the other they cost less.
         let runs = batches(w.x, todo, w.perf)
         let parts: Vec<Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)>> = []
         if bell is .Some(_) && runs.len() == 1 {
             let k = std.mem.replace<StepKept>(mut ws.step_kept, StepKept {})
-            let r = ws.beside(bell, mut lent, { => check_run(w, todo, runs[0], again, whole, bell, mut k, holds, open) })
+            let comp = ws.comprehensive
+            let r = ws.beside(bell, mut lent, { => check_run(w, todo, runs[0], again, whole, bell, mut k, holds, open, comp) })
             parts.push(move r)
             ws.step_kept = k
         } else { parts = ws.beside(bell, mut lent, { => std.tasks.par_map_dynamic(runs.view_of(), 1, { b =>
             let k = StepKept {}
-            check_run(w, todo, b, again, whole, bell, mut k, holds, open)
+            check_run(w, todo, b, again, whole, bell, mut k, holds, open, ws.comprehensive)
         }) }) }
         ws.lend(mut lent)
         ws.w.rust_known.on = false
@@ -2012,10 +2161,12 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
         for t in todo { let _ = ws.stats.twice.insert(t.file) }
         last = whole_turn && want.is_empty() && names.len() == 0
         let had: Vec<u64> = [ws.w.x.decls, ws.w.x.edits, ws.w.tried.len(), ws.w.texts.len(), ws.w.here.len(), ws.w.x.files.len()]
+        let before_load = ws.w.x.files.len().to_u32()
         ws.load_all(want, bell)
         let cut: Vec<RsKey> = []
         for k in names.items_view() { cut.push(k) }
-        ws.rust_follow(cut, NONE, bell)
+        let follow_from = if bell is .None && ws.w.x.files.len().to_u32() > before_load { before_load } else { NONE }
+        ws.rust_follow(cut, follow_from, bell)
         // Asking for these again would change nothing.
         let has_now: Vec<u64> = [ws.w.x.decls, ws.w.x.edits, ws.w.tried.len(), ws.w.texts.len(), ws.w.here.len(), ws.w.x.files.len()]
         if names.len() == 0 && had == has_now { for n in want { vain.insert(n.clone()) } }
@@ -2034,7 +2185,13 @@ priv fn Workspace.check_files(mut ws: Workspace, paths: Vec<str>, bell: Option<v
     ws.w.proj.unsort()
     let py: Vec<u32> = []
     for f in ids { let e = ws.w.x.files[f.to_u64()]; if e.file.lang is .Python && e.file.diags.len() == 0 && !undone.contains(f) { py.push(f) } }
-    if py.len() > 1 { py.sort_by { a, b => ws.w.x.path(a).cmp(ws.w.x.path(b)) } }
+    if py.len() > 1 {
+        py.sort_by { a, b =>
+            let sa = ws.w.x.files[a.to_u64()].file.size
+            let sb = ws.w.x.files[b.to_u64()].file.size
+            if sa != sb { sb.cmp(sa) } else { a.cmp(b) }
+        }
+    }
     if py.len() > 0 {
         // Files share the modules that one worker has read, so each takes a run of them.
         let size = ws.w.perf.py_run(py.len())
@@ -2311,12 +2468,35 @@ priv fn merged(move a: Vec<u64>, b: Vec<u64>, gone: Set<u32>) -> Vec<u64> {
     out
 }
 
+const RUST_FOLLOW_IMPORT_DEPTH: u64 = 6
+
+priv fn rust_follow_run(w: World, r: Vec<u32>, follow_imports: bool) -> Vec<Want> { provide { Never } {
+    let q = Q.new(w)
+    for f in r {
+        q.fuel = 4000
+        q.rust_makes(f)
+        if follow_imports {
+            let imps = q.w.x.files[f.to_u64()].file.imports
+            for i in 0..imps.len() {
+                let m = imps[i]
+                if m.flags & (I_MACRO | I_OFF) != 0 || m.flags & I_REEXPORT == 0 { continue }
+                let full = if m.flags & I_STAR != 0 { q.w.x.str_of(f, m.path) } else { q.rust_import_path(f, m) }
+                if full == "" || !full.contains("::") { continue }
+                q.fuel = 4000
+                let _ = q.rust_use_at(f, rust_enclosing(q.w.x.files[f.to_u64()].file, m.at), m, full, NS_ANY)
+            }
+        }
+    }
+    q.want.clone()
+} }
+
 /// Loads what the names `cut` lead to. A name may come through several files, each known once the
 /// one before is read: they are followed without checking everything anew for each. So are the macro
-/// calls among the items of the files from number `from` on, since whoever looks into one asks for
-/// them all; `NONE` for none.
+/// calls and re-exporting multi-segment `use` chains among the items of the files from number `from`
+/// on (bounded by `RUST_FOLLOW_IMPORT_DEPTH`), since whoever looks into one asks for them all; `NONE` for none.
 priv fn Workspace.rust_follow(mut ws: Workspace, move cut: Vec<RsKey>, from: u32, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } { provide { Never } {
     let next_file = from.to_u64()
+    let import_depth: u64 = 0
     for _ in 0..24 {
         if bell is .Some(b) && b.waits() { return }
         let next: Vec<Want> = []
@@ -2330,7 +2510,9 @@ priv fn Workspace.rust_follow(mut ws: Workspace, move cut: Vec<RsKey>, from: u32
         }
         if cut.is_empty() && runs.is_empty() { return }
         let w: World = ws.w
-        for ns in move std.tasks.par_map_dynamic(runs.view_of(), 1, { r => let q = Q.new(w); for f in r { q.fuel = 4000; q.rust_makes(f) }; q.want.clone() }) {
+        let follow_imports = import_depth < RUST_FOLLOW_IMPORT_DEPTH
+        if !runs.is_empty() { import_depth += 1 }
+        for ns in move std.tasks.par_map_dynamic(runs.view_of(), 1, { r => rust_follow_run(w, r, follow_imports) }) {
             for k in ns { if !seen.contains(k) { seen.insert(k.clone()); next.push(k.clone()) } }
         }
         if !cut.is_empty() {
@@ -2345,11 +2527,65 @@ priv fn Workspace.rust_follow(mut ws: Workspace, move cut: Vec<RsKey>, from: u32
     }
 } }
 
+/// Gradually warms external direct-dependency header files on LSP idle ticks.
+/// Never called in `diff` or one-shot `check`.
+pub fn Workspace.warm_ext_step(mut ws: Workspace, cursor: u64, budget: u64, bell: Option<view Bell>) -> u64 needs { std.sys.Fs } {
+    let i = cursor
+    let loaded: u64 = 0
+    while i < ws.w.proj.mods.len() && loaded < budget {
+        if bell is .Some(b) && b.waits() { break }
+        let m = ws.w.proj.mods[i]
+        i += 1
+        if !m.external || m.root == "" { continue }
+        if !(m.lang is .Rust) { continue }
+        if ws.w.x.find(m.root) is .Some(_) { continue }
+        if ws.load_file(m.root) { loaded += 1 }
+    }
+    i
+}
+
+/// Orders `(file_id, byte_size)` pairs by descending `byte_size` with deterministic ascending `file_id` tie-break (LPT).
+pub fn lpt_order(move items: Vec<(u32, u32)>) -> Vec<u32> {
+    items.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<u32> = Vec.with_capacity(items.len())
+    for p in items { out.push(p.0) }
+    out
+}
+
+/// Reuses `old`'s scratch collections in `q` (cleared without dropping capacity) after `q.inherit(mut old)`.
+priv fn reuse_q_scratch(mut q: Q, mut old: Q) {
+    if !old.want.is_empty() { old.want.clear() }
+    std.mem.swap(mut q.want, mut old.want)
+    if !old.asked.is_empty() { old.asked.clear() }
+    std.mem.swap(mut q.asked, mut old.asked)
+    if !old.fx.is_empty() { old.fx.clear() }
+    std.mem.swap(mut q.fx, mut old.fx)
+    if !old.used.is_empty() { old.used.clear() }
+    std.mem.swap(mut q.used, mut old.used)
+    if !old.ranges.is_empty() { old.ranges.clear() }
+    std.mem.swap(mut q.ranges, mut old.ranges)
+    if !old.range_at.is_empty() { old.range_at.clear() }
+    std.mem.swap(mut q.range_at, mut old.range_at)
+    if !old.range_tys.is_empty() { old.range_tys.clear() }
+    std.mem.swap(mut q.range_tys, mut old.range_tys)
+    if !old.leans.is_empty() { old.leans.clear() }
+    std.mem.swap(mut q.leans, mut old.leans)
+    if !old.rs_cut.is_empty() { old.rs_cut.clear() }
+    std.mem.swap(mut q.rs_cut, mut old.rs_cut)
+    if !old.busy.is_empty() { old.busy.clear() }
+    std.mem.swap(mut q.busy, mut old.busy)
+    if !old.lam_given.is_empty() { old.lam_given.clear() }
+    std.mem.swap(mut q.lam_given, mut old.lam_given)
+    if !old.to_given.is_empty() { old.to_given.clear() }
+    std.mem.swap(mut q.to_given, mut old.to_given)
+}
+
 /// Checks some of the files of `todo` one after the other, starting with what `k` holds and leaving
 /// there what they worked out.
-priv fn check_run(w: World, todo: [Todo], b: (u64, u64), again: bool, whole: bool, bell: Option<view Bell>, mut k: StepKept, holds: std.sync.Mutex<Vec<RustHold>>, open: OpenDocs) -> Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)> needs { std.sys.Fs } { provide { BellStop(bell) } {
+priv fn check_run(w: World, todo: [Todo], b: (u64, u64), again: bool, whole: bool, bell: Option<view Bell>, mut k: StepKept, holds: std.sync.Mutex<Vec<RustHold>>, open: OpenDocs, comprehensive: bool = false) -> Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)> needs { std.sys.Fs } { provide { BellStop(bell) } {
     let out: Vec<(Todo, Vec<Diag>, Vec<Want>, Vec<(u32, Diag)>)> = []
     let last = k.resume(w)
+    last.comprehensive = comprehensive
     let hold = !(w.perf is .Efficient) && bell is .None && b.0 < b.1 && w.x.files[todo[b.0].file.to_u64()].file.lang is .Rust
     if hold { if holds.with({ v => (try v.pop()).ok() }) is .Some(h) { RustHold.give(move h, mut last) } }
     // What was found in the world before this turn may have changed since.
@@ -2371,7 +2607,9 @@ priv fn check_run(w: World, todo: [Todo], b: (u64, u64), again: bool, whole: boo
         // What the files before worked out stays when a message comes between two files.
         if bell is .Some(b2) && !b2.begin(todo[i].cuts) { let left = todo[i].clone(); left.cut = true; out.push((left, [], [], [])); continue }
         let q = Q.new(w)
+        q.comprehensive = comprehensive
         q.inherit(mut last)
+        reuse_q_scratch(mut q, mut last)
         q.memo.carry(mut last.memo)
         q.near = w.x.path(todo[i].file)
         q.bell = bell
@@ -2461,6 +2699,17 @@ priv fn Workspace.go_check_files(mut ws: Workspace, files: Vec<u32>, bell: Optio
         ws.lend(mut lent)
         let w: World = ws.w
         let runs = go_runs(w.x, left)
+        if runs.len() > 1 {
+            let run_sizes: Vec<(u64, u64, u64)> = Vec.with_capacity(runs.len())
+            for g in runs {
+                let sz: u64 = 0
+                for idx in g.0..g.1 { sz += w.x.files[left[idx].to_u64()].file.size.to_u64() }
+                run_sizes.push((g.0, g.1, sz))
+            }
+            run_sizes.sort_by { a, b => if a.2 != b.2 { b.2.cmp(a.2) } else { a.0.cmp(b.0) } }
+            runs.clear()
+            for r in run_sizes { runs.push((r.0, r.1)) }
+        }
         let tries: Map<u32, u32> = ws.tries
         let parts: Vec<(Vec<(u32, Vec<Diag>, bool, Option<Doc>)>, Vec<Want>, Vec<u32>)> = []
         if bell is .Some(_) && runs.len() == 1 {
