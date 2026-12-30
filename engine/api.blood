@@ -68,6 +68,8 @@ pub struct Workspace {
     py_stdlib_img: Option<StdlibImage> = .None
     /// Optional pre-baked Go GOROOT `StdlibImage` (v2, zero-copy).
     go_stdlib_img: Option<StdlibImage> = .None
+    /// Optional pre-baked JDK `java.base` `StdlibImage` (v2, zero-copy).
+    java_stdlib_img: Option<StdlibImage> = .None
     /// What answers took from outside the index, and how it was then; see `mark`.
     seen: Map<str, i64> = Map.new()
     /// Members that interfaces outside the workspace ask for, as far as an earlier run saw.
@@ -912,8 +914,53 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u16, program: u64 = 0, hold:
 
 /// Stores the parse results for the next run and for other checkouts, when enough is new.
 pub fn Workspace.save(ws: Workspace) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let _ = ws.save_java_stdlib_image()
     if ws.program == 0 || ws.stats.files < ws.stats.cached + 1 + ws.stats.files / 50 { return false }
     save_snapshot(ws.root, ws.langs, ws.w.x, ws.program)
+}
+
+/// Returns true if `path` is already indexed with the exact same `(byte_len, content_hash)` as `bytes`.
+pub fn Workspace.is_content_unchanged(ws: Workspace, path: str, bytes: [u8]) -> bool {
+    let f = ws.w.x.find(path) ?? return false
+    let e = ws.w.x.files[f.to_u64()]
+    if e.file.size != bytes.len.to_u32() { return false }
+    std.hash.wyhash(bytes, e.file.lang.id().to_u64()) == e.key
+}
+
+/// Incrementally syncs only the listed `paths` against the warm in-memory `Workspace`,
+/// comparing `(len, content_hash)` on disk and skipping files whose bytes did not change.
+/// Returns the number of files actually re-indexed or removed.
+pub fn Workspace.sync_changed_files(mut ws: Workspace, paths: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let updated: u64 = 0
+    for path in paths {
+        if ws.w.x.find(path) is .Some(f) {
+            let e = ws.w.x.files[f.to_u64()]
+            if e.text is .Some(_) { continue }
+            let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+            if st is .None {
+                ws.refresh(path)
+                updated += 1
+                continue
+            }
+            if st is .Some(t) {
+                let stamp = stamp_of(t)
+                if stamp == e.version { continue }
+                let b = std.bytes.Bytes.new()
+                if (try std.sys.Fs.read_into(path, mut b)).is_ok() {
+                    if b.len().to_u32() == e.file.size && std.hash.wyhash(b, e.file.lang.id().to_u64()) == e.key {
+                        ws.w.x.files[f.to_u64()].version = stamp
+                        continue
+                    }
+                }
+            }
+            ws.refresh(path)
+            updated += 1
+        } else if (try std.sys.Fs.stat(path)).is_ok() {
+            ws.refresh(path)
+            updated += 1
+        }
+    }
+    updated
 }
 
 /// Brings the index up to date with the disk: new, changed and deleted files. Answers how many.
@@ -1019,8 +1066,16 @@ pub fn Workspace.mount_stdlib_image(mut ws: Workspace, lang: Lang, move img: Std
     match lang {
         .Python => ws.py_stdlib_img = .Some(move img),
         .Go => ws.go_stdlib_img = .Some(move img),
+        .Java => ws.java_stdlib_img = .Some(move img),
         _ => {}
     }
+}
+
+/// Returns the path to the JDK `java.base` archive (`jmods/java.base.jmod` or `lib/modules`),
+/// or empty string if no `java_home` is configured.
+priv fn jdk_base_archive_path(p: Project) -> str {
+    if p.java_home == "" { return "" }
+    if p.java_image { "${p.java_home}/lib/modules" } else { "${p.java_home}/jmods/java.base.jmod" }
 }
 
 /// Attempts to load cached `StdlibImage` v2 archives from `ws.stdlib_dir` (no-op on miss/mismatch).
@@ -1038,6 +1093,40 @@ priv fn Workspace.load_stdlib_images(mut ws: Workspace) needs { std.sys.Fs } {
             ws.go_stdlib_img = .Some(move img)
         }
     }
+    let jmod = jdk_base_archive_path(ws.w.proj)
+    if jmod != "" {
+        if (try std.sys.Fs.stat(jmod)) is .Ok(st) {
+            let java_fp = jdk_stdlib_fingerprint(jmod, stamp_of(st))
+            let java_path = jdk_stdlib_image_path(ws.stdlib_dir, java_fp)
+            if StdlibImage.load(java_path, java_fp) is .Some(img) {
+                ws.java_stdlib_img = .Some(move img)
+            }
+        }
+    }
+}
+
+/// Atomically saves loaded `java.base` JDK classes to `<stdlib_dir>/java-<fp>.lsim`
+/// when `stdlib_dir != ""` and `LANGSERVE_NO_CACHE` is unset.
+pub fn Workspace.save_java_stdlib_image(ws: Workspace) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if ws.stdlib_dir == "" || ws.java_stdlib_img is .Some(_) { return false }
+    if std.sys.Env.var("LANGSERVE_NO_CACHE") is .Some(v) && v != "" { return false }
+    let jmod = jdk_base_archive_path(ws.w.proj)
+    if jmod == "" { return false }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(jmod)
+    let stamp = if st is .Some(t) { stamp_of(t) } else { return false }
+    let prefix = "langserve:/jar/java.base.jmod/"
+    let entries: Vec<StdlibEntry> = []
+    for e in ws.w.x.files {
+        if !e.external || e.file.size == 0 || !e.path.starts_with(prefix) || !e.path.ends_with(".java") { continue }
+        let rel = e.path[prefix.len()..e.path.len() - 5].clone()
+        let blob: Vec<u8> = []
+        encode_file(e.file, mut blob)
+        entries.push(StdlibEntry { rel_path: rel, lang: Lang.Java.id(), key: e.key, blob })
+    }
+    if entries.is_empty() { return false }
+    let java_fp = jdk_stdlib_fingerprint(jmod, stamp)
+    let java_path = jdk_stdlib_image_path(ws.stdlib_dir, java_fp)
+    StdlibImage.save(java_path, java_fp, entries.view_of())
 }
 
 /// Mounts `.py` and `.pyi` files from a single `.whl` archive into the workspace as external files.
@@ -1355,7 +1444,7 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
                 if ps.len() == 0 { ws.w.here.insert(d.clone()) }
                 for p in ps { let _ = ws.load_file(p) }
             }
-            .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { if at >> 32 == PB_JAR { ws.pb_make_java((at & 0xffffffff).to_u32()) } else { ws.put_class(read_class(ws.jars, at)) } } }
+            .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { if at >> 32 == PB_JAR { ws.pb_make_java((at & 0xffffffff).to_u32()) } else { ws.put_class(read_class(ws.jars, at, ws.java_stdlib_img)) } } }
             .Jars => {
                 let jc = ws.jar_cache.clone()
                 for p in jar_paths(ws.w.proj) {
@@ -1584,7 +1673,8 @@ fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>, bell: Option<view Bel
         } else { rest.push(n.clone()) }
     }
     if at.len() > 0 {
-        let cs = std.tasks.par_map_dynamic(at.view_of(), 4, { a => read_class(ws.jars, a) })
+        let jimg = ws.java_stdlib_img
+        let cs = std.tasks.par_map_dynamic(at.view_of(), 4, { a => read_class(ws.jars, a, jimg) })
         for c in move cs { ws.put_class(move c) }
     }
     ws.load_parts(rest, bell)
@@ -1636,10 +1726,15 @@ priv fn Workspace.add_jar(mut ws: Workspace, move j: Option<Jar>) {
 
 priv struct Class { path: str, src: Vec<u8>, file: File }
 
-priv fn read_class(jars: Vec<Jar>, at: u64) -> Class needs { std.sys.Fs } {
+priv fn read_class(jars: Vec<Jar>, at: u64, java_img: Option<StdlibImage> = .None) -> Class needs { std.sys.Fs } {
     let j = jars[at >> 32]
     let (name, text) = j.source((at & 0xFFFFFFFF).to_u32())
     let src: Vec<u8> = std.bytes.of_str(text)
+    if java_img is .Some(img) && (base_of(j.path) == "java.base.jmod" || j.path == "java.base") {
+        if img.get_file(name, .Java) is .Some(file) {
+            return Class { path: "langserve:/jar/${base_of(j.path)}/$name.java", src, file }
+        }
+    }
     let sc = Scratch.new()
     let file = parse(.Java, src, false, mut sc)
     Class { path: "langserve:/jar/${base_of(j.path)}/$name.java", src, file }
@@ -2642,6 +2737,26 @@ priv fn Workspace.rust_follow(mut ws: Workspace, move cut: Vec<RsKey>, from: u32
         ws.load_all(next, bell)
     }
 } }
+
+/// Pre-warms direct external imports for a single opened file (e.g. on LSP `textDocument/didOpen`)
+/// so subsequent `definition` / `hover` / `references` hit RAM immediately.
+pub fn Workspace.warm_file_imports(mut ws: Workspace, path: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    if ws.mode is .Index { return }
+    let f = ws.w.x.find(path) ?? return
+    if ws.prepared.contains(f) { return }
+    let lang = ws.w.x.files[f.to_u64()].file.lang
+    match lang {
+        .Python => ws.py_prepare([f], .None)
+        .Rust => {
+            let holds: std.sync.Mutex<Vec<RustHold>> = std.sync.Mutex.new([])
+            ws.rust_prepare([f], .None, holds)
+            let _ = std.sync.Mutex.into_inner(move holds)
+        }
+        .Starlark => ws.follow([f], .None)
+        _ => {}
+    }
+    let _ = ws.prepared.insert(f)
+}
 
 /// Gradually warms external direct-dependency header files on LSP idle ticks.
 /// Never called in `diff` or one-shot `check`.
