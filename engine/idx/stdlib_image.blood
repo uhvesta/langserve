@@ -1,27 +1,39 @@
 /// Pre-baked binary stdlib / JDK / typeshed images (`StdlibImage`).
 ///
 /// Packs an entire toolchain's parsed standard library (Go GOROOT, Python typeshed,
-/// Rust core/std, JDK java.base) into a single flat, checksummed `.lsim` file under
-/// `<cache_root>/stdlib/<lang>-<toolchain_hash>.lsim`.
+/// Rust core/std, JDK java.base) into a single flat, zero-copy, checksummed `.lsim`
+/// file under `<cache_root>/stdlib/<lang>-<toolchain_hash>.lsim`.
 ///
-/// Binary layout (little-endian):
-///   [0..4]       LSIM_MAGIC (`"LSIM"` = 0x4d49534c)
-///   [4..8]       LSIM_VERSION (u32 = 1)
-///   [8..16]      SNAP_VERSION (u64, invalidated on parser/layout bump)
-///   [16..24]     fingerprint  (u64, toolchain fingerprint hash)
-///   [24..28]     entry_count  (u32)
-///   [28..N-8]    entries[0..entry_count]:
-///                  rel_path: u32 len + UTF-8 bytes
-///                  lang:     u32 (Lang.id())
-///                  key:      u64 (content wyhash)
-///                  blob:     u32 len + encode_file() bytes
-///   [N-8..N]     checksum     (u64, wyhash(bytes[0..N-8], LSIM_CHECKSUM_SEED))
+/// Binary layout (`LSIM` v2, little-endian, flat relative-offset format):
+///   [0..4]                       LSIM_MAGIC   (`"LSIM"` = 0x4d49534c)
+///   [4..8]                       LSIM_VERSION (u32 = 2)
+///   [8..16]                      SNAP_VERSION (u64, invalidated on parser/layout bump)
+///   [16..24]                     fingerprint  (u64, toolchain fingerprint hash)
+///   [24..28]                     entry_count  (u32)
+///   [28..32]                     slot_count   (u32, 0 if empty, else power-of-2 > entry_count)
+///   [32..32 + slot_count * 12]   open-addressed hash table:
+///                                  path_hash:    u64 (wyhash(rel_path, LSIM_PATH_HASH_SEED))
+///                                  entry_offset: u32 (byte offset into buffer; 0 = empty slot)
+///   [entries_start..N-8]         flat entries[0..entry_count]:
+///                                  rel_path: u32 len + UTF-8 bytes
+///                                  lang:     u32 (Lang.id())
+///                                  key:      u64 (content wyhash)
+///                                  blob:     u32 len + encode_file() bytes
+///   [N-8..N]                     checksum     (u64, wyhash(bytes[0..N-8], LSIM_CHECKSUM_SEED))
+///
+/// Load/decode performs O(1) header + checksum validation with zero per-entry
+/// deserialization and zero `Map` allocations. Lookups probe the in-buffer hash
+/// table directly and decode only the requested entry on demand.
 namespace langserve
 
 pub const LSIM_MAGIC: u32 = 0x4d49534c
-pub const LSIM_VERSION: u32 = 1
+pub const LSIM_VERSION: u32 = 2
 const LSIM_CHECKSUM_SEED: u64 = 7
-const LSIM_MIN_BYTES: u64 = 36
+const LSIM_PATH_HASH_SEED: u64 = 53
+const LSIM_HEADER_BYTES: u64 = 32
+const LSIM_SLOT_BYTES: u64 = 12
+const LSIM_TRAILER_BYTES: u64 = 8
+const LSIM_MIN_BYTES: u64 = 40
 
 pub struct StdlibEntry {
     pub rel_path: str
@@ -32,8 +44,45 @@ pub struct StdlibEntry {
 
 pub struct StdlibImage {
     pub fingerprint: u64
-    pub entries: Vec<StdlibEntry>
-    by_rel: Map<str, u64>
+    entry_count: u64
+    slot_count: u64
+    raw: Vec<u8>
+}
+
+@inline priv fn lsim_read_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
+}
+
+@inline priv fn lsim_read_u64(b: [u8], off: u64) -> u64 {
+    lsim_read_u32(b, off).to_u64() | (lsim_read_u32(b, off + 4).to_u64() << 32)
+}
+
+@inline priv fn lsim_write_u32_at(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 255).to_u8()
+    b[off + 1] = ((v >> 8) & 255).to_u8()
+    b[off + 2] = ((v >> 16) & 255).to_u8()
+    b[off + 3] = ((v >> 24) & 255).to_u8()
+}
+
+@inline priv fn lsim_write_u64_at(mut b: Vec<u8>, off: u64, v: u64) {
+    lsim_write_u32_at(mut b, off, (v & 0xffffffff).to_u32())
+    lsim_write_u32_at(mut b, off + 4, (v >> 32).to_u32())
+}
+
+priv fn lsim_slot_count(entry_count: u64) -> u64 {
+    if entry_count == 0 { return 0 }
+    let target = entry_count * 2
+    let slots: u64 = 1
+    while slots < target { slots = slots << 1 }
+    slots
+}
+
+priv fn lsim_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
 }
 
 /// Computes a deterministic toolchain fingerprint hash from a toolchain identifier string
@@ -57,40 +106,58 @@ pub fn bake_stdlib_entry(rel_path: str, lang: Lang, src: [u8], mut sc: Scratch) 
     StdlibEntry { rel_path: rel_path.clone(), lang: lang.id(), key, blob }
 }
 
-/// Builds an in-memory `StdlibImage` with an O(1) `rel_path` lookup index.
+/// Builds an in-memory `StdlibImage` backed by a single flat `LSIM` v2 buffer.
 pub fn StdlibImage.from_entries(fingerprint: u64, move entries: Vec<StdlibEntry>) -> StdlibImage {
-    let by_rel: Map<str, u64> = Map.with_capacity(entries.len())
-    for i in 0..entries.len() {
-        by_rel.insert(entries[i].rel_path.clone(), i)
-    }
-    StdlibImage { fingerprint, entries, by_rel }
+    let entry_count = entries.len()
+    let slot_count = lsim_slot_count(entry_count)
+    let raw = encode_stdlib_image(fingerprint, entries.view_of())
+    StdlibImage { fingerprint, entry_count, slot_count, raw }
 }
 
-/// Encodes `entries` and `fingerprint` into the flat, checksummed `LSIM` binary format.
+/// Encodes `entries` and `fingerprint` into the flat, zero-copy `LSIM` v2 binary format
+/// with an in-buffer open-addressed hash table.
 pub fn encode_stdlib_image(fingerprint: u64, entries: [StdlibEntry]) -> Vec<u8> {
-    let b: Vec<u8> = []
+    let entry_count = entries.len
+    let slot_count = lsim_slot_count(entry_count)
+    let table_bytes = slot_count * LSIM_SLOT_BYTES
+    let est = LSIM_HEADER_BYTES + table_bytes + LSIM_TRAILER_BYTES + entry_count * 32
+    let b: Vec<u8> = Vec.with_capacity(est)
     w32(mut b, LSIM_MAGIC)
     w32(mut b, LSIM_VERSION)
     w64(mut b, SNAP_VERSION)
     w64(mut b, fingerprint)
-    w32(mut b, entries.len().to_u32())
+    w32(mut b, entry_count.to_u32())
+    w32(mut b, slot_count.to_u32())
+    // Reserve zero-initialized hash table slots (entry_offset == 0 means empty).
+    for _i in 0..table_bytes { b.push(0u8) }
+    let mask = if slot_count > 0 { slot_count - 1 } else { 0 }
     for e in entries {
+        let entry_off = b.len().to_u32()
         wstr(mut b, e.rel_path)
         w32(mut b, e.lang.to_u32())
         w64(mut b, e.key)
         w32(mut b, e.blob.len().to_u32())
         b.push_bytes(e.blob)
+        // Insert (path_hash, entry_off) into open-addressed table.
+        let h = std.hash.wyhash(std.bytes.of_str(e.rel_path), LSIM_PATH_HASH_SEED)
+        let slot = h & mask
+        while true {
+            let slot_off = LSIM_HEADER_BYTES + slot * LSIM_SLOT_BYTES
+            let existing = lsim_read_u32(b.view_of(), slot_off + 8)
+            if existing == 0 {
+                lsim_write_u64_at(mut b, slot_off, h)
+                lsim_write_u32_at(mut b, slot_off + 8, entry_off)
+                break
+            }
+            slot = (slot + 1) & mask
+        }
     }
     let sum = std.hash.wyhash(b, LSIM_CHECKSUM_SEED)
     w64(mut b, sum)
     b
 }
 
-/// Decodes and validates a `StdlibImage` from raw `LSIM` bytes.
-///
-/// Rejects truncated buffers, wrong magic/version/`SNAP_VERSION`, toolchain fingerprint
-/// mismatch, wyhash checksum mismatch, or malformed entry payloads.
-pub fn decode_stdlib_image(b: [u8], expected_fingerprint: u64) -> Option<StdlibImage> {
+priv fn validate_lsim_header(b: [u8], expected_fingerprint: u64) -> Option<(u64, u64)> {
     if b.len < LSIM_MIN_BYTES { return .None }
     let r = SnapRd { b, i: 0, bad: false }
     if r.u32() != LSIM_MAGIC { return .None }
@@ -98,58 +165,130 @@ pub fn decode_stdlib_image(b: [u8], expected_fingerprint: u64) -> Option<StdlibI
     if r.u64() != SNAP_VERSION { return .None }
     let fp = r.u64()
     if fp != expected_fingerprint { return .None }
-    let body_end = b.len - 8
-    let sum_r = SnapRd { b, i: body_end, bad: false }
-    let want_sum = sum_r.u64()
-    if sum_r.bad || std.hash.wyhash(b[0..body_end], LSIM_CHECKSUM_SEED) != want_sum { return .None }
-    let n = r.count(20)
+    let entry_count = r.u32().to_u64()
+    let slot_count = r.u32().to_u64()
     if r.bad { return .None }
-    let entries: Vec<StdlibEntry> = Vec.with_capacity(n)
-    let by_rel: Map<str, u64> = Map.with_capacity(n)
-    for idx in 0..n {
-        let rel_path = r.str()
-        let lang = (r.u32() & 255).to_u8()
-        let key = r.u64()
-        let blen = r.count(1)
-        if r.bad || r.i + blen > body_end { return .None }
-        let blob = b[r.i..r.i + blen].to_vec()
-        r.i += blen
-        by_rel.insert(rel_path.clone(), idx)
-        entries.push(StdlibEntry { rel_path, lang, key, blob })
+    if entry_count == 0 {
+        if slot_count != 0 { return .None }
+    } else {
+        if slot_count <= entry_count || (slot_count & (slot_count - 1)) != 0 { return .None }
     }
-    if r.bad || r.i != body_end { .None }
-    else { .Some(StdlibImage { fingerprint: fp, entries, by_rel }) }
+    let body_end = b.len - LSIM_TRAILER_BYTES
+    let table_bytes = slot_count * LSIM_SLOT_BYTES
+    if slot_count > (body_end - LSIM_HEADER_BYTES) / LSIM_SLOT_BYTES { return .None }
+    let entries_start = LSIM_HEADER_BYTES + table_bytes
+    if entry_count * 20 > body_end - entries_start { return .None }
+    let want_sum = lsim_read_u64(b, body_end)
+    if std.hash.wyhash(b[0..body_end], LSIM_CHECKSUM_SEED) != want_sum { return .None }
+    .Some((entry_count, slot_count))
 }
 
-pub fn StdlibImage.encode(img: StdlibImage) -> Vec<u8> {
-    encode_stdlib_image(img.fingerprint, img.entries.view_of())
+/// Validates and wraps an owned `LSIM` v2 buffer with zero per-entry deserialization.
+pub fn decode_stdlib_image_owned(move raw: Vec<u8>, expected_fingerprint: u64) -> Option<StdlibImage> {
+    let (entry_count, slot_count) = validate_lsim_header(raw.view_of(), expected_fingerprint) ?? return .None
+    .Some(StdlibImage { fingerprint: expected_fingerprint, entry_count, slot_count, raw })
 }
 
-pub fn StdlibImage.len(img: StdlibImage) -> u64 { img.entries.len() }
+/// Validates and wraps `LSIM` v2 bytes with zero per-entry deserialization.
+///
+/// Rejects truncated buffers, wrong magic/version/`SNAP_VERSION`, toolchain fingerprint
+/// mismatch, invalid hash-table geometry, or wyhash checksum mismatch.
+pub fn decode_stdlib_image(b: [u8], expected_fingerprint: u64) -> Option<StdlibImage> {
+    let (entry_count, slot_count) = validate_lsim_header(b, expected_fingerprint) ?? return .None
+    .Some(StdlibImage { fingerprint: expected_fingerprint, entry_count, slot_count, raw: b.to_vec() })
+}
 
-pub fn StdlibImage.is_empty(img: StdlibImage) -> bool { img.entries.len() == 0 }
+pub fn StdlibImage.encode(img: StdlibImage) -> Vec<u8> { img.raw.clone() }
+
+pub fn StdlibImage.len(img: StdlibImage) -> u64 { img.entry_count }
+
+pub fn StdlibImage.is_empty(img: StdlibImage) -> bool { img.entry_count == 0 }
+
+/// Probes the in-buffer open-addressed hash table in O(1) without allocating.
+priv fn StdlibImage.find_entry_offset(img: StdlibImage, rel_path: str) -> Option<u64> {
+    if img.entry_count == 0 || img.slot_count == 0 { return .None }
+    let b = img.raw.view_of()
+    let body_end = b.len - LSIM_TRAILER_BYTES
+    let entries_start = LSIM_HEADER_BYTES + img.slot_count * LSIM_SLOT_BYTES
+    let path_bytes = std.bytes.of_str(rel_path)
+    let h = std.hash.wyhash(path_bytes, LSIM_PATH_HASH_SEED)
+    let mask = img.slot_count - 1
+    let slot = h & mask
+    for _probe in 0..img.slot_count {
+        let slot_off = LSIM_HEADER_BYTES + slot * LSIM_SLOT_BYTES
+        let slot_hash = lsim_read_u64(b, slot_off)
+        let entry_off = lsim_read_u32(b, slot_off + 8).to_u64()
+        if entry_off == 0 { return .None }
+        if slot_hash == h && entry_off >= entries_start && entry_off + 4 <= body_end {
+            let plen = lsim_read_u32(b, entry_off).to_u64()
+            if plen == path_bytes.len() && entry_off + 4 + plen <= body_end {
+                if lsim_bytes_eq(b[entry_off + 4..entry_off + 4 + plen], path_bytes) {
+                    return .Some(entry_off)
+                }
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    .None
+}
 
 pub fn StdlibImage.contains(img: StdlibImage, rel_path: str) -> bool {
-    img.by_rel.lookup_str(rel_path) is .Some(_)
+    img.find_entry_offset(rel_path) is .Some(_)
 }
 
 /// O(1) lookup of a packed entry by its relative path inside the stdlib.
+/// Decodes only the single requested entry on demand.
 pub fn StdlibImage.get(img: StdlibImage, rel_path: str) -> Option<StdlibEntry> {
-    let idx = img.by_rel.lookup_str(rel_path) ?? return .None
-    let e = img.entries[idx]
-    .Some(StdlibEntry { rel_path: e.rel_path.clone(), lang: e.lang, key: e.key, blob: e.blob.clone() })
+    let off = img.find_entry_offset(rel_path) ?? return .None
+    let b = img.raw.view_of()
+    let body_end = b.len - LSIM_TRAILER_BYTES
+    let r = SnapRd { b: b[0..body_end], i: off, bad: false }
+    let path = r.str()
+    let lang = (r.u32() & 255).to_u8()
+    let key = r.u64()
+    let blen = r.count(1)
+    if r.bad || r.i + blen > body_end { return .None }
+    let blob = b[r.i..r.i + blen].to_vec()
+    .Some(StdlibEntry { rel_path: path, lang, key, blob })
 }
 
 /// O(1) lookup and decode of a parsed `File` by relative path and expected `Lang`.
+/// Zero-copy slices the entry's blob directly from `raw` without allocating `rel_path` or `blob`.
 pub fn StdlibImage.get_file(img: StdlibImage, rel_path: str, lang: Lang) -> Option<File> {
-    let idx = img.by_rel.lookup_str(rel_path) ?? return .None
-    let e = img.entries[idx]
-    if e.lang != lang.id() { return .None }
-    decode_file(e.blob, lang)
+    let off = img.find_entry_offset(rel_path) ?? return .None
+    let b = img.raw.view_of()
+    let body_end = b.len - LSIM_TRAILER_BYTES
+    let r = SnapRd { b: b[0..body_end], i: off, bad: false }
+    let plen = r.u32().to_u64()
+    if r.bad || r.i + plen > body_end { return .None }
+    r.i += plen
+    let entry_lang = (r.u32() & 255).to_u8()
+    let _key = r.u64()
+    let blen = r.count(1)
+    if r.bad || entry_lang != lang.id() || r.i + blen > body_end { return .None }
+    decode_file(b[r.i..r.i + blen], lang)
 }
 
-/// Zero-copy slice view over all packed entries in the image.
-pub fn StdlibImage.iter(img: StdlibImage) -> [StdlibEntry] { img.entries.view_of() }
+/// Scans the flat entry table directly from `raw` and returns all packed entries.
+pub fn StdlibImage.iter(img: StdlibImage) -> Vec<StdlibEntry> {
+    let out: Vec<StdlibEntry> = Vec.with_capacity(img.entry_count)
+    if img.entry_count == 0 { return out }
+    let b = img.raw.view_of()
+    let body_end = b.len - LSIM_TRAILER_BYTES
+    let entries_start = LSIM_HEADER_BYTES + img.slot_count * LSIM_SLOT_BYTES
+    let r = SnapRd { b: b[0..body_end], i: entries_start, bad: false }
+    for _idx in 0..img.entry_count {
+        let path = r.str()
+        let lang = (r.u32() & 255).to_u8()
+        let key = r.u64()
+        let blen = r.count(1)
+        if r.bad || r.i + blen > body_end { break }
+        let blob = b[r.i..r.i + blen].to_vec()
+        r.i += blen
+        out.push(StdlibEntry { rel_path: path, lang, key, blob })
+    }
+    out
+}
 
 /// Atomically writes a `StdlibImage` to `path` via `std.sys.AtomicFile`.
 pub fn StdlibImage.save(path: str, fingerprint: u64, entries: [StdlibEntry]) -> bool needs { std.sys.Fs } {
@@ -162,9 +301,10 @@ pub fn StdlibImage.save(path: str, fingerprint: u64, entries: [StdlibEntry]) -> 
     else { std.sys.AtomicFile.abort(move f); false }
 }
 
-/// Loads a `StdlibImage` in a single read syscall, validating header, fingerprint, and checksum.
+/// Loads a `StdlibImage` in a single bulk `Fs.read_into` into one contiguous buffer,
+/// validating header, fingerprint, and checksum with zero per-entry deserialization.
 pub fn StdlibImage.load(path: str, expected_fingerprint: u64) -> Option<StdlibImage> needs { std.sys.Fs } {
     let raw = std.bytes.Bytes.new()
     if (try std.sys.Fs.read_into(path, mut raw)).is_err() { return .None }
-    decode_stdlib_image(raw, expected_fingerprint)
+    decode_stdlib_image(raw.view_of(), expected_fingerprint)
 }

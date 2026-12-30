@@ -27,14 +27,32 @@ pub struct Entry {
     pub shown: bool = false
     /// Symbol numbers ordered by name hash, then position.
     pub by_name: Vec<u32> = []
+    /// Flat open-addressed power-of-2 hash directory for O(1) `name_range` lookup.
+    name_dir: NameDir = NameDir {}
     /// A bit for each of those hashes, 256 in all, to tell quickly that a name is not there.
     bits: NameBits = NameBits {}
     /// Hash of the Java package.
     pub pkg_h: u32 = 0
+    /// Pre-computed wyhash of the directory path prefix (`path[0..dir_len]`).
+    pub dir_hash: u64 = 0
+    /// Byte length of the directory path prefix (`dir_of(path).len()`).
+    pub dir_len: u32 = 0
+    /// Byte offset where the basename starts (`base_of(path)` is `path[base_at..]`).
+    pub base_at: u32 = 0
+    /// Pre-computed wyhash of the file's content (`text` if present, else `key`).
+    pub content_hash: u64 = 0
 }
 
 @derive(Copy)
 struct NameBits { a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0 }
+
+/// Flat open-addressed power-of-2 hash directory mapping symbol name hash `h` to its `[start, start + len)`
+/// slice in `Entry.by_name`. Empty slots have `lens[s] == 0`.
+struct NameDir {
+    keys: Vec<u32> = []
+    starts: Vec<u32> = []
+    lens: Vec<u32> = []
+}
 
 @derive(Copy)
 struct Row { r: Ref, gen: u32, h: u32, next: u32 }
@@ -110,6 +128,18 @@ pub struct Index {
     scoped: Table
     /// Rust: associated items by their name and the type or kind of block that has them, see `assoc_in`.
     assoc: Table = Table.new()
+    /// External-file shard of the 7 symbol tables, kept separate so external loads never rehash or
+    /// rebuild workspace tables.
+    ext_names: Table = Table.new()
+    ext_members: Table = Table.new()
+    ext_tops: Table = Table.new()
+    ext_subs: Table = Table.new()
+    ext_stores: Table = Table.new()
+    ext_scoped: Table = Table.new()
+    ext_assoc: Table = Table.new()
+    /// File IDs partitioned into workspace (`!external`) and external (`external`) shards.
+    ws_ids: Vec<u32> = []
+    ext_ids: Vec<u32> = []
     heads: Set<u32> = Set.new()
     /// Those of `heads` with an impl in a `const _: () = { .. };`, which `named` does not find.
     const_heads: Set<u32> = Set.new()
@@ -141,6 +171,37 @@ pub fn base_of(path: str) -> str {
     while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
     path[i..].clone()
 }
+
+/// Pre-computes `(dir_hash, dir_len, base_at)` for `path` in a single reverse scan.
+fn path_split_meta(path: str) -> (u64, u32, u32) {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    let dlen: u64 = if i == 0 { 0 } else if i == 1 { 1 } else { i - 1 }
+    let dh = std.hash.wyhash(std.bytes.of_str(path)[0..dlen], 0)
+    (dh, dlen.to_u32(), i.to_u32())
+}
+
+fn content_hash_of(text: Option<Vec<u8>>, key: u64) -> u64 {
+    if text is .Some(t) { std.hash.wyhash(t.view_of(), 0) } else { key }
+}
+
+/// Fast directory equality check using pre-computed `dir_hash` and `dir_len`.
+pub fn Entry.same_dir(e: Entry, other: Entry) -> bool {
+    if e.dir_hash != other.dir_hash || e.dir_len != other.dir_len { return false }
+    let n = e.dir_len.to_u64()
+    std.bytes.eq(std.bytes.of_str(e.path)[0..n], std.bytes.of_str(other.path)[0..n])
+}
+
+/// Directory path of `e`, sliced directly via pre-computed `dir_len` (no scan).
+pub fn Entry.dir_str(e: Entry) -> str { e.path[0..e.dir_len.to_u64()].clone() }
+
+/// Basename of `e`, sliced directly via pre-computed `base_at` (no scan).
+pub fn Entry.base_str(e: Entry) -> str { e.path[e.base_at.to_u64()..].clone() }
+
+pub fn Index.ws_files(x: Index) -> view Vec<u32> { x.ws_ids }
+pub fn Index.ext_files(x: Index) -> view Vec<u32> { x.ext_ids }
+pub fn Index.ws_count(x: Index) -> u64 { x.ws_ids.len() }
+pub fn Index.ext_count(x: Index) -> u64 { x.ext_ids.len() }
 
 pub fn Index.find(x: Index, path: str) -> Option<u32> { x.by_path.lookup_str(path) }
 
@@ -182,7 +243,7 @@ pub fn Entry.same_as(e: Entry, lang: Lang, text: [u8]) -> bool { e.key != 0 && e
 pub fn Index.put(mut x: Index, path: str, move file: File, external: bool, move text: Option<Vec<u8>>, version: i64, key: u64) -> u32 {
     let id = x.enter(path, move file, external, move text, version, key)
     x.add_rows(id)
-    if x.dead > 100000 && x.dead * 2 > x.names.rows.len() { x.compact() }
+    if x.dead > 100000 && x.dead * 2 > x.names.rows.len() + x.ext_names.rows.len() { x.compact() }
     id
 }
 
@@ -198,6 +259,7 @@ priv fn Index.enter(mut x: Index, path: str, move file: File, external: bool, mo
         x.edits += 1
         if !same_decls(x.files[e], file, text) { x.decls += 1 }
         x.dead += x.files[e].file.syms.len()
+        let ch = content_hash_of(text, key)
         x.files[e].file = file
         x.files[e].gen = gen
         x.live[e] = if x.files[e].shown { 0 } else { gen }
@@ -205,13 +267,16 @@ priv fn Index.enter(mut x: Index, path: str, move file: File, external: bool, mo
         x.files[e].raw = []
         x.files[e].version = version
         x.files[e].key = key
+        x.files[e].content_hash = ch
     } else {
         id = x.files.len().to_u32()
         let shown = external && file.lang is .Rust && path.contains("/rustlib/src/rust/library/") && !path.contains("/library/proc_macro/") && !path.contains("/library/test/")
         if !shown { x.decls += 1 }
         if file.lang is .Go { x.go_decls += 1 }
         x.by_path.insert(path.clone(), id)
-        let d = dir_of(path)
+        let (dir_hash, dir_len, base_at) = path_split_meta(path)
+        let content_hash = content_hash_of(text, key)
+        let d = path[0..dir_len.to_u64()].clone()
         let dir = x.dir_list.len().to_u32()
         if x.dirs.lookup_str(d) is .Some(o) { dir = o } else {
             x.dirs.insert(d.clone(), dir)
@@ -220,17 +285,18 @@ priv fn Index.enter(mut x: Index, path: str, move file: File, external: bool, mo
             x.note_under(d)
         }
         x.dir_list[dir.to_u64()].push(id)
-        x.under.insert(below(hash(std.bytes.of_str(d)), head_of(base_of(path))))
+        let base = path[base_at.to_u64()..].clone()
+        x.under.insert(below(hash(std.bytes.of_str(d)), head_of(base)))
         if path.ends_with(".py") || path.ends_with(".pyi") {
-            let b = base_of(path)
-            let own = b[0..b.len() - if b.ends_with(".py") { 3u64 } else { 4 }].clone()
+            let own = base[0..base.len() - if base.ends_with(".py") { 3u64 } else { 4 }].clone()
             x.tails.push_entry(hash(std.bytes.of_str(own)), id)
             if own == "__init__" { x.tails.push_entry(hash(std.bytes.of_str(base_of(d))), id) }
         }
-        if path.ends_with("module-info.java") && base_of(path) == "module-info.java" { x.module_infos.push(id) }
+        if path.ends_with("module-info.java") && base == "module-info.java" { x.module_infos.push(id) }
         if file.lang is .Proto { x.protos.push(id); x.proto_edits += 1 }
         x.live.push(if shown { 0 } else { gen })
-        x.files.push(Entry { path: path.clone(), file, gen, external, text, version, key, dir, shown })
+        if external { x.ext_ids.push(id) } else { x.ws_ids.push(id) }
+        x.files.push(Entry { path: path.clone(), file, gen, external, text, version, key, dir, shown, dir_hash, dir_len, base_at, content_hash })
     }
     if x.files[id.to_u64()].file.lang is .Java {
         let pkg = x.str_of(id, x.files[id.to_u64()].file.pkg)
@@ -283,9 +349,14 @@ pub fn Index.has_dir(x: Index, dir: str) -> bool { x.dirs.contains_str(dir) || x
 /// associated items of Rust.
 const TABLES: u64 = 7
 
-priv fn Index.swap_table(mut x: Index, k: u64, move t: Table) -> Table {
-    if k == 0 { std.mem.replace(mut x.names, t) } else if k == 1 { std.mem.replace(mut x.members, t) } else if k == 2 { std.mem.replace(mut x.tops, t) }
-    else if k == 3 { std.mem.replace(mut x.subs, t) } else if k == 4 { std.mem.replace(mut x.stores, t) } else if k == 5 { std.mem.replace(mut x.scoped, t) } else { std.mem.replace(mut x.assoc, t) }
+priv fn Index.swap_table(mut x: Index, k: u64, ext: bool, move t: Table) -> Table {
+    if !ext {
+        if k == 0 { std.mem.replace(mut x.names, t) } else if k == 1 { std.mem.replace(mut x.members, t) } else if k == 2 { std.mem.replace(mut x.tops, t) }
+        else if k == 3 { std.mem.replace(mut x.subs, t) } else if k == 4 { std.mem.replace(mut x.stores, t) } else if k == 5 { std.mem.replace(mut x.scoped, t) } else { std.mem.replace(mut x.assoc, t) }
+    } else {
+        if k == 0 { std.mem.replace(mut x.ext_names, t) } else if k == 1 { std.mem.replace(mut x.ext_members, t) } else if k == 2 { std.mem.replace(mut x.ext_tops, t) }
+        else if k == 3 { std.mem.replace(mut x.ext_subs, t) } else if k == 4 { std.mem.replace(mut x.ext_stores, t) } else if k == 5 { std.mem.replace(mut x.ext_scoped, t) } else { std.mem.replace(mut x.ext_assoc, t) }
+    }
 }
 
 /// Adds what file `id` has for table `k`.
@@ -348,23 +419,38 @@ priv fn File.in_const_impl(f: File, i: u64) -> bool {
 }
 
 priv fn Index.add_rows(mut x: Index, id: u32) {
-    x.files[id.to_u64()].by_name = name_order(x.files[id.to_u64()].file.syms)
-    x.files[id.to_u64()].bits = name_bits(x.files[id.to_u64()].file.syms)
+    let ext = x.files[id.to_u64()].external
+    let by = name_order(x.files[id.to_u64()].file.syms)
+    let dir = name_dir(x.files[id.to_u64()].file.syms, by)
+    let bits = name_bits(x.files[id.to_u64()].file.syms)
+    x.files[id.to_u64()].by_name = by
+    x.files[id.to_u64()].name_dir = dir
+    x.files[id.to_u64()].bits = bits
     x.add_heads(id)
     for k in 0..TABLES {
-        let t = x.swap_table(k, Table { heads: [], rows: [] })
+        let t = x.swap_table(k, ext, Table { heads: [], rows: [] })
         x.fill(k, mut t, id)
-        let _ = x.swap_table(k, t)
+        let _ = x.swap_table(k, ext, t)
     }
 }
 
-/// Enters many files that are not there yet, with the same outcome as `put` for one after the
-/// other: each table is made on a core of its own.
+/// Enters many workspace files that are not there yet, with the same outcome as `put` for one after
+/// the other: each table is made on a core of its own.
 pub fn Index.put_all(mut x: Index, move ps: Vec<Parsed>) needs { std.tasks.Tasks } {
+    x.put_all_shard(move ps, false)
+}
+
+/// Enters many external files into the external shard without touching or rebuilding workspace
+/// entries (`by_name`, `name_dir`, `bits`) or workspace symbol tables.
+pub fn Index.put_all_external(mut x: Index, move ps: Vec<Parsed>) needs { std.tasks.Tasks } {
+    x.put_all_shard(move ps, true)
+}
+
+priv fn Index.put_all_shard(mut x: Index, move ps: Vec<Parsed>, external: bool) needs { std.tasks.Tasks } {
     let from = x.files.len()
     for p in move ps {
         let Parsed { path, file, key, stamp, raw, .. } = move p
-        let id = x.enter(path, move file, false, .None, stamp, key)
+        let id = x.enter(path, move file, external, .None, stamp, key)
         x.files[id.to_u64()].raw = raw
         x.add_heads(id)
     }
@@ -372,9 +458,20 @@ pub fn Index.put_all(mut x: Index, move ps: Vec<Parsed>) needs { std.tasks.Tasks
     for i in from..x.files.len() { ids.push(i.to_u32()) }
     {
         let y: Index = x
-        let order = std.tasks.par_map_dynamic(ids.view_of(), 64, { i => let ss = y.files[i.to_u64()].file.syms; (name_order(ss), name_bits(ss)) })
+        let order = std.tasks.par_map_dynamic(ids.view_of(), 64, { i =>
+            let ss = y.files[i.to_u64()].file.syms
+            let by = name_order(ss)
+            let dir = name_dir(ss, by)
+            (by, dir, name_bits(ss))
+        })
         let i = from
-        for o in move order { let (by, bits) = move o; x.files[i].by_name = by; x.files[i].bits = bits; i += 1 }
+        for o in move order {
+            let (by, dir, bits) = move o
+            x.files[i].by_name = by
+            x.files[i].name_dir = dir
+            x.files[i].bits = bits
+            i += 1
+        }
     }
     let ks: Vec<u64> = []
     for k in 0..TABLES { ks.push(k) }
@@ -384,7 +481,9 @@ pub fn Index.put_all(mut x: Index, move ps: Vec<Parsed>) needs { std.tasks.Tasks
     let rs_syms: u64 = 0
     let java_syms: u64 = 0
     let py_syms: u64 = 0
-    for e in x.files {
+    let shard_ids = if external { x.ext_ids.view_of() } else { x.ws_ids.view_of() }
+    for id in shard_ids {
+        let e = x.files[id.to_u64()]
         let ns = e.file.syms.len()
         total_syms += ns
         total_stores += e.file.stores.len()
@@ -395,10 +494,15 @@ pub fn Index.put_all(mut x: Index, move ps: Vec<Parsed>) needs { std.tasks.Tasks
     }
     let caps: Vec<u64> = [total_syms, total_syms / 2, java_syms / 4, py_syms / 8, total_stores, go_syms, rs_syms]
     let y: Index = x
-    let ts = std.tasks.par_map_dynamic(ks.view_of(), 1, { k => let t = Table.with_capacity(caps[k]); for i in 0..y.files.len() { y.fill(k, mut t, i.to_u32()) }; t })
+    let ts = std.tasks.par_map_dynamic(ks.view_of(), 1, { k =>
+        let t = Table.with_capacity(caps[k])
+        let sids = if external { y.ext_ids.view_of() } else { y.ws_ids.view_of() }
+        for id in sids { y.fill(k, mut t, id) }
+        t
+    })
     let k: u64 = 0
-    for t in move ts { let _ = x.swap_table(k, t); k += 1 }
-    x.dead = 0
+    for t in move ts { let _ = x.swap_table(k, external, t); k += 1 }
+    if !external && x.ext_ids.len() == 0 { x.dead = 0 }
 }
 
 /// Groups of associated items beside those of inherent impls, which go by the name of the type.
@@ -461,6 +565,15 @@ pub fn Index.assoc_in(x: Index, h: u32, group: u32, mut out: Vec<(u32, Ref)>) {
         if r.h == k && r.r.file != x.hide && x.live[r.r.file.to_u64()] == r.gen && x.sym(r.r).h == h { out.push((i, r.r)) }
         i = r.next
     }
+    if x.ext_assoc.rows.len() > 0 {
+        let base = x.assoc.rows.len().to_u32()
+        let j = x.ext_assoc.heads[slot(k, x.ext_assoc.heads.len())]
+        while j != NONE {
+            let r = x.ext_assoc.rows[j.to_u64()]
+            if r.h == k && r.r.file != x.hide && x.live[r.r.file.to_u64()] == r.gen && x.sym(r.r).h == h { out.push((base + j, r.r)) }
+            j = r.next
+        }
+    }
 }
 
 /// The names of the types that Rust impls without a trait are for, also some that no longer are.
@@ -471,7 +584,7 @@ pub fn Index.head_apart(x: Index, g: u32) -> bool { x.const_heads.contains(g) }
 
 /// The names of what impls without a trait have for the type `g`, each above `g` itself.
 pub fn Index.head_items(x: Index, g: u32, mut out: Vec<u64>) {
-    for r in x.chain(x.names, g) {
+    for r in x.chain2(x.names, x.ext_names, g) {
         let f = x.files[r.file.to_u64()].file
         let p = f.syms[r.sym.to_u64()]
         if p.kind != K_IMPL || p.ty.len > 0 || p.pmin != RS_HEAD_NAME || !(f.lang is .Rust) { continue }
@@ -484,15 +597,95 @@ pub fn Index.head_items(x: Index, g: u32, mut out: Vec<u64>) {
     }
 }
 
+fn radix_pass_u64(src: [u64], mut dst: Vec<u64>, shift: u64) {
+    let counts = Vec.filled<u32>(256, 0)
+    for i in 0..src.len {
+        let b = (src[i] >> shift) & 255
+        counts[b] += 1
+    }
+    let total: u32 = 0
+    for b in 0..256 {
+        let c = counts[b]
+        counts[b] = total
+        total += c
+    }
+    for i in 0..src.len {
+        let k = src[i]
+        let b = (k >> shift) & 255
+        let pos = counts[b].to_u64()
+        counts[b] += 1
+        dst[pos] = k
+    }
+}
+
 fn name_order(syms: [Sym]) -> Vec<u32> {
-    if syms.len() == 0 { return [] }
-    if syms.len() == 1 { return [0] }
-    let keys: Vec<u64> = Vec.with_capacity(syms.len())
-    for i in 0..syms.len() { keys.push((syms[i].h.to_u64() << 32) | i) }
-    keys.sort_unstable()
-    let out: Vec<u32> = Vec.with_capacity(syms.len())
+    let n = syms.len
+    if n == 0 { return [] }
+    if n == 1 { return [0] }
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { keys.push((syms[i].h.to_u64() << 32) | i) }
+    if n < 256 {
+        keys.sort()
+    } else {
+        let tmp = Vec.filled<u64>(n, 0)
+        radix_pass_u64(keys, mut tmp, 32)
+        radix_pass_u64(tmp, mut keys, 40)
+        radix_pass_u64(keys, mut tmp, 48)
+        radix_pass_u64(tmp, mut keys, 56)
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
     for k in keys { out.push((k & 0xFFFFFFFF).to_u32()) }
     out
+}
+
+@inline @overflow(wrap)
+fn dir_slot(h: u32, mask: u64) -> u64 { (((h * 2654435761) >> 16) ^ h).to_u64() & mask }
+
+fn name_dir(syms: [Sym], by_name: [u32]) -> NameDir {
+    let n = by_name.len
+    if n == 0 { return NameDir {} }
+    let distinct: u64 = 1
+    let prev_h = syms[by_name[0].to_u64()].h
+    for i in 1..n {
+        let h = syms[by_name[i].to_u64()].h
+        if h != prev_h { distinct += 1; prev_h = h }
+    }
+    let cap: u64 = 4
+    while cap < distinct * 2 { cap = cap << 1 }
+    let mask = cap - 1
+    let keys = Vec.filled<u32>(cap, 0)
+    let starts = Vec.filled<u32>(cap, 0)
+    let lens = Vec.filled<u32>(cap, 0)
+    let i: u64 = 0
+    while i < n {
+        let h = syms[by_name[i].to_u64()].h
+        let start = i
+        i += 1
+        while i < n && syms[by_name[i].to_u64()].h == h { i += 1 }
+        let len = (i - start).to_u32()
+        let s = dir_slot(h, mask)
+        while lens[s] != 0 { s = (s + 1) & mask }
+        keys[s] = h
+        starts[s] = start.to_u32()
+        lens[s] = len
+    }
+    NameDir { keys, starts, lens }
+}
+
+/// Fast 8-byte SWAR ASCII check: returns true iff every byte in `b` is `< 0x80`.
+pub fn is_all_ascii_swar(b: view [u8]) -> bool {
+    let n = b.len
+    let i: u64 = 0
+    while i + 8 <= n {
+        let w = std.bytes.load_u64_le(b, i)
+        if (w & 0x8080808080808080) != 0 { return false }
+        i += 8
+    }
+    while i < n {
+        if (b[i] & 0x80) != 0 { return false }
+        i += 1
+    }
+    true
 }
 
 @inline @overflow(wrap)
@@ -500,7 +693,7 @@ fn top_key(pkg_h: u32, h: u32) -> u32 { (pkg_h * 2654435761) ^ h }
 
 /// Top-level Java types named `h` in the package that hashes to `pkg_h`.
 pub fn Index.java_tops(x: Index, pkg_h: u32, h: u32) -> Vec<Ref> {
-    let out = x.chain(x.tops, top_key(pkg_h, h))
+    let out = x.chain2(x.tops, x.ext_tops, top_key(pkg_h, h))
     out.retain { r => x.files[r.file.to_u64()].pkg_h == pkg_h && x.sym(r).h == h }
     out
 }
@@ -529,10 +722,20 @@ fn name_bits(syms: Vec<Sym>) -> NameBits {
 pub fn Index.name_range(x: Index, file: u32, h: u32) -> (u64, u64) {
     let e = x.files[file.to_u64()]
     if !has_bit(e.bits, h) { return (0, 0) }
-    let lo = e.by_name.view_of().partition_point({ i => e.file.syms[i.to_u64()].h < h })
-    let end = lo
-    while end < e.by_name.len() && e.file.syms[e.by_name[end].to_u64()].h == h { end += 1 }
-    (lo, end)
+    let cap = e.name_dir.lens.len()
+    if cap == 0 { return (0, 0) }
+    let mask = cap - 1
+    let s = dir_slot(h, mask)
+    while true {
+        let len = e.name_dir.lens[s]
+        if len == 0 { return (0, 0) }
+        if e.name_dir.keys[s] == h {
+            let start = e.name_dir.starts[s].to_u64()
+            return (start, start + len.to_u64())
+        }
+        s = (s + 1) & mask
+    }
+    (0, 0)
 }
 
 /// The innermost named declaration around byte `pos`, for saying where a use is.
@@ -584,10 +787,13 @@ pub fn Index.remove(mut x: Index, path: str) {
         x.dead += x.files[e].file.syms.len()
         x.files[e].file = File.new(lang)
         x.files[e].by_name = []
+        x.files[e].name_dir = NameDir {}
+        x.files[e].bits = NameBits {}
         x.files[e].gen += 1
         x.live[e] = if x.files[e].shown { 0 } else { x.files[e].gen }
         x.files[e].text = .None
         x.files[e].version = 0
+        x.files[e].content_hash = 0
     }
 }
 
@@ -599,6 +805,13 @@ priv fn Index.compact(mut x: Index) {
     x.stores = Table.new()
     x.scoped = Table.new()
     x.assoc = Table.new()
+    x.ext_names = Table.new()
+    x.ext_members = Table.new()
+    x.ext_tops = Table.new()
+    x.ext_subs = Table.new()
+    x.ext_stores = Table.new()
+    x.ext_scoped = Table.new()
+    x.ext_assoc = Table.new()
     x.dead = 0
     for i in 0..x.files.len() {
         x.add_rows(i.to_u32())
@@ -617,8 +830,17 @@ priv fn Index.chain(x: Index, t: Table, h: u32) -> Vec<Ref> {
     out
 }
 
+priv fn Index.chain2(x: Index, ws_t: Table, ext_t: Table, h: u32) -> Vec<Ref> {
+    if ext_t.rows.len() == 0 { return x.chain(ws_t, h) }
+    if ws_t.rows.len() == 0 { return x.chain(ext_t, h) }
+    let out = x.chain(ws_t, h)
+    let ext = x.chain(ext_t, h)
+    for r in ext { out.push(r) }
+    out
+}
+
 /// Every declaration named by hash `h`, oldest file first.
-pub fn Index.named(x: Index, h: u32) -> Vec<Ref> { x.chain(x.names, h) }
+pub fn Index.named(x: Index, h: u32) -> Vec<Ref> { x.chain2(x.names, x.ext_names, h) }
 
 @inline @overflow(wrap)
 fn scope_key(dir: u32, own: u32, h: u32) -> u32 { ((h * 16777619) ^ own) * 2654435761 + dir * 40503 }
@@ -638,7 +860,7 @@ const SAME_OWN: u32 = 1
 /// Go aliases in directory number `dir` written as `= name`, `h` being the hash of the name.
 pub fn Index.aliases_of(x: Index, dir: u32, h: u32) -> Vec<Ref> {
     let out: Vec<Ref> = []
-    for r in x.chain(x.scoped, scope_key(dir, SAME_OWN, h)) {
+    for r in x.chain2(x.scoped, x.ext_scoped, scope_key(dir, SAME_OWN, h)) {
         let s = x.sym(r)
         let e = x.files[r.file.to_u64()]
         if s.flags & S_SAME != 0 && e.dir == dir && hash(bare(e.file.bytes(s.ty))) == h { out.push(r) }
@@ -646,34 +868,56 @@ pub fn Index.aliases_of(x: Index, dir: u32, h: u32) -> Vec<Ref> {
     out
 }
 
-/// Go declarations named `h` under `own` (0 for the package level) in directory number `dir`.
-pub fn Index.scoped_in(x: Index, dir: u32, own: u32, h: u32) -> Vec<Ref> {
-    let out: Vec<Ref> = []
-    let key = scope_key(dir, own, h)
-    let i = x.scoped.heads[slot(key, x.scoped.heads.len())]
+priv fn Index.scoped_in_table(x: Index, t: Table, dir: u32, own: u32, h: u32, key: u32, mut out: Vec<Ref>) {
+    let start = out.len()
+    let i = t.heads[slot(key, t.heads.len())]
     while i != NONE {
-        let r = x.scoped.rows[i.to_u64()]
+        let r = t.rows[i.to_u64()]
         i = r.next
         if r.h != key || r.r.file == x.hide || x.live[r.r.file.to_u64()] != r.gen { continue }
         let s = x.sym(r.r)
         if s.h == h && s.own == own && x.files[r.r.file.to_u64()].dir == dir { out.push(r.r) }
     }
-    if out.len() > 1 { out.reverse() }
+    let len = out.len() - start
+    if len > 1 {
+        let lo = start
+        let hi = out.len() - 1
+        while lo < hi {
+            let tmp = out[lo]
+            out[lo] = out[hi]
+            out[hi] = tmp
+            lo += 1
+            hi -= 1
+        }
+    }
+}
+
+/// Go declarations named `h` under `own` (0 for the package level) in directory number `dir`.
+pub fn Index.scoped_in(x: Index, dir: u32, own: u32, h: u32) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    let key = scope_key(dir, own, h)
+    x.scoped_in_table(x.scoped, dir, own, h, key, mut out)
+    if x.ext_scoped.rows.len() > 0 { x.scoped_in_table(x.ext_scoped, dir, own, h, key, mut out) }
     out
 }
 
-/// Whether any Go declaration named `h` under `own` exists in directory number `dir`.
-pub fn Index.has_scoped_in(x: Index, dir: u32, own: u32, h: u32) -> bool {
-    let key = scope_key(dir, own, h)
-    let i = x.scoped.heads[slot(key, x.scoped.heads.len())]
+priv fn Index.has_scoped_in_table(x: Index, t: Table, dir: u32, own: u32, h: u32, key: u32) -> bool {
+    let i = t.heads[slot(key, t.heads.len())]
     while i != NONE {
-        let r = x.scoped.rows[i.to_u64()]
+        let r = t.rows[i.to_u64()]
         i = r.next
         if r.h != key || r.r.file == x.hide || x.live[r.r.file.to_u64()] != r.gen { continue }
         let s = x.sym(r.r)
         if s.h == h && s.own == own && x.files[r.r.file.to_u64()].dir == dir { return true }
     }
     false
+}
+
+/// Whether any Go declaration named `h` under `own` exists in directory number `dir`.
+pub fn Index.has_scoped_in(x: Index, dir: u32, own: u32, h: u32) -> bool {
+    let key = scope_key(dir, own, h)
+    if x.has_scoped_in_table(x.scoped, dir, own, h, key) { return true }
+    x.ext_scoped.rows.len() > 0 && x.has_scoped_in_table(x.ext_scoped, dir, own, h, key)
 }
 
 /// Declarations named `h` in one file. Far cheaper than filtering `named` for common names.
@@ -717,11 +961,11 @@ priv fn base_names(t: [u8]) -> Vec<u32> {
 }
 
 /// Python classes that list a base named `h`.
-pub fn Index.subclasses(x: Index, h: u32) -> Vec<Ref> { x.chain(x.subs, h) }
+pub fn Index.subclasses(x: Index, h: u32) -> Vec<Ref> { x.chain2(x.subs, x.ext_subs, h) }
 
 /// Whether any file assigns an attribute named `h` from outside its class.
 pub fn Index.stored(x: Index, h: u32) -> bool {
-    x.chain(x.stores, h).len() > 0
+    x.chain2(x.stores, x.ext_stores, h).len() > 0
 }
 
 /// Members named `h` that Python class `c` declares itself. They follow it in its file.
@@ -738,15 +982,21 @@ pub fn Index.kids_of(x: Index, c: Ref, h: u32) -> Vec<Ref> {
 }
 
 /// Everything declared inside a type (or impl, or receiver) whose name hashes to `h`.
-pub fn Index.members_of(x: Index, h: u32) -> Vec<Ref> { x.chain(x.members, h) }
+pub fn Index.members_of(x: Index, h: u32) -> Vec<Ref> { x.chain2(x.members, x.ext_members, h) }
 
-pub fn Index.symbol_count(x: Index) -> u64 { x.names.rows.len() - x.dead }
+pub fn Index.symbol_count(x: Index) -> u64 { x.names.rows.len() + x.ext_names.rows.len() - x.dead }
 
 /// Files that contain the identifier `h` anywhere.
 pub fn Index.mentioning(x: Index, h: u32, externals: bool) -> Vec<u32> {
     let out: Vec<u32> = []
+    if !externals {
+        for id in x.ws_ids {
+            if id != x.hide && !x.files[id.to_u64()].shown && x.files[id.to_u64()].file.mentions(h) { out.push(id) }
+        }
+        return out
+    }
     for i in 0..x.files.len() {
-        if (externals || !x.files[i].external) && i.to_u32() != x.hide && !x.files[i].shown && x.files[i].file.mentions(h) { out.push(i.to_u32()) }
+        if i.to_u32() != x.hide && !x.files[i].shown && x.files[i].file.mentions(h) { out.push(i.to_u32()) }
     }
     out
 }
@@ -763,7 +1013,14 @@ pub fn Index.weigh(x: Index) -> Vec<(str, u64)> {
         if e.text is .Some(t) { open += t.len() }
     }
     let out: Vec<(str, u64)> = [("symbols", syms * 72), ("name order", syms * 4), ("uses", uses * 4), ("texts", text), ("imports", imps * 40), ("paths", paths), ("open texts", open), ("entries", x.files.len() * 300)]
-    for t in [("names", x.names.weigh()), ("members", x.members.weigh()), ("scoped", x.scoped.weigh()), ("tops", x.tops.weigh()), ("assoc", x.assoc.weigh()), ("subs", x.subs.weigh() + x.stores.weigh())] { out.push((t.0.clone(), t.1)) }
+    for t in [
+        ("names", x.names.weigh() + x.ext_names.weigh()),
+        ("members", x.members.weigh() + x.ext_members.weigh()),
+        ("scoped", x.scoped.weigh() + x.ext_scoped.weigh()),
+        ("tops", x.tops.weigh() + x.ext_tops.weigh()),
+        ("assoc", x.assoc.weigh() + x.ext_assoc.weigh()),
+        ("subs", x.subs.weigh() + x.stores.weigh() + x.ext_subs.weigh() + x.ext_stores.weigh()),
+    ] { out.push((t.0.clone(), t.1)) }
     out
 }
 
