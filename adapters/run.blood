@@ -287,7 +287,7 @@ priv fn applies(name: str, ask: Ask) -> bool needs { std.sys.Fs } {
 }
 
 priv fn run_builtin_conf(name: str, ask: Ask, conf: Config) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
-    let use_cache = !(name == "bazel" && (conf.bazel.targets.len() > 0 || conf.bazel.extra_aspects.len() > 0))
+    let use_cache = should_use_outcome_cache(ask.diagnose) && !(name == "bazel" && (conf.bazel.targets.len() > 0 || conf.bazel.extra_aspects.len() > 0))
     let cache_ask = if name == "gradle" {
         let ga = ask.clone()
         ga.manifests = gradle_cache_manifests_fs(ask.root, ask.manifests)
@@ -403,6 +403,57 @@ pub fn unregister_active_tool_pgid(pgid: u64) needs { std.sys.Fs, std.sys.Env } 
     let _ = try std.sys.Fs.remove("${active_tools_dir()}/$pgid.pgid")
 }
 
+/// Shell wrapper that registers the child process group (`$$`) in `<cache_root>/active_tools/<parent_pid>/`
+/// so `kill_active_tools()` can terminate it on shutdown, while also watching `$PPID` so orphan build
+/// tools exit if langserve is killed abruptly.
+const TRACKED_WATCH: str = r#"d="${LANGSERVE_CACHE:-}"
+if [ -z "$d" ]; then
+  if [ "$(uname -s)" = "Darwin" ]; then d="${HOME:-/tmp}/Library/Caches/langserve"
+  elif [ -n "${XDG_CACHE_HOME:-}" ]; then d="$XDG_CACHE_HOME/langserve"
+  else d="${HOME:-/tmp}/.cache/langserve"; fi
+fi
+ad="$d/active_tools/$1"; shift
+[ -f "$ad/shutdown" ] && exit 125
+command -v "$1" >/dev/null || exit 127
+mkdir -p "$ad" 2>/dev/null || true
+pf="$ad/run_$$.pgid"
+echo "$$" > "$pf" 2>/dev/null || true
+p=$PPID
+"$@" </dev/null & c=$!
+(while kill -0 $p 2>/dev/null; do sleep 1; done; rm -f "$pf" 2>/dev/null; kill -TERM 0 2>/dev/null) >/dev/null 2>&1 & w=$!
+wait $c; s=$?
+kill $w 2>/dev/null
+rm -f "$pf" 2>/dev/null
+exit $s"#
+
+/// Runs an external tool in its own process group using only `std.sys.Process`, registering its
+/// PGID in `<cache_root>/active_tools/<pid>/` for `kill_active_tools()` cleanup on shutdown.
+pub fn run_tool_tracked_proc(args: Vec<str>, cwd: str, timeout_ns: u64, move vars: Option<Vec<str>>) -> Ran needs { std.sys.Process } {
+    if args.len() == 0 { return Ran { ok: false, out: "", err: "empty command", missing: true } }
+    let c = std.sys.command("/bin/sh")
+    c.args.push("-c")
+    c.args.push(TRACKED_WATCH.clone())
+    c.args.push("sh")
+    c.args.push("${std.os.current_pid()}")
+    for a in args { c.args.push(a.clone()) }
+    c.cwd = cwd.clone()
+    c.timeout_ns = timeout_ns
+    c.env = vars
+    let r: Option<Vec<std.sys.Output>> = try std.sys.run_batch([c], 1)
+    let outs = move r ?? []
+    if outs.try_pop() is .Some(o) {
+        if o.status is std.sys.Exit.Code { code: 127 } && o.stdout.len() == 0 && o.stderr.len() == 0 {
+            return Ran { ok: false, out: "", err: "${args[0]}: could not be started", missing: true }
+        }
+        if o.status is std.sys.Exit.Code { code: 125 } && o.stdout.len() == 0 && o.stderr.len() == 0 {
+            return Ran { ok: false, out: "", err: "${args[0]}: cancelled on shutdown", timed_out: true }
+        }
+        Ran { ok: (o.status is std.sys.Exit.Code { code: 0 }) && !o.timed_out, out: std.text.from_utf8_lossy(o.stdout), err: std.text.from_utf8_lossy(o.stderr), timed_out: o.timed_out }
+    } else {
+        Ran { ok: false, out: "", err: "${args[0]}: could not be started", missing: true }
+    }
+}
+
 /// Runs an external tool in its own process group, tracks its PGID for shutdown cleanup,
 /// and kills the entire process group if the command times out or `kill_active_tools()` is called.
 pub fn run_tool_tracked(args: Vec<str>, cwd: str, timeout_ns: u64, move vars: Option<Vec<str>>) -> Ran needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
@@ -410,11 +461,11 @@ pub fn run_tool_tracked(args: Vec<str>, cwd: str, timeout_ns: u64, move vars: Op
     if is_shutting_down() { return Ran { ok: false, out: "", err: "${args[0]}: cancelled on shutdown", timed_out: true } }
     let dir = active_tools_dir()
     let _ = try std.sys.Fs.make_dir_all(dir)
-    let tag = std.text.fmt_hex_u64(std.hash.wyhash(std.bytes.of_str("${args[0]}|$cwd|${args.len()}"), std.os.current_pid().to_u64()), 16)
+    let tag = std.text.fmt_hex_u64(std.hash.wyhash(std.bytes.of_str("${std.text.join(args, "\0")}|$cwd"), std.os.current_pid().to_u64()), 16)
     let pgid_file = "$dir/run_$tag.pgid"
     let c = std.sys.command("/bin/sh")
     c.args.push("-c")
-    c.args.push("echo $$ > \"$1\"; shift; command -v \"$1\" >/dev/null || exit 127; exec \"$@\"")
+    c.args.push(r#"echo $$ > "$1"; shift; command -v "$1" >/dev/null || exit 127; exec "$@""#)
     c.args.push("sh")
     c.args.push(pgid_file.clone())
     for a in args { c.args.push(a.clone()) }
