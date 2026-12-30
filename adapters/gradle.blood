@@ -222,10 +222,71 @@ priv fn wrapper_ready(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     false
 }
 
-/// Returns true if `path` is a Gradle build manifest whose edits should invalidate the outcome cache.
+/// Returns true if `path` is a Gradle build manifest, `buildSrc/` source, convention plugin,
+/// or `.gradle`/`.gradle.kts` script whose edits should invalidate the outcome cache.
 pub fn is_gradle_manifest(path: str) -> bool {
-    let b = langserve.base_of(path)
-    b == "build.gradle" || b == "build.gradle.kts" || b == "settings.gradle" || b == "settings.gradle.kts" || b == "libs.versions.toml" || b == "gradle.properties" || b == "gradle.lockfile"
+    let norm = langserve.normal(path)
+    let b = langserve.base_of(norm)
+    if b.ends_with(".gradle") || b.ends_with(".gradle.kts")
+        || b == "libs.versions.toml" || b == "gradle.properties" || b == "gradle.lockfile" {
+        return true
+    }
+    if norm.contains("/buildSrc/src/") || norm.starts_with("buildSrc/src/") {
+        return b.ends_with(".kt") || b.ends_with(".groovy") || b.ends_with(".java")
+    }
+    false
+}
+
+/// Extracts local script paths referenced via `apply from:` / `apply(from = ...)` in a Gradle
+/// build script, resolved relative to `build_file`'s directory (or `root` for `$rootDir`).
+pub fn gradle_apply_from_scripts(root: str, build_file: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let base_dir = langserve.dir_of(build_file)
+    let norm_root = langserve.normal(root)
+    for raw in std.text.split(text, "\n") {
+        let line = raw.trim()
+        if line == "" || line.starts_with("//") || line.starts_with("/*") || line.starts_with("*") { continue }
+        let apply_at = std.text.find(line, "apply") ?? continue
+        let from_at = std.text.find_from(line, "from", apply_at + 5) ?? continue
+        let rest = line[from_at + 4..].trim()
+        if !(rest.starts_with(":") || rest.starts_with("=")) { continue }
+        let after = rest[1..].trim()
+        let sq: Option<u64> = try std.text.find(after, "'")
+        let dq: Option<u64> = try std.text.find(after, "\"")
+        let quote = ""
+        let qpos: u64 = 0
+        if sq is .Some(s) && dq is .Some(d) {
+            if s < d { quote = "'"; qpos = s } else { quote = "\""; qpos = d }
+        } else if sq is .Some(s) {
+            quote = "'"; qpos = s
+        } else if dq is .Some(d) {
+            quote = "\""; qpos = d
+        } else {
+            continue
+        }
+        let end_q = std.text.find_from(after, quote, qpos + 1) ?? continue
+        let target = after[qpos + 1..end_q].trim()
+        if target == "" || target.starts_with("http://") || target.starts_with("https://") { continue }
+        let resolved = if target.starts_with("$$rootDir/") {
+            langserve.join_path(norm_root, target[9..].clone())
+        } else if target.starts_with("$${rootDir}/") {
+            langserve.join_path(norm_root, target[11..].clone())
+        } else if target.starts_with("$$projectDir/") {
+            langserve.join_path(base_dir, target[12..].clone())
+        } else if target.starts_with("$${projectDir}/") {
+            langserve.join_path(base_dir, target[14..].clone())
+        } else if target.contains("$$") {
+            continue
+        } else if target.starts_with("/") {
+            target
+        } else {
+            langserve.join_path(base_dir, target)
+        }
+        let norm = langserve.normal(resolved)
+        if norm != "" && seen.insert(norm.clone()) { out.push(norm) }
+    }
+    out
 }
 
 /// Filters `manifests` down to Gradle build manifests so ordinary `.java`/`.py` edits
@@ -238,12 +299,71 @@ pub fn gradle_cache_manifests(manifests: Vec<str>) -> Vec<str> {
     out
 }
 
-/// `gradle_cache_manifests` plus `gradle/libs.versions.toml` and `gradle.properties` if present on disk.
+priv fn gradle_walk_collect(dir: str, build_src: bool, mut seen: Set<str>, mut out: Vec<str>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    let queue: Vec<str> = [langserve.normal(dir)]
+    let queued: Set<str> = Set.new()
+    queued.insert(queue[0].clone())
+    let qi: u64 = 0
+    while qi < queue.len() && qi < 4096 {
+        let cur = queue[qi].clone()
+        qi += 1
+        for ent in std.sys.Fs.list(cur) ?? [] {
+            let n = ent.name.clone()
+            if ent.kind is .Dir {
+                if n == ".git" || n == ".gradle" || n == "build" || n == "target" || n == "wrapper" { continue }
+                if queue.len() < 4096 {
+                    let sub = "$cur/$n"
+                    if queued.insert(sub.clone()) { queue.push(sub) }
+                }
+            } else {
+                let fp = langserve.normal("$cur/$n")
+                let keep = if build_src {
+                    is_gradle_manifest(fp)
+                } else {
+                    n.ends_with(".gradle") || n.ends_with(".gradle.kts") || n == "libs.versions.toml"
+                }
+                if keep && seen.insert(fp.clone()) { out.push(fp) }
+            }
+        }
+    }
+}
+
+/// `gradle_cache_manifests` plus `gradle/libs.versions.toml`, `gradle.properties`, `buildSrc/`
+/// build & source files, `gradle/**/*.gradle*` convention plugins, and `apply from:` scripts on disk.
 pub fn gradle_cache_manifests_fs(root: str, manifests: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let out = gradle_cache_manifests(manifests)
-    for extra in ["gradle/libs.versions.toml", "gradle.properties"] {
-        let p = "$root/$extra"
-        if (std.sys.Fs.exists(p) ?? false) && !out.contains(p) { out.push(p) }
+    let seen: Set<str> = Set.new()
+    for m in out { seen.insert(langserve.normal(m)) }
+    let norm_root = langserve.normal(root)
+    let build_roots: Vec<str> = []
+    if norm_root != "" { build_roots.push(norm_root.clone()) }
+    for m in out {
+        let b = langserve.base_of(m)
+        if b == "settings.gradle" || b == "settings.gradle.kts" {
+            let d = langserve.normal(langserve.dir_of(m))
+            if d != "" && !build_roots.contains(d) { build_roots.push(d) }
+        }
+    }
+    for br in build_roots {
+        for extra in ["gradle/libs.versions.toml", "gradle.properties", "gradle.lockfile"] {
+            let p = langserve.normal("$br/$extra")
+            if (std.sys.Fs.exists(p) ?? false) && seen.insert(p.clone()) { out.push(p) }
+        }
+        gradle_walk_collect("$br/buildSrc", true, mut seen, mut out)
+        gradle_walk_collect("$br/gradle", false, mut seen, mut out)
+    }
+    let idx: u64 = 0
+    while idx < out.len() && out.len() < 4096 {
+        let p = out[idx].clone()
+        idx += 1
+        let b = langserve.base_of(p)
+        if !(b.ends_with(".gradle") || b.ends_with(".gradle.kts")) { continue }
+        if (try std.sys.Fs.read(p)).ok() is .Some(raw) {
+            for sp in gradle_apply_from_scripts(norm_root, p, std.text.from_utf8_lossy(raw)) {
+                if (std.sys.Fs.exists(sp) ?? false) && seen.insert(sp.clone()) { out.push(sp.clone()) }
+            }
+        }
     }
     out
 }
