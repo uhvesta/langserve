@@ -1,0 +1,114 @@
+/// Java sources against a JDK that several compilations share.
+namespace langserve
+
+/// Makes the classes of `l` known. A package that the JDK exports is the JDK's alone, whatever the class path has of it
+/// (JLS 7.4.3): with a class `org.w3c.dom.Extra` there, `--release 8` finds it and `--release 9` does not. A package that is
+/// not exported hides nothing.
+pub fn World.offer_jdk(mut w: World, l: JdkLayer) {
+    let path = std.mem.replace<Map<u64, u64>>(mut w.jar_classes, l.tops.clone())
+    w.jdk_shut = l.shut.clone()
+    for k in path.keys_view() {
+        let pkg = (k >> 32).to_u32()
+        if l.open.contains(pkg) { continue }
+        // Neither set has a package in release 8: there the JDK comes first, class by class.
+        if l.shut.contains(pkg) || !w.jar_classes.contains(k) { w.jar_classes.insert(k, path.lookup(k) ?? continue) }
+    }
+}
+
+/// A workspace for sources in memory with the JDK `l` and the jars `classpath`. Classes are read when something asks.
+pub fn Workspace.for_java(l: JdkLayer, classpath: Vec<str>, facts: bool) -> Workspace needs { std.sys.Fs } {
+    let ws = Workspace.over(World.new())
+    ws.w.proj.java_home = l.home.clone()
+    ws.w.proj.sure = 1u16 << Lang.Java.id()
+    ws.w.proj.classpath = classpath.clone()
+    ws.w.keep_facts = facts
+    for p in classpath { ws.add_jar(Jar.open(p)) }
+    ws.w.offer_jdk(l)
+    ws.w.jars_known = true
+    ws
+}
+
+/// The key of the top-level class that has the binary name `name`, or is around the one that has.
+pub fn binary_key(name: str) -> u64 {
+    let all = std.bytes.of_str(name)
+    let b = all.view_of()
+    let c = b.len
+    while c > 0 && b[c - 1] != '/' { c -= 1 }
+    let end = c
+    // A `$` can be part of a name; the first after one letter or more is taken as the end of the top-level class.
+    while end < b.len && (b[end] != 0x24 || end == c) { end += 1 }
+    let pkg = if c == 0 { "" } else { name[0..c - 1].clone().replace("/", ".") }
+    class_key(hash(std.bytes.of_str(pkg)), hash(b[c..end]))
+}
+
+/// Loads the classes among `wants`, those of the JDK out of `l` with their superclasses and interfaces, and adds to `read` which of its classes were not kept there:
+/// their number and their file. How many were loaded.
+pub fn Workspace.load_classes(mut ws: Workspace, l: JdkLayer, wants: Vec<Want>, mut read: Vec<(u64, u32)>) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    let todo: Vec<Want> = []
+    for i in 0..wants.len() { todo.push(wants[wants.len() - 1 - i].clone()) }
+    while (try todo.pop()).ok() is .Some(w) {
+        if ws.w.tried.contains(w) { continue }
+        ws.w.tried.insert(w.clone())
+        if w is .Class(k) {
+            let at = ws.w.jar_classes.lookup(k) ?? continue
+            n += 1
+            if at >> 32 != JDK_JAR { ws.put_class(read_class(ws.jars, .None, at, .None, ws.w.keep_facts)); continue }
+            let i = at & 0xffffffff
+            if l.kept(i) is .Some(c) {
+                for x in c.facts.above() { todo.push(.Class(binary_key(x))) }
+                ws.put_class(Class { path: c.path.clone(), src: c.src.clone(), file: c.file.clone(), facts: if ws.w.keep_facts { .Some(c.facts.clone()) } else { .None } })
+                continue
+            }
+            let id = ws.w.x.files.len().to_u32()
+            let c = l.read(i, true)
+            for x in c.facts.above() { todo.push(.Class(binary_key(x))) }
+            ws.put_class(Class { path: c.path, src: c.src, file: c.file, facts: .Some(c.facts) })
+            if ws.w.x.files.len() > id.to_u64() { read.push((i, id)) }
+        }
+    }
+    n
+}
+
+/// Keeps in `l` the classes that `ws` read of it.
+pub fn JdkLayer.keep_all(mut l: JdkLayer, ws: Workspace, read: Vec<(u64, u32)>) {
+    for r in read {
+        if l.slot[r.0] != 0 { continue }
+        let e = ws.w.x.files[r.1.to_u64()]
+        let facts = ws.w.class_facts.get_view(r.1) ?? continue
+        let src: Vec<u8> = if e.text is .Some(t) { t.clone() } else { [] }
+        l.keep(r.0, JdkClass { path: e.path.clone(), src, file: e.file.clone(), facts: facts.to_owned() })
+    }
+}
+
+/// The classes that the sources `files` name in imports, and in `java.lang`: what a check asks for first.
+pub fn World.java_named(w: World, files: Vec<u32>) -> Vec<Want> {
+    let out: Vec<Want> = []
+    let seen: Set<u64> = Set.new()
+    for id in files {
+        let f = w.x.files[id.to_u64()].file
+        let ks: Vec<u64> = []
+        for m in f.imports {
+            if m.flags & I_STAR != 0 {
+                if m.flags & I_STATIC == 0 { let p = hash(f.bytes(m.path)); for h in f.uses { ks.push(class_key(p, h)) } }
+            } else if m.flags & I_STATIC != 0 {
+                let p = f.bytes(m.path)
+                let dot = p.len
+                while dot > 0 && p[dot - 1] != '.' { dot -= 1 }
+                if dot > 1 { ks.push(class_key(hash(p[0..dot - 1]), hash(p[dot..]))) }
+            } else { ks.push(class_key(hash(f.bytes(m.path)), hash(f.bytes(m.name)))) }
+        }
+        for h in f.uses { ks.push(class_key(JAVA_LANG, h)) }
+        for k in ks {
+            if !w.jar_classes.contains(k) || w.jdk_shut.contains((k >> 32).to_u32()) || !seen.insert(k) { continue }
+            out.push(.Class(k))
+        }
+    }
+    out
+}
+
+/// What the class file says of `r`, a class of the JDK or of a jar or a member of one. None for what is in a source.
+pub fn World.class_fact(w: World, r: Ref) -> Option<ClassFact> {
+    let t = w.class_facts.get_view(r.file) ?? return .None
+    t.get(r.sym)
+}

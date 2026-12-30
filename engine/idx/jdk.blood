@@ -1,0 +1,473 @@
+/// The classes of one release of the JDK, as a program sees them that is compiled with `--release N` and has no module.
+///
+/// Older releases are in `lib/ct.sym`, as every JDK since 9 has it: a zip whose entries are `RELEASES/MODULE/PACKAGE/CLASS.sig`,
+/// each a class file without code. `RELEASES` has a character for each release that the entry is for, base 36 in upper case
+/// (`8`, `9A`, `BCDEF`), and there is a module directory also for 8. Names with a `-` hold something else. Up to JDK 20 the
+/// JDK's own release has instead the entry `RELEASE/system-modules`, a list of modules, whose classes are in `lib/modules`.
+///
+/// Which modules a program sees: JEP 261, "Root modules", and JEP 11 for incubators; since 11 there are no modules of
+/// `java.` left that would be hidden. `tests/jdkapi/compare.py` holds all this against what the compiler accepts.
+///
+/// Without a release the classes are those of `lib/modules`, or of `jmods/` where that cannot be read.
+///
+/// A layer is read once and then only looked at: threads can share it, and what a compilation read of it can be kept for the next.
+namespace langserve
+
+/// The number that `World.jar_classes` gives the JDK's classes instead of a jar's.
+pub const JDK_JAR: u64 = 0x40000000
+const JDK_MAGIC: u32 = 0x4b444a4c
+const JDK_VERSION: u32 = 2
+
+/// Where one class is. They are ordered by name, so that the nested ones follow the class around them.
+@derive(Copy)
+struct JdkEnt { name: u32, len: u32, mod: u32, method: u32, off: u64, csize: u32, size: u32, key: u64 }
+
+/// A class with all nested in it, printed and parsed.
+pub struct JdkClass { pub path: str, src: Vec<u8>, file: File, pub facts: ClassFacts }
+
+pub struct JdkLayer {
+    pub home: str
+    pub release: u64
+    /// The version of the JDK.
+    pub jdk: u64
+    /// Whether the classes are those of `ct.sym`.
+    pub sig: bool = false
+    /// The file they are in; empty when each module has its own in `jmods/`.
+    file: str = ""
+    image: bool = false
+    /// The modules that the unnamed module reads (`java.base`), in the order their numbers have in `ents`.
+    pub mods: Vec<str> = []
+    names: Vec<u8> = []
+    ents: Vec<JdkEnt> = []
+    /// Top-level classes by `class_key`: `JDK_JAR` in the high half, the position in `ents` in the low.
+    tops: Map<u64, u64> = Map.new()
+    /// Packages of these modules that are not exported to everyone, and those that are, by hash.
+    shut: Set<u32> = Set.new()
+    open: Set<u32> = Set.new()
+    /// Classes read already, and for each of `ents` the position there and 1, or 0.
+    made: Vec<JdkClass> = []
+    slot: Vec<u32> = []
+}
+
+const DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// The character that stands for release `n` in `ct.sym`; 0 for one that has none.
+fn release_char(n: u64) -> u8 { if n < DIGITS.len() { DIGITS.byte(n) } else { 0 } }
+
+/// Goes through the directory `cd` of `ct.sym`: `rec` is where the record of an entry begins, `from..to` its name behind `RELEASES/`.
+struct SigWalk { cd: [u8], rec: u64 = 0, from: u64 = 0, to: u64 = 0, end: u64 = 0 }
+
+/// On to the next entry that is for the release of character `ch`; false when there is none, or the rest is no directory.
+fn SigWalk.next(mut w: SigWalk, ch: u8) -> bool {
+    while w.end + 46 <= w.cd.len && le32(w.cd, w.end) == 0x02014b50 {
+        w.rec = w.end
+        w.from = w.rec + 46
+        w.to = w.from + le16(w.cd, w.rec + 28)
+        w.end = w.to + le16(w.cd, w.rec + 30) + le16(w.cd, w.rec + 32)
+        if w.end > w.cd.len { return false }
+        let ours = false
+        while w.from < w.to {
+            let c = w.cd[w.from]
+            w.from += 1
+            if c == '-' { break }
+            if c == '/' { if ours { return true }; break }
+            if c == ch { ours = true }
+        }
+    }
+    false
+}
+
+/// Where the data of the entry is.
+fn SigWalk.entry(w: SigWalk) -> JarEntry {
+    JarEntry { off: le32(w.cd, w.rec + 42), csize: le32(w.cd, w.rec + 20).to_u32(), size: le32(w.cd, w.rec + 24).to_u32(), method: le16(w.cd, w.rec + 10).to_u16() }
+}
+
+/// What a zip's directory `cd` says of the classes of release `n`: module, name, and where the data is.
+fn sig_entries(cd: [u8], n: u64) -> Vec<(str, str, JarEntry)> {
+    let out: Vec<(str, str, JarEntry)> = []
+    let ch = release_char(n)
+    let w = SigWalk { cd }
+    while w.next(ch) {
+        let path = std.text.from_utf8_lossy(cd[w.from..w.to])
+        // Directories have entries too.
+        if !path.ends_with(".sig") { continue }
+        let slash = std.text.find(path, "/") ?? continue
+        out.push((path[0..slash].clone(), path[slash + 1..path.len() - 4].clone(), w.entry()))
+    }
+    out
+}
+
+/// Where the list of modules is that a release is made of when it has no classes of its own.
+fn own_modules(cd: [u8], n: u64) -> Option<JarEntry> {
+    let ch = release_char(n)
+    let w = SigWalk { cd }
+    while w.next(ch) { if std.bytes.eq(cd[w.from..w.to], b"system-modules") { return .Some(w.entry()) } }
+    .None
+}
+
+/// What `module-info.class` says that matters to who reads the module.
+pub struct ModuleFile { pub name: str, pub reads: Vec<str> = [], pub exports: Vec<str> = [], pub by_default: bool = true }
+
+/// `exports` are those to everyone, `/`-separated.
+pub fn ModuleFile.read(b: [u8]) -> Option<ModuleFile> {
+    let r = Rd { b, i: 0, bad: false }
+    if r.u4() != 0xCAFEBABE { return .None }
+    let _ = r.u4()
+    let at = pool(mut r) ?? return .None
+    r.i += 6
+    // No interfaces, fields and methods.
+    if r.u2() + r.u2() + r.u2() != 0 { return .None }
+    let out = ModuleFile { name: "" }
+    let na = r.u2()
+    for _i in 0..na {
+        if r.bad { return .None }
+        let nm = utf(b, at, r.u2())
+        let len = r.u4()
+        let end = r.i + len
+        // The lowest bit is set for incubators: not resolved by default.
+        if nm == "ModuleResolution" { if r.u2() & 1 != 0 { out.by_default = false } }
+        if nm == "Module" {
+            out.name = cls(b, at, r.u2())
+            let _ = r.u4()
+            let n = r.u2()
+            for _j in 0..n { if r.bad { return .None }; let m = r.u2(); let _ = r.u4(); out.reads.push(cls(b, at, m)) }
+            let e = r.u2()
+            for _j in 0..e {
+                if r.bad { return .None }
+                let p = r.u2()
+                let _ = r.u2()
+                let to = r.u2()
+                r.i += 2 * to
+                if to == 0 { out.exports.push(cls(b, at, p)) }
+            }
+        }
+        r.i = end
+    }
+    if out.name == "" { .None } else { .Some(out) }
+}
+
+/// Whether a program without a module starts from `m`; `se`: there is a `java.se`, and it speaks for all of `java.*`.
+fn is_root(m: ModuleFile, se: bool) -> bool {
+    if m.name == "java.base" { return true }
+    if se && m.name.starts_with("java.") { return m.name == "java.se" }
+    m.by_default && m.exports.len() > 0
+}
+
+/// Which of `ms` a program without a module reads, by position: the root modules of JEP 261 and `more`, and all that these
+/// require. A root is what exports a package to everyone, unless it is an incubator (JEP 11). In 9 and 10 `java.se` stands for
+/// the `java.*` modules, which leaves out those for Java EE and `java.smartcardio`; from 11 on the compiler shows each of them.
+pub fn default_modules(ms: Vec<ModuleFile>, release: u64, more: Vec<str>) -> Vec<u64> {
+    let place: Map<str, u64> = Map.new()
+    for i in 0..ms.len() { place.insert(ms[i].name.clone(), i) }
+    let se = release < 11 && place.contains_str("java.se")
+    let ask = more.clone()
+    for m in ms { if is_root(m, se) { ask.push(m.name.clone()) } }
+    let read = Vec.filled<bool>(ms.len(), false)
+    while (try ask.pop()).ok() is .Some(name) {
+        let i = place.lookup_str(name) ?? continue
+        if read[i] { continue }
+        read[i] = true
+        for r in ms[i].reads { ask.push(r.clone()) }
+    }
+    let out: Vec<u64> = []
+    for i in 0..ms.len() { if read[i] { out.push(i) } }
+    out
+}
+
+/// The version of the JDK at `home`, 0 when it does not say.
+pub fn jdk_version(home: str) -> u64 needs { std.sys.Fs } {
+    let s = slurp("$home/release") ?? return 0
+    let at = std.text.find(s, "JAVA_VERSION=\"") ?? return 0
+    scan_release(s, at + 14)
+}
+
+/// The JDK at `home` as release `release` (0: its own), with the modules `more` beside those that every program sees. Its
+/// directory is kept in `cache`, unless that is "". `sig`: also the JDK's own release is meant as `--release` shows it.
+pub fn JdkLayer.open(home: str, release: u64, more: Vec<str> = [], cache: str = "", sig: bool = false) -> Result<JdkLayer, str> needs { std.sys.Fs } {
+    let jdk = jdk_version(home)
+    if jdk == 0 { return .Err("$home is no JDK: it has no file `release` with a version") }
+    let n = if release == 0 { jdk } else { release }
+    if n > jdk { return .Err("release $n is newer than the JDK at $home, which is $jdk") }
+    if jdk < 9 { return .Err("the JDK at $home is version $jdk; 9 or later is needed") }
+    if n < 8 { return .Err("release $n is not supported by the JDK at $home") }
+    let by_release = sig || n < jdk
+    if cache == "" { return JdkLayer.gather(home, n, jdk, by_release, more) }
+    let path = "$cache/${std.hash.wyhash(std.bytes.of_str("$home\n$n $by_release\n${std.text.join(more, ",")}"), 7)}.jdk"
+    let stamp = jdk_stamp(home)
+    if (try std.sys.Fs.read(path)).ok() is .Some(b) {
+        if move JdkLayer.decode(b.view_of(), stamp) is .Some(l) { l.home = home.clone(); return .Ok(l) }
+    }
+    let l = JdkLayer.gather(home, n, jdk, by_release, more)?
+    l.save(cache, path, stamp)
+    .Ok(l)
+}
+
+/// Changes when one of the files changes that classes are read from.
+fn jdk_stamp(home: str) -> u64 needs { std.sys.Fs } {
+    let s = ""
+    for f in ["lib/ct.sym", "lib/modules", "jmods/java.base.jmod"] { if (try std.sys.Fs.stat("$home/$f")).ok() is .Some(st) { s.push("$f ${st.len} ${st.modified.ns}\n") } }
+    std.hash.wyhash(std.bytes.of_str(s), 5)
+}
+
+/// The layer out of the files of the JDK.
+fn JdkLayer.gather(home: str, n: u64, jdk: u64, by_release: bool, more: Vec<str>) -> Result<JdkLayer, str> needs { std.sys.Fs } {
+    let l = JdkLayer { home: home.clone(), release: n, jdk, sig: by_release, file: "$home/lib/ct.sym" }
+    let all: Vec<(str, str, JarEntry)> = []
+    let listed: Option<Vec<str>> = .None
+    if by_release {
+        let cd = zip_directory(l.file) ?? return .Err("${l.file} is no zip")
+        all = sig_entries(cd.view_of(), n)
+        if all.len() == 0 {
+            // The JDK's own classes then, but only of the modules named here, a line for each.
+            let e = own_modules(cd.view_of(), n) ?? return .Err("release $n is not supported by the JDK at $home")
+            listed = .Some(std.text.from_utf8_lossy(l.load("", e)).split("\n"))
+            l.sig = false
+        }
+    }
+    if !l.sig { l.take_own(listed, mut all) }
+    if all.len() == 0 { return .Err("the JDK at $home has no classes that can be read") }
+    let ms: Vec<ModuleFile> = []
+    for e in all { if e.1 == "module-info" { if move ModuleFile.read(l.load(e.0, e.2)) is .Some(m) { ms.push(m) } } }
+    // Without them nothing says what a program may use; only 8 has none.
+    if ms.len() == 0 && n > 8 { return .Err("the JDK at $home does not say what modules release $n has") }
+    l.fill(move all, ms, more)
+    .Ok(l)
+}
+
+fn is_listed(ms: Option<Vec<str>>, name: str) -> bool { if ms is .Some(v) { v.contains(name) } else { true } }
+
+/// Adds the JDK's own classes to `all`, of the modules `listed` or of each, and notes which file they are in.
+fn JdkLayer.take_own(mut l: JdkLayer, listed: Option<Vec<str>>, mut all: Vec<(str, str, JarEntry)>) needs { std.sys.Fs } {
+    l.file = "${l.home}/lib/modules"
+    if move Image.open(l.file) is .Some(m) {
+        if m.lacks(["java.base"]) == "" {
+            l.image = true
+            for name in m.mods.keys_view() { if is_listed(listed, name) { if m.jar(name) is .Some(j) { l.take_jar(j, name, mut all) } } }
+            return
+        }
+    }
+    l.file = ""
+    for e in std.sys.Fs.list("${l.home}/jmods") ?? [] {
+        if !e.name.ends_with(".jmod") { continue }
+        let name = e.name[0..e.name.len() - 5].clone()
+        if is_listed(listed, name) { if Jar.open("${l.home}/jmods/${e.name}") is .Some(j) { l.take_jar(j, name, mut all) } }
+    }
+}
+
+fn JdkLayer.take_jar(l: JdkLayer, j: Jar, name: str, mut all: Vec<(str, str, JarEntry)>) {
+    let ks = j.dir.keys_view()
+    for k in ks { if j.dir.lookup_str(k) is .Some(e) { all.push((name.clone(), k.clone(), e)) } }
+}
+
+/// Puts in what the unnamed module can see of `all`. Without `ms`, before Java 9, that is everything.
+fn JdkLayer.fill(mut l: JdkLayer, move all: Vec<(str, str, JarEntry)>, ms: Vec<ModuleFile>, more: Vec<str>) {
+    let of: Map<str, u32> = Map.new()
+    if ms.len() > 0 {
+        for i in default_modules(ms, l.release, more) {
+            of.insert(ms[i].name.clone(), l.mods.len().to_u32())
+            l.mods.push(ms[i].name.clone())
+            for p in ms[i].exports { l.open.insert(hash(std.bytes.of_str(p.replace("/", ".")))) }
+        }
+    } else {
+        for e in all { if !of.contains_str(e.0) { of.insert(e.0.clone(), l.mods.len().to_u32()); l.mods.push(e.0.clone()) } }
+    }
+    all.sort_by { a, b => a.1.cmp(b.1) }
+    let last = ""
+    for e in all {
+        if e.1 == "module-info" || e.1 == last { continue }
+        let mod = of.lookup_str(e.0) ?? continue
+        last = e.1.clone()
+        let key = top_class(std.bytes.of_str(e.1)) ?? 0
+        l.ents.push(JdkEnt { name: l.names.len().to_u32(), len: e.1.len().to_u32(), mod, method: e.2.method.to_u32(), off: e.2.off, csize: e.2.csize, size: e.2.size, key })
+        l.names.push_bytes(std.bytes.of_str(e.1))
+        if ms.len() > 0 && key != 0 { let p = (key >> 32).to_u32(); if !l.open.contains(p) { l.shut.insert(p) } }
+    }
+    l.index()
+}
+
+fn JdkLayer.index(mut l: JdkLayer) {
+    l.tops = Map.with_capacity(l.ents.len())
+    for i in 0..l.ents.len() { if l.ents[i].key != 0 { l.tops.insert(l.ents[i].key, JDK_JAR << 32 | i) } }
+    l.slot = Vec.filled<u32>(l.ents.len(), 0)
+}
+
+fn JdkLayer.name(l: JdkLayer, i: u64) -> [u8] { let e = l.ents[i]; l.names.view_of()[e.name.to_u64()..e.name.to_u64() + e.len.to_u64()] }
+
+fn JdkLayer.module_file(l: JdkLayer, mod: str) -> str { if l.file != "" { l.file.clone() } else { "${l.home}/jmods/$mod.jmod" } }
+
+/// The bytes of one entry.
+fn JdkLayer.load(l: JdkLayer, mod: str, e: JarEntry) -> Vec<u8> needs { std.sys.Fs } {
+    let one = JdkEnt { name: 0, len: 0, mod: 0, method: e.method.to_u32(), off: e.off, csize: e.csize, size: e.size, key: 0 }
+    let got = l.load_all(l.module_file(mod), [one])
+    if got.len() == 1 { got.pop() ?? [] } else { [] }
+}
+
+/// The bytes of entries that are all in `file`. Those of one class mostly lie side by side, and then they are read at once.
+fn JdkLayer.load_all(l: JdkLayer, file: str, es: [JdkEnt]) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let out: Vec<Vec<u8>> = []
+    let head: u64 = if l.image { 0 } else { 30 + 300 }
+    let (from, to, sum): (u64, u64, u64) = (0xffffffffffffffff, 0, 0)
+    for e in es {
+        let n = head + (if l.image && e.csize == 0 { e.size } else { e.csize }).to_u64()
+        if e.csize > 16000000 || e.size > 64000000 { return out }
+        if e.off < from { from = e.off }
+        if e.off + n > to { to = e.off + n }
+        sum += n
+    }
+    if es.len == 0 { return out }
+    let fd = std.sys.Fs.open(file, .Read) ?? return out
+    let whole = to - from <= 4 * sum + 65536
+    let buf = std.bytes.Bytes.new()
+    if whole { let _ = std.sys.Fs.read_at(fd, from, to - from, mut buf) ?? 0 }
+    for e in es {
+        let base = if whole { e.off - from } else { 0 }
+        if !whole { buf.clear(); let _ = std.sys.Fs.read_at(fd, e.off, head + (if l.image && e.csize == 0 { e.size } else { e.csize }).to_u64(), mut buf) ?? 0 }
+        out.push(entry_bytes(buf.view_of(), base, e, l.image))
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
+
+/// The contents of the entry whose data, or whose local header in a zip, begins at `at` of `b`.
+fn entry_bytes(b: [u8], at: u64, e: JdkEnt, image: bool) -> Vec<u8> {
+    let (csize, size) = (e.csize.to_u64(), e.size.to_u64())
+    if image {
+        let n = if csize > 0 { csize } else { size }
+        if at + n > b.len { return [] }
+        let raw = b[at..at + n].to_vec()
+        return if csize > 0 { unpack(raw, size) } else { raw }
+    }
+    if at + 30 > b.len { return [] }
+    let from = at + 30 + le16(b, at + 26) + le16(b, at + 28)
+    if from + csize > b.len { return [] }
+    if e.method == 0 { return b[from..from + csize].to_vec() }
+    let r = try std.compress.deflate.inflate_consumed(b[from..from + csize], std.compress.deflate.Options { max_out: size, size_hint: size }, std.compress.deflate.WINDOW)
+    if move r is .Ok(x) { x.bytes } else { [] }
+}
+
+/// The class with `class_key` `k`: its number for `read`.
+pub fn JdkLayer.find(l: JdkLayer, k: u64) -> Option<u64> { if l.tops.lookup(k) is .Some(v) { .Some(v & 0xffffffff) } else { .None } }
+
+/// How many top-level classes there are, those included that a program may not name.
+pub fn JdkLayer.count(l: JdkLayer) -> u64 { l.tops.len() }
+
+/// Whether the package with this hash (`.`-separated) is there and exported.
+pub fn JdkLayer.exports(l: JdkLayer, pkg: str) -> bool {
+    let h = hash(std.bytes.of_str(pkg))
+    if l.release >= 9 { return l.open.contains(h) }
+    for k in l.tops.keys_view() { if (k >> 32).to_u32() == h { return true } }
+    false
+}
+
+/// The binary names of all top-level classes that a program may name.
+pub fn JdkLayer.classes(l: JdkLayer) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..l.ents.len() { let k = l.ents[i].key; if k != 0 && !l.shut.contains((k >> 32).to_u32()) { out.push(std.text.from_utf8_lossy(l.name(i))) } }
+    out
+}
+
+/// The module that class `i` is in.
+pub fn JdkLayer.module(l: JdkLayer, i: u64) -> str { l.mods[l.ents[i].mod.to_u64()].clone() }
+
+/// Reads, prints and parses class `i`, whatever is kept.
+pub fn JdkLayer.read(l: JdkLayer, i: u64, facts: bool = true) -> JdkClass needs { std.sys.Fs } {
+    let name = std.text.from_utf8_lossy(l.name(i))
+    let mod = l.ents[i].mod
+    // The nested classes follow: `$` is before all that names go on with.
+    let e = i + 1
+    while e < l.ents.len() && l.ents[e].mod == mod && l.ents[e].len > l.ents[i].len + 1 {
+        let n = l.name(e)
+        if n[name.len()] != '$' || !std.bytes.eq(n[0..name.len()], std.bytes.of_str(name)) { break }
+        e += 1
+    }
+    let got = l.load_all(l.module_file(l.mods[mod.to_u64()]), l.ents.view_of()[i..e])
+    let unit: Vec<(str, Vec<u8>)> = Vec.with_capacity(got.len())
+    let k = i
+    for b in move got { unit.push((std.text.from_utf8_lossy(l.name(k)), move b)); k += 1 }
+    let at = if l.sig { "${l.mods[mod.to_u64()]}@${l.release}" } else { l.mods[mod.to_u64()].clone() }
+    jdk_class(unit, name, "langserve:/jar/$at.jmod/$name.java", facts)
+}
+
+/// Class `name` out of the bytes of it and what is nested in it.
+fn jdk_class(unit: Vec<(str, Vec<u8>)>, name: str, path: str, facts: bool) -> JdkClass {
+    let (text, f) = class_source(unit, name, facts)
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let sc = Scratch.new()
+    let file = parse(.Java, src, false, mut sc)
+    f.join(file)
+    JdkClass { path: path.clone(), src, file, facts: move f }
+}
+
+/// Class `i` when it is kept.
+pub fn JdkLayer.kept(l: JdkLayer, i: u64) -> Option<view JdkClass> { if l.slot[i] == 0 { .None } else { .Some(l.made[l.slot[i].to_u64() - 1]) } }
+
+/// Keeps class `i` for all compilations to come.
+pub fn JdkLayer.keep(mut l: JdkLayer, i: u64, move c: JdkClass) {
+    if l.slot[i] != 0 { return }
+    l.made.push(move c)
+    l.slot[i] = l.made.len().to_u32()
+}
+
+/// Their binary names, in order.
+pub fn JdkLayer.kept_names(l: JdkLayer) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..l.slot.len() { if l.slot[i] != 0 { out.push(std.text.from_utf8_lossy(l.name(i))) } }
+    out
+}
+
+/// How many classes are kept.
+pub fn JdkLayer.warm(l: JdkLayer) -> u64 { l.made.len() }
+
+// ---- The directory on disk
+
+fn JdkLayer.encode(l: JdkLayer, stamp: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(l.names.len() + 40 * l.ents.len() + 65536)
+    w32(mut b, JDK_MAGIC)
+    w32(mut b, JDK_VERSION)
+    w64(mut b, stamp)
+    w32(mut b, l.release.to_u32())
+    w32(mut b, l.jdk.to_u32())
+    w32(mut b, (if l.sig { 1 } else { 0 }) | (if l.image { 2 } else { 0 }))
+    wstr(mut b, l.file)
+    w32(mut b, l.mods.len().to_u32())
+    for m in l.mods { wstr(mut b, m) }
+    for s in [l.shut.items_view(), l.open.items_view()] { w32(mut b, s.len.to_u32()); for h in s { w32(mut b, h) } }
+    w32(mut b, l.names.len().to_u32())
+    b.push_bytes(l.names)
+    w32(mut b, l.ents.len().to_u32())
+    for e in l.ents { w32(mut b, e.name); w32(mut b, e.len); w32(mut b, e.mod); w32(mut b, e.method); w64(mut b, e.off); w32(mut b, e.csize); w32(mut b, e.size); w64(mut b, e.key) }
+    let sum = std.hash.wyhash(b, 11)
+    w64(mut b, sum)
+    b
+}
+
+fn JdkLayer.decode(b: [u8], stamp: u64) -> Option<JdkLayer> {
+    if b.len < 40 { return .None }
+    let end = SnapRd { b, i: b.len - 8, bad: false }
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u32() != JDK_MAGIC || r.u32() != JDK_VERSION || r.u64() != stamp || std.hash.wyhash(b[0..b.len - 8], 11) != end.u64() { return .None }
+    let (release, jdk, how) = (r.u32().to_u64(), r.u32().to_u64(), r.u32())
+    let l = JdkLayer { home: "", release, jdk, sig: how & 1 != 0, image: how & 2 != 0, file: r.str() }
+    let nm = r.count(4)
+    for _i in 0..nm { l.mods.push(r.str()) }
+    let ns = r.count(4)
+    for _i in 0..ns { l.shut.insert(r.u32()) }
+    let no = r.count(4)
+    for _i in 0..no { l.open.insert(r.u32()) }
+    let n = r.count(1)
+    l.names = b[r.i..r.i + n].to_vec()
+    r.i += n
+    let ne = r.count(40)
+    l.ents = Vec.with_capacity(ne)
+    for _i in 0..ne { l.ents.push(JdkEnt { name: r.u32(), len: r.u32(), mod: r.u32(), method: r.u32(), off: r.u64(), csize: r.u32(), size: r.u32(), key: r.u64() }) }
+    if r.bad { return .None }
+    l.index()
+    .Some(l)
+}
+
+fn JdkLayer.save(l: JdkLayer, dir: str, path: str, stamp: u64) needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return }
+    let f = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420u32) ?? return
+    let ok = (try std.sys.AtomicFile.write_all(f, l.encode(stamp))).is_ok()
+    if ok { let _ = try std.sys.AtomicFile.commit_with(move f, .None) } else { std.sys.AtomicFile.abort(move f) }
+}

@@ -415,6 +415,7 @@ priv fn Q.java_find(mut q: Q, ph: u32, h: u32, near: u32) -> Ref {
     }
     let r = q.java_top(ph, h, near)
     if r.file != NONE && !q.w.x.files[r.file.to_u64()].external { return r }
+    if !q.w.jdk_shut.is_empty() && near != NONE && q.w.jdk_shut.contains(ph) && !q.w.x.files[near.to_u64()].external && (q.w.jar_classes.lookup(class_key(ph, h)) ?? 0) >> 32 == JDK_JAR { return NOWHERE }
     if q.w.jars_known && q.java_unasked(ph, h, near) {
         let m = q.java_file_mod(near)
         if m == NONE || !q.w.proj.mods[m.to_u64()].sure { return NOWHERE }
@@ -1746,11 +1747,14 @@ priv fn Q.java_name_in(mut q: Q, file: u32, owner: u32, h: u32, pos: u32, want0:
         } else if types && q.java_has_local_type(file, h) {
             // Classes declared in this body before `pos`.
             let (a, b) = q.w.x.name_range(file, h)
+            // Of several the last: none may be declared where another of its name is in scope (JLS 6.4).
+            let (best, at): (u32, u32) = (NONE, 0)
             for k in a..b {
                 let i = q.w.x.files[file.to_u64()].by_name[k]
                 let z = q.w.x.sym(Ref { file, sym: i })
-                if z.parent == s && is_type_kind(z.kind) && (pos == NONE || z.at <= pos) { return q.sym_hit(Ref { file, sym: i }, []) }
+                if z.parent == s && is_type_kind(z.kind) && (pos == NONE || z.at <= pos) && (best == NONE || pos != NONE && z.at > at) { best = i; at = z.at }
             }
+            if best != NONE { return q.sym_hit(Ref { file, sym: best }, []) }
         }
         s = y.parent
     }
@@ -1898,6 +1902,8 @@ pub fn Q.java_erased(mut q: Q, t: Ty) -> Ty needs { Stop } {
         q.nesting -= 1
         return res
     }
+    // An intersection is its first type (JLS 4.6).
+    if t.is_b("&") { return if t.args.len() == 0 || q.over(14) { Ty {} } else { q.java_erased(t.args[0]) } }
     if t.is_b("array") {
         if q.over(14) { return Ty {} }
         q.nesting += 1
@@ -2338,7 +2344,7 @@ fn java_arms(toks: [Tok], a: u64, b: u64) -> Vec<(u64, u64)> {
 }
 
 /// Matches a parameter type against an argument's to learn the method's type parameters.
-priv fn Q.java_unify(mut q: Q, p: Ty, a: Ty, of: Ref, mut binds: Vec<Ty>, depth: u32) needs { Stop } {
+fn Q.java_unify(mut q: Q, p: Ty, a: Ty, of: Ref, mut binds: Vec<Ty>, depth: u32) needs { Stop } {
     if depth > 6 || !a.known() || a.is_b("null") || a.is_b("void") { return }
     if p.k == TY_VAR {
         if p.r != of { return }
@@ -3486,6 +3492,15 @@ priv fn Q.java_body_in(mut q: Q, cx: Cx, a: u64, b: u64, shape: u8, given: Optio
 
 /// The one abstract method of a functional interface, with the arguments of the type declaring it.
 pub fn Q.java_sam(mut q: Q, t: Ty) -> Option<Ty> needs { Stop } {
+    if t.is_b("&") {
+        // Of an intersection one type has the method, the others only mark (JLS 9.9).
+        let out: Option<Ty> = .None
+        for p in t.args {
+            if p.k != TY_INST { return .None }
+            if q.java_sam(p) is .Some(m) { if out is .Some(_) { return .None }; out = .Some(m) }
+        }
+        return out
+    }
     if t.k != TY_INST || q.w.x.sym(t.r).kind != K_INTERFACE { return .None }
     let g_args: Vec<Ty> = []
     for a in t.args {
@@ -3845,14 +3860,26 @@ priv fn Q.java_target_in(mut q: Q, cx: Cx, s0: u64) -> Ty needs { Stop } {
                         }
                     }
                 }
-                if ctor_sym != NONE && !multi_ctor {
+                if multi_ctor {
+                    let own = Ref { file: cx.file, sym: enc_s }
+                    let ch = Hit { def: DEF_SYM, r: own, ty: Ty { k: TY_INST, r: own } }
+                    q.java_ctor(cx, mut ch, k)
+                    if ch.r == own || ch.weak || ch.vague { return Ty {} }
+                    hit = Hit { def: DEF_SYM, r: ch.r, ty: Ty { k: TY_FUNC, r: ch.r } }
+                } else if ctor_sym != NONE {
                     let ctor_r = Ref { file: cx.file, sym: ctor_sym }
                     hit = Hit { def: DEF_SYM, r: ctor_r, ty: Ty { k: TY_FUNC, r: ctor_r } }
                 }
             }
         }
     }
-    if hit.def == DEF_NONE { hit = q.java_ref(cx, c) }
+    if hit.def == DEF_NONE {
+        // While the method is still being chosen its argument has no target (JLS 18.5.1): that is no doubt.
+        let inner = q.is_busy(k)
+        let was = q.doubt
+        hit = q.java_ref(cx, c)
+        if inner && !was && q.doubt { q.doubt = false; return Ty {} }
+    }
     if hit.def != DEF_SYM || hit.vague || hit.ambig || !is_callable(q.w.x.sym(hit.r).kind) { return Ty {} }
     let y = q.w.x.sym(hit.r)
     let ps = q.java_params_of(hit.r)
@@ -3993,6 +4020,35 @@ priv fn Q.java_bind_bounds(mut q: Q, of: Ref, vars: Vec<Ty>, mut binds: Vec<Ty>)
     }
 }
 
+/// Of several arguments `List<..>` for one type parameter, each itself open, the type arguments stay open: in
+/// `asList(asList(1), asList(2.0))` a target `List<List<Number>>` makes both `List<Number>` (JLS 18.5.2.1). `vals`: what was
+/// passed for which type parameter.
+priv fn Q.java_open_args(mut q: Q, vals: Vec<(u64, Ty)>, mut binds: Vec<Ty>) needs { Stop } {
+    for j in 0..binds.len() {
+        if binds[j].k != TY_INST || binds[j].args.len() == 0 { continue }
+        for i in 0..binds[j].args.len() {
+            let (n, open, free, all): (u64, u64, u64, bool) = (0, 0, 0, true)
+            let least = Ty {}
+            for v in vals {
+                if v.0 != j { continue }
+                if v.1.k != TY_INST || v.1.r != binds[j].r || i >= v.1.args.len() { all = false; break }
+                let x = v.1.args[i]
+                n += 1
+                // One that says nothing takes nothing from what the others ask for.
+                if !x.known() { free += 1; continue }
+                if x.w != W_LOWER || x.ptr == 1 && x.k == TY_INST { continue }
+                open += 1
+                least = if open == 1 { java_plain(x) } else { q.java_lub_obj(least, java_plain(x)) }
+            }
+            if !all || n < 2 || open == 0 { continue }
+            // With one that is fixed the others may or may not go along.
+            if open + free < n || !least.known() { binds[j].args[i] = Ty {}; continue }
+            least.w = W_LOWER
+            binds[j].args[i] = least
+        }
+    }
+}
+
 /// `java_open_ty` of an argument for a parameter of type `to`. A `Collector<? super X, A, R>` asks its first type argument
 /// to be X or wider, so X is the least it can be (JLS 18.5.2.1).
 priv fn Q.java_open_in(mut q: Q, cx: Cx, a0: u64, b0: u64, to: Ty) -> Ty needs { Stop } {
@@ -4060,6 +4116,7 @@ priv fn Q.java_open_in(mut q: Q, cx: Cx, a0: u64, b0: u64, to: Ty) -> Ty needs {
             if has_var(r, f.r) { q.java_unify(r, q.java_body_in(cx, x, z, shape, .None, true), f.r, mut binds, 0) }
         }
     }
+    q.java_open_args(vals, mut binds)
     // An `int` and a `boolean` have more in common than `Object`: the target may ask for `Serializable`.
     for j in 0..binds.len() {
         if binds[j].w != W_LOWER || binds[j].ptr != 0 || !q.is_java(java_plain(binds[j]), JV_OBJECT) { continue }
@@ -4693,7 +4750,7 @@ priv fn Q.java_has_tparam_local(mut q: Q, cx: Cx, h: u32) -> bool {
 }
 
 /// Points a class hit at the constructor that the arguments at `lp` choose, when it declares one.
-priv fn Q.java_ctor(mut q: Q, cx: Cx, mut c: Hit, lp: u64) needs { Stop } {
+fn Q.java_ctor(mut q: Q, cx: Cx, mut c: Hit, lp: u64) needs { Stop } {
     let n = argc(cx.toks, lp)
     if n == NONE { return }
     let class = c.r
@@ -4709,6 +4766,8 @@ priv fn Q.java_ctor(mut q: Q, cx: Cx, mut c: Hit, lp: u64) needs { Stop } {
         for ai in own_n..c.ty.args.len() { args.push(c.ty.args[ai].clone()) }
     }
     let is_raw = q.w.x.sym(class).tparams.len > 0 && !is_punct(cx.toks[lp - 1], GT) && cx.toks[lp - 1].h != KW_THIS && cx.toks[lp - 1].h != KW_SUPER
+    // What is written there also says what the parameters of the constructor are.
+    if args.len() > 0 && args.len() == q.java_arity(class) && args[0].known() { c.ty.args = args.clone() }
     let fits: Vec<JCand> = []
     let f = q.w.x.files[class.file.to_u64()].file
     if f.diags.len() > 0 { c.vague = true; return }
@@ -4739,7 +4798,8 @@ priv fn Q.java_ctor(mut q: Q, cx: Cx, mut c: Hit, lp: u64) needs { Stop } {
     while k < fits.len() {
         let y = q.w.x.sym(fits[k].r)
         let arity_ok = if q.java_is_compact_ctor(fits[k].r) {
-            n == q.jp_parts(class).len().to_u32()
+            let m = q.jp_parts(class).len().to_u32()
+            n == m || y.pmax == 255 && n + 1 >= m
         } else {
             n >= y.pmin.to_u32() && (y.pmax == 255 || n <= y.pmax.to_u32())
         }
@@ -5080,14 +5140,21 @@ pub fn Q.java_new_expr_ty(mut q: Q, cx: Cx, i: u64) -> Ty needs { Stop } {
             if n > 0 && n <= 40 {
                 let ch = Hit { def: DEF_SYM, r: ty.r, ty: ty.clone() }
                 q.java_ctor(cx, mut ch, e)
-                if ch.r != ty.r && q.w.x.sym(ch.r).kind == K_CTOR {
-                    let cy = q.w.x.sym(ch.r)
-                    let ps = q.java_params_of(ch.r)
+                let ps: Vec<Ty> = []
+                let most: u8 = 0
+                let made = ch.r != ty.r && q.w.x.sym(ch.r).kind == K_CTOR
+                if made { ps = q.java_params_of(ch.r); most = q.w.x.sym(ch.r).pmax } else if ch.r == ty.r && q.w.x.sym(ty.r).flags & S_RECORD != 0 {
+                    // The canonical constructor that a record leaves out takes its components.
+                    for p in q.jp_parts(ty.r) { ps.push(q.java_sig(p)) }
+                    if q.ja_part_spreads(ty.r) { most = 255 }
+                    made = most == 255 && n + 1 >= ps.len() || n == ps.len()
+                }
+                if made {
                     let args = java_commas(cx.toks, e + 1, past_group(cx.toks, e) - 1)
                     let arg_tys: Vec<Ty> = []
                     let has_ext_cand = false
                     for k in 0..n {
-                        let v = cy.pmax == 255 && ps.len() > 0 && k + 1 >= ps.len()
+                        let v = most == 255 && ps.len() > 0 && k + 1 >= ps.len()
                         if !v && k >= ps.len() { break }
                         if v && ps.len() == 0 { break }
                         let shape = arg_shape(cx.toks, args[k], args[k + 1] - 1)
@@ -5172,7 +5239,7 @@ pub fn Q.java_new_expr_ty(mut q: Q, cx: Cx, i: u64) -> Ty needs { Stop } {
                             for k in 0..arg_tys.len() {
                                 let aty = arg_tys[k]
                                 if aty.k != TY_INST { continue }
-                                let v = cy.pmax == 255 && ps.len() > 0 && k + 1 >= ps.len()
+                                let v = most == 255 && ps.len() > 0 && k + 1 >= ps.len()
                                 let p_k = if v { ps[ps.len() - 1].clone() } else { ps[k].clone() }
                                 let whole = v && n == ps.len() && (aty.is_b("array") && !(aty.arg(0).k == TY_BUILTIN && !aty.arg(0).is_b("array") && p_k.arg(0).k == TY_VAR) || !aty.known())
                                 let pk = if v && !whole { p_k.arg(0) } else { p_k }
@@ -5355,7 +5422,11 @@ priv fn Q.java_lub(mut q: Q, ts: Vec<Ty>) -> Ty needs { Stop } {
 pub fn Q.java_lub_obj(mut q: Q, a: Ty, b: Ty) -> Ty needs { Stop } { q.java_lub_obj_d(a, b, 0) }
 
 priv fn Q.java_lub_obj_d(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop } {
-    if a.k != TY_INST || b.k != TY_INST { return Ty {} }
+    if a.is_b("array") || b.is_b("array") { return q.java_lub_array(a, b, depth) }
+    let (us, vs): (Vec<Ty>, Vec<Ty>) = ([], [])
+    if !q.java_upper_in(a, mut us, 0) || !q.java_upper_in(b, mut vs, 0) { return Ty {} }
+    if us.len() == 1 && vs.len() == 1 && (a.k != TY_INST || b.k != TY_INST) { return q.java_lub_obj_d(us[0], vs[0], depth) }
+    if us.len() != 1 || vs.len() != 1 { return q.java_lub_least(us, vs, depth) }
     if a.r == b.r {
         if a.args.len() == 0 || b.args.len() == 0 {
             if a.args.len() == 0 && b.args.len() > 0 {
@@ -5396,8 +5467,8 @@ priv fn Q.java_lub_obj_d(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop 
                 out_args.push(a.args[i].clone())
             } else if depth < 6 && a.args[i].k == TY_INST && b.args[i].k == TY_INST && a.args[i].w != W_SUPER && b.args[i].w != W_SUPER {
                 let sub = q.java_lub_obj_d(java_plain(a.args[i]), java_plain(b.args[i]), depth + 1)
-                if sub.k == TY_INST {
-                    if a.args[i].r != b.args[i].r {
+                if sub.k == TY_INST || depth < 2 && sub.is_b("&") {
+                    if a.args[i].r != b.args[i].r || sub.is_b("&") {
                         sub.w = W_EXTENDS
                         if java_is_obj_ref(sub, q.w.x) { sub.ptr = 1 }
                     }
@@ -5405,7 +5476,9 @@ priv fn Q.java_lub_obj_d(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop 
                 } else if obj.k == TY_INST { out_args.push(Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_EXTENDS }) }
                 else { return Ty {} }
             } else if obj.k == TY_INST {
-                out_args.push(Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_EXTENDS })
+                let sub = if depth < 2 && a.args[i].w != W_SUPER && b.args[i].w != W_SUPER && a.args[i].w != W_MIXED && b.args[i].w != W_MIXED { q.java_lub_obj_d(java_plain(a.args[i]), java_plain(b.args[i]), depth + 1) } else { Ty {} }
+                if (sub.k == TY_INST || sub.is_b("&")) && !java_is_obj_ref(sub, q.w.x) { sub.w = W_EXTENDS; out_args.push(sub) }
+                else { out_args.push(Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_EXTENDS }) }
             } else {
                 // Without the JDK there is no `? extends Object` to say that they differ.
                 return Ty {}
@@ -5415,74 +5488,121 @@ priv fn Q.java_lub_obj_d(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop 
     }
     if q.java_is_sub(a.r, b.r) { return b.clone() }
     if q.java_is_sub(b.r, a.r) { return a.clone() }
-    let id = q.java_line(a.r)
-    if q.line(id).missed { q.missed += 1; return Ty {} }
-    if !q.line(id).whole { return Ty {} }
-    let id2 = q.java_line(b.r)
-    if !q.line(id2).whole { return Ty {} }
-    let n = q.line(id).kin_r.len()
-    let cls_r = NOWHERE
-    let ifs: Vec<Ref> = []
-    for k in 0..n {
-        let cr = q.line(id).kin_r[k]
-        if !q.java_is_sub(b.r, cr) { continue }
-        let ck = q.w.x.sym(cr).kind
-        if ck != K_INTERFACE {
-            if cls_r.file == NONE { cls_r = cr }
-        } else {
-            let nm = q.w.x.name(cr)
-            if nm == "Serializable" || nm == "Comparable" || nm == "Cloneable" || nm == "Constable" || nm == "ConstantDesc" { continue }
-            if cls_r.file != NONE && q.java_is_sub(cls_r, cr) { continue }
-            let covered = false
-            for e in ifs { if q.java_is_sub(e, cr) { covered = true; break } }
-            if !covered {
-                let keep: Vec<Ref> = []
-                for e in ifs { if !q.java_is_sub(cr, e) { keep.push(e) } }
-                keep.push(cr)
-                ifs = keep
-            }
-        }
+    q.java_lub_least(us, vs, depth)
+}
+
+/// The types above every type variable and intersection that `t` is; false when one is not known.
+priv fn Q.java_upper_in(mut q: Q, t: Ty, mut out: Vec<Ty>, depth: u32) -> bool needs { Stop } {
+    if depth > 8 { return false }
+    if t.k == TY_INST { out.push(java_plain(t)); return true }
+    if t.k != TY_VAR && !t.is_b("&") { return false }
+    let of = if t.k == TY_VAR { q.java_bounds(t) } else { t.args.clone() }
+    if of.len() == 0 { out.push(q.java_lang("Object")) }
+    for p in of { if !q.java_upper_in(p, mut out, depth + 1) { return false } }
+    true
+}
+
+/// Whether one of `us` is a subtype of `r`.
+priv fn Q.java_any_sub(mut q: Q, us: Vec<Ty>, r: Ref) -> bool needs { Stop } { for u in us { if u.r == r || q.java_is_sub(u.r, r) { return true } }; false }
+
+/// The least upper bound of what is all of `us` and what is all of `vs`: the types that both are, without those that another
+/// of them is a subtype of (JLS 4.10.4).
+priv fn Q.java_lub_least(mut q: Q, us: Vec<Ty>, vs: Vec<Ty>, depth: u32) -> Ty needs { Stop } {
+    for i in 0..us.len() + vs.len() {
+        let id = q.java_line(if i < us.len() { us[i].r } else { vs[i - us.len()].r })
+        if q.line(id).missed { q.missed += 1; return Ty {} }
+        if !q.line(id).whole { return Ty {} }
+    }
+    let shared: Vec<Ref> = []
+    for t in us {
+        let id = q.java_line(t.r)
+        let ups = q.line(id).kin_r.clone()
+        ups.push(t.r)
+        for r in ups { if !shared.contains(r) && q.java_any_sub(vs, r) { shared.push(r) } }
     }
     let obj = q.java_lang("Object")
-    let has_cls = cls_r.file != NONE && (obj.k != TY_INST || cls_r != obj.r)
-    if ifs.len() > 1 || (ifs.len() == 1 && has_cls) {
-        let parts: Vec<Ty> = []
-        if has_cls {
-            let u = Ty { k: TY_INST, r: cls_r }
-            if q.java_as(a, cls_r) is .Some(ua) && q.java_as(b, cls_r) is .Some(ub) && ua.args.len() == ub.args.len() {
-                let same = true
-                for i in 0..ua.args.len() { if q.java_same(ua.args[i], ub.args[i]) != FITS { same = false; break } }
-                if same { u = ua }
-            }
-            parts.push(u)
-        }
-        for ir in ifs {
-            let u = Ty { k: TY_INST, r: ir }
-            if q.java_as(a, ir) is .Some(ua) && q.java_as(b, ir) is .Some(ub) && ua.args.len() == ub.args.len() {
-                let same = true
-                for i in 0..ua.args.len() { if q.java_same(ua.args[i], ub.args[i]) != FITS { same = false; break } }
-                if same { u = ua }
-            }
-            parts.push(u)
-        }
-        return Ty.of("&", move parts)
+    let least: Vec<Ref> = []
+    for r in shared {
+        if obj.k == TY_INST && r == obj.r { continue }
+        let below = false
+        for s in shared { if s != r && q.java_is_sub(s, r) { below = true; break } }
+        if !below { least.push(r) }
     }
-    let pick_r = if ifs.len() == 1 { ifs[0] } else { cls_r }
-    if pick_r.file != NONE {
-        if q.java_as(a, pick_r) is .Some(ua) {
-            if q.java_as(b, pick_r) is .Some(ub) {
-                if ua.args.len() == ub.args.len() {
-                    let same = true
-                    for i in 0..ua.args.len() {
-                        if q.java_same(ua.args[i], ub.args[i]) != FITS { same = false; break }
-                    }
-                    if same { return ua }
-                }
-            }
+    if least.len() == 0 { return obj }
+    if least.len() == 1 { return q.java_lub_as(us, vs, least[0], depth) }
+    // The order is no part of the JLS, but the first is what the whole erases to. As `javac` prints them: a class, then the
+    // interfaces, those with the longest chain of superinterfaces first, and by name where that is equal.
+    let order: Vec<(u64, str, Ref)> = []
+    for r in least { order.push((if q.w.x.sym(r).kind == K_INTERFACE { q.java_chain(r) } else { 1u64 << 32 }, q.java_full_name(r), r)) }
+    order.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { y.0.cmp(x.0) } }
+    let parts: Vec<Ty> = []
+    for o in order { parts.push(q.java_lub_as(us, vs, o.2, depth)) }
+    Ty.of("&", move parts)
+}
+
+/// The same when one of them is an array (JLS 4.10.3).
+priv fn Q.java_lub_array(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop } {
+    if a.is_b("array") && b.is_b("array") {
+        let (x, y) = (a.arg(0), b.arg(0))
+        if !x.known() || !y.known() || depth > 6 { return Ty {} }
+        if q.java_same(x, y) == FITS { return a.clone() }
+        if java_rank_of(x) == 99 && java_rank_of(y) == 99 {
+            let u = q.java_lub_obj_d(x, y, depth + 1)
+            return if u.known() { Ty.of("array", [u]) } else { u }
         }
-        return Ty { k: TY_INST, r: pick_r }
     }
-    q.java_lang("Object")
+    let c = if a.is_b("array") { b.clone() } else { a.clone() }
+    let parts: Vec<Ty> = []
+    let near = q.java_class("java.io.Serializable", NONE)
+    let copy = q.java_lang("Cloneable")
+    if near.file == NONE || copy.k != TY_INST { return Ty {} }
+    for u in [Ty { k: TY_INST, r: near }, copy] {
+        if c.is_b("array") { parts.push(u.clone()); continue }
+        let g = q.java_goes(u, c)
+        if g == UNSURE { return Ty {} }
+        if g == FITS { parts.push(u.clone()) }
+    }
+    if parts.len() == 0 { q.java_lang("Object") } else if parts.len() == 1 { parts[0].clone() } else { Ty.of("&", move parts) }
+}
+
+/// `a.b.Outer.Inner`
+fn Q.java_full_name(q: Q, r: Ref) -> str {
+    let f = q.w.x.files[r.file.to_u64()].file
+    let y = q.w.x.sym(r)
+    let on = if y.parent != NONE { q.java_full_name(Ref { file: r.file, sym: y.parent }) } else { f.str_of(f.pkg) }
+    "$on.${q.w.x.name(r)}"
+}
+
+/// How many interfaces the longest chain of them above interface `r` has.
+priv fn Q.java_chain(mut q: Q, r: Ref) -> u64 needs { Stop } {
+    // Round by round without those that have none above them any more.
+    let left: Vec<Ref> = []
+    let id = q.java_line(r)
+    for k in q.line(id).kin_r.clone() { if q.w.x.sym(k).kind == K_INTERFACE && !left.contains(k) { left.push(k) } }
+    let rounds: u64 = 0
+    while left.len() > 0 {
+        let next: Vec<Ref> = []
+        for x in left { for y in left { if x != y && q.java_is_sub(x, y) { next.push(x); break } } }
+        if next.len() == left.len() { break }
+        left = next
+        rounds += 1
+    }
+    rounds
+}
+
+/// What `us` and `vs`, each with a subtype of `r`, are of it.
+priv fn Q.java_lub_as(mut q: Q, us: Vec<Ty>, vs: Vec<Ty>, r: Ref, depth: u32) -> Ty needs { Stop } {
+    let plain = Ty { k: TY_INST, r }
+    let (ua, ub) = (plain.clone(), plain.clone())
+    for u in us { if q.java_as(u, r) is .Some(x) { ua = x; break } }
+    for v in vs { if q.java_as(v, r) is .Some(x) { ub = x; break } }
+    if ua.args.len() == 0 || ua.args.len() != ub.args.len() { return plain }
+    let same = true
+    for i in 0..ua.args.len() { if q.java_same(ua.args[i], ub.args[i]) != FITS { same = false; break } }
+    if same { return ua }
+    if depth > 1 { return Ty { k: TY_INST, r } }
+    let u = q.java_lub_obj_d(ua, ub, depth + 1)
+    if u.known() { u } else { plain }
 }
 
 /// Formats a single substituted type argument as a captured type when it is a wildcard.

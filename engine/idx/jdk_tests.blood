@@ -1,0 +1,388 @@
+namespace langserve
+
+// ---- Class files and zip directories in memory
+
+/// A class file in the making: a pool to which names are added as they are used, and the rest.
+priv struct Made { pool: Vec<u8> = [], n: u64 = 1, b: Vec<u8> = [] }
+
+priv fn p2(mut b: Vec<u8>, v: u64) { b.push((v >> 8 & 255).to_u8()); b.push((v & 255).to_u8()) }
+priv fn p4(mut b: Vec<u8>, v: u64) { p2(mut b, v >> 16); p2(mut b, v & 0xffff) }
+
+priv fn Made.utf(mut m: Made, s: str) -> u64 {
+    m.pool.push(1)
+    p2(mut m.pool, s.len())
+    m.pool.push_bytes(std.bytes.of_str(s))
+    m.n += 1
+    m.n - 1
+}
+/// An entry that names another: 7 a class, 8 a string, 19 a module, 20 a package.
+priv fn Made.at(mut m: Made, tag: u8, s: str) -> u64 {
+    let u = m.utf(s)
+    m.pool.push(tag)
+    p2(mut m.pool, u)
+    m.n += 1
+    m.n - 1
+}
+/// 3 an `int`, 4 a `float`.
+priv fn Made.word(mut m: Made, tag: u8, v: u64) -> u64 { m.pool.push(tag); p4(mut m.pool, v); m.n += 1; m.n - 1 }
+/// 5 a `long`, 6 a `double`; each takes two places.
+priv fn Made.wide(mut m: Made, tag: u8, v: u64) -> u64 { m.pool.push(tag); p4(mut m.pool, v >> 32); p4(mut m.pool, v & 0xffffffff); m.n += 2; m.n - 2 }
+
+priv fn Made.head(mut m: Made, flags: u64, name: str, sup: str, ifs: Vec<str>) {
+    p2(mut m.b, flags)
+    let c = m.at(7, name)
+    p2(mut m.b, c)
+    let s = if sup == "" { 0 } else { m.at(7, sup) }
+    p2(mut m.b, s)
+    p2(mut m.b, ifs.len())
+    for i in ifs { let k = m.at(7, i); p2(mut m.b, k) }
+}
+/// A field or method without attributes but `attrs`: name and bytes.
+priv fn Made.member(mut m: Made, flags: u64, name: str, desc: str, attrs: Vec<(str, Vec<u8>)>) {
+    p2(mut m.b, flags)
+    let (a, d) = (m.utf(name), m.utf(desc))
+    p2(mut m.b, a)
+    p2(mut m.b, d)
+    m.attrs(attrs)
+}
+priv fn Made.attrs(mut m: Made, attrs: Vec<(str, Vec<u8>)>) {
+    p2(mut m.b, attrs.len())
+    for a in attrs { let k = m.utf(a.0); p2(mut m.b, k); p4(mut m.b, a.1.len()); m.b.push_bytes(a.1) }
+}
+priv fn Made.done(m: Made) -> Vec<u8> {
+    let o: Vec<u8> = []
+    p4(mut o, 0xCAFEBABE)
+    p4(mut o, 52)
+    p2(mut o, m.n)
+    o.push_bytes(m.pool)
+    o.push_bytes(m.b)
+    o
+}
+priv fn bytes2(v: u64) -> Vec<u8> { let o: Vec<u8> = []; p2(mut o, v); o }
+
+/// One annotation without elements, or with one that is a `boolean`.
+priv fn Made.note(mut m: Made, ty: str, yes: str) -> (str, Vec<u8>) {
+    let o = bytes2(1)
+    let t = m.utf(ty)
+    p2(mut o, t)
+    if yes == "" { p2(mut o, 0) } else {
+        p2(mut o, 1)
+        let (k, v) = (m.utf(yes), m.word(3, 1))
+        p2(mut o, k)
+        o.push('Z')
+        p2(mut o, v)
+    }
+    ("RuntimeVisibleAnnotations", o)
+}
+
+priv fn l2(mut b: Vec<u8>, v: u64) { b.push((v & 255).to_u8()); b.push((v >> 8 & 255).to_u8()) }
+priv fn l4(mut b: Vec<u8>, v: u64) { l2(mut b, v & 0xffff); l2(mut b, v >> 16) }
+
+/// A zip's directory; entry `i` is at `100 * i`.
+priv fn made_dir(names: Vec<str>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..names.len() {
+        l4(mut b, 0x02014b50)
+        l4(mut b, 0)
+        l2(mut b, 0)
+        l2(mut b, 8)
+        for _k in 0..2 { l4(mut b, 0) }
+        l4(mut b, 40)
+        l4(mut b, 90)
+        l2(mut b, names[i].len())
+        for _k in 0..3 { l4(mut b, 0) }
+        l4(mut b, 100 * i)
+        b.push_bytes(std.bytes.of_str(names[i]))
+    }
+    b
+}
+
+priv fn module(name: str, reads: Vec<str>, exports: Vec<str>, by_default: bool = true) -> ModuleFile { ModuleFile { name: name.clone(), reads: reads.clone(), exports: exports.clone(), by_default } }
+
+priv fn roots(ms: Vec<ModuleFile>, release: u64, more: Vec<str>) -> str {
+    let o: Vec<str> = []
+    for i in default_modules(ms, release, more) { o.push(ms[i].name.clone()) }
+    std.text.join(o, " ")
+}
+
+/// Class `p/A` with what `fill` puts in, printed, parsed and joined.
+priv fn fact_of(c: JdkClass, name: str) -> Option<ClassFact> {
+    for i in 0..c.file.syms.len() { if c.file.str_of(c.file.syms[i].name) == name { return c.facts.get(i.to_u32()) } }
+    .None
+}
+
+/// A layer of these classes, `module/name`, for `release`.
+priv fn made_layer(release: u64, names: Vec<(str, str)>, ms: Vec<ModuleFile>) -> JdkLayer {
+    let all: Vec<(str, str, JarEntry)> = []
+    for i in 0..names.len() { all.push((names[i].0.clone(), names[i].1.clone(), JarEntry { off: 100 * i, csize: 40, size: 90, method: 8 })) }
+    let l = JdkLayer { home: "/jdk", release, jdk: 24, sig: true, file: "/jdk/lib/ct.sym" }
+    l.fill(move all, ms, [])
+    l
+}
+
+priv fn must(c: JdkClass, name: str) -> ClassFact { fact_of(c, name) ?? ClassFact { at: 0, flags: 0 } }
+
+priv fn sigs(d: Vec<u8>, n: u64) -> str {
+    let o: Vec<str> = []
+    for e in sig_entries(d.view_of(), n) { o.push("${e.0}:${e.1}@${e.2.off}") }
+    std.text.join(o, " ")
+}
+
+/// The flags of `Object invoke(Object...)`, native, in class `name`.
+priv fn invoke_of(name: str) -> u64 {
+    let m = Made {}
+    m.head(0x421, name, "java/lang/Object", [])
+    p2(mut m.b, 0)
+    p2(mut m.b, 1)
+    m.member(0x191, "invoke", "([Ljava/lang/Object;)Ljava/lang/Object;", [])
+    m.attrs([])
+    must(jdk_class([(name.clone(), m.done())], name, "/A.java", true), "invoke").flags.to_u64()
+}
+
+/// Whether class `name` is known with a class path of two classes and a JDK of two others.
+priv fn offered(release: u64, ms: Vec<ModuleFile>, name: str) -> bool {
+    let w = World.new()
+    w.jar_classes.insert(binary_key("org/w3c/dom/Extra"), 5)
+    w.jar_classes.insert(binary_key("sun/x/Mine"), 6)
+    w.offer_jdk(made_layer(release, [("java.xml", "org/w3c/dom/Node"), ("java.xml", "sun/x/Hid")], ms))
+    w.jar_classes.contains(binary_key(name))
+}
+
+/// The errors about a class `Hid` in `src`, with a JDK that has it and does not export it.
+priv fn hid_errors(src: str) -> str { provide { Never } {
+    let w = World.new()
+    w.offer_jdk(made_layer(17, [("java.base", "java/util/Map"), ("java.base", "sun/x/Hid")], [module("java.base", [], ["java/util"])]))
+    w.jars_known = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w.closed = true
+    let ws = Workspace.over(move w)
+    let _ = ws.put("/A.java", src)
+    let q = Q.new(ws.w)
+    let ds = q.check(Doc.open(ws.w.x.find("/A.java") ?? 0, .Java, std.bytes.of_str(src)))
+    let o: Vec<str> = []
+    for d in ds { if d.sev == D_ERROR && d.msg.contains("Hid") { o.push(d.msg.clone()) } }
+    std.text.join(o, "; ")
+} }
+
+// ---- ct.sym
+
+test "jdk/release_letters" {
+    assert release_char(8) == '8'
+    assert release_char(9) == '9'
+    assert release_char(10) == 'A'
+    assert release_char(24) == 'O'
+}
+
+test "jdk/sig_entries_of_a_release" {
+    let d = made_dir(["8/java.base/java/lang/A.sig", "89A/java.base/java/lang/B.sig", "AB/java.base/java/lang/B$$C.sig", "9A-modules/java.base/module-info.sig", "A/java.base/module-info.sig", "A/system-modules"])
+    assert sigs(d, 8) == "java.base:java/lang/A@0 java.base:java/lang/B@100"
+    assert sigs(d, 9) == "java.base:java/lang/B@100"
+    assert sigs(d, 10) == "java.base:java/lang/B@100 java.base:java/lang/B$$C@200 java.base:module-info@400"
+    assert sigs(d, 12) == ""
+}
+
+test "jdk/own_release_is_a_list_of_modules" {
+    let d = made_dir(["A/java.base/java/lang/A.sig", "B/system-modules"])
+    assert (own_modules(d.view_of(), 11) ?? JarEntry { off: 1, csize: 0, size: 0, method: 0 }).off == 100
+    assert own_modules(d.view_of(), 10) is .None
+}
+
+test "jdk/cut_directory_is_no_fault" {
+    let d = made_dir(["8/java.base/java/lang/A.sig"])
+    assert sig_entries(d.view_of()[0..60], 8).len() == 0
+    assert sig_entries(d.view_of()[0..20], 8).len() == 0
+}
+
+// ---- Modules
+
+test "jdk/module_info" {
+    let m = Made {}
+    m.head(0x8000, "module-info", "", [])
+    for _i in 0..2 { p2(mut m.b, 0) }
+    let o: Vec<u8> = []
+    let (me, base, a, b, to) = (m.at(19, "java.x"), m.at(19, "java.base"), m.at(20, "java/x/api"), m.at(20, "java/x/friends"), m.at(19, "java.y"))
+    p2(mut o, me)
+    p4(mut o, 0)
+    p2(mut o, 1)
+    p2(mut o, base)
+    p4(mut o, 0x80000000)
+    p2(mut o, 2)
+    p2(mut o, b)
+    p2(mut o, 0)
+    p2(mut o, 1)
+    p2(mut o, to)
+    p2(mut o, a)
+    p2(mut o, 0)
+    p2(mut o, 0)
+    m.attrs([("Module", o), ("ModuleResolution", bytes2(1))])
+    let got = ModuleFile.read(m.done().view_of()) ?? { assert false; return }
+    assert got.name == "java.x"
+    assert std.text.join(got.reads, " ") == "java.base"
+    // What is exported to some only is not for a program without a module.
+    assert std.text.join(got.exports, " ") == "java/x/api"
+    assert !got.by_default
+}
+
+test "jdk/root_modules" {
+    let ms: Vec<ModuleFile> = [module("java.base", [], ["java/lang"]), module("java.se", ["java.sql"], []), module("java.sql", ["java.base", "java.hid"], ["java/sql"]), module("java.hid", [], []),
+        module("java.xml.bind", ["java.base"], ["javax/xml/bind"]), module("jdk.http", ["java.base"], ["com/sun/http"]), module("jdk.inner", [], []), module("jdk.incubator.v", ["jdk.inner"], ["jdk/v"], false)]
+    assert roots(ms, 9, []) == "java.base java.se java.sql java.hid jdk.http"
+    assert roots(ms, 11, []) == "java.base java.sql java.hid java.xml.bind jdk.http"
+    assert roots(ms, 11, ["jdk.incubator.v"]) == "java.base java.sql java.hid java.xml.bind jdk.http jdk.inner jdk.incubator.v"
+}
+
+// ---- The facts of a class file
+
+test "jdk/constants" {
+    let m = Made {}
+    m.head(0x21, "p/A", "java/lang/Object", [])
+    p2(mut m.b, 0 + 6)
+    let vs = [("I", m.word(3, 0xffffffff)), ("J", m.wide(5, 0x8000000000000001)), ("F", m.word(4, 0x7fc00000)), ("D", m.wide(6, 0x3ff0000000000000)), ("Ljava/lang/String;", m.at(8, "a\"b\n")), ("C", m.word(3, 65))]
+    for i in 0..vs.len() { m.member(0x19, "F$i", vs[i].0, [("ConstantValue", bytes2(vs[i].1))]) }
+    p2(mut m.b, 0)
+    m.attrs([])
+    let c = jdk_class([("p/A", m.done())], "p/A", "/A.java", true)
+    assert must(c, "F0").number() == 0xffffffffffffffff
+    assert must(c, "F1").number() == 0x8000000000000001
+    assert must(c, "F2").number() == 0x7fc00000
+    assert must(c, "F3").number() == 0x3ff0000000000000
+    assert std.text.from_utf8_lossy(c.facts.text_of(must(c, "F4"))) == "a\"b\n"
+    assert must(c, "F5").number() == 65
+    assert must(c, "F5").konst == 'C'
+    assert c.facts.desc(must(c, "F4")) == "Ljava/lang/String;"
+}
+
+test "jdk/methods" {
+    let m = Made {}
+    m.head(0x421, "p/A", "p/B", ["p/I", "p/J"])
+    p2(mut m.b, 0)
+    p2(mut m.b, 5)
+    let th = bytes2(2)
+    let (x, y) = (m.at(7, "java/io/IOException"), m.at(7, "p/E"))
+    p2(mut th, x)
+    p2(mut th, y)
+    m.member(0x81, "many", "([Ljava/lang/Object;)V", [("Exceptions", th)])
+    m.member(0x1041, "bridge", "()Ljava/lang/Object;", [])
+    let gone = m.note("Ljava/lang/Deprecated;", "forRemoval")
+    m.member(1, "gone", "()V", [("Deprecated", []), gone])
+    let soon = m.note("Ljdk/internal/PreviewFeature+Annotation;", "reflective")
+    m.member(1, "soon", "()V", [soon])
+    m.member(1, "plain", "(IJ)[I", [])
+    m.attrs([])
+    let c = jdk_class([("p/A", m.done())], "p/A", "/A.java", true)
+    assert must(c, "many").flags == 0x81
+    assert std.text.join(c.facts.names(must(c, "many")), " ") == "java/io/IOException p/E"
+    assert must(c, "gone").flags.to_u64() == 1 | JF_DEPRECATED | JF_REMOVAL
+    assert must(c, "soon").flags.to_u64() == 1 | JF_PREVIEW | JF_REFLECTIVE
+    assert must(c, "plain").flags == 1
+    assert c.facts.desc(must(c, "plain")) == "(IJ)[I"
+    assert std.text.join(c.facts.names(must(c, "A")), " ") == "p/B p/I p/J"
+    assert std.text.join(c.facts.above(), " ") == "p/B p/I p/J"
+    // A bridge is nothing that a source can call, but it is there.
+    assert fact_of(c, "bridge") is .None
+    let h = c.facts.hidden_of(0)
+    assert h.len() == 1
+    assert h[0].0 == "bridge"
+    assert h[0].1.flags == 0x1041
+}
+
+/// The marks of an annotation attribute with contents `x`, for a class file `b` that has its constants.
+priv fn anno_marks(b: Vec<u8>, x: [u8]) -> u64 {
+    let w = b.clone()
+    w.push_bytes(x)
+    let r = Rd { b: w.view_of(), i: 8, bad: false }
+    let at = pool(mut r) ?? return 0
+    r.i = b.len()
+    marks(mut r, at, "RuntimeInvisibleAnnotations")
+}
+
+test "jdk/marks_behind_other_elements" {
+    let m = Made {}
+    let o = bytes2(2)
+    let (dep, own, many, inner, gone, txt, yes) = (m.utf("Ljava/lang/Deprecated;"), m.utf("Lsun/Proprietary+Annotation;"), m.utf("many"), m.utf("inner"), m.utf("forRemoval"), m.utf("x"), m.word(3, 1))
+    p2(mut o, dep)
+    p2(mut o, 3)
+    // many = {"x", "x"}, inner = @Proprietary(many = "x"), forRemoval = true
+    p2(mut o, many)
+    o.push('[')
+    p2(mut o, 2)
+    for _i in 0..2 { o.push('s'); p2(mut o, txt) }
+    p2(mut o, inner)
+    o.push('@')
+    p2(mut o, own)
+    p2(mut o, 1)
+    p2(mut o, many)
+    o.push('s')
+    p2(mut o, txt)
+    p2(mut o, gone)
+    o.push('Z')
+    p2(mut o, yes)
+    let first = o.len()
+    p2(mut o, own)
+    p2(mut o, 0)
+    m.head(0x21, "p/A", "java/lang/Object", [])
+    let b = m.done()
+    assert anno_marks(b, o.view_of()) == JF_DEPRECATED | JF_REMOVAL | JF_PROPRIETARY
+    // One that is only inside another marks nothing.
+    assert anno_marks(b, o.view_of()[0..first]) & JF_PROPRIETARY == 0
+}
+
+test "jdk/signature_polymorphic" {
+    assert invoke_of("java/lang/invoke/MethodHandle") == 0x191 | JF_POLY
+    // JLS 15.12.3: only in `MethodHandle` and `VarHandle`.
+    assert invoke_of("p/MethodHandle") == 0x191
+}
+
+test "jdk/facts_only_when_asked" {
+    let m = Made {}
+    m.head(0x21, "p/A", "p/B", [])
+    p2(mut m.b, 0)
+    p2(mut m.b, 0)
+    m.attrs([])
+    let c = jdk_class([("p/A", m.done())], "p/A", "/A.java", false)
+    assert fact_of(c, "A") is .None
+    assert c.file.syms.len() == 1
+}
+
+// ---- The layer
+
+test "jdk/layer_hides_what_is_not_exported" {
+    let l = made_layer(17, [("java.base", "java/util/Map"), ("java.base", "java/util/Map$$Entry"), ("java.base", "sun/x/Hid"), ("jdk.inner", "q/Off")], [module("java.base", [], ["java/util"]), module("jdk.inner", [], [])])
+    assert std.text.join(l.classes(), " ") == "java/util/Map"
+    assert l.exports("java.util")
+    assert !l.exports("sun.x")
+    assert l.find(binary_key("java/util/Map")) == .Some(0)
+    assert l.find(binary_key("java/util/Map$$Entry")) == .Some(0)
+    assert l.find(binary_key("q/Off")) is .None
+}
+
+test "jdk/directory_round_trip" {
+    let l = made_layer(17, [("java.base", "java/util/Map"), ("java.base", "sun/x/Hid")], [module("java.base", [], ["java/util"])])
+    let b = l.encode(7)
+    let g = JdkLayer.decode(b.view_of(), 7) ?? { assert false; return }
+    assert g.release == 17
+    assert g.sig
+    assert g.file == l.file
+    assert std.text.join(g.classes(), " ") == "java/util/Map"
+    assert g.exports("java.util")
+    assert g.ents[1].off == l.ents[1].off
+    // Of another JDK, cut, or with a bit changed.
+    assert JdkLayer.decode(b.view_of(), 8) is .None
+    assert JdkLayer.decode(b.view_of()[0..b.len() - 3], 7) is .None
+    b[60] = b[60] ^ 1
+    assert JdkLayer.decode(b.view_of(), 7) is .None
+}
+
+test "jdk/exported_package_is_the_jdks_alone" {
+    let ms: Vec<ModuleFile> = [module("java.base", [], []), module("java.xml", ["java.base"], ["org/w3c/dom"])]
+    assert offered(8, [], "org/w3c/dom/Extra")
+    assert !offered(9, ms, "org/w3c/dom/Extra")
+    assert offered(9, ms, "org/w3c/dom/Node")
+    assert offered(9, ms, "sun/x/Mine")
+}
+
+test "jdk/source_cannot_name_a_hidden_package" {
+    assert hid_errors("import sun.x.Hid;\nclass A { }\n") == "cannot find class 'sun.x.Hid'"
+    assert hid_errors("import java.util.Map;\nclass A { }\n") == ""
+}

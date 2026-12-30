@@ -41,6 +41,10 @@ pub struct Workspace {
     pub langs: u16
     pub manifests: Vec<str>
     jars: Vec<Jar>
+    /// The JDK of `Project.java_sig`.
+    jdk: Option<JdkLayer> = .None
+    /// Where the directories of JDKs are kept; empty when they are not.
+    jdk_cache: str = ""
     pub stats: Stats
     /// Names whose declarations changed since `take_changes`, when `track` is on.
     pub track: bool = false
@@ -140,6 +144,11 @@ pub fn Workspace.new() -> Workspace {
     let w = World.new()
     w.closed = true
     add_stubs(mut w.x)
+    Workspace.over(move w)
+}
+
+/// A workspace of `w` as it is, without what stands for other languages' libraries.
+fn Workspace.over(move w: World) -> Workspace {
     Workspace { root: "", mode: .Source, w, langs: ALL_LANGS, manifests: [], jars: [], stats: Stats {} }
 }
 
@@ -942,6 +951,7 @@ pub fn Workspace.open(root: str, mode: Mode, langs: u16, program: u64 = 0, hold:
     ws.cas_root = if program != 0 { cas_dir() } else { "" }
     ws.jar_cache = if program != 0 { jar_cache_dir() } else { "" }
     ws.wheel_cache = if program != 0 { wheel_cache_dir() } else { "" }
+    ws.jdk_cache = if program != 0 && env("LANGSERVE_NO_CACHE") == "" && cache_root() != "" { "${cache_root()}/jdk" } else { "" }
     ws.stdlib_dir = if program != 0 {
         let root_c = cache_root()
         if root_c != "" { "$root_c/stdlib" } else { "" }
@@ -1108,6 +1118,8 @@ priv fn Workspace.rescan_from(mut ws: Workspace, move p: Project) needs { std.sy
     ws.w.tried.clear()
     ws.w.unlink()
     ws.jars = []
+    ws.jdk = .None
+    ws.w.jdk_shut.clear()
     ws.w.jar_classes.clear()
     ws.w.jar_names = []
     ws.w.jar_at = []
@@ -1551,14 +1563,15 @@ priv fn Workspace.load(mut ws: Workspace, wants: Vec<Want>) needs { std.sys.Fs }
                 if ps.len() == 0 { ws.w.here.insert(d.clone()) }
                 for p in ps { let _ = ws.load_file(p) }
             }
-            .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { if at >> 32 == PB_JAR { ws.pb_make_java((at & 0xffffffff).to_u32()) } else { ws.put_class(read_class(ws.jars, at, ws.java_stdlib_img)) } } }
+            .Class(k) => { if ws.w.jar_classes.lookup(k) is .Some(at) { if at >> 32 == PB_JAR { ws.pb_make_java((at & 0xffffffff).to_u32()) } else { ws.put_class(read_class(ws.jars, ws.jdk, at, ws.java_stdlib_img)) } } }
             .Jars => {
                 let jc = ws.jar_cache.clone()
                 for p in jar_paths(ws.w.proj) {
                     let j = if jc != "" { Jar.open_with_cache(p, jc) } else { Jar.open(p) }
                     ws.add_jar(move j)
                 }
-                if jdk_image(ws.w.proj) is .Some(m) { for n in JDK_MODULES { ws.add_jar(m.jar(n)) } }
+                if ws.w.proj.java_sig { ws.open_jdk() }
+                else if jdk_image(ws.w.proj) is .Some(m) { for n in JDK_MODULES { ws.add_jar(m.jar(n)) } }
                 ws.w.jars_known = true
                 ws.pb_offer_java()
             }
@@ -1770,7 +1783,8 @@ fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>, bell: Option<view Bel
             let jc = ws.jar_cache.clone()
             let js = std.tasks.par_map_dynamic(paths.view_of(), 1, { p => if jc != "" { Jar.open_with_cache(p, jc) } else { Jar.open(p) } })
             for j in move js { ws.add_jar(move j) }
-            if jdk_image(ws.w.proj) is .Some(m) {
+            if ws.w.proj.java_sig { ws.open_jdk() }
+            else if jdk_image(ws.w.proj) is .Some(m) {
                 let ms = std.tasks.par_map_dynamic(JDK_MODULES[..], 1, { n => m.jar(n) })
                 for j in move ms { ws.add_jar(move j) }
             }
@@ -1781,7 +1795,7 @@ fn Workspace.load_all(mut ws: Workspace, wants: Vec<Want>, bell: Option<view Bel
     }
     if at.len() > 0 {
         let jimg = ws.java_stdlib_img
-        let cs = std.tasks.par_map_dynamic(at.view_of(), 4, { a => read_class(ws.jars, a, jimg) })
+        let cs = std.tasks.par_map_dynamic(at.view_of(), 4, { a => read_class(ws.jars, ws.jdk, a, jimg) })
         for c in move cs { ws.put_class(move c) }
     }
     ws.load_parts(rest, bell)
@@ -1805,7 +1819,7 @@ fn jdk_image(p: Project) -> Option<Image> needs { std.sys.Fs } { if p.java_image
 /// The class path, then the JDK's modules.
 fn jar_paths(p: Project) -> Vec<str> {
     let paths = p.classpath.clone()
-    if p.java_home.len() > 0 && !p.java_image {
+    if p.java_home.len() > 0 && !p.java_image && !p.java_sig {
         for m in JDK_MODULES { paths.push("${p.java_home}/jmods/$m.jmod") }
     }
     paths
@@ -1832,10 +1846,31 @@ pub fn Workspace.add_jar(mut ws: Workspace, move j: Option<Jar>) {
     }
 }
 
-priv struct Class { path: str, src: Vec<u8>, file: File }
+struct Class { path: str, src: Vec<u8>, file: File, facts: Option<ClassFacts> = .None }
 
-priv fn read_class(jars: Vec<Jar>, at: u64, java_img: Option<StdlibImage> = .None) -> Class needs { std.sys.Fs } {
+/// The JDK's classes as the project's `--release` has them.
+priv fn Workspace.open_jdk(mut ws: Workspace) needs { std.sys.Fs } {
+    if move JdkLayer.open(ws.w.proj.java_home, ws.w.proj.java_ver, [], ws.jdk_cache) is .Ok(l) {
+        ws.w.offer_jdk(l)
+        ws.jdk = .Some(move l)
+    }
+}
+
+/// With `facts`, what the class file says besides is kept.
+fn read_class(jars: Vec<Jar>, jdk: Option<JdkLayer>, at: u64, java_img: Option<StdlibImage> = .None, facts: bool = false) -> Class needs { std.sys.Fs } {
+    if at >> 32 == JDK_JAR {
+        if jdk is .Some(l) { let c = l.read(at & 0xffffffff, facts); return Class { path: c.path, src: c.src, file: c.file, facts: if facts { .Some(c.facts) } else { .None } } }
+        return Class { path: "langserve:/jar/none.jmod/$at.java", src: [], file: File.new(.Java) }
+    }
     let j = jars[at >> 32]
+    if facts {
+        let (name, text, fs) = j.source_facts((at & 0xFFFFFFFF).to_u32())
+        let src: Vec<u8> = std.bytes.of_str(text)
+        let sc = Scratch.new()
+        let file = parse(.Java, src, false, mut sc)
+        fs.join(file)
+        return Class { path: "langserve:/jar/${base_of(j.path)}/$name.java", src, file, facts: .Some(fs) }
+    }
     let (name, text) = j.source((at & 0xFFFFFFFF).to_u32())
     let src: Vec<u8> = std.bytes.of_str(text)
     if java_img is .Some(img) && (base_of(j.path) == "java.base.jmod" || j.path == "java.base") {
@@ -1905,10 +1940,11 @@ fn Workspace.pb_renew(mut ws: Workspace) {
     ws.w.unlink()
 }
 
-priv fn Workspace.put_class(mut ws: Workspace, move c: Class) {
-    let Class { path, src, file } = move c
+pub fn Workspace.put_class(mut ws: Workspace, move c: Class) {
+    let Class { path, src, file, facts } = move c
     if ws.w.x.find(path) is .Some(_) { return }
-    let _ = ws.w.x.put(path, move file, true, .Some(src), 0, 0)
+    let id = ws.w.x.put(path, move file, true, .Some(src), 0, 0)
+    if move facts is .Some(f) { ws.w.class_facts.insert(id, f) }
 }
 
 /// Works out every class's supertypes and loads what the imports name, so that checking many
@@ -3505,6 +3541,8 @@ pub fn Workspace.reset_paths(mut ws: Workspace) needs { std.sys.Fs } {
     ws.w.tried.clear()
     ws.w.unlink()
     ws.jars = []
+    ws.jdk = .None
+    ws.w.jdk_shut.clear()
     ws.w.jar_classes.clear()
     ws.w.jar_names = []
     ws.w.jar_at = []
