@@ -1,0 +1,160 @@
+/// Per-`.jar` / `.jmod` flat binary signature cache.
+///
+/// Stores the parsed ZIP directory, top-level class index, and rendered Java class signatures
+/// under `<cache_root>/jars/v<ver>/<path_hash>.jidx` so Maven/Gradle/Bazel Java repos skip
+/// unzipping and parsing `.class` constant pools on warm runs. Freshness is validated by
+/// `(jar_size, jar_mtime_ns)` and a wyhash checksum; writes are atomic via `AtomicFile`.
+namespace langserve
+
+const JIDX_MAGIC: u32 = 0x5844494a
+pub const JIDX_VERSION: u32 = 1
+
+pub struct JarCacheEntry {
+    pub name: str
+    pub off: u64
+    pub csize: u32
+    pub size: u32
+    pub method: u16
+}
+
+pub struct JarCacheData {
+    pub size: u64
+    pub mtime: i64
+    pub base: u64
+    pub entries: Vec<JarCacheEntry>
+    pub tops: Vec<(u64, u32)>
+    pub sources: Vec<(u32, str)>
+}
+
+pub fn jar_path_hash(path: str) -> u64 { std.hash.wyhash(std.bytes.of_str(path), 41) }
+
+pub fn jar_cache_dir() -> str needs { std.sys.Env } {
+    if env("LANGSERVE_NO_CACHE") != "" { return "" }
+    let root = cache_root()
+    if root == "" { "" } else { "$root/jars/v$JIDX_VERSION" }
+}
+
+pub fn jar_cache_file(cache_dir: str, real_path: str) -> str {
+    "$cache_dir/${jar_path_hash(real_path)}.jidx"
+}
+
+pub fn encode_jar_cache(data: JarCacheData) -> Vec<u8> {
+    let b: Vec<u8> = []
+    w32(mut b, JIDX_MAGIC)
+    w32(mut b, JIDX_VERSION)
+    w64(mut b, SNAP_VERSION)
+    w64(mut b, data.size)
+    w64(mut b, pos(data.mtime))
+    w64(mut b, data.base)
+    w32(mut b, data.entries.len().to_u32())
+    for e in data.entries {
+        wstr(mut b, e.name)
+        w64(mut b, e.off)
+        w32(mut b, e.csize)
+        w32(mut b, e.size)
+        w32(mut b, e.method.to_u32())
+    }
+    w32(mut b, data.tops.len().to_u32())
+    for t in data.tops {
+        w64(mut b, t.0)
+        w32(mut b, t.1)
+    }
+    w32(mut b, data.sources.len().to_u32())
+    for s in data.sources {
+        w32(mut b, s.0)
+        wstr(mut b, s.1)
+    }
+    let sum = std.hash.wyhash(b, 7)
+    w64(mut b, sum)
+    b
+}
+
+priv fn decode_jar_cache_inner(b: [u8], check_stat: bool, want_size: u64, want_mtime: i64) -> Option<JarCacheData> {
+    if b.len < 60 { return .None }
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u32() != JIDX_MAGIC || r.u32() != JIDX_VERSION || r.u64() != SNAP_VERSION { return .None }
+    let size = r.u64()
+    let mtime = (r.u64() & 0x7fffffffffffffff).to_i64()
+    if check_stat && (size != want_size || mtime != want_mtime) { return .None }
+    let body_end = b.len - 8
+    let sum_r = SnapRd { b, i: body_end, bad: false }
+    let want_sum = sum_r.u64()
+    if sum_r.bad || std.hash.wyhash(b[0..body_end], 7) != want_sum { return .None }
+    let base = r.u64()
+    let ne = r.count(24)
+    let entries: Vec<JarCacheEntry> = Vec.with_capacity(ne)
+    for _i in 0..ne {
+        let name = r.str()
+        let off = r.u64()
+        let csize = r.u32()
+        let esize = r.u32()
+        let method = (r.u32() & 0xffff).to_u16()
+        if r.bad { return .None }
+        entries.push(JarCacheEntry { name, off, csize, size: esize, method })
+    }
+    let nt = r.count(12)
+    let tops: Vec<(u64, u32)> = Vec.with_capacity(nt)
+    for _i in 0..nt {
+        let key = r.u64()
+        let at = r.u32()
+        if r.bad { return .None }
+        tops.push((key, at))
+    }
+    let ns = r.count(8)
+    let sources: Vec<(u32, str)> = Vec.with_capacity(ns)
+    for _i in 0..ns {
+        let at = r.u32()
+        let src = r.str()
+        if r.bad { return .None }
+        sources.push((at, src))
+    }
+    if r.bad || r.i != body_end { .None } else { .Some(JarCacheData { size, mtime, base, entries, tops, sources }) }
+}
+
+pub fn decode_jar_cache(b: [u8]) -> Option<JarCacheData> {
+    decode_jar_cache_inner(b, false, 0, 0)
+}
+
+pub fn decode_jar_cache_checked(b: [u8], size: u64, mtime: i64) -> Option<JarCacheData> {
+    decode_jar_cache_inner(b, true, size, mtime)
+}
+
+pub fn jar_cache_to_jar(path: str, move data: JarCacheData) -> Jar {
+    let dir: Map<str, JarEntry> = Map.new()
+    for e in move data.entries {
+        dir.insert(e.name, JarEntry { off: e.off, csize: e.csize, size: e.size, method: e.method })
+    }
+    let cached_sources: Map<u32, str> = Map.new()
+    for s in move data.sources {
+        cached_sources.insert(s.0, s.1)
+    }
+    Jar { path: path.clone(), dir, tops: data.tops, base: data.base, cached_sources }
+}
+
+pub fn jar_to_cache_data(j: Jar, size: u64, mtime: i64, move sources: Vec<(u32, str)>) -> JarCacheData {
+    let keys = j.dir.keys_view()
+    let entries: Vec<JarCacheEntry> = Vec.with_capacity(keys.len)
+    for k in keys {
+        if j.dir.lookup_str(k) is .Some(e) {
+            entries.push(JarCacheEntry { name: k.clone(), off: e.off, csize: e.csize, size: e.size, method: e.method })
+        }
+    }
+    JarCacheData { size, mtime, base: j.base, entries, tops: j.tops.clone(), sources }
+}
+
+pub fn jar_cache_load(cache_dir: str, real_path: str, size: u64, mtime: i64) -> Option<JarCacheData> needs { std.sys.Fs } {
+    if cache_dir == "" { return .None }
+    let raw = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(jar_cache_file(cache_dir, real_path), mut raw)).is_err() { return .None }
+    decode_jar_cache_checked(raw, size, mtime)
+}
+
+pub fn jar_cache_save(cache_dir: str, real_path: str, data: JarCacheData) needs { std.sys.Fs } {
+    if cache_dir == "" { return }
+    if (try std.sys.Fs.make_dir_all(cache_dir)).is_err() { return }
+    let encoded = encode_jar_cache(data)
+    let path = jar_cache_file(cache_dir, real_path)
+    let f = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420u32) ?? return
+    let ok = (try std.sys.AtomicFile.write_all(f, encoded)).is_ok()
+    if ok { let _ = try std.sys.AtomicFile.commit_with(move f, .None) } else { std.sys.AtomicFile.abort(move f) }
+}
