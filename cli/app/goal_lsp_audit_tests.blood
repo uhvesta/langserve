@@ -1,0 +1,178 @@
+/// Pure cached native tests reproducing and guarding real bugs found in `cli/app/`.
+namespace app
+
+test "goal_lsp_audit: 1. format_diff_text handles short commit/head hashes without OOB slice panic" {
+    let against = adapters.Against { commit: "abc1234", head: "def56" }
+    let d = langserve.Diff { looked: 1, before: 0 }
+    let out = format_diff_text("/repo", against, d, 50, langserve.D_WARN)
+    assert out.contains("base abc1234, now def56")
+
+    // Empty commit/head must also not panic.
+    let empty_against = adapters.Against { commit: "", head: "" }
+    let out_empty = format_diff_text("/repo", empty_against, d, 50, langserve.D_WARN)
+    assert out_empty.contains("0 errors new")
+
+    // Twin: full 40-char hashes still truncate to 10 chars.
+    let full = adapters.Against {
+        commit: "0123456789abcdef0123456789abcdef01234567",
+        head: "fedcba9876543210fedcba9876543210fedcba98",
+    }
+    let out_full = format_diff_text("/repo", full, d, 50, langserve.D_WARN)
+    assert out_full.contains("base 0123456789, now fedcba9876")
+}
+
+test "goal_lsp_audit: 2. publish_with_src JSON-encodes diagnostic codes with quotes and backslashes" {
+    let s = Server.new("/repo", .Source)
+    let src = std.bytes.of_str("fn main() {}\n")
+    let ds: Vec<langserve.Diag> = [
+        langserve.Diag {
+            at: 0,
+            end: 2,
+            sev: langserve.D_ERROR,
+            code: "E\"bad\\code\n1",
+            msg: "test message",
+        },
+    ]
+    s.publish_with_src("/repo/a.rs", ds, src)
+    assert s.out.len() == 1
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(s.out[0])
+    assert parsed is .Some(_)
+    if parsed is .Some(v) {
+        let diags = jlist(v, "params.diagnostics")
+        assert diags.len() == 1
+        assert jstr(diags[0], "code") == "E\"bad\\code\n1"
+    }
+}
+
+test "goal_lsp_audit: 3. Lines.offset and lsp_idx_offset do not split CRLF on end-of-line clamping" {
+    let src = std.bytes.of_str("abc\r\ndef\r\n")
+    let ls = Lines.new(src)
+    let idx = langserve.LineIndex.build(src)
+
+    // Clamping past end of line 0 must stop BEFORE '\r' (offset 3), never between '\r' and '\n' (offset 4).
+    assert ls.offset(src, 0, 100, false) == 3
+    assert ls.offset(src, 0, 100, true) == 3
+    assert lsp_idx_offset(mut idx, src, 0, 100, false) == 3
+    assert lsp_idx_offset(mut idx, src, 0, 100, true) == 3
+
+    // Line 1 ("def\r\n", starts at byte 5): end of line is byte 8, not 9.
+    assert ls.offset(src, 1, 100, false) == 8
+    assert ls.offset(src, 1, 100, true) == 8
+    assert lsp_idx_offset(mut idx, src, 1, 100, false) == 8
+    assert lsp_idx_offset(mut idx, src, 1, 100, true) == 8
+
+    // Twin: LF-only files and exact columns within line remain unchanged.
+    let lf = std.bytes.of_str("abc\ndef\n")
+    let ls_lf = Lines.new(lf)
+    let idx_lf = langserve.LineIndex.build(lf)
+    assert ls_lf.offset(lf, 0, 100, false) == 3
+    assert lsp_idx_offset(mut idx_lf, lf, 0, 100, false) == 3
+    assert ls.offset(src, 0, 2, false) == 2
+    assert lsp_idx_offset(mut idx, src, 0, 2, false) == 2
+}
+
+test "goal_lsp_audit: 4. param_texts ignores commas and parens inside string literals without breaking Rust lifetimes" {
+    let py_double = param_texts("def join(sep: str = \",\", end: str = \")\", count: int = 1)")
+    assert py_double == ["sep: str = \",\"", "end: str = \")\"", "count: int = 1"]
+
+    let py_single = param_texts("def fmt(sep=',', close=')', esc='\\')', n=2)")
+    assert py_single == ["sep=','", "close=')'", "esc='\\')'", "n=2"]
+
+    // Twin: Rust lifetimes &'a and generic lifetimes <'a, 'b> must NOT be treated as string literals.
+    let rs = param_texts("fn pair<'a, 'b>(x: &'a str, y: &'b str) -> (&'a str, &'b str)")
+    assert rs == ["x: &'a str", "y: &'b str"]
+}
+
+test "goal_lsp_audit: 5. daemon_encode_request_opts produces single-line NDJSON even for multi-line args_json" {
+    let pretty = "{\n  \"path\": \"src/a.go\",\n  \"limit\": 10\n}"
+    let wire = daemon_encode_request_opts("check", pretty, DaemonReqOpts { noise: "strict", checks: .Some(true), diff_base: "HEAD" })
+    let nl = std.text.find(wire, "\n") ?? wire.len()
+    // Exactly one trailing newline at the end of the frame.
+    assert nl + 1 == wire.len()
+    let parsed = daemon_parse_request_opts(wire[0..nl])
+    assert parsed is .Some(_)
+    if parsed is .Some(req) {
+        assert req.0 == "check"
+        assert jstr(req.1, "path") == "src/a.go"
+        assert req.2.noise == "strict"
+        assert req.2.checks is .Some(true)
+        assert req.2.diff_base == "HEAD"
+    }
+}
+
+test "goal_lsp_audit: 6. Java find_file_tests does not falsely match @TestOnly or @BenchmarkMode prefix annotations" {
+    let sc = langserve.Scratch.new()
+    let src = std.bytes.of_str(r#"package com.acme;
+class Suite {
+    @TestOnly
+    void helperOnly() {}
+
+    @Testable
+    void notATest() {}
+
+    @BenchmarkMode(Mode.Throughput)
+    void setupBench() {}
+
+    @Test
+    void realTest() {}
+
+    @Benchmark
+    void realBench() {}
+}
+"#)
+    let f = langserve.parse(.Java, src, false, mut sc)
+    let items = find_file_tests(f, src, "/repo/src/test/java/com/acme/Suite.java", "/repo")
+    assert items.len() == 2
+    assert items[0].name == "com.acme.Suite.realTest" && !items[0].is_bench
+    assert items[1].name == "com.acme.Suite.realBench" && items[1].is_bench
+}
+
+test "goal_lsp_audit: 7. detect_zero_tests recognizes absolute-path go, cargo, and pytest binaries" {
+    assert detect_zero_tests(["/usr/local/go/bin/go", "test", "-v", "."], true, "?   example.com/pkg\t[no tests to run]\n") is .Some(_)
+    assert detect_zero_tests(["/Users/dev/.cargo/bin/cargo", "test", "missing"], true, "running 0 tests\ntest result: ok. 0 passed") is .Some(_)
+    assert detect_zero_tests(["/repo/.venv/bin/pytest", "-v", "tests/test_a.py"], true, "collected 0 items\nno tests ran in 0.01s") is .Some(_)
+
+    // Twin: passing runs with real tests must stay .None.
+    assert detect_zero_tests(["/usr/local/go/bin/go", "test", "-v", "."], true, "--- PASS: TestOk (0.00s)\nPASS\n") is .None
+    assert detect_zero_tests(["/Users/dev/.cargo/bin/cargo", "test", "ok"], true, "running 1 test\ntest ok ... ok\n") is .None
+    assert detect_zero_tests(["/repo/.venv/bin/pytest", "-v", "tests/test_a.py"], true, "collected 1 item\n1 passed in 0.01s") is .None
+}
+
+test "goal_lsp_audit: 8. is_valid_go_test_sig rejects multi-parameter Go test and benchmark helpers" {
+    let h1 = std.bytes.of_str("func TestHelper(t *testing.T, want int) {}")
+    assert is_valid_go_test_sig(h1, 5, h1.len().to_u32(), "TestHelper") == (false, false)
+
+    let h2 = std.bytes.of_str("func BenchmarkHelper(b *testing.B, size int) {}")
+    assert is_valid_go_test_sig(h2, 5, h2.len().to_u32(), "BenchmarkHelper") == (false, false)
+
+    let h3 = std.bytes.of_str("func FuzzHelper(f *testing.F, seed string) {}")
+    assert is_valid_go_test_sig(h3, 5, h3.len().to_u32(), "FuzzHelper") == (false, false)
+
+    // Twin: single-parameter Go tests/benchmarks/fuzzers remain valid.
+    let ok1 = std.bytes.of_str("func TestReal(t *testing.T) {}")
+    assert is_valid_go_test_sig(ok1, 5, ok1.len().to_u32(), "TestReal") == (true, false)
+    let ok2 = std.bytes.of_str("func BenchmarkReal(b *testing.B) {}")
+    assert is_valid_go_test_sig(ok2, 5, ok2.len().to_u32(), "BenchmarkReal") == (false, true)
+    let ok3 = std.bytes.of_str("func FuzzReal(f *testing.F) {}")
+    assert is_valid_go_test_sig(ok3, 5, ok3.len().to_u32(), "FuzzReal") == (true, false)
+}
+
+test "goal_lsp_audit: 9. cli_pairs_to_json quotes string keys and leading-zero hashes as valid JSON" {
+    let raw = cli_pairs_to_json([
+        ("base", "0123456"),
+        ("path", "12345"),
+        ("limit", "100"),
+        ("hints", "true"),
+        ("custom", "007"),
+    ])
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw)
+    assert parsed is .Some(_)
+    if parsed is .Some(v) {
+        assert jstr(v, "base") == "0123456"
+        assert jstr(v, "path") == "12345"
+        assert jnum(v, "limit") is .Some(100)
+        assert jbool(v, "hints")
+        assert jstr(v, "custom") == "007"
+    }
+}
+
