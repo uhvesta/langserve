@@ -196,10 +196,12 @@ priv fn combine_output(stdout: str, stderr: str, timed_out: bool, timeout_ns: u6
 }
 
 /// Executes `job` in its own process group, polling `cancels` every 50 ms so `$/cancelRequest`
-/// immediately aborts the child process group via `IoChild.abort` and returns `cancelled: true`.
-pub fn run_test_job_cancelable(job: TestJob, cancels: view TestCancelRegistry) -> TestDone needs { std.sys.Process, std.sys.Clock } {
+/// or server shutdown immediately aborts the child process group via `IoChild.abort` and returns `cancelled: true`.
+/// Registers the child's PGID with `adapters.register_active_tool_pgid` so quitting `langserve` cleans up
+/// any running editor test process, and runs `detect_zero_tests` on both normal and debug test runs.
+pub fn run_test_job_cancelable(job: TestJob, cancels: view TestCancelRegistry) -> TestDone needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let cmd_s = std.text.join(job.argv, " ")
-    if job.id_key != "" && cancels.is_cancelled(job.id_key) {
+    if adapters.is_shutting_down() || (job.id_key != "" && cancels.is_cancelled(job.id_key)) {
         cancels.clear(job.id_key)
         return make_test_done(job, false, true, cmd_s, "")
     }
@@ -222,11 +224,13 @@ pub fn run_test_job_cancelable(job: TestJob, cancels: view TestCancelRegistry) -
         cancels.clear(job.id_key)
         return make_test_done(job, false, false, cmd_s, "${job.argv[0]}: could not be started")
     }
+    let pgid = std.sys.IoChild.pid(k).to_u64()
+    adapters.register_active_tool_pgid(pgid, cmd_s)
     let start_ns = std.sys.Clock.now()
     let timed_out = false
     let was_cancelled = false
     loop {
-        if job.id_key != "" && cancels.is_cancelled(job.id_key) {
+        if adapters.is_shutting_down() || (job.id_key != "" && cancels.is_cancelled(job.id_key)) {
             was_cancelled = true
             break
         }
@@ -251,21 +255,29 @@ pub fn run_test_job_cancelable(job: TestJob, cancels: view TestCancelRegistry) -
             },
         }
     }
-    if was_cancelled || (job.id_key != "" && cancels.is_cancelled(job.id_key)) {
+    if was_cancelled || adapters.is_shutting_down() || (job.id_key != "" && cancels.is_cancelled(job.id_key)) {
         std.sys.IoChild.abort(move k)
+        adapters.unregister_active_tool_pgid(pgid)
         cancels.clear(job.id_key)
         return make_test_done(job, false, true, cmd_s, "")
     }
     if timed_out {
         std.sys.IoChild.abort(move k)
+        adapters.unregister_active_tool_pgid(pgid)
         cancels.clear(job.id_key)
         return make_test_done(job, false, false, cmd_s, "timed out after ${job.timeout_ns / 1000000000} s")
     }
     let closed = (try std.sys.IoChild.close(move k)).ok()
+    adapters.unregister_active_tool_pgid(pgid)
     cancels.clear(job.id_key)
     if closed is .Some(o) {
         let out = combine_output(o.stdout, o.stderr, o.timed_out, job.timeout_ns)
         let ok = (o.status is std.sys.Exit.Code { code: 0 }) && !o.timed_out
+        if detect_zero_tests(job.argv, ok, out) is .Some(reason) {
+            if out != "" && !out.ends_with("\n") { out.push("\n") }
+            out.push(reason)
+            ok = false
+        }
         return make_test_done(job, ok, false, cmd_s, out)
     }
     make_test_done(job, false, false, cmd_s, "${job.argv[0]}: failed to collect output")
