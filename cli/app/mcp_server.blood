@@ -1,59 +1,164 @@
 /// The Model Context Protocol server: the tools of `Tools` over stdio.
 namespace app
 
+enum McpIn {
+    Chunk(Vec<u8>)
+    Eof
+}
+
+fn handle_mcp_event(
+    move event: mcp.Event,
+    root: str,
+    mode: langserve.Mode,
+    conf: adapters.Config,
+    program: u64,
+    mut t: Tools,
+    mut d: debugger.Debugger,
+    mut more: Vec<Tools>,
+    mut session: mcp.Session,
+) needs { std.sys.Host, std.tasks.Tasks } {
+    match move event {
+        .CallTool(call) => {
+            let args: Option<std.json.Value> = try call.decode<std.json.Value>()
+            let r = if args is .Some(a) {
+                if call.name.starts_with("debug_") {
+                    let payload = if call.name == "debug_launch" {
+                        enrich_java_launch(root, conf, t.ws.w.proj.classpath.view_of(), t.ws.w.proj.mods.view_of(), t.ws.manifests.view_of(), a.encode())
+                    } else { a.encode() }
+                    let x = d.call(call.name, payload)
+                    (x.ok, x.text.clone())
+                }
+                else {
+                    let other = jstr(a, "root")
+                    if other != "" { other = std.sys.Fs.resolve(other) ?? "" }
+                    if jstr(a, "root") != "" && other == "" { (false, "no such directory: ${jstr(a, "root")}") }
+                    else if other == "" || other == t.ws.root { t.call(call.name, a) }
+                    else {
+                        let at = more.len()
+                        for i in 0..more.len() { if more[i].ws.root == other { at = i } }
+                        if at == more.len() {
+                            // A few at a time: each holds a whole index.
+                            if at == 4 { let _ = try more.remove(0); at = 3 }
+                            more.push(Tools.open(other, mode, adapters.read_config(other), program))
+                            let _ = more[at].ws.save()
+                        }
+                        more[at].call(call.name, a)
+                    }
+                }
+            } else { (false, "arguments are not valid JSON") }
+            let _ = session.reply_tool(call.id, if r.0 { mcp.Tool.Result.text(r.1.clone()) } else { mcp.Tool.Result.error(r.1.clone()) })
+        }
+        _ => (),
+    }
+}
+
 pub fn serve_mcp(root: str, mode: langserve.Mode, conf: adapters.Config, program: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let t = Tools.open(root, mode, conf, program)
     let _ = t.ws.save()
     let d = debugger.Debugger.new(root, debuggers(conf))
     let more: Vec<Tools> = []
-    let code: u8 = try {
-        let tools: Vec<mcp.Tool> = []
-        for s in specs() { tools.push(mcp.Tool.new(s.name.clone(), s.about.clone(), mcp.Schema.parse(s.schema)?)) }
-        for s in debugger.tools() { tools.push(mcp.Tool.new(s.name.clone(), s.description.clone(), mcp.Schema.parse(s.schema)?)) }
-        let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools })?
-        let session = mcp.Session.new(mcp.Session.Config.new("langserve", VERSION.clone()), move catalog)?
-        let runner = mcp.stdio.Runner.new()
-        while runner.next(mut session)? is .Some(event) {
-            match move event {
-                .CallTool(call) => {
-                    let args: Option<std.json.Value> = try call.decode<std.json.Value>()
-                    let r = if args is .Some(a) {
-                        if call.name.starts_with("debug_") {
-                            let payload = if call.name == "debug_launch" {
-                                enrich_java_launch(root, conf, t.ws.w.proj.classpath.view_of(), t.ws.w.proj.mods.view_of(), t.ws.manifests.view_of(), a.encode())
-                            } else { a.encode() }
-                            let x = d.call(call.name, payload)
-                            (x.ok, x.text.clone())
-                        }
-                        else {
-                            let other = jstr(a, "root")
-                            if other != "" { other = std.sys.Fs.resolve(other) ?? "" }
-                            if jstr(a, "root") != "" && other == "" { (false, "no such directory: ${jstr(a, "root")}") }
-                            else if other == "" || other == t.ws.root { t.call(call.name, a) }
-                            else {
-                                let at = more.len()
-                                for i in 0..more.len() { if more[i].ws.root == other { at = i } }
-                                if at == more.len() {
-                                    // A few at a time: each holds a whole index.
-                                    if at == 4 { let _ = try more.remove(0); at = 3 }
-                                    more.push(Tools.open(other, mode, adapters.read_config(other), program))
-                                    let _ = more[at].ws.save()
-                                }
-                                more[at].call(call.name, a)
-                            }
-                        }
-                    } else { (false, "arguments are not valid JSON") }
-                    let _ = session.reply_tool(call.id, if r.0 { mcp.Tool.Result.text(r.1.clone()) } else { mcp.Tool.Result.error(r.1.clone()) })
-                }
-                _ => (),
+    let in_ch: std.sync.Channel<McpIn> = std.sync.Channel.new(0)
+    let eof = false
+    let code: u8 = 0
+    scope {
+        // Read stdin in a background task so the main loop can pump running debugger sessions
+        // (notably JDWP ClassPrepare events) while waiting between MCP requests.
+        let reader = fork {
+            let chunk = std.bytes.Bytes.new()
+            loop {
+                chunk.clear()
+                let n = std.sys.Stdio.read_in(mut chunk) ?? 0
+                if n == 0 { break }
+                let _ = in_ch.send(.Chunk(chunk.view_of().to_vec()))
             }
+            let _ = in_ch.send(.Eof)
         }
-        0
-    } catch {
-        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("langserve: $message"); 1 }
-        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("langserve: $message"); 1 }
+        code = try {
+            let tools: Vec<mcp.Tool> = []
+            for s in specs() { tools.push(mcp.Tool.new(s.name.clone(), s.about.clone(), mcp.Schema.parse(s.schema)?)) }
+            for s in debugger.tools() { tools.push(mcp.Tool.new(s.name.clone(), s.description.clone(), mcp.Schema.parse(s.schema)?)) }
+            let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools })?
+            let session = mcp.Session.new(mcp.Session.Config.new("langserve", VERSION.clone()), move catalog)?
+            let runner = mcp.stdio.Runner.new()
+            let framer = mcp.LineFramer.new(session.max_message_bytes())?
+            let read_buf = std.bytes.Bytes.new()
+            let read_pos: u64 = 0
+            let line_buf = std.bytes.Bytes.new()
+            loop {
+                if !runner.flush(mut session)? { break }
+                if read_pos < read_buf.len() {
+                    match framer.feed(read_buf.view_range(read_pos, read_buf.len()), mut line_buf) {
+                        .Line(consumed) => {
+                            read_pos += consumed
+                            if read_pos >= read_buf.len() { read_buf.clear(); read_pos = 0 }
+                            if session.feed(line_buf.view_of()) is .Some(event) {
+                                if !runner.flush(mut session)? { break }
+                                handle_mcp_event(move event, root, mode, conf, program, mut t, mut d, mut more, mut session)
+                            }
+                            continue
+                        }
+                        .TooLong(consumed) => {
+                            read_pos += consumed
+                            if read_pos >= read_buf.len() { read_buf.clear(); read_pos = 0 }
+                            session.reject_oversized()
+                            continue
+                        }
+                        .NeedMore => {
+                            read_buf.clear()
+                            read_pos = 0
+                        }
+                    }
+                }
+                let next_in: Option<McpIn> = if d.has_running() {
+                    match in_ch.try_recv() {
+                        .Ok(m) => .Some(m),
+                        .Err(_) => {
+                            d.pump_running(20_000_000)
+                            .None
+                        },
+                    }
+                } else {
+                    match try in_ch.recv() {
+                        .Ok(m) => .Some(m),
+                        .Err(_) => .Some(.Eof),
+                    }
+                }
+                match move next_in {
+                    .None => {},
+                    .Some(.Chunk(bytes)) => { read_buf.push_bytes(bytes.view_of()) },
+                    .Some(.Eof) => {
+                        eof = true
+                        match framer.finish_into(mut line_buf) {
+                            .Line => {
+                                if session.feed(line_buf.view_of()) is .Some(event) {
+                                    if runner.flush(mut session)? {
+                                        handle_mcp_event(move event, root, mode, conf, program, mut t, mut d, mut more, mut session)
+                                        let _ = runner.flush(mut session)?
+                                    }
+                                } else {
+                                    let _ = runner.flush(mut session)?
+                                }
+                            }
+                            .TooLong => {
+                                session.reject_oversized()
+                                let _ = runner.flush(mut session)?
+                            }
+                            .Empty => { let _ = runner.flush(mut session)? },
+                        }
+                        break
+                    },
+                }
+            }
+            0
+        } catch {
+            mcp.Error { message, .. } => { std.sys.Stdio.eprintln("langserve: $message"); 1 }
+            mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("langserve: $message"); 1 }
+        }
+        d.close()
+        if !eof { std.sys.Process.exit(code) }
+        let _ = std.tasks.Task.join(move reader)
     }
-    d.close()
+    std.sync.Channel.release(move in_ch)
     code
 }
 

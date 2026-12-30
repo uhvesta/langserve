@@ -151,6 +151,58 @@ fn Session.jpacket(mut s: Session, wait: u64) -> Option<Vec<u8>> needs { std.sys
 
 const JVM_NS: u64 = 10_000_000_000
 
+/// Extracts any `ClassPrepare` (kind 8) events from a JDWP `Event.Composite` packet received
+/// during expression evaluation, rewriting `suspendPolicy` to `0` (NONE) because the VM was
+/// already resumed during the invoke. Returns `.None` if no `ClassPrepare` events are present.
+fn keep_eval_events(q: Vec<u8>) -> Option<Vec<u8>> {
+    if q.len() < 16 || q[8] & 0x80 != 0 || q[9] != 64 { return .None }
+    let r = Rd { b: q.clone(), at: 11 }
+    let _ = r.u8()
+    let n = r.u32()
+    let kept_count: u32 = 0
+    let body = std.bytes.Bytes.new()
+    for _ in 0..n {
+        let start = r.at
+        if start >= q.len() { break }
+        let kind = r.u8()
+        let _ = r.u32()
+        match kind {
+            1 | 2 => { let _ = r.id(); r.at += 25 },
+            4 => { let _ = r.id(); r.at += 25; let _ = r.value(); let _ = r.u8(); let _ = r.id(); let _ = r.id(); r.at += 8 },
+            21 => { let _ = r.id(); r.at += 25; let _ = r.u8(); r.at += 16; let _ = r.value(); let _ = r.value() },
+            8 => { let _ = r.id(); let _ = r.u8(); let _ = r.id(); let _ = r.text(); let _ = r.u32() },
+            90 | 6 | 7 => { let _ = r.id() },
+            99 => {},
+            _ => break,
+        }
+        let end = if r.at <= q.len() { r.at } else { q.len() }
+        if kind == 8 {
+            body.push_bytes(q[start..end])
+            kept_count += 1
+        }
+    }
+    if kept_count == 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(16 + body.len())
+    out.push_u32_be((16 + body.len()).to_u32())
+    out.push_u32_be(0)
+    out.push_byte(0)
+    out.push_byte(64)
+    out.push_byte(100)
+    out.push_byte(0)
+    out.push_u32_be(kept_count)
+    out.push_bytes(body.view_of())
+    .Some(out.view_of().to_vec())
+}
+
+/// Dispatches any buffered JDWP event packets (such as `ClassPrepare` events received during an
+/// evaluation invoke) so pending breakpoints bind immediately.
+fn Session.jdrain_pending(mut s: Session) needs { std.sys.Host } {
+    while s.jvm.pending.len() > 0 {
+        let r = try s.jtake(0)
+        if r is .Err(_) { break }
+    }
+}
+
 fn Session.jcall(mut s: Session, set: u8, cmd: u8, data: std.bytes.Bytes) -> Rd needs { std.sys.Host } fails { Fault } {
     let id = s.jvm.next
     s.jvm.next += 1
@@ -168,8 +220,14 @@ fn Session.jcall(mut s: Session, set: u8, cmd: u8, data: std.bytes.Bytes) -> Rd 
         if now >= until { fail Fault { msg: if s.jvm.invoking { "the method did not return within ${JVM_NS / 1_000_000_000} s and is still running" } else { "the JVM did not answer within ${JVM_NS / 1_000_000_000} s" } } }
         if s.jpacket(until - now)? is .Some(q) {
             if q[8] & 0x80 == 0 {
-                // A breakpoint inside a method being evaluated must not hold it up.
-                if s.jvm.invoking && q.len() > 11 && q[9] == 64 && q[11] == 2 { s.jsend(1, 9)? } else { s.jvm.pending.push(q.clone()) }
+                // Events during an evaluation invoke must not deadlock the invoke; resume the VM
+                // if suspended and preserve ClassPrepare events (with suspendPolicy=0) for replay.
+                if s.jvm.invoking && q.len() > 11 && q[9] == 64 {
+                    if q[11] == 2 { s.jsend(1, 9)? }
+                    if keep_eval_events(q) is .Some(kept) { s.jvm.pending.push(kept) }
+                } else {
+                    s.jvm.pending.push(q.clone())
+                }
                 continue
             }
             let r = Rd { b: q.clone(), at: 4 }
@@ -352,11 +410,13 @@ fn Session.jinvoke(mut s: Session, target: JVal, class: u64, method: u64, args: 
     b.push_u32_be(args.len().to_u32())
     for a in args { put_value(mut b, a) }
     b.push_u32_be(1)
+    let was_invoking = s.jvm.invoking
     s.jvm.invoking = true
     // Running the thread makes its frame ids stale.
     s.jvm.frames = []
     let r = try s.jcall(if target.tag == J_CLASS { 3 } else { 9 }, if target.tag == J_CLASS { 3 } else { 6 }, b)
-    s.jvm.invoking = false
+    s.jvm.invoking = was_invoking
+    if !was_invoking { s.jdrain_pending() }
     match move r {
         .Err(e) => fail Fault { msg: e.msg.clone() },
         .Ok(x) => {
@@ -370,6 +430,15 @@ fn Session.jinvoke(mut s: Session, target: JVal, class: u64, method: u64, args: 
 
 /// Finds a method by name and arguments in a class, its superclasses and their interfaces.
 fn Session.jfind(mut s: Session, class: u64, name: str, args: Vec<JVal>, only_static: bool) -> Option<(u64, u64, str, u64)> needs { std.sys.Host } fails { Fault } {
+    let arg_sigs: Vec<str> = []
+    for a in args {
+        if a.is_ref() && a.bits != 0 {
+            let ac = s.jclass_of(a)?
+            arg_sigs.push(s.jvm.classes[ac].sig.clone())
+        } else {
+            arg_sigs.push("")
+        }
+    }
     let todo: Vec<u64> = [class]
     let k: u64 = 0
     let best: Option<(u64, u64, str, u64)> = .None
@@ -384,7 +453,11 @@ fn Session.jfind(mut s: Session, class: u64, name: str, args: Vec<JVal>, only_st
             let ps = param_sigs(m.sig)
             if ps.len() != args.len() { continue }
             let n: u64 = 1
-            for i in 0..ps.len() { n += fit(ps[i], args[i]) * 4; if fit(ps[i], args[i]) == 0 { n = 0; break } }
+            for i in 0..ps.len() {
+                let f = fit_sig(ps[i], args[i], arg_sigs[i])
+                if f == 0 { n = 0; break }
+                n += f * 4
+            }
             // Among equals the nearest class wins.
             if n > score { score = n; best = .Some((id, m.id, m.sig.clone(), m.mods)) }
         }
@@ -396,19 +469,68 @@ fn Session.jfind(mut s: Session, class: u64, name: str, args: Vec<JVal>, only_st
     best
 }
 
-/// How well an argument fits a parameter; 0 for not at all.
-fn fit(sig: str, v: JVal) -> u64 {
-    let p = sig.byte(0)
-    if p == v.tag { return if p == 'L' { 2 } else { 4 } }
-    if v.is_ref() { return if v.tag == 's' && sig == "Ljava/lang/String;" { 4 } else if v.tag == 's' && sig == "Ljava/lang/CharSequence;" { 3 } else if p == 'L' && (v.tag != 's' || sig == "Ljava/lang/Object;" || sig == "Ljava/lang/Comparable;") { 1 } else if p == '[' && v.bits == 0 { 1 } else { 0 } }
-    if p == 'L' { return if sig == "Ljava/lang/Object;" || sig == box_of(v.tag) { 1 } else { 0 } }
-    if p == '[' || p == 'Z' || v.tag == 'Z' { return 0 }
-    let order = "BSCIJFD"
-    let a: u64 = 0
-    let b: u64 = 0
-    for i in 0..order.len() { if order.byte(i) == v.tag { a = i }; if order.byte(i) == p { b = i } }
-    if b >= a { 3 } else if v.tag == 'I' { 1 } else { 0 }
+/// How well an array with runtime signature `arg_sig` fits a parameter signature `sig`.
+fn fit_array(sig: str, arg_sig: str) -> u64 {
+    if sig == arg_sig { return 10 }
+    if sig == "Ljava/lang/Object;" || sig == "Ljava/io/Serializable;" || sig == "Ljava/lang/Cloneable;" { return 2 }
+    if !sig.starts_with("[") || !arg_sig.starts_with("[") { return 0 }
+    // Strip matching array dimensions; primitive arrays are invariant in Java.
+    let i: u64 = 0
+    while i < sig.len() && i < arg_sig.len() && sig.byte(i) == '[' && arg_sig.byte(i) == '[' { i += 1 }
+    if i == 0 || i >= sig.len() || i >= arg_sig.len() { return 0 }
+    let sr = sig[i..].clone()
+    let ar = arg_sig[i..].clone()
+    if sr == "Ljava/lang/Object;" && (ar.starts_with("L") || ar.starts_with("[")) { return 6 }
+    if sr.starts_with("L") && ar.starts_with("L") { return 4 }
+    0
 }
+
+/// How well primitive `from` widens to primitive `to`; 0 if not a valid widening conversion.
+fn fit_prim_widen(from: u8, to: u8) -> u64 {
+    match from {
+        'B' => match to { 'S' => 8, 'I' => 7, 'J' => 6, 'F' => 5, 'D' => 4, _ => 0 },
+        'S' => match to { 'I' => 8, 'J' => 7, 'F' => 6, 'D' => 5, _ => 0 },
+        'C' => match to { 'I' => 8, 'J' => 7, 'F' => 6, 'D' => 5, _ => 0 },
+        'I' => match to { 'J' => 8, 'F' => 7, 'D' => 6, 'B' | 'S' | 'C' => 1, _ => 0 },
+        'J' => match to { 'F' => 8, 'D' => 7, _ => 0 },
+        'F' => match to { 'D' => 8, _ => 0 },
+        _ => 0,
+    }
+}
+
+/// How well an argument `v` (with optional runtime JNI signature `arg_sig`) fits parameter `sig`;
+/// 0 for not at all. Prefers exact primitive/array/class matches before widening or Object fallback.
+fn fit_sig(sig: str, v: JVal, arg_sig: str) -> u64 {
+    if sig.len() == 0 { return 0 }
+    let p = sig.byte(0)
+    if v.is_ref() {
+        if v.bits == 0 { return if p == 'L' || p == '[' { 2 } else { 0 } }
+        if arg_sig != "" {
+            if arg_sig.starts_with("[") { return fit_array(sig, arg_sig) }
+            if sig == arg_sig { return 10 }
+            if p == '[' { return 0 }
+            if p != 'L' { return 0 }
+            if sig == "Ljava/lang/Object;" { return 2 }
+            if arg_sig == "Ljava/lang/String;" {
+                return if sig == "Ljava/lang/CharSequence;" { 7 } else if sig == "Ljava/lang/Comparable;" || sig == "Ljava/io/Serializable;" { 5 } else { 0 }
+            }
+            return 4
+        }
+        // Fallback when runtime signature is unknown.
+        if v.tag == '[' { return if p == '[' { 4 } else if sig == "Ljava/lang/Object;" { 2 } else { 0 } }
+        if v.tag == 's' {
+            return if sig == "Ljava/lang/String;" { 10 } else if sig == "Ljava/lang/CharSequence;" { 7 } else if sig == "Ljava/lang/Comparable;" || sig == "Ljava/io/Serializable;" { 5 } else if sig == "Ljava/lang/Object;" { 2 } else { 0 }
+        }
+        return if p == 'L' { if sig == "Ljava/lang/Object;" { 2 } else { 4 } } else { 0 }
+    }
+    if p == v.tag { return 10 }
+    if p == 'L' { return if sig == box_of(v.tag) { 3 } else if sig == "Ljava/lang/Object;" { 2 } else { 0 } }
+    if p == '[' || p == 'Z' || v.tag == 'Z' { return 0 }
+    fit_prim_widen(v.tag, p)
+}
+
+/// How well an argument fits a parameter without runtime signature; 0 for not at all.
+fn fit(sig: str, v: JVal) -> u64 { fit_sig(sig, v, "") }
 
 fn box_of(tag: u8) -> str {
     match tag { 'I' => "Ljava/lang/Integer;", 'J' => "Ljava/lang/Long;", 'D' => "Ljava/lang/Double;", 'F' => "Ljava/lang/Float;", 'Z' => "Ljava/lang/Boolean;", 'C' => "Ljava/lang/Character;", 'B' => "Ljava/lang/Byte;", 'S' => "Ljava/lang/Short;", _ => "" }

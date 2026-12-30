@@ -41,7 +41,8 @@ pub struct Server {
     fixed: bool = false
     fixed_noise: bool = false
     fixed_diff_base: bool = false
-    fixed_mode: bool = false
+    pub fixed_mode: bool = false
+    pub needs_rescan: bool = false
     fixed_py_all: Option<bool> = .None
     fixed_rust_off: Option<bool> = .None
     fixed_proto_generated: Option<bool> = .None
@@ -114,8 +115,17 @@ pub struct Server {
     pub async_tests: bool = false
     /// Queued background test/bench/debug jobs to be dispatched by `serve_lsp`.
     pub test_jobs: Vec<TestJob> = []
+    /// Queued background interactive/fallback debug-test jobs to be dispatched by `serve_lsp`.
+    pub debug_jobs: Vec<InteractiveDebugJob> = []
     /// Cancelled LSP request IDs recorded on `$/cancelRequest` for `serve_lsp`'s `TestCancelRegistry`.
     pub cancel_ids: Vec<str> = []
+    /// Cached diff result for background `sweep` and `idle`, invalidated on edits/saves/watched/config changes.
+    diff_cache_gen: u64 = 0
+    diff_cache_base: str = ""
+    diff_cache_noise: adapters.Noise = .Balanced
+    diff_cache: Option<langserve.Diff> = .None
+    /// Monotonic generation counter bumped whenever workspace files or diff settings change.
+    pub diff_gen: u64 = 0
 }
 
 pub fn Server.new(root: str, mode: langserve.Mode) -> Server {
@@ -439,9 +449,8 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
             s.reply(id, r)
         }
         "callHierarchy/incomingCalls" => {
-            let x = langserve.Ref { file: jnum(p, "item.data.file") ?? langserve.NONE, sym: jnum(p, "item.data.sym") ?? langserve.NONE }
             let o = "["
-            if s.valid(x) { for c in s.t.ws.callers(x) {
+            if s.resolve_hierarchy_ref(p) is .Some(x) { for c in s.t.ws.callers(x) {
                 if !c.sure { continue }
                 if o.len() > 1 { o.push(",") }
                 o.push("{\"from\":${s.call_item(c.from)},\"fromRanges\":${s.ranges(c.sites)}}")
@@ -450,9 +459,8 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
             s.reply(id, o)
         }
         "callHierarchy/outgoingCalls" => {
-            let x = langserve.Ref { file: jnum(p, "item.data.file") ?? langserve.NONE, sym: jnum(p, "item.data.sym") ?? langserve.NONE }
             let o = "["
-            if s.valid(x) {
+            if s.resolve_hierarchy_ref(p) is .Some(x) {
                 let path = s.t.ws.w.x.path(x.file)
                 let cs = s.t.ws.settle({ q => q.calls_from(x) })
                 let done: Set<langserve.Ref> = Set.new()
@@ -482,10 +490,9 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
             s.reply(id, r)
         }
         "typeHierarchy/supertypes" | "typeHierarchy/subtypes" => {
-            let x = langserve.Ref { file: jnum(p, "item.data.file") ?? langserve.NONE, sym: jnum(p, "item.data.sym") ?? langserve.NONE }
             let up = method == "typeHierarchy/supertypes"
             let o = "["
-            if s.valid(x) { for r in s.t.ws.settle({ q => if up { q.supertypes(x) } else { q.implementations(x) } }) { if o.len() > 1 { o.push(",") }; o.push(s.call_item(r)) } }
+            if s.resolve_hierarchy_ref(p) is .Some(x) { for r in s.t.ws.settle({ q => if up { q.supertypes(x) } else { q.implementations(x) } }) { if o.len() > 1 { o.push(",") }; o.push(s.call_item(r)) } }
             o.push("]")
             s.reply(id, o)
         }
@@ -517,6 +524,7 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
                             else { s.refuse(id, -32602, "unknown noise '$ns' (minimal, balanced, strict or all)"); return }
                         }
                     }
+                    s.invalidate_diff_cache()
                     s.refresh_all_diagnostics()
                 }
                 s.reply(id, "{\"diffBase\":${std.json.encode(s.t.conf.diff_base)},\"noise\":${std.json.encode(s.t.conf.noise.name())}}")
@@ -532,28 +540,25 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
                     return
                 }
                 let is_bench = c == "langserve.runBench" || jbool(a, "bench")
+                let exact = if jget(a, "exact") is .Bool(b) { b } else { true }
                 let full_path = s.t.full(file)
                 let lang = if s.t.ws.w.x.find(full_path) is .Some(fid) {
                     s.t.ws.w.x.files[fid.to_u64()].file.lang
                 } else {
                     langserve.found_lang(full_path) ?? .Go
                 }
-                let build_kind = detect_build_kind(s.t.ws.manifests, lang)
-                let has_wrapper = has_build_wrapper(s.t.ws.root, build_kind)
+                let build_kind = detect_build_kind(s.t.ws.manifests, lang, full_path)
+                let cwd = pick_test_cwd(lang, full_path, s.t.ws.root, s.t.ws.manifests, build_kind)
+                let has_wrapper = has_build_wrapper(cwd, build_kind)
                 let bazel_target = if build_kind == "bazel" { resolve_bazel_target(full_path, s.t.ws.root) } else { "" }
-                let crate_name = if lang is .Rust { rust_crate_for_file(full_path, s.t.ws.root, s.t.ws.manifests) } else { "" }
-                let cwd = if lang is .Java && build_kind != "bazel" && has_wrapper {
-                    s.t.ws.root.clone()
-                } else {
-                    pick_test_cwd(lang, full_path, s.t.ws.root, s.t.ws.manifests)
-                }
+                let crate_name = if lang is .Rust { rust_crate_name_fs(full_path, s.t.ws.root, s.t.ws.manifests) } else { "" }
                 let venv_py = jstr(a, "venv_python")
                 if venv_py == "" && lang is .Python { venv_py = find_workspace_venv(s.t.ws.root) }
                 let id_key = lsp_id_key(id)
                 let progress_tok = test_progress_token(id_key)
                 let progress_lbl = if is_bench { "Benchmarking $test_name" } else { "Running $test_name" }
                 s.progress_begin(progress_tok, progress_lbl)
-                let argv = plan_test_command(lang, full_path, test_name, is_bench, cwd, build_kind, venv_py, crate_name, s.t.ws.manifests, bazel_target, has_wrapper)
+                let argv = plan_test_command(lang, full_path, test_name, is_bench, cwd, build_kind, venv_py, crate_name, s.t.ws.manifests, bazel_target, has_wrapper, exact)
                 if s.async_tests {
                     s.test_jobs.push(TestJob {
                         id: id.clone(),
@@ -579,37 +584,51 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
                     s.refuse(id, -32602, "give `file` (or `uri`) and `test`")
                     return
                 }
+                let exact = if jget(a, "exact") is .Bool(b) { b } else { true }
                 let full_path = s.t.full(file)
                 let lang = if s.t.ws.w.x.find(full_path) is .Some(fid) {
                     s.t.ws.w.x.files[fid.to_u64()].file.lang
                 } else {
                     langserve.found_lang(full_path) ?? .Go
                 }
-                let build_kind = detect_build_kind(s.t.ws.manifests, lang)
-                let cwd = pick_test_cwd(lang, full_path, s.t.ws.root, s.t.ws.manifests)
+                let build_kind = detect_build_kind(s.t.ws.manifests, lang, full_path)
+                let cwd = pick_test_cwd(lang, full_path, s.t.ws.root, s.t.ws.manifests, build_kind)
+                let has_wrapper = has_build_wrapper(cwd, build_kind)
+                let bazel_target = if build_kind == "bazel" { resolve_bazel_target(full_path, s.t.ws.root) } else { "" }
+                let crate_name = if lang is .Rust { rust_crate_name_fs(full_path, s.t.ws.root, s.t.ws.manifests) } else { "" }
                 let venv_py = jstr(a, "venv_python")
                 if venv_py == "" && lang is .Python { venv_py = find_workspace_venv(s.t.ws.root) }
                 let attach = jbool(a, "attach")
+                let breakpoints = parse_debug_breakpoints_json(a)
+                let stop_on_entry = jbool(a, "stop_on_entry")
+                let interactive_opt: Option<bool> = if jget(a, "interactive") is .Bool(b) { .Some(b) } else { .None }
+                let has_sock = has_ycode_debug_socket()
+                let use_interactive = should_use_interactive_debug(lang, build_kind, !breakpoints.is_empty(), has_sock, interactive_opt)
                 let id_key = lsp_id_key(id)
                 let progress_tok = test_progress_token(id_key)
                 s.progress_begin(progress_tok, "Debugging $test_name")
-                let plan = plan_debug_test(lang, full_path, test_name, cwd, build_kind, venv_py, attach)
+                let plan = plan_debug_test(lang, full_path, test_name, cwd, build_kind, venv_py, attach, crate_name, s.t.ws.manifests, bazel_target, has_wrapper, exact)
                 if s.async_tests {
-                    s.test_jobs.push(TestJob {
+                    s.debug_jobs.push(InteractiveDebugJob {
                         id: id.clone(),
                         id_key,
                         title: "Debugging $test_name",
-                        argv: plan.argv,
+                        lang,
+                        full_path,
+                        test_name,
                         cwd,
-                        is_debug: true,
-                        tool_name: plan.tool,
-                        summary: plan.summary,
+                        venv_python: venv_py,
+                        breakpoints,
+                        stop_on_entry,
+                        use_interactive,
+                        conf: s.t.conf.clone(),
+                        fallback_plan: plan,
                     })
                 } else {
                     let (ok_r, out_r) = run_debug_test(plan, cwd)
                     s.progress_end(progress_tok, if ok_r { "Debug $test_name passed" } else { "Debug $test_name failed" })
                     let cmd_s = std.text.join(plan.argv, " ")
-                    s.reply(id, "{\"ok\":$ok_r,\"passed\":$ok_r,\"debug\":true,\"tool\":${std.json.encode(plan.tool)},\"command\":${std.json.encode(cmd_s)},\"summary\":${std.json.encode(plan.summary)},\"output\":${std.json.encode(out_r)}}")
+                    s.reply(id, format_debug_test_result_json(ok_r, "run", plan.tool, cmd_s, plan.summary, out_r))
                 }
             }
             else { s.refuse(id, -32602, "unknown command '$c'") }
@@ -635,7 +654,59 @@ fn Server.call_item(s: Server, r: langserve.Ref) -> str needs { std.sys.Fs, std.
     let path = s.t.ws.w.x.path(r.file)
     let src = s.t.ws.text(path) ?? []
     let ls = Lines.new(src)
-    "{\"name\":${std.json.encode(s.t.ws.w.x.name(r))},\"detail\":${std.json.encode(s.t.ws.w.x.qualified(r))},\"kind\":${symbol_kind(y.kind)},\"uri\":${std.json.encode(s.uri_out(real_path(s.t.ws, path)))},\"range\":${s.span(src, ls, y.start, y.end)},\"selectionRange\":${s.span(src, ls, y.at, y.at + y.name.len)},\"data\":{\"file\":${r.file},\"sym\":${r.sym}}}"
+    let nm = s.t.ws.w.x.name(r)
+    let qual = s.t.ws.w.x.qualified(r)
+    "{\"name\":${std.json.encode(nm)},\"detail\":${std.json.encode(qual)},\"kind\":${symbol_kind(y.kind)},\"uri\":${std.json.encode(s.uri_out(real_path(s.t.ws, path)))},\"range\":${s.span(src, ls, y.start, y.end)},\"selectionRange\":${s.span(src, ls, y.at, y.at + y.name.len)},\"data\":{\"file\":${r.file},\"sym\":${r.sym},\"name\":${std.json.encode(nm)},\"qualified\":${std.json.encode(qual)}}}"
+}
+
+/// Resolves a call/type hierarchy item's `data` back to a live `Ref`, matching `qualified` first
+/// (so `Bar.new` can never silently switch to `Foo.new`), and falling back to `name` only when
+/// `qualified` is absent.
+pub fn Server.resolve_hierarchy_ref(s: Server, p: std.json.Value) -> Option<langserve.Ref> {
+    let x = langserve.Ref { file: jnum(p, "item.data.file") ?? langserve.NONE, sym: jnum(p, "item.data.sym") ?? langserve.NONE }
+    let saved_qual = jstr(p, "item.data.qualified")
+    if saved_qual != "" {
+        if s.valid(x) && s.t.ws.w.x.qualified(x) == saved_qual {
+            return .Some(x)
+        }
+        if x.file.to_u64() < s.t.ws.w.x.files.len() {
+            let ef = s.t.ws.w.x.files[x.file.to_u64()].file
+            for i in 0..ef.syms.len() {
+                let cand = langserve.Ref { file: x.file, sym: i.to_u32() }
+                if s.t.ws.w.x.qualified(cand) == saved_qual {
+                    return .Some(cand)
+                }
+            }
+        }
+        return .None
+    }
+    let saved_name = jstr(p, "item.data.name")
+    if saved_name == "" {
+        return if s.valid(x) { .Some(x) } else { .None }
+    }
+    if s.valid(x) && s.t.ws.w.x.name(x) == saved_name {
+        return .Some(x)
+    }
+    if x.file.to_u64() < s.t.ws.w.x.files.len() {
+        let ef = s.t.ws.w.x.files[x.file.to_u64()].file
+        for i in 0..ef.syms.len() {
+            if ef.sym_name(i.to_u32()) == saved_name {
+                return .Some(langserve.Ref { file: x.file, sym: i.to_u32() })
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves the initial LSP mode according to precedence:
+/// CLI `--mode` (`cli_fixed == true`) > editor `initializationOptions.mode` > project `langserve.toml` > default `cli_mode`.
+pub fn resolve_init_mode(cli_mode: langserve.Mode, cli_fixed: bool, conf_mode: str, init_opt_mode: str) -> (langserve.Mode, bool) {
+    if cli_fixed { return (cli_mode, true) }
+    let mode = cli_mode
+    let fixed = false
+    if conf_mode != "" && langserve.Mode.parse(conf_mode) is .Some(m) { mode = m }
+    if init_opt_mode != "" && langserve.Mode.parse(init_opt_mode) is .Some(m) { mode = m; fixed = true }
+    (mode, fixed)
 }
 
 /// Extracts client capability flags from `initialize` params.
@@ -688,10 +759,9 @@ fn Server.initialize(mut s: Server, id: std.json.Value, p: std.json.Value) needs
     let db = jstr(p, "initializationOptions.diffBase")
     if s.diff_base_cli != "" { db = s.diff_base_cli.clone() }
     if db != "" { conf.diff_base = db; s.fixed_diff_base = true }
-    let mode = s.mode
     s.apply_init_capabilities(p)
-    if conf.mode != "" && langserve.Mode.parse(conf.mode) is .Some(m) { mode = m }
-    if langserve.Mode.parse(jstr(p, "initializationOptions.mode")) is .Some(m) { mode = m; s.fixed_mode = true }
+    let (mode, fixed_m) = resolve_init_mode(s.mode, s.fixed_mode, conf.mode, jstr(p, "initializationOptions.mode"))
+    s.fixed_mode = fixed_m
     if adapters.py_checks(jstr(p, "initializationOptions.python.checks")) is .Some(all) { conf.py_all = all; s.fixed_py_all = .Some(all) }
     if jget(p, "initializationOptions.proto.generated") is .Bool(b) { conf.pb_generated = b; s.fixed_proto_generated = .Some(b) }
     if adapters.rust_checks(jstr(p, "initializationOptions.rust.checks")) is .Some(off) { conf.rust_off = off; s.fixed_rust_off = .Some(off) }
@@ -736,6 +806,7 @@ pub fn Server.apply_build_refresh(mut s: Server, move outs: Vec<adapters.Outcome
     s.t.built = true
     s.t.ws.mode = s.mode
     s.build_refresh = .Ready
+    s.invalidate_diff_cache()
     let dirty_count: u64 = 0
     for o in s.open.items_view() {
         let _ = s.dirty.insert(o.clone())
@@ -900,6 +971,31 @@ const STEP_QUIET: u64 = 500000000
 /// After how many steps without a finished file one is checked to its end.
 const STEP_STUCK: u32 = 12
 
+/// Invalidates the cached diff result (called on edits, saves, watched changes, or diff settings changes).
+pub fn Server.invalidate_diff_cache(mut s: Server) {
+    s.diff_gen += 1
+    s.diff_cache = .None
+}
+
+/// Returns the cached `langserve.Diff` if it matches the current `(diff_gen, diff_base, noise)`.
+pub fn Server.cached_diff(s: Server) -> Option<langserve.Diff> {
+    if s.diff_cache is .Some(d)
+        && s.diff_cache_gen == s.diff_gen
+        && s.diff_cache_base == s.t.conf.diff_base
+        && s.diff_cache_noise == s.t.conf.noise {
+        return .Some(d.clone())
+    }
+    .None
+}
+
+/// Stores a computed `langserve.Diff` in the cache for the current `(diff_gen, diff_base, noise)`.
+pub fn Server.store_diff_cache(mut s: Server, d: langserve.Diff) {
+    s.diff_cache_gen = s.diff_gen
+    s.diff_cache_base = s.t.conf.diff_base.clone()
+    s.diff_cache_noise = s.t.conf.noise.clone()
+    s.diff_cache = .Some(d.clone())
+}
+
 /// Checks the next files in line, or as many as it can before `bell` rings. False when there are
 /// none left.
 pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
@@ -957,16 +1053,22 @@ pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) ->
     paths.retain({ p => !left.contains(p) })
     let diff_opt: Option<langserve.Diff> = .None
     if !paths.is_empty() && s.t.conf.diff_base != "" {
-        let base_ref = s.t.conf.diff_base.clone()
-        match adapters.against(s.t.ws.root, base_ref) {
-            .Ok(g) => {
-                s.last_bad_diff_base = ""
-                let noise = s.t.conf.noise
-                let ask = langserve.DiffAsk { hints: noise is .All, full: false, reach: false, breaks: noise.includes_breaks(), fails: noise.includes_fails(), unused: noise.includes_dead(), steps: 1, dead: s.t.conf.dead.clone() }
-                diff_opt = .Some(s.t.ws.diff(g.base, g.moved, ask))
-            }
-            .Err(err) => {
-                s.warn_bad_diff_base(base_ref, err)
+        if s.cached_diff() is .Some(cached) {
+            diff_opt = .Some(cached)
+        } else {
+            let base_ref = s.t.conf.diff_base.clone()
+            match adapters.against(s.t.ws.root, base_ref) {
+                .Ok(g) => {
+                    s.last_bad_diff_base = ""
+                    let noise = s.t.conf.noise
+                    let ask = langserve.DiffAsk { hints: noise is .All, full: false, reach: false, breaks: noise.includes_breaks(), fails: noise.includes_fails(), unused: noise.includes_dead(), steps: 1, dead: s.t.conf.dead.clone() }
+                    let d = s.t.ws.diff(g.base, g.moved, ask)
+                    s.store_diff_cache(d.clone())
+                    diff_opt = .Some(d)
+                }
+                .Err(err) => {
+                    s.warn_bad_diff_base(base_ref, err)
+                }
             }
         }
     }
@@ -1097,6 +1199,7 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
             let idx = langserve.LineIndex.build(src)
             s.t.ws.put_bytes(path, move src, (jnum(p, "textDocument.version") ?? 0).to_i64())
             s.line_indices.insert(path.clone(), move idx)
+            s.invalidate_diff_cache()
             s.top(path)
             let _ = s.dirty.insert(path)
             // An edit here can make or mend an error in another open file.
@@ -1104,11 +1207,13 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
         }
         "textDocument/didClose" => {
             if !s.close_doc_state(path) { return }
+            s.invalidate_diff_cache()
             s.t.ws.refresh(path)
             if s.t.conf.background { s.queue.push(path) }
             s.affected()
         }
         "textDocument/didSave" => {
+            s.invalidate_diff_cache()
             if is_watched_manifest_name(langserve.base_of(path)) {
                 s.reload_project_config()
             }
@@ -1117,8 +1222,18 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
         }
         "workspace/didChangeConfiguration" => {
             s.apply_config(p)
+            if s.needs_rescan {
+                s.needs_rescan = false
+                s.t.ws.rescan()
+                s.index_extra_roots()
+                if s.mode is .Auto && has_build_manifest(s.t.ws.manifests) && !(s.build_refresh is .Refreshing) {
+                    s.begin_build_refresh()
+                }
+                s.refresh_all_diagnostics()
+            }
         }
         "workspace/didChangeWatchedFiles" => {
+            s.invalidate_diff_cache()
             let builds = false
             let indexed_paths: Vec<str> = []
             for fi in s.t.ws.w.x.files {
@@ -1199,6 +1314,8 @@ fn Server.reload_project_config(mut s: Server) needs { std.sys.Process, std.sys.
     s.build_gen += 1
     let _ = s.t.ws.sync()
     s.t.ws.rescan()
+    s.index_extra_roots()
+    s.invalidate_diff_cache()
     if s.mode is .Build || s.mode is .Auto || s.mode is .Redundant { s.want_build = true }
     s.refresh_all_diagnostics()
 }
@@ -1234,6 +1351,7 @@ pub fn parse_lsp_mode_setting(ms: str) -> Option<(Option<langserve.Mode>, Option
 
 /// Applies a `workspace/didChangeConfiguration` payload purely to `Server` state.
 pub fn Server.apply_config(mut s: Server, p: std.json.Value) {
+    let prev_mode = s.mode
     let k = jstr(p, "settings.langserve.hints.errors")
     s.take_hints(if k == "" { jstr(p, "settings.hints.errors") } else { k })
     s.take_hint_bools(jget(p, "settings.hints"))
@@ -1300,7 +1418,32 @@ pub fn Server.apply_config(mut s: Server, p: std.json.Value) {
         s.t.ws.comprehensive = b
         refresh_diags = true
     }
-    if refresh_diags { s.refresh_all_diagnostics() }
+    if refresh_diags {
+        s.invalidate_diff_cache()
+        if prev_mode is .Index && !(s.mode is .Index) {
+            s.needs_rescan = true
+            if s.mode is .Auto && has_build_manifest(s.t.ws.manifests) {
+                s.begin_build_refresh()
+            }
+        }
+        s.refresh_all_diagnostics()
+        if s.t.ws.mode is .Index {
+            let cleared: Set<str> = Set.new()
+            for o in s.open.items_view() {
+                if !cleared.contains(o) {
+                    let _ = cleared.insert(o.clone())
+                    s.notify("textDocument/publishDiagnostics", "{\"uri\":${std.json.encode(s.uri_out(o))},\"diagnostics\":[]}")
+                }
+            }
+            for p in s.shown.items_view() {
+                if !cleared.contains(p) {
+                    let _ = cleared.insert(p.clone())
+                    s.notify("textDocument/publishDiagnostics", "{\"uri\":${std.json.encode(s.uri_out(p))},\"diagnostics\":[]}")
+                }
+            }
+            s.shown.clear()
+        }
+    }
     s.renew_hints()
 }
 
@@ -1398,13 +1541,18 @@ pub fn Server.idle(mut s: Server, bell: Option<view langserve.Bell> = .None) nee
     s.dirty.clear()
     if s.t.conf.diff_base != "" {
         let base_ref = s.t.conf.diff_base.clone()
+        let noise = s.t.conf.noise
+        if s.cached_diff() is .Some(d) {
+            for p in paths { s.publish(p, diff_diags_for_file(d, p, noise, s.t.ws.text(p) ?? [])) }
+            return
+        }
         match adapters.against(s.t.ws.root, base_ref) {
             .Ok(g) => {
                 s.last_bad_diff_base = ""
                 s.progress_begin("langserve/diff", "Checking diff against $base_ref")
-                let noise = s.t.conf.noise
                 let ask = langserve.DiffAsk { hints: noise is .All, full: false, reach: false, breaks: noise.includes_breaks(), fails: noise.includes_fails(), unused: noise.includes_dead(), steps: 1, dead: s.t.conf.dead.clone() }
                 let d = s.t.ws.diff(g.base, g.moved, ask)
+                s.store_diff_cache(d.clone())
                 for p in paths { s.publish(p, diff_diags_for_file(d, p, noise, s.t.ws.text(p) ?? [])) }
                 s.progress_end("langserve/diff", "Diff check complete")
                 return
@@ -1430,6 +1578,7 @@ pub fn Server.idle(mut s: Server, bell: Option<view langserve.Bell> = .None) nee
 pub fn Server.absorb(mut s: Server, move outs: Vec<adapters.Outcome>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     if outs.is_empty() { return }
     s.t.absorb(move outs)
+    s.invalidate_diff_cache()
     for o in s.open.items_view() { s.dirty.insert(o.clone()) }
     s.requeue()
 }
@@ -1631,19 +1780,7 @@ fn Server.rename(mut s: Server, id: std.json.Value, p: std.json.Value) needs { s
     let sym_opt = s.t.ws.symbol_at(w.0, w.1)
     if sym_opt is .Some(sym_ref) && !can_rename_target(s.t.ws.w, sym_ref) { s.refuse(id, -32602, "cannot rename library symbol"); return }
     let lang = if s.t.ws.w.x.find(w.0) is .Some(fid) { s.t.ws.w.x.files[fid.to_u64()].file.lang } else { langserve.Lang.Go }
-    let existing_in_scope: Vec<str> = []
-    if sym_opt is .Some(sym_ref) && sym_ref.file.to_u64() < s.t.ws.w.x.files.len() {
-        let ef = s.t.ws.w.x.files[sym_ref.file.to_u64()].file
-        if sym_ref.sym.to_u64() < ef.syms.len() {
-            let target_parent = ef.syms[sym_ref.sym.to_u64()].parent
-            for i in 0..ef.syms.len() {
-                if i.to_u32() != sym_ref.sym && ef.syms[i].parent == target_parent {
-                    let nm = ef.sym_name(i.to_u32())
-                    if nm != "" { existing_in_scope.push(nm) }
-                }
-            }
-        }
-    }
+    let existing_in_scope: Vec<str> = if sym_opt is .Some(sym_ref) { collect_rename_scope_names(s.t.ws.w, sym_ref) } else { [] }
     if validate_rename_name(lang, to, existing_in_scope) is .Some(msg) { s.refuse(id, -32602, msg); return }
     // What is generated would have to be made anew.
     if s.t.ws.symbol_at(w.0, w.1) is .Some(r) && s.t.ws.settle({ q => q.pb_root(r) }) is .Some(p) {
@@ -1744,14 +1881,14 @@ fn Server.inlay(mut s: Server, id: std.json.Value, p: std.json.Value) needs { st
     let f = s.t.ws.w.x.find(path) ?? { s.reply(id, "[]"); return }
     let src = s.t.ws.text(path) ?? []
     let ls = Lines.new(src)
-    let a = ls.offset(src, jnum(p, "range.start.line") ?? 0, 0, s.utf8)
-    let b = ls.offset(src, (jnum(p, "range.end.line") ?? 0) + 1, 0, s.utf8)
+    let a = ls.offset(src, jnum(p, "range.start.line") ?? 0, jnum(p, "range.start.character") ?? 0, s.utf8)
+    let b = ls.offset(src, jnum(p, "range.end.line") ?? 0, jnum(p, "range.end.character") ?? 0, s.utf8)
     let o = "["
     if want_err {
         let rs: Vec<langserve.Ref> = []
         for i in 0..s.t.ws.w.x.files[f.to_u64()].file.syms.len() {
             let y = s.t.ws.w.x.files[f.to_u64()].file.syms[i]
-            if langserve.is_callable(y.kind) && y.at >= a && y.at < b && y.end > y.head && rs.len() < 100 { rs.push(langserve.Ref { file: f, sym: i.to_u32() }) }
+            if langserve.is_callable(y.kind) && y.at >= a && (b <= a || y.at < b) && y.end > y.head && rs.len() < 100 { rs.push(langserve.Ref { file: f, sym: i.to_u32() }) }
         }
         let names = provide { langserve.Never } { s.t.ws.settle({ q => q.undeclared(rs) }) }
         for i in 0..rs.len() {
@@ -1759,12 +1896,14 @@ fn Server.inlay(mut s: Server, id: std.json.Value, p: std.json.Value) needs { st
             let y = s.t.ws.w.x.sym(rs[i])
             let at = y.head.to_u64()
             while at > 0 && at <= src.len() && (src[at - 1] == ' ' || src[at - 1] == '{' || src[at - 1] == '\n' || src[at - 1] == ':') { at -= 1 }
+            if b > a && (at.to_u32() < a || at.to_u32() >= b) { continue }
             let q = ls.point(src, at.to_u32(), s.utf8)
             if o.len() > 1 { o.push(",") }
             o.push("{\"position\":{\"line\":${q.0},\"character\":${q.1}},\"label\":${std.json.encode(names[i])},\"paddingLeft\":true}")
         }
         if s.t.conf.error_hints is .Calls {
             for c in provide { langserve.Never } { s.t.ws.settle({ q => q.call_fails(f, a, b) }) } {
+                if b > a && (c.end < a || c.end >= b) { continue }
                 let q = ls.point(src, c.end, s.utf8)
                 if o.len() > 1 { o.push(",") }
                 o.push("{\"position\":{\"line\":${q.0},\"character\":${q.1}},\"label\":${std.json.encode(c.label)},\"tooltip\":${std.json.encode(c.detail)},\"paddingLeft\":true}")
@@ -1773,6 +1912,7 @@ fn Server.inlay(mut s: Server, id: std.json.Value, p: std.json.Value) needs { st
     }
     if want.any() {
         for h in s.t.ws.inlay_hints(f, a, b, want) {
+            if b > a && (h.at < a || h.at >= b) { continue }
             let q = ls.point(src, h.at, s.utf8)
             if o.len() > 1 { o.push(",") }
             let kind: u8 = if h.kind == langserve.HINT_PARAM { 2 } else { 1 }
@@ -1814,7 +1954,7 @@ pub fn take_frames(mut b: Vec<u8>, mut out: Vec<str>) -> bool {
     true
 }
 
-priv fn run_test_worker_loop(test_jobs_ch: std.sync.Channel<TestJob>, test_done_ch: std.sync.Channel<TestDone>, ch: std.sync.Channel<adapters.News>, cancels: TestCancelRegistry) needs { std.sys.Process, std.sys.Clock } {
+priv fn run_test_worker_loop(test_jobs_ch: std.sync.Channel<TestJob>, test_done_ch: std.sync.Channel<TestDone>, ch: std.sync.Channel<adapters.News>, cancels: TestCancelRegistry) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     loop {
         let r = try test_jobs_ch.recv()
         if move r is .Ok(job) {
@@ -1833,7 +1973,7 @@ priv fn run_test_worker_loop(test_jobs_ch: std.sync.Channel<TestJob>, test_done_
     }
 }
 
-pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", noise: str = "", diff_base: str = "") -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", noise: str = "", diff_base: str = "", fixed_mode: bool = false) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let ch: std.sync.Channel<adapters.News> = std.sync.Channel.new(0)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let test_jobs_ch: std.sync.Channel<TestJob> = std.sync.Channel.new(0)
@@ -1885,6 +2025,7 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
         let test_worker_3 = fork { provide { std.sys.Env.Fixed(vars.clone()) } { run_test_worker_loop(test_jobs_ch, test_done_ch, ch, cancels) } }
         let test_worker_4 = fork { provide { std.sys.Env.Fixed(vars.clone()) } { run_test_worker_loop(test_jobs_ch, test_done_ch, ch, cancels) } }
         let s = Server.new(root, mode)
+        s.fixed_mode = fixed_mode
         s.program = program
         s.perf = perf.clone()
         s.noise_cli = noise.clone()
@@ -1908,7 +2049,12 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                         "Failed"
                     }
                     s.progress_end(test_progress_token(done.id_key), end_msg)
-                    s.out.push(format_test_reply(done))
+                    if !done.cancelled && done.is_debug {
+                        let body = format_debug_test_result_json(done.ok, "run", done.tool_name, done.command, done.summary, done.output)
+                        s.out.push("{\"jsonrpc\":\"2.0\",\"id\":${done.id.encode()},\"result\":$body}")
+                    } else {
+                        s.out.push(format_test_reply(done))
+                    }
                     flush(mut s)
                 } else { break }
             }
@@ -1960,6 +2106,39 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                             if !s.test_jobs.is_empty() {
                                 let tjobs = std.mem.replace<Vec<TestJob>>(mut s.test_jobs, [])
                                 for tj in move tjobs { let _ = test_jobs_ch.send(tj) }
+                            }
+                            if !s.debug_jobs.is_empty() {
+                                let djobs = std.mem.replace<Vec<InteractiveDebugJob>>(mut s.debug_jobs, [])
+                                for dj in move djobs {
+                                    if dj.use_interactive {
+                                        if try_run_interactive_debug_test(
+                                            dj.lang,
+                                            dj.full_path,
+                                            dj.test_name,
+                                            dj.cwd,
+                                            dj.venv_python,
+                                            dj.breakpoints,
+                                            dj.stop_on_entry,
+                                            dj.conf,
+                                        ) is .Some(res) {
+                                            s.progress_end(test_progress_token(dj.id_key), if res.ok { "Passed" } else { "Failed" })
+                                            let body = format_debug_test_result_json(res.ok, res.mode, res.tool, res.command, res.summary, res.output)
+                                            s.out.push("{\"jsonrpc\":\"2.0\",\"id\":${dj.id.encode()},\"result\":$body}")
+                                            flush(mut s)
+                                            continue
+                                        }
+                                    }
+                                    let _ = test_jobs_ch.send(TestJob {
+                                        id: dj.id,
+                                        id_key: dj.id_key,
+                                        title: dj.title,
+                                        argv: dj.fallback_plan.argv,
+                                        cwd: dj.cwd,
+                                        is_debug: true,
+                                        tool_name: dj.fallback_plan.tool,
+                                        summary: dj.fallback_plan.summary,
+                                    })
+                                }
                             }
                             flush(mut s)
                             // `initialize` is answered before the workspace is read.
