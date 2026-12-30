@@ -618,6 +618,12 @@ pub struct Facts {
     processor_path: Vec<str> = []
     javac_opts: Vec<str> = []
     ap_dirs: Vec<(str, str)> = []
+    java_home: str = ""
+    java_ver: u64 = 0
+    boot_jars: Vec<str> = []
+    goroot: str = ""
+    py_runtime: str = ""
+    rust_sysroot: str = ""
 }
 pub fn Facts.new(dir: str, exec_root: str) -> Facts { Facts { dir: dir.clone(), exec_root: exec_root.clone(), seen: Set.new(), crates: Map.new(), own: Set.new() } }
 
@@ -726,6 +732,7 @@ pub fn Facts.read(mut f: Facts, text: str) {
             }
         }
         for p in texts(v, "processor_classpath") { let j = f.path(p); if !f.processor_path.contains(j) { f.processor_path.push(j) } }
+        for p in texts(v, "boot") { let j = f.path(p); if j != "" && !f.boot_jars.contains(j) { f.boot_jars.push(j) } }
         let label = langserve.json_text(v, "label")
         if label == "" { continue }
         f.targets += 1
@@ -751,6 +758,10 @@ fn Facts.java(mut f: Facts, v: std.json.Value, mine: bool) {
     let has_ap_field = j.get_view("ap_enabled") is .Some(_)
     let ap_enabled = if has_ap_field { truth(j, "ap_enabled") } else { texts(j, "generated").len() > 0 }
     for opt in texts(j, "javac_opts") { if opt != "" && !f.javac_opts.contains(opt) { f.javac_opts.push(opt.clone()) } }
+    let jh = langserve.json_text(j, "java_home")
+    if jh != "" && f.java_home == "" { f.java_home = f.path(jh) }
+    let jv = std.text.parse_u64(langserve.json_text(j, "java_version")) ?? 0
+    if jv > f.java_ver { f.java_ver = jv }
     for d in texts(j, "ap_sources") { let pd = f.path(d); if pd != "" { f.ap_dirs.push((label.clone(), pd)) } }
     let has_gen_src = false
     let srcs: Vec<(str, bool)> = []
@@ -770,6 +781,8 @@ fn Facts.java(mut f: Facts, v: std.json.Value, mine: bool) {
 
 fn Facts.go(mut f: Facts, v: std.json.Value) {
     let g = child(v, "go")
+    let sdk = langserve.json_text(g, "sdk")
+    if sdk != "" && f.goroot == "" { f.goroot = f.path(sdk) }
     let name = langserve.json_text(g, "importpath")
     let at = ""
     let srcs: Vec<str> = []
@@ -794,7 +807,10 @@ fn Facts.python(mut f: Facts, v: std.json.Value, label: str) {
             if !srcs.contains(full) { srcs.push(full) }
         }
     }
-    for i in texts(child(v, "python"), "imports") {
+    let py = child(v, "python")
+    let rt = langserve.json_text(py, "runtime")
+    if rt != "" && f.py_runtime == "" { f.py_runtime = f.path(rt) }
+    for i in texts(py, "imports") {
         // Import paths start with the repository, as runfiles do.
         let e = std.text.find(i, "/") ?? i.len()
         let repo = i[0..e].clone()
@@ -808,6 +824,8 @@ fn Facts.python(mut f: Facts, v: std.json.Value, label: str) {
 
 fn Facts.rust(mut f: Facts, v: std.json.Value) {
     let r = child(v, "rust")
+    let sr = langserve.json_text(r, "sysroot")
+    if sr != "" && f.rust_sysroot == "" { f.rust_sysroot = f.path(sr) }
     if langserve.json_text(r, "root") == "" { return }
     let root = f.path(langserve.json_text(r, "root"))
     // A test crate shares its root with the library it tests.
@@ -886,6 +904,27 @@ pub fn Facts.outcome(f: Facts, move status: langserve.Status) -> Outcome needs {
         let full = if b.starts_with("header_") { "$d/processed_${b[7..]}" } else { "$d/${b.replace("-hjar.jar", ".jar").replace("-ijar.jar", ".jar")}" }
         if !have.contains_str(full) { o.classpath.push(j.clone()) }
     }
+    if f.java_home != "" {
+        if std.sys.Fs.exists("${f.java_home}/jmods/java.base.jmod") ?? false {
+            o.java_home = f.java_home.clone()
+            o.java_image = false
+        } else if std.sys.Fs.exists("${f.java_home}/lib/modules") ?? false {
+            o.java_home = f.java_home.clone()
+            o.java_image = true
+        }
+        if o.java_home != "" {
+            let rel_ver = if (try std.sys.Fs.read_text("${o.java_home}/release")).ok() is .Some(s) { langserve.jdk_release_version(s) } else { 0 }
+            o.jdk_ver = if rel_ver > 0 { rel_ver } else { f.java_ver }
+        }
+    }
+    if o.java_home == "" {
+        for bj in f.boot_jars {
+            if (std.sys.Fs.exists(bj) ?? false) && !o.classpath.contains(bj) { o.classpath.push(bj.clone()) }
+        }
+    }
+    if f.goroot != "" && (std.sys.Fs.exists(f.goroot) ?? false) { o.goroot = f.goroot.clone() }
+    if f.py_runtime != "" { o.py_runtime = f.py_runtime.clone() }
+    if f.rust_sysroot != "" { o.rust_sysroot = f.rust_sysroot.clone() }
     o
 }
 fn is_interface(j: str) -> bool { j.ends_with("-hjar.jar") || j.ends_with("-ijar.jar") || langserve.base_of(j).starts_with("header_") }
@@ -1153,8 +1192,15 @@ fn one_workspace(dir: str, ask: Ask, bconf: BazelConf, step: |Outcome|) -> Outco
 /// Counts `BUILD` / `BUILD.bazel` manifests under `dir` and resolves adaptive Bazel targets
 /// (plus an optional actionable notice for large monorepos > 500 BUILD files).
 pub fn bazel_adaptive_scope(dir: str, manifests: Vec<str>, bconf: BazelConf) -> (Vec<str>, Option<str>) {
+    bazel_adaptive_scope_active(dir, manifests, [], bconf)
+}
+
+/// Like [[bazel_adaptive_scope]], prioritizing the Bazel packages that contain `active_files`
+/// before falling back to the first packages in `manifests`.
+pub fn bazel_adaptive_scope_active(dir: str, manifests: Vec<str>, active_files: Vec<str>, bconf: BazelConf) -> (Vec<str>, Option<str>) {
     let build_count: u64 = 0
-    let active_pkgs: Vec<str> = []
+    let build_dirs: Set<str> = Set.new()
+    let fallback_pkgs: Vec<str> = []
     let norm_dir = langserve.normal(dir)
     for m in manifests {
         let b = langserve.base_of(m)
@@ -1162,11 +1208,32 @@ pub fn bazel_adaptive_scope(dir: str, manifests: Vec<str>, bconf: BazelConf) -> 
         let nm = langserve.normal(m)
         if !langserve.under(nm, norm_dir) { continue }
         build_count += 1
-        if active_pkgs.len() < 16 {
-            let d = langserve.dir_of(nm)
+        let d = langserve.dir_of(nm)
+        build_dirs.insert(d.clone())
+        if fallback_pkgs.len() < 16 {
             let rel = if d == norm_dir { "" } else if d.starts_with("$norm_dir/") { d[norm_dir.len() + 1..].clone() } else { "" }
-            if rel != "" && !active_pkgs.contains(rel) { active_pkgs.push(rel) }
+            if rel != "" && !fallback_pkgs.contains(rel) { fallback_pkgs.push(rel) }
         }
+    }
+    let active_pkgs: Vec<str> = []
+    for af in active_files {
+        let naf = langserve.normal(af)
+        if !langserve.under(naf, norm_dir) { continue }
+        let cur = langserve.dir_of(naf)
+        while langserve.under(cur, norm_dir) && cur.len() >= norm_dir.len() {
+            if build_dirs.contains(cur) {
+                let rel = if cur == norm_dir { "" } else if cur.starts_with("$norm_dir/") { cur[norm_dir.len() + 1..].clone() } else { "" }
+                if rel != "" && !active_pkgs.contains(rel) { active_pkgs.push(rel) }
+                break
+            }
+            if cur == norm_dir { break }
+            let up = langserve.dir_of(cur)
+            if up == cur { break }
+            cur = up
+        }
+    }
+    if active_pkgs.len() == 0 {
+        for p in fallback_pkgs { active_pkgs.push(p.clone()) }
     }
     adaptive_bazel_targets(build_count, active_pkgs, bconf.targets)
 }
@@ -1175,7 +1242,7 @@ pub fn bazel_adaptive_scope(dir: str, manifests: Vec<str>, bconf: BazelConf) -> 
 fn aspect_build(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, bconf: BazelConf, step: |Outcome|) -> (Outcome, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let build_files = std.sys.Env.var_non_empty("LANGSERVE_BAZEL_BUILD_FILES") is .Some(_)
     let groups = if ask.diagnose { "default,langserve_facts,langserve_java_deps,langserve_files" } else if build_files { "langserve_facts,langserve_java_deps,langserve_files" } else { "langserve_facts,langserve_java_deps" }
-    let (targets, notice) = bazel_adaptive_scope(dir, ask.manifests, bconf)
+    let (targets, notice) = bazel_adaptive_scope_active(dir, ask.manifests, ask.active_files, bconf)
     let (o, bad, _) = aspect_run(dir, ask, p, t, mods, all, groups, targets, bconf.extra_aspects, step)
     if notice is .Some(n) {
         o.status.detail = if o.status.detail == "" { n } else { "${o.status.detail}; $n" }
