@@ -1,0 +1,254 @@
+/// Pure, cacheable tests for bugs #88-#97 (PyO3 FFI, Protobuf Go/Java/Rust, Starlark, Python test discovery).
+namespace langserve
+
+test "proto_star_ffi_88_97/bug88_pyo3_rename_no_unrelated_py" {
+    let w = World.new()
+    w.root = "/r"
+    w.closed = true
+    let rs_src = "#[pyclass]\nstruct C { n: i64 }\n\n#[pymethods]\nimpl C {\n    fn add(&mut self, x: i64) { self.n += x; }\n}\n\n#[pyfunction]\nfn sub(a: i64, b: i64) -> i64 { a - b }\n"
+    let app_py = "from myext import C, sub\nc = C()\nc.add(1)\ns = set()\ns.add(1)\ny = sub(3, 1)\n"
+    let other_py = "s = set()\ns.add(2)\ndef sub(x):\n    return x\nz = sub(1)\n"
+    ffi_put(mut w, "/r/src/lib.rs", rs_src)
+    ffi_put(mut w, "/r/app.py", app_py)
+    ffi_put(mut w, "/r/other.py", other_py)
+
+    let rf = w.x.find("/r/src/lib.rs") ?? NONE
+    let af = w.x.find("/r/app.py") ?? NONE
+
+    provide { Never } {
+        let q = Q.new(w)
+        // Renaming C::add must rename lib.rs:add and app.py c.add, NOT s.add in app.py or other.py.
+        let ren_m = q.ffi_rename(rf, ffi_pos(rs_src, "add(&mut"), "push")
+        let got_m = match ren_m { .Edits(es) => ffi_edits_str(es), _ => "" }
+        assert got_m == "app.py:push lib.rs:push"
+
+        // Definition on s.add(1) must NOT jump to Rust C::add.
+        let def_s_add = ffi_places(w, q.definition(af, ffi_pos(app_py, "s.add") + 2))
+        assert !def_s_add.contains("lib.rs:add")
+
+        // Definition on c.add(1) MUST jump to Rust C::add.
+        let def_c_add = ffi_places(w, q.definition(af, ffi_pos(app_py, "c.add") + 2))
+        assert def_c_add == "lib.rs:add"
+
+        // Renaming #[pyfunction] fn sub must rename lib.rs and app.py (import + call), NOT other.py.
+        let ren_f = q.ffi_rename(rf, ffi_pos(rs_src, "sub(a"), "minus")
+        let got_f = match ren_f { .Edits(es) => ffi_edits_str(es), _ => "" }
+        assert got_f == "app.py:minus app.py:minus lib.rs:minus"
+    }
+}
+
+test "proto_star_ffi_88_97/bug89_proto_go_enum_and_grpc_full_method" {
+    let text = proto_text(r#"syntax = "proto3";
+package acme.v1;
+option go_package = "example.com/m/acme";
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_OK = 1;
+  STATUS_ERR = 2;
+  STATUS_NEG = -1;
+}
+message Req {}
+message Resp {}
+service Api {
+  rpc Ping(Req) returns (Resp);
+  rpc Pong(Req) returns (Resp);
+}
+"#, { q, id => q.pb_go_write(id) })
+    assert proto_lacks(text, [
+        "Status_STATUS_UNSPECIFIED Status = 0",
+        "Status_STATUS_OK Status = 1",
+        "Status_STATUS_ERR Status = 2",
+        "Status_STATUS_NEG Status = -1",
+        "const Api_Ping_FullMethodName = \"/acme.v1.Api/Ping\"",
+        "const Api_Pong_FullMethodName = \"/acme.v1.Api/Pong\"",
+    ]) == ""
+}
+
+/// 100% Pure in-memory Starlark checker (never reaches `spec_run` / `MemFs` / `Env`).
+priv fn star_pure_diags(files: [(str, str)], raw: [(str, str)] = []) -> Vec<str> { provide { Never } {
+    let root = "/w/p"
+    let w = World.new()
+    w.root = root.clone()
+    w.closed = true
+    w.perf = .Balanced
+    w.proj.mods.push(Module { lang: .Starlark, name: "", dir: root.clone() })
+    for r in raw {
+        w.raw_files.insert("$root/${r.0}", std.bytes.of_str(r.1))
+    }
+    for f in files {
+        let path = "$root/${f.0}"
+        let bytes = std.bytes.of_str(f.1)
+        let parsed = parse_star_only(bytes.view_of(), false)
+        let _ = w.x.put(path, move parsed, false, .Some(move bytes), 0, 0)
+    }
+    let q = Q.new(w)
+    let out: Vec<str> = []
+    for f in files {
+        let path = "$root/${f.0}"
+        let fid = q.w.x.find(path) ?? continue
+        q.near = path.clone()
+        let d = star_direct_doc(fid, f.1)
+        let ds: Vec<Diag> = []
+        q.check_imports(d, mut ds)
+        q.check_star(d, mut ds)
+        q.check_types(d, mut ds)
+        for diag in ds {
+            if diag.sev <= D_WARN { out.push("${f.0}: ${diag.msg}") }
+        }
+    }
+    out.sort()
+    out
+} }
+
+test "proto_star_ffi_88_97/bug90_star_subpkg_bzl_load_enclosing_pkg" {
+    // pkg/sub/defs.bzl has no BUILD in pkg/sub, so load(":defs.bzl", ...) resolves to pkg/defs.bzl (NOT itself!).
+    let ok = star_pure_diags([
+        ("pkg/BUILD", "load(\":sub/defs.bzl\", \"Y\")\n"),
+        ("pkg/defs.bzl", "X = 1\n"),
+        ("pkg/sub/defs.bzl", "load(\":defs.bzl\", \"X\")\nY = X\n"),
+    ])
+    assert ok.is_empty()
+
+    // Near twin: a real cycle in the same package is still caught.
+    let cyc = star_pure_diags([
+        ("pkg/BUILD", "load(\":a.bzl\", \"A\")\n"),
+        ("pkg/a.bzl", "load(\":b.bzl\", \"B\")\nA = B\n"),
+        ("pkg/b.bzl", "load(\":a.bzl\", \"A\")\nB = A\n"),
+    ])
+    assert cyc.any({ m => m.contains("cycle in .bzl files") })
+}
+
+test "proto_star_ffi_88_97/bug91_proto_java_proto2_no_unrecognized" {
+    let p2 = proto_text("syntax = \"proto2\";\npackage p;\noption java_multiple_files = true;\nenum Color { RED = 0; BLUE = 1; }\n", { q, id =>
+        let out = ""
+        for m in q.pb_java_write(id) { if m.0 == "Color" { out = m.1.clone() } }
+        out
+    })
+    assert !p2.contains("UNRECOGNIZED")
+    assert proto_lacks(p2, ["RED(0),", "BLUE(0);"]) == ""
+
+    // Near twin: proto3 enum MUST still include UNRECOGNIZED(-1);
+    let p3 = proto_text("syntax = \"proto3\";\npackage p;\noption java_multiple_files = true;\nenum Color { RED = 0; BLUE = 1; }\n", { q, id =>
+        let out = ""
+        for m in q.pb_java_write(id) { if m.0 == "Color" { out = m.1.clone() } }
+        out
+    })
+    assert p3.contains("UNRECOGNIZED(-1);")
+
+    // Editions with CLOSED enum_type must NOT include UNRECOGNIZED.
+    let ed_closed = proto_text("edition = \"2023\";\npackage p;\noption java_multiple_files = true;\noption features.enum_type = CLOSED;\nenum Color { RED = 0; BLUE = 1; }\n", { q, id =>
+        let out = ""
+        for m in q.pb_java_write(id) { if m.0 == "Color" { out = m.1.clone() } }
+        out
+    })
+    assert !ed_closed.contains("UNRECOGNIZED")
+}
+
+test "proto_star_ffi_88_97/bug92_proto_rust_proto2_required_msg" {
+    let text = proto_text("syntax = \"proto2\";\npackage p;\nmessage Inner { required int32 x = 1; }\nmessage Outer {\n  required Inner req_msg = 1;\n  optional Inner opt_msg = 2;\n  required int32 req_num = 3;\n  optional int32 opt_num = 4;\n}\n", { q, _id => q.pb_rust_write("/w/p/src/lib.rs", "p") })
+    assert proto_lacks(text, [
+        "pub req_msg: Inner,",
+        "pub opt_msg: ::core::option::Option<Inner>,",
+        "pub req_num: i32,",
+        "pub opt_num: ::core::option::Option<i32>,",
+    ]) == ""
+}
+
+test "proto_star_ffi_88_97/bug93_proto_go_editions_field_presence" {
+    // Edition 2023 defaults to EXPLICIT (*T), overridden per-field to IMPLICIT (T).
+    let ed1 = proto_text("edition = \"2023\";\noption go_package = \"example.com/m/p\";\nmessage M {\n  int32 def_exp = 1;\n  int32 fld_imp = 2 [features.field_presence = IMPLICIT];\n}\n", { q, id => q.pb_go_write(id) })
+    assert proto_lacks(ed1, [
+        "DefExp *int32",
+        "FldImp int32",
+    ]) == ""
+
+    // Edition 2023 with file-level IMPLICIT, overridden per-field to EXPLICIT (*T).
+    let ed2 = proto_text("edition = \"2023\";\noption go_package = \"example.com/m/p\";\noption features.field_presence = IMPLICIT;\nmessage M {\n  int32 def_imp = 1;\n  int32 fld_exp = 2 [features.field_presence = EXPLICIT];\n}\n", { q, id => q.pb_go_write(id) })
+    assert proto_lacks(ed2, [
+        "DefImp int32",
+        "FldExp *int32",
+    ]) == ""
+}
+
+test "proto_star_ffi_88_97/bug94_star_config_setting_default_public" {
+    let ds = star_pure_diags([
+        ("cfg/BUILD", "config_setting(name = \"opt\", values = {\"compilation_mode\": \"opt\"})\nconfig_setting(name = \"priv\", values = {\"compilation_mode\": \"dbg\"}, visibility = [\"//visibility:private\"])\n"),
+        ("app/BUILD", "filegroup(name = \"ok\", srcs = [\"//cfg:opt\"])\nfilegroup(name = \"bad\", srcs = [\"//cfg:priv\"])\n"),
+    ])
+    assert ds.len() == 1
+    assert ds[0].contains("not visible")
+    assert ds[0].contains("//cfg:priv")
+}
+
+test "proto_star_ffi_88_97/bug95_tests_discover_py_unittest_camel" {
+    let src = r#"import unittest
+
+class MyCase(unittest.TestCase):
+    def testAdd(self):
+        pass
+    def test1(self):
+        pass
+    def test_snake(self):
+        pass
+    def testing(self):
+        pass
+    def test(self):
+        pass
+
+class TestCalc:
+    def testMul(self):
+        pass
+
+class Helper:
+    def testAdd(self):
+        pass
+
+def testTop():
+    pass
+"#
+    let b = std.bytes.of_str(src)
+    let f = parse_py_only(b.view_of(), false)
+    let got = td_fmt(discover_tests(f, b.view_of()))
+    assert got == "Suite:MyCase@L3 Test:MyCase::testAdd@L4 Test:MyCase::test1@L6 Test:MyCase::test_snake@L8 Suite:TestCalc@L15 Test:TestCalc::testMul@L16"
+}
+
+test "proto_star_ffi_88_97/bug96_star_genrule_bazelrc_define" {
+    provide { Never } {
+        let root = "/w/p"
+        let w = World.new()
+        w.root = root.clone()
+        w.closed = true
+        w.proj.mods.push(Module { lang: .Starlark, name: "", dir: root.clone() })
+        w.raw_files.insert("$root/.bazelrc", std.bytes.of_str("build --define=FOO=bar\ncommon --define BAR=baz\n"))
+        let build_src = "genrule(name = \"ok\", outs = [\"a.txt\"], cmd = \"echo $(FOO) $(BAR) > $@\")\ngenrule(name = \"bad\", outs = [\"b.txt\"], cmd = \"echo $(NOPE) > $@\")\n"
+        let bytes = std.bytes.of_str(build_src)
+        let parsed = parse_star_only(bytes.view_of(), false)
+        let fid = w.x.put("$root/BUILD", move parsed, false, .Some(move bytes), 0, 0)
+        let q = Q.new(w)
+        let d = star_direct_doc(fid, build_src)
+        let ds: Vec<Diag> = []
+        q.check_star(d, mut ds)
+        q.check_types(d, mut ds)
+        let msgs: Vec<str> = []
+        for diag in ds {
+            if diag.sev <= D_WARN { msgs.push(diag.msg.clone()) }
+        }
+        assert msgs.len() == 1
+        assert msgs[0].contains("$(NOPE) not defined")
+    }
+}
+
+test "proto_star_ffi_88_97/bug97_proto_java_forbidden_names" {
+    let text = proto_text("syntax = \"proto3\";\npackage p;\noption java_multiple_files = true;\nmessage M {\n  bool initialized = 1;\n  string default_instance_for_type = 2;\n  string parser_for_type = 3;\n  string class = 4;\n}\n", { q, id =>
+        let out = ""
+        for m in q.pb_java_write(id) { if m.0 == "M" { out = m.1.clone() } }
+        out
+    })
+    assert proto_lacks(text, [
+        "boolean getInitialized();",
+        "java.lang.String getDefaultInstanceForType_();",
+        "java.lang.String getParserForType_();",
+        "java.lang.String getClass_();",
+    ]) == ""
+    assert !text.contains("getInitialized_(")
+}
