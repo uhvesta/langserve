@@ -1,0 +1,845 @@
+/// Compiler-grade Java 8–25 frontend over `langserve`.
+///
+/// Exposes `langserve`'s parser, `JTree` AST, JLS semantic checker (`java_check`, `java_over`,
+/// `java_flow`, `java_throw`, `java_cover`, `java_decl`, Lombok), type/descriptor resolution,
+/// and `Jar`/`.jmod` reader for downstream Java compilers such as `redeye`.
+namespace java_frontend
+
+pub const SEV_ERROR: u8 = 1
+pub const SEV_WARN: u8 = 2
+pub const SEV_INFO: u8 = 3
+
+pub const TYPE_CLASS: u8 = 1
+pub const TYPE_INTERFACE: u8 = 2
+pub const TYPE_ENUM: u8 = 3
+pub const TYPE_RECORD: u8 = 4
+pub const TYPE_ANNOTATION: u8 = 5
+
+/// A single Java compilation unit in memory.
+pub struct JavaUnit {
+    pub path: str
+    pub source: str
+}
+
+/// A structured compiler diagnostic with 1-based line and column positions.
+pub struct JavaDiag {
+    pub path: str
+    pub line: u32
+    pub col: u32
+    pub end_line: u32
+    pub end_col: u32
+    pub severity: u8
+    pub message: str
+}
+
+/// Full parsed representation of a Java unit: `JTree` AST, token stream, line index, and symbols.
+pub struct JavaParsedFile {
+    pub path: str
+    pub source: str
+    pub pkg: str
+    pub tree: langserve.JTree
+    pub toks: Vec<langserve.Tok>
+    pub lines: langserve.LineIndex
+    pub file: langserve.File
+}
+
+/// Extracts the UTF-8 source text of token `idx` in `pf`.
+pub fn JavaParsedFile.tok_text(pf: JavaParsedFile, idx: u64) -> str {
+    if idx >= pf.toks.len() { return "" }
+    let t = pf.toks[idx]
+    let a = t.at.to_u64()
+    let b = t.end.to_u64()
+    if a >= b || b > pf.source.len() { return "" }
+    pf.source[a..b].clone()
+}
+
+/// Summary of a field declared on a Java type, including its resolved JVM descriptor.
+pub struct JavaFieldDecl {
+    pub name: str
+    pub type_name: str
+    pub descriptor: str
+    pub modifiers: u16
+    pub is_static: bool
+    pub is_final: bool
+    pub is_public: bool
+    pub is_private: bool
+    pub is_protected: bool
+}
+
+/// Summary of a method or constructor declared on a Java type, including its resolved JVM descriptor.
+pub struct JavaMethodDecl {
+    pub name: str
+    pub return_type: str
+    pub params_text: str
+    pub tparams: str
+    pub descriptor: str
+    pub modifiers: u16
+    pub is_ctor: bool
+    pub is_static: bool
+    pub is_abstract: bool
+    pub is_final: bool
+    pub is_public: bool
+    pub is_private: bool
+    pub is_protected: bool
+    pub is_default: bool
+}
+
+/// Summary of a top-level or nested Java class, interface, enum, record, or annotation.
+pub struct JavaTypeDecl {
+    pub path: str
+    pub pkg: str
+    pub name: str
+    pub qualified_name: str
+    pub kind: u8
+    pub modifiers: u16
+    pub tparams: str
+    pub superclass: str
+    pub interfaces: Vec<str>
+    pub permits: Vec<str>
+    pub fields: Vec<JavaFieldDecl>
+    pub methods: Vec<JavaMethodDecl>
+    pub is_nested: bool
+    pub enclosing: str
+}
+
+/// Thin wrapper over `langserve.Jar` (tail-only `read_exact_at` ZIP / `.jmod` reader).
+pub struct JarReader {
+    pub inner: langserve.Jar
+}
+
+/// Opens a `.jar` or `.jmod` archive from disk.
+pub fn JarReader.open(path: str) -> Option<JarReader> needs { std.sys.Fs } {
+    if move langserve.Jar.open(path) is .Some(j) { .Some(JarReader { inner: j }) } else { .None }
+}
+
+/// Path of the opened archive.
+pub fn JarReader.path(r: JarReader) -> str { r.inner.path.clone() }
+
+/// Number of top-level `.class` entries in the archive.
+pub fn JarReader.top_class_count(r: JarReader) -> u64 { r.inner.tops.len() }
+
+/// Returns `(class_path, rendered_java_source)` for top-level directory slot `at`.
+pub fn JarReader.source(r: JarReader, at: u32) -> (str, str) needs { std.sys.Fs } { r.inner.source(at) }
+
+/// Reads raw `.class` bytes for internal class name `name` (e.g. `"java/lang/Object"`).
+pub fn JarReader.bytes(r: JarReader, name: str) -> Vec<u8> needs { std.sys.Fs } { r.inner.bytes(name) }
+
+/// A self-contained Java compilation session backed by an in-memory `langserve.Workspace`.
+pub struct JavaSession {
+    pub ws: langserve.Workspace
+    pub units: Vec<JavaUnit>
+    pub release: u32
+}
+
+/// Constructs a 100% pure in-memory `JavaSession` from Java compilation units.
+/// Includes core `java.lang`, `java.io`, and `java.util` stubs so JLS checking works with no disk I/O.
+pub fn JavaSession.from_memory(units: Vec<JavaUnit>, release: u32 = 21u32) -> JavaSession {
+    let ws = langserve.Workspace.new()
+    ws.w.closed = true
+    ws.w.proj.java_home = "/jdk"
+    ws.w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    ws.w.proj.jdk_ver = 25
+    ws.w.proj.java_ver = release.to_u64()
+    load_core_jdk_stubs(mut ws)
+    let stored: Vec<JavaUnit> = Vec.with_capacity(units.len())
+    for u in units {
+        let _ = ws.put(u.path.clone(), u.source.clone())
+        stored.push(JavaUnit { path: u.path.clone(), source: u.source.clone() })
+    }
+    JavaSession { ws, units: stored, release }
+}
+
+/// Constructs a `JavaSession` from in-memory Java units plus `.jar` / `.jmod` classpath entries.
+/// Demand-loads referenced classpath classes into memory so subsequent `check_all` calls remain pure.
+pub fn JavaSession.from_memory_with_jars(units: Vec<JavaUnit>, jar_paths: Vec<str>, release: u32 = 21u32) -> JavaSession needs { std.sys.Fs } {
+    let ws = langserve.Workspace.new()
+    ws.w.proj.java_home = "/jdk"
+    ws.w.proj.sure = 1u16 << langserve.Lang.Java.id()
+    ws.w.proj.jdk_ver = 25
+    ws.w.proj.java_ver = release.to_u64()
+    for p in jar_paths {
+        let j = langserve.Jar.open(p)
+        ws.add_jar(move j)
+    }
+    ws.w.jars_known = true
+    let obj_key = langserve.class_key(langserve.hash(b"java.lang"), langserve.hash(b"Object"))
+    if !ws.w.jar_classes.contains(obj_key) {
+        load_core_jdk_stubs(mut ws)
+    }
+    let stored: Vec<JavaUnit> = Vec.with_capacity(units.len())
+    for u in units {
+        let _ = ws.put(u.path.clone(), u.source.clone())
+        stored.push(JavaUnit { path: u.path.clone(), source: u.source.clone() })
+    }
+    // Pre-settle all referenced jar classes into ws.w.x so check_all stays 100% pure.
+    ws.w.closed = false
+    for u in stored {
+        if ws.w.x.find(u.path) is .Some(fid) {
+            let _ = ws.settle({ q =>
+                provide { langserve.Never } {
+                    let d = langserve.Doc.open(fid, .Java, std.bytes.of_str(u.source))
+                    let _ = q.check(d)
+                }
+            })
+        }
+    }
+    ws.w.closed = true
+    JavaSession { ws, units: stored, release }
+}
+
+/// Runs `langserve`'s full JLS semantic checker across all units in the session.
+pub fn JavaSession.check_all(mut s: JavaSession) -> Vec<JavaDiag> {
+    let out: Vec<JavaDiag> = []
+    provide { langserve.Never } {
+        let q = langserve.Q.new(s.ws.w)
+        q.comprehensive = s.ws.comprehensive
+        for u in s.units {
+            let fid = s.ws.w.x.find(u.path) ?? continue
+            let src_bytes = std.bytes.of_str(u.source)
+            let line_idx = langserve.LineIndex.build(src_bytes.view_of())
+            let doc = langserve.Doc.open(fid, .Java, src_bytes.clone())
+            let diags = q.check(doc)
+            for dg in diags {
+                let (l0, c0) = line_idx.offset_to_line_col(src_bytes.view_of(), dg.at)
+                let end_off = if dg.end >= dg.at { dg.end } else { dg.at }
+                let (l1, c1) = line_idx.offset_to_line_col(src_bytes.view_of(), end_off)
+                let sev = if dg.sev == langserve.D_ERROR { SEV_ERROR }
+                    else if dg.sev == langserve.D_WARN { SEV_WARN }
+                    else { SEV_INFO }
+                out.push(JavaDiag {
+                    path: u.path.clone(),
+                    line: l0 + 1,
+                    col: c0 + 1,
+                    end_line: l1 + 1,
+                    end_col: c1 + 1,
+                    severity: sev,
+                    message: dg.msg.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` if `check_all` reports at least one `SEV_ERROR` diagnostic.
+pub fn JavaSession.has_errors(mut s: JavaSession) -> bool {
+    let ds = s.check_all()
+    for d in ds {
+        if d.severity == SEV_ERROR { return true }
+    }
+    false
+}
+
+/// Parses unit `unit_idx` into its full `JTree` AST, token stream, line index, and symbol table.
+pub fn JavaSession.parse_tree(s: JavaSession, unit_idx: u64) -> Option<JavaParsedFile> {
+    if unit_idx >= s.units.len() { return .None }
+    let u = s.units[unit_idx]
+    let fid = s.ws.w.x.find(u.path) ?? 0u32
+    let src_bytes = std.bytes.of_str(u.source)
+    let lines = langserve.LineIndex.build(src_bytes.view_of())
+    let doc = langserve.Doc.open(fid, .Java, move src_bytes)
+    let tree = langserve.java_tree(doc.toks.view_of())
+    let pkg = doc.f.str_of(doc.f.pkg)
+    .Some(JavaParsedFile {
+        path: u.path.clone(),
+        source: u.source.clone(),
+        pkg,
+        tree,
+        toks: doc.toks,
+        lines,
+        file: doc.f,
+    })
+}
+
+/// Lists every top-level and nested class, interface, enum, record, and annotation across all
+/// units, with resolved supertypes, fields, methods, and JVM descriptors.
+pub fn JavaSession.types_summary(s: JavaSession) -> Vec<JavaTypeDecl> {
+    let out: Vec<JavaTypeDecl> = []
+    provide { langserve.Never } {
+        let q = langserve.Q.new(s.ws.w)
+        for u in s.units {
+            let fid = s.ws.w.x.find(u.path) ?? continue
+            let f = s.ws.w.x.files[fid.to_u64()].file
+            let pkg = f.str_of(f.pkg)
+            let nsyms = f.syms.len()
+            for si in 0..nsyms {
+                let sym = f.syms[si]
+                if sym.kind != langserve.K_CLASS && sym.kind != langserve.K_INTERFACE && sym.kind != langserve.K_ENUM {
+                    continue
+                }
+                let r = langserve.Ref { file: fid, sym: si.to_u32() }
+                let name = f.str_of(sym.name)
+                let is_ann = sym.kind == langserve.K_INTERFACE && f.str_of(sym.ty) == "java.lang.annotation.Annotation"
+                let kind = if is_ann { TYPE_ANNOTATION }
+                    else if sym.flags & langserve.S_RECORD != 0 { TYPE_RECORD }
+                    else if sym.kind == langserve.K_ENUM { TYPE_ENUM }
+                    else if sym.kind == langserve.K_INTERFACE { TYPE_INTERFACE }
+                    else { TYPE_CLASS }
+                let is_nested = sym.parent != langserve.NONE
+                let enclosing = if is_nested { qualified_type_name(s.ws.w.x, langserve.Ref { file: fid, sym: sym.parent }) } else { "" }
+                let qualified_name = qualified_type_name(s.ws.w.x, r)
+                let tparams = f.str_of(sym.tparams)
+
+                let superclass = ""
+                let interfaces: Vec<str> = []
+                let (bases, _) = q.java_written(r)
+                for b in bases {
+                    if b.k == langserve.TY_INST || b.k == langserve.TY_TYPE {
+                        let bsym = s.ws.w.x.sym(b.r)
+                        let bq = qualified_type_name(s.ws.w.x, b.r)
+                        if bsym.kind == langserve.K_INTERFACE {
+                            interfaces.push(bq)
+                        } else if superclass == "" {
+                            superclass = bq
+                        }
+                    } else if b.known() {
+                        let bshow = q.java_show(b)
+                        if superclass == "" && kind == TYPE_CLASS { superclass = bshow }
+                        else { interfaces.push(bshow) }
+                    }
+                }
+                if superclass == "" {
+                    if kind == TYPE_RECORD { superclass = "java.lang.Record" }
+                    else if kind == TYPE_ENUM { superclass = "java.lang.Enum" }
+                    else if kind == TYPE_CLASS && qualified_name != "java.lang.Object" { superclass = "java.lang.Object" }
+                }
+
+                let permits: Vec<str> = []
+                if sym.flags & langserve.S_SEALED != 0 && sym.params.len > 0 {
+                    let raw_p = f.str_of(sym.params)
+                    for part in std.text.split(raw_p, ",") {
+                        let trimmed = part.trim().clone()
+                        if trimmed != "" { permits.push(trimmed) }
+                    }
+                }
+
+                let fields: Vec<JavaFieldDecl> = []
+                let methods: Vec<JavaMethodDecl> = []
+                for mi in 0..nsyms {
+                    let m = f.syms[mi]
+                    if m.parent != si.to_u32() { continue }
+                    let mr = langserve.Ref { file: fid, sym: mi.to_u32() }
+                    let mname = f.str_of(m.name)
+                    if m.kind == langserve.K_FIELD {
+                        let fty = q.java_sig(mr)
+                        let type_name = if fty.known() { q.java_show(fty) } else { f.str_of(m.ty) }
+                        let desc = jvm_desc(mut q, fty)
+                        fields.push(JavaFieldDecl {
+                            name: mname,
+                            type_name,
+                            descriptor: desc,
+                            modifiers: m.flags,
+                            is_static: m.flags & langserve.S_STATIC != 0,
+                            is_final: m.flags & langserve.S_FINAL != 0,
+                            is_public: m.flags & langserve.S_PUBLIC != 0 || kind == TYPE_INTERFACE,
+                            is_private: m.flags & langserve.S_PRIVATE != 0,
+                            is_protected: m.flags & langserve.S_PROTECTED != 0,
+                        })
+                    } else if m.kind == langserve.K_METHOD || m.kind == langserve.K_CTOR {
+                        let is_ctor = m.kind == langserve.K_CTOR
+                        let rty = if is_ctor { langserve.Ty.builtin("void") } else { q.java_sig(mr) }
+                        let return_type = if is_ctor { "void" } else if rty.known() { q.java_show(rty) } else { f.str_of(m.ty) }
+                        let ptys = q.java_params_of(mr)
+                        let pdesc = ""
+                        for pt in ptys { pdesc.push(jvm_desc(mut q, pt)) }
+                        let rdesc = if is_ctor { "V" } else { jvm_desc(mut q, rty) }
+                        let desc = "($pdesc)$rdesc"
+                        methods.push(JavaMethodDecl {
+                            name: if is_ctor { "<init>" } else { mname },
+                            return_type,
+                            params_text: f.str_of(m.params),
+                            tparams: f.str_of(m.tparams),
+                            descriptor: desc,
+                            modifiers: m.flags,
+                            is_ctor,
+                            is_static: m.flags & langserve.S_STATIC != 0,
+                            is_abstract: m.flags & langserve.S_ABSTRACT != 0 || (kind == TYPE_INTERFACE && m.flags & langserve.S_BODY == 0 && m.flags & langserve.S_STATIC == 0),
+                            is_final: m.flags & langserve.S_FINAL != 0,
+                            is_public: m.flags & langserve.S_PUBLIC != 0 || kind == TYPE_INTERFACE,
+                            is_private: m.flags & langserve.S_PRIVATE != 0,
+                            is_protected: m.flags & langserve.S_PROTECTED != 0,
+                            is_default: kind == TYPE_INTERFACE && m.flags & langserve.S_BODY != 0 && m.flags & langserve.S_STATIC == 0 && m.flags & langserve.S_PRIVATE == 0,
+                        })
+                    }
+                }
+
+                out.push(JavaTypeDecl {
+                    path: u.path.clone(),
+                    pkg: pkg.clone(),
+                    name,
+                    qualified_name,
+                    kind,
+                    modifiers: sym.flags,
+                    tparams,
+                    superclass,
+                    interfaces,
+                    permits,
+                    fields,
+                    methods,
+                    is_nested,
+                    enclosing,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn qualified_type_name(x: langserve.Index, r: langserve.Ref) -> str {
+    let f = x.files[r.file.to_u64()].file
+    let pkg = f.str_of(f.pkg)
+    let parts: Vec<str> = []
+    let cur = r.sym
+    let guard: u32 = 0
+    while cur != langserve.NONE && cur.to_u64() < f.syms.len() && guard < 16 {
+        let s = f.syms[cur.to_u64()]
+        parts.push(f.str_of(s.name))
+        cur = s.parent
+        guard += 1
+    }
+    let chain = ""
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if chain != "" { chain.push(".") }
+        chain.push(parts[i])
+    }
+    if pkg != "" { "$pkg.$chain" } else { chain }
+}
+
+priv fn jvm_binary_name(x: langserve.Index, r: langserve.Ref) -> str {
+    let f = x.files[r.file.to_u64()].file
+    let pkg = f.str_of(f.pkg).replace(".", "/")
+    let parts: Vec<str> = []
+    let cur = r.sym
+    let guard: u32 = 0
+    while cur != langserve.NONE && cur.to_u64() < f.syms.len() && guard < 16 {
+        let s = f.syms[cur.to_u64()]
+        parts.push(f.str_of(s.name))
+        cur = s.parent
+        guard += 1
+    }
+    let chain = ""
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if chain != "" { chain.push("$") }
+        chain.push(parts[i])
+    }
+    if pkg != "" { "$pkg/$chain" } else { chain }
+}
+
+priv fn jvm_desc(mut q: langserve.Q, t0: langserve.Ty) -> str needs { langserve.Stop } {
+    if !t0.known() { return "Ljava/lang/Object;" }
+    let t = q.java_erased(t0)
+    if t.k == langserve.TY_BUILTIN {
+        if t.name == "int" { return "I" }
+        if t.name == "long" { return "J" }
+        if t.name == "boolean" { return "Z" }
+        if t.name == "byte" { return "B" }
+        if t.name == "char" { return "C" }
+        if t.name == "short" { return "S" }
+        if t.name == "float" { return "F" }
+        if t.name == "double" { return "D" }
+        if t.name == "void" { return "V" }
+        if t.name == "array" && t.args.len() == 1 {
+            let elem = jvm_desc(mut q, t.args[0])
+            return "[$elem"
+        }
+        return "Ljava/lang/Object;"
+    }
+    if t.k == langserve.TY_INST || t.k == langserve.TY_TYPE {
+        if t.r.file == langserve.NONE { return "Ljava/lang/Object;" }
+        let bin = jvm_binary_name(q.w.x, t.r)
+        return "L$bin;"
+    }
+    "Ljava/lang/Object;"
+}
+
+/// Core JDK stubs loaded into pure in-memory sessions when no JDK `.jmod`/`.jar` is provided.
+priv fn load_core_jdk_stubs(mut ws: langserve.Workspace) {
+    let stubs: Vec<(str, str)> = [
+        ("java/lang/Object.java", r#"package java.lang;
+public class Object {
+    public Object() {}
+    public final Class<?> getClass() { return null; }
+    public int hashCode() { return 0; }
+    public boolean equals(Object obj) { return false; }
+    protected Object clone() throws CloneNotSupportedException { return null; }
+    public String toString() { return ""; }
+    public final void notify() {}
+    public final void notifyAll() {}
+    public final void wait() throws InterruptedException {}
+}
+"#),
+        ("java/lang/String.java", r#"package java.lang;
+import java.io.Serializable;
+public final class String implements Serializable, Comparable<String>, CharSequence {
+    public String() {}
+    public String(String original) {}
+    public int length() { return 0; }
+    public boolean isEmpty() { return false; }
+    public char charAt(int index) { return '\0'; }
+    public boolean equals(Object anObject) { return false; }
+    public int compareTo(String anotherString) { return 0; }
+    public String substring(int beginIndex) { return ""; }
+    public String substring(int beginIndex, int endIndex) { return ""; }
+    public CharSequence subSequence(int beginIndex, int endIndex) { return ""; }
+    public String concat(String str) { return ""; }
+    public String toLowerCase() { return ""; }
+    public String toUpperCase() { return ""; }
+    public String trim() { return ""; }
+    public boolean startsWith(String prefix) { return false; }
+    public boolean endsWith(String suffix) { return false; }
+    public boolean contains(CharSequence s) { return false; }
+    public static String valueOf(Object obj) { return ""; }
+    public static String valueOf(int i) { return ""; }
+    public static String valueOf(long l) { return ""; }
+    public static String valueOf(boolean b) { return ""; }
+    public static String format(String fmt, Object... args) { return ""; }
+}
+"#),
+        ("java/lang/CharSequence.java", r#"package java.lang;
+public interface CharSequence {
+    int length();
+    char charAt(int index);
+    CharSequence subSequence(int start, int end);
+    String toString();
+}
+"#),
+        ("java/lang/Comparable.java", r#"package java.lang;
+public interface Comparable<T> {
+    int compareTo(T o);
+}
+"#),
+        ("java/lang/Iterable.java", r#"package java.lang;
+import java.util.Iterator;
+public interface Iterable<T> {
+    Iterator<T> iterator();
+}
+"#),
+        ("java/lang/AutoCloseable.java", r#"package java.lang;
+public interface AutoCloseable {
+    void close() throws Exception;
+}
+"#),
+        ("java/lang/Class.java", r#"package java.lang;
+public final class Class<T> {
+    public String getName() { return ""; }
+    public String getSimpleName() { return ""; }
+}
+"#),
+        ("java/lang/Record.java", r#"package java.lang;
+public abstract class Record {
+    protected Record() {}
+    public abstract boolean equals(Object obj);
+    public abstract int hashCode();
+    public abstract String toString();
+}
+"#),
+        ("java/lang/Enum.java", r#"package java.lang;
+import java.io.Serializable;
+public abstract class Enum<E extends Enum<E>> implements Comparable<E>, Serializable {
+    protected Enum(String name, int ordinal) {}
+    public final String name() { return ""; }
+    public final int ordinal() { return 0; }
+    public final int compareTo(E o) { return 0; }
+}
+"#),
+        ("java/lang/Number.java", r#"package java.lang;
+import java.io.Serializable;
+public abstract class Number implements Serializable {
+    public abstract int intValue();
+    public abstract long longValue();
+    public abstract float floatValue();
+    public abstract double doubleValue();
+    public byte byteValue() { return 0; }
+    public short shortValue() { return 0; }
+}
+"#),
+        ("java/lang/Integer.java", r#"package java.lang;
+public final class Integer extends Number implements Comparable<Integer> {
+    public static final int MIN_VALUE = -2147483648;
+    public static final int MAX_VALUE = 2147483647;
+    public int intValue() { return 0; }
+    public long longValue() { return 0L; }
+    public float floatValue() { return 0.0f; }
+    public double doubleValue() { return 0.0; }
+    public int compareTo(Integer o) { return 0; }
+    public static Integer valueOf(int i) { return null; }
+    public static int parseInt(String s) { return 0; }
+}
+"#),
+        ("java/lang/Long.java", r#"package java.lang;
+public final class Long extends Number implements Comparable<Long> {
+    public int intValue() { return 0; }
+    public long longValue() { return 0L; }
+    public float floatValue() { return 0.0f; }
+    public double doubleValue() { return 0.0; }
+    public int compareTo(Long o) { return 0; }
+    public static Long valueOf(long l) { return null; }
+}
+"#),
+        ("java/lang/Double.java", r#"package java.lang;
+public final class Double extends Number implements Comparable<Double> {
+    public int intValue() { return 0; }
+    public long longValue() { return 0L; }
+    public float floatValue() { return 0.0f; }
+    public double doubleValue() { return 0.0; }
+    public int compareTo(Double o) { return 0; }
+    public static Double valueOf(double d) { return null; }
+}
+"#),
+        ("java/lang/Float.java", r#"package java.lang;
+public final class Float extends Number implements Comparable<Float> {
+    public int intValue() { return 0; }
+    public long longValue() { return 0L; }
+    public float floatValue() { return 0.0f; }
+    public double doubleValue() { return 0.0; }
+    public int compareTo(Float o) { return 0; }
+    public static Float valueOf(float f) { return null; }
+}
+"#),
+        ("java/lang/Short.java", r#"package java.lang;
+public final class Short extends Number implements Comparable<Short> {
+    public int intValue() { return 0; }
+    public long longValue() { return 0L; }
+    public float floatValue() { return 0.0f; }
+    public double doubleValue() { return 0.0; }
+    public int compareTo(Short o) { return 0; }
+    public static Short valueOf(short s) { return null; }
+}
+"#),
+        ("java/lang/Byte.java", r#"package java.lang;
+public final class Byte extends Number implements Comparable<Byte> {
+    public int intValue() { return 0; }
+    public long longValue() { return 0L; }
+    public float floatValue() { return 0.0f; }
+    public double doubleValue() { return 0.0; }
+    public int compareTo(Byte o) { return 0; }
+    public static Byte valueOf(byte b) { return null; }
+}
+"#),
+        ("java/lang/Character.java", r#"package java.lang;
+import java.io.Serializable;
+public final class Character implements Serializable, Comparable<Character> {
+    public char charValue() { return '\0'; }
+    public int compareTo(Character o) { return 0; }
+    public static Character valueOf(char c) { return null; }
+}
+"#),
+        ("java/lang/Boolean.java", r#"package java.lang;
+import java.io.Serializable;
+public final class Boolean implements Serializable, Comparable<Boolean> {
+    public static final Boolean TRUE = null;
+    public static final Boolean FALSE = null;
+    public boolean booleanValue() { return false; }
+    public int compareTo(Boolean o) { return 0; }
+    public static Boolean valueOf(boolean b) { return null; }
+}
+"#),
+        ("java/lang/Throwable.java", r#"package java.lang;
+import java.io.Serializable;
+public class Throwable implements Serializable {
+    public Throwable() {}
+    public Throwable(String message) {}
+    public Throwable(String message, Throwable cause) {}
+    public String getMessage() { return ""; }
+}
+"#),
+        ("java/lang/Exception.java", r#"package java.lang;
+public class Exception extends Throwable {
+    public Exception() {}
+    public Exception(String message) {}
+    public Exception(String message, Throwable cause) {}
+}
+"#),
+        ("java/lang/RuntimeException.java", r#"package java.lang;
+public class RuntimeException extends Exception {
+    public RuntimeException() {}
+    public RuntimeException(String message) {}
+    public RuntimeException(String message, Throwable cause) {}
+}
+"#),
+        ("java/lang/Error.java", r#"package java.lang;
+public class Error extends Throwable {
+    public Error() {}
+    public Error(String message) {}
+}
+"#),
+        ("java/lang/InterruptedException.java", r#"package java.lang;
+public class InterruptedException extends Exception {
+    public InterruptedException() {}
+    public InterruptedException(String s) {}
+}
+"#),
+        ("java/lang/CloneNotSupportedException.java", r#"package java.lang;
+public class CloneNotSupportedException extends Exception {
+    public CloneNotSupportedException() {}
+}
+"#),
+        ("java/lang/IllegalArgumentException.java", r#"package java.lang;
+public class IllegalArgumentException extends RuntimeException {
+    public IllegalArgumentException() {}
+    public IllegalArgumentException(String s) {}
+}
+"#),
+        ("java/lang/IllegalStateException.java", r#"package java.lang;
+public class IllegalStateException extends RuntimeException {
+    public IllegalStateException() {}
+    public IllegalStateException(String s) {}
+}
+"#),
+        ("java/lang/NullPointerException.java", r#"package java.lang;
+public class NullPointerException extends RuntimeException {
+    public NullPointerException() {}
+    public NullPointerException(String s) {}
+}
+"#),
+        ("java/lang/Override.java", r#"package java.lang;
+public @interface Override {}
+"#),
+        ("java/lang/Deprecated.java", r#"package java.lang;
+public @interface Deprecated {}
+"#),
+        ("java/lang/SuppressWarnings.java", r#"package java.lang;
+public @interface SuppressWarnings { String[] value(); }
+"#),
+        ("java/lang/FunctionalInterface.java", r#"package java.lang;
+public @interface FunctionalInterface {}
+"#),
+        ("java/lang/System.java", r#"package java.lang;
+import java.io.PrintStream;
+public final class System {
+    public static final PrintStream out = null;
+    public static final PrintStream err = null;
+}
+"#),
+        ("java/io/PrintStream.java", r#"package java.io;
+public class PrintStream {
+    public void println() {}
+    public void println(String x) {}
+    public void println(Object x) {}
+    public void println(int x) {}
+    public void println(long x) {}
+    public void println(double x) {}
+    public void println(boolean x) {}
+    public void print(String x) {}
+}
+"#),
+        ("java/io/Serializable.java", r#"package java.io;
+public interface Serializable {}
+"#),
+        ("java/io/IOException.java", r#"package java.io;
+public class IOException extends Exception {
+    public IOException() {}
+    public IOException(String message) {}
+}
+"#),
+        ("java/util/Iterator.java", r#"package java.util;
+public interface Iterator<E> {
+    boolean hasNext();
+    E next();
+}
+"#),
+        ("java/util/Collection.java", r#"package java.util;
+public interface Collection<E> extends Iterable<E> {
+    int size();
+    boolean isEmpty();
+    boolean add(E e);
+    boolean contains(Object o);
+}
+"#),
+        ("java/util/List.java", r#"package java.util;
+public interface List<E> extends Collection<E> {
+    E get(int index);
+    E set(int index, E element);
+    static <E> List<E> of() { return null; }
+    static <E> List<E> of(E e1) { return null; }
+    static <E> List<E> of(E e1, E e2) { return null; }
+    static <E> List<E> of(E e1, E e2, E e3) { return null; }
+}
+"#),
+        ("java/util/ArrayList.java", r#"package java.util;
+public class ArrayList<E> implements List<E> {
+    public ArrayList() {}
+    public int size() { return 0; }
+    public boolean isEmpty() { return false; }
+    public boolean add(E e) { return true; }
+    public boolean contains(Object o) { return false; }
+    public E get(int index) { return null; }
+    public E set(int index, E element) { return null; }
+    public Iterator<E> iterator() { return null; }
+}
+"#),
+        ("java/util/Set.java", r#"package java.util;
+public interface Set<E> extends Collection<E> {}
+"#),
+        ("java/util/Map.java", r#"package java.util;
+public interface Map<K, V> {
+    V get(Object key);
+    V put(K key, V value);
+    int size();
+    boolean isEmpty();
+    boolean containsKey(Object key);
+}
+"#),
+        ("java/util/HashMap.java", r#"package java.util;
+public class HashMap<K, V> implements Map<K, V> {
+    public HashMap() {}
+    public V get(Object key) { return null; }
+    public V put(K key, V value) { return null; }
+    public int size() { return 0; }
+    public boolean isEmpty() { return false; }
+    public boolean containsKey(Object key) { return false; }
+}
+"#),
+        ("java/util/Optional.java", r#"package java.util;
+public final class Optional<T> {
+    public static <T> Optional<T> empty() { return null; }
+    public static <T> Optional<T> of(T value) { return null; }
+    public boolean isPresent() { return false; }
+    public T get() { return null; }
+    public T orElse(T other) { return other; }
+}
+"#),
+        ("java/util/function/Function.java", r#"package java.util.function;
+@FunctionalInterface
+public interface Function<T, R> {
+    R apply(T t);
+}
+"#),
+        ("java/util/function/Predicate.java", r#"package java.util.function;
+@FunctionalInterface
+public interface Predicate<T> {
+    boolean test(T t);
+}
+"#),
+        ("java/util/function/Consumer.java", r#"package java.util.function;
+@FunctionalInterface
+public interface Consumer<T> {
+    void accept(T t);
+}
+"#),
+        ("java/util/function/Supplier.java", r#"package java.util.function;
+@FunctionalInterface
+public interface Supplier<T> {
+    T get();
+}
+"#),
+        ("java/util/function/BiFunction.java", r#"package java.util.function;
+@FunctionalInterface
+public interface BiFunction<T, U, R> {
+    R apply(T t, U u);
+}
+"#),
+    ]
+    let sc = langserve.Scratch.new()
+    for s in stubs {
+        let path = "/jdk/src/${s.0}"
+        if ws.w.x.find(path) is .Some(_) { continue }
+        let bytes = std.bytes.of_str(s.1)
+        let f = langserve.parse(.Java, bytes.view_of(), false, mut sc)
+        let _ = ws.w.x.put(path, move f, true, .Some(bytes), 0, 0)
+    }
+}
