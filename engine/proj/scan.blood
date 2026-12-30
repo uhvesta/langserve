@@ -195,13 +195,13 @@ fn scan_go(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs, s
         if vendored { p.copies.push("$dir/vendor/") }
         // Its siblings in a workspace are there as they are.
         let (kin, moved) = go_kin(dir, root, manifests)
+        let subs = m.replaces.clone()
+        for s in moved { subs.push(s.clone()) }
         let miss: u64 = 0
         for r in m.needed {
             let path = r.0.clone()
             let ver = r.1.clone()
             let at = kin.lookup_str(r.0) ?? ""
-            let subs = m.replaces.clone()
-            for s in moved { subs.push(s.clone()) }
             let matched: Option<(str, str, str)> = .None
             let exact = false
             for s in subs {
@@ -216,10 +216,55 @@ fn scan_go(root: str, manifests: Vec<str>, mut p: Project) needs { std.sys.Fs, s
             if is_there(at) { if p.module(.Go, r.0) is .None { p.mods.push(Module { lang: .Go, name: r.0.clone(), dir: at.clone(), version: ver, external: !under(at, root) }) } }
             else if !vendored { miss += 1 }
         }
+        // Transitive modules recorded in `go.sum` that are not listed in `go.mod`.
+        if slurp("$dir/go.sum") is .Some(sum_text) {
+            let sum_vers = parse_go_sum_versions(sum_text)
+            for mod_path in sum_vers.keys_view() {
+                if mod_path == m.module || p.module(.Go, mod_path) is .Some(_) { continue }
+                let ver = sum_vers.lookup_str(mod_path) ?? continue
+                let path = mod_path.clone()
+                let at = kin.lookup_str(mod_path) ?? ""
+                let matched: Option<(str, str, str)> = .None
+                let exact = false
+                for s in subs {
+                    if s.0 == "$mod_path@$ver" { matched = .Some(s.clone()); exact = true }
+                    else if s.0 == mod_path && !exact { matched = .Some(s.clone()) }
+                }
+                if matched is .Some(s) {
+                    if s.1.starts_with(".") || s.1.starts_with("/") { at = if s.1.starts_with("/") { s.1.clone() } else { normal("$dir/${s.1}") } }
+                    else { path = s.1.clone(); ver = s.2.clone() }
+                }
+                if at == "" { at = "$cache/${go_escape(path)}@${go_escape(ver)}" }
+                if is_there(at) { p.mods.push(Module { lang: .Go, name: mod_path.clone(), dir: at.clone(), version: ver, external: !under(at, root) }) }
+            }
+        }
         if miss > 0 { all = false }
         p.status.push(Status { adapter: "go", dir, ok: miss == 0, detail: if miss == 0 { "${m.needed.len()} dependencies" } else { "$miss of ${m.needed.len()} dependencies are not downloaded (go mod download)" } })
     }
     if any && all && p.goroot != "" { p.sure |= 1u16 << Lang.Go.id() }
+}
+
+/// Extracts module -> version from a `go.sum` file (stripping `/go.mod` suffixes).
+/// When multiple versions of a module appear in `go.sum`, keeps the highest version.
+pub fn parse_go_sum_versions(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for raw in std.text.split(text, "\n") {
+        let l = raw.trim()
+        if l == "" || l.starts_with("//") { continue }
+        let w: Vec<str> = []
+        for t in std.text.split(l.replace("\t", " "), " ") { if t != "" { w.push(t.clone()) } }
+        if w.len() < 3 { continue }
+        let mod_path = w[0].clone()
+        let ver = w[1].clone()
+        if ver.ends_with("/go.mod") { ver = ver[0..ver.len() - 7].clone() }
+        if mod_path == "" || ver == "" { continue }
+        if out.lookup_str(mod_path) is .Some(prev) {
+            if cmp_version(prev, ver) == .Less { out.insert(mod_path, ver) }
+        } else {
+            out.insert(mod_path, ver)
+        }
+    }
+    out
 }
 
 /// Resolves `.` and `..` in a path.
@@ -298,6 +343,65 @@ fn near(spaces: Vec<(str, toml.Value)>, dir: str) -> Option<toml.Value> {
     let long: u64 = 0
     for s in spaces { if under(dir, s.0) && s.0.len() >= long { long = s.0.len(); best = .Some(s.1.clone()) } }
     best
+}
+
+/// Parses `[[package]]` entries from a `Cargo.lock` file into `crate name -> pinned version(s)`.
+pub fn parse_cargo_lock(text: str) -> Map<str, Vec<str>> {
+    let lk: Map<str, Vec<str>> = Map.new()
+    let in_pkg = false
+    let name = ""
+    let ver = ""
+    for raw in std.text.split(text, "\n") {
+        let l = raw.trim()
+        if l.starts_with("[") {
+            if in_pkg && name != "" && ver != "" {
+                let cur = lk.lookup_str(name) ?? []
+                if !cur.contains(ver) { lk.push_entry(name.clone(), ver.clone()) }
+            }
+            in_pkg = l == "[[package]]"
+            name = ""
+            ver = ""
+            continue
+        }
+        if !in_pkg { continue }
+        if l.starts_with("name = ") { name = in_quotes(l) }
+        else if l.starts_with("version = ") { ver = in_quotes(l) }
+    }
+    if in_pkg && name != "" && ver != "" {
+        let cur = lk.lookup_str(name) ?? []
+        if !cur.contains(ver) { lk.push_entry(name.clone(), ver.clone()) }
+    }
+    lk
+}
+
+/// Records registry-sourced versions (`"$name registry"`) and git commits from `Cargo.lock`.
+fn parse_cargo_lock_sources(text: str, mut lk: Map<str, Vec<str>>, mut commits: Map<str, Vec<(str, str)>>) {
+    let in_pkg = false
+    let name = ""
+    let ver = ""
+    let src = ""
+    for raw in std.text.split(text, "\n") {
+        let l = raw.trim()
+        if l.starts_with("[") {
+            if in_pkg && name != "" {
+                if src.starts_with("registry+") && ver != "" { lk.push_entry("$name registry", ver.clone()) }
+                else if src.starts_with("git+") { let w = std.text.split(src, "#"); if w.len() == 2 { commits.push_entry(name.clone(), (w[0].clone(), w[1].clone())) } }
+            }
+            in_pkg = l == "[[package]]"
+            name = ""
+            ver = ""
+            src = ""
+            continue
+        }
+        if !in_pkg { continue }
+        if l.starts_with("name = ") { name = in_quotes(l) }
+        else if l.starts_with("version = ") { ver = in_quotes(l) }
+        else if l.starts_with("source = ") { src = in_quotes(l) }
+    }
+    if in_pkg && name != "" {
+        if src.starts_with("registry+") && ver != "" { lk.push_entry("$name registry", ver.clone()) }
+        else if src.starts_with("git+") { let w = std.text.split(src, "#"); if w.len() == 2 { commits.push_entry(name.clone(), (w[0].clone(), w[1].clone())) } }
+    }
 }
 
 /// The index in `locks` of the nearest lock file above (or at) `dir`.
@@ -496,15 +600,8 @@ pub fn rust_crates(root: str, home: str, manifests: Vec<str>, files: view [(str,
         if v.get("workspace") is .Some(w) { spaces.push((dir_of(f), w.clone())) }
         docs.push((dir_of(f), v))
         if move CrateDisk.text(files, "${dir_of(f)}/Cargo.lock") is .Some(t) {
-            let lk: Map<str, Vec<str>> = Map.new()
-            let name = ""
-            let ver = ""
-            for l in std.text.split(t, "\n") {
-                if l.starts_with("name = ") { name = in_quotes(l) }
-                if l.starts_with("version = ") && name != "" { lk.push_entry(name.clone(), in_quotes(l)); ver = in_quotes(l) }
-                if l.starts_with("source = \"registry+") && name != "" { lk.push_entry("$name registry", ver.clone()) }
-                if l.starts_with("source = \"git+") { let w = std.text.split(in_quotes(l), "#"); if w.len() == 2 { commits.push_entry(name.clone(), (w[0].clone(), w[1].clone())) } }
-            }
+            let lk = parse_cargo_lock(t)
+            parse_cargo_lock_sources(t, mut lk, mut commits)
             locks.push((dir_of(f), move lk))
         }
     }
