@@ -94,8 +94,293 @@ pub fn py_local_venv_candidates() -> Vec<str> {
     [".venv", "venv", "env", ".env", "virtualenv", ".pixi/envs/default", "build/venv", "build/.venv", ".gradle/python", "build/python/venv"]
 }
 
+// ---- 2-Tier Cached Python Environment Manifest
+
+const PENV_MAGIC: u32 = 0x564e4550
+pub const PENV_VERSION: u32 = 1
+
+pub const PENV_KIND_FILE: u8 = 0
+pub const PENV_KIND_DIR: u8 = 1
+pub const PENV_KIND_SYMLINK: u8 = 2
+
+/// One tracked environment input for 2-tier `(mtime_ns, size)` + content-hash validation.
+pub struct PyEnvInput {
+    pub path: str
+    pub kind: u8
+    pub exists: bool
+    pub mtime_ns: i64
+    pub size: u64
+    pub content_hash: u64
+}
+
+/// Cached Python environment discovery result and its tracked inputs.
+pub struct PyEnvManifest {
+    pub root: str
+    pub found: bool
+    pub env_dir: str = ""
+    pub how: str = ""
+    pub version: str = ""
+    pub interp: str = ""
+    pub sites: Vec<str> = []
+    pub extra_pth_dirs: Vec<str> = []
+    pub pth_odd: bool = false
+    pub inputs: Vec<PyEnvInput> = []
+}
+
+pub enum PyEnvCheck {
+    Tier1Hit
+    Tier2Hit
+    Miss
+}
+
+pub fn py_env_content_hash(b: [u8]) -> u64 { std.hash.wyhash(b, 47) }
+
+pub fn py_env_key_hash(key: str) -> u64 { std.hash.wyhash(std.bytes.of_str(key), 47) }
+
+pub fn py_env_cache_dir() -> str needs { std.sys.Env } {
+    if env("LANGSERVE_NO_CACHE") != "" { return "" }
+    let root = cache_root()
+    if root == "" { "" } else { "$root/py_env/v$PENV_VERSION" }
+}
+
+pub fn py_env_cache_file(cache_dir: str, key: str) -> str {
+    "$cache_dir/${py_env_key_hash(key)}.penv"
+}
+
+/// Encodes a `PyEnvManifest` into the checksummed `PENV` binary format.
+pub fn encode_py_env_manifest(m: PyEnvManifest) -> Vec<u8> {
+    let b: Vec<u8> = []
+    w32(mut b, PENV_MAGIC)
+    w32(mut b, PENV_VERSION)
+    w64(mut b, SNAP_VERSION)
+    wstr(mut b, m.root)
+    w32(mut b, if m.found { 1u32 } else { 0u32 })
+    wstr(mut b, m.env_dir)
+    wstr(mut b, m.how)
+    wstr(mut b, m.version)
+    wstr(mut b, m.interp)
+    w32(mut b, m.sites.len().to_u32())
+    for s in m.sites { wstr(mut b, s) }
+    w32(mut b, m.extra_pth_dirs.len().to_u32())
+    for d in m.extra_pth_dirs { wstr(mut b, d) }
+    w32(mut b, if m.pth_odd { 1u32 } else { 0u32 })
+    w32(mut b, m.inputs.len().to_u32())
+    for inp in m.inputs {
+        wstr(mut b, inp.path)
+        w32(mut b, inp.kind.to_u32())
+        w32(mut b, if inp.exists { 1u32 } else { 0u32 })
+        w64(mut b, pos(inp.mtime_ns))
+        w64(mut b, inp.size)
+        w64(mut b, inp.content_hash)
+    }
+    let sum = std.hash.wyhash(b, 13)
+    w64(mut b, sum)
+    b
+}
+
+/// Decodes a `PENV` binary manifest, rejecting version mismatches, truncation, or checksum corruption.
+pub fn decode_py_env_manifest(b: [u8]) -> Option<PyEnvManifest> {
+    if b.len < 28 { return .None }
+    let body_end = b.len - 8
+    let sum_r = SnapRd { b, i: body_end, bad: false }
+    let want_sum = sum_r.u64()
+    if sum_r.bad || std.hash.wyhash(b[0..body_end], 13) != want_sum { return .None }
+    let r = SnapRd { b, i: 0, bad: false }
+    if r.u32() != PENV_MAGIC || r.u32() != PENV_VERSION || r.u64() != SNAP_VERSION { return .None }
+    let root = r.str()
+    let found = r.u32() != 0u32
+    let env_dir = r.str()
+    let how = r.str()
+    let version = r.str()
+    let interp = r.str()
+    let ns = r.count(4)
+    let sites: Vec<str> = Vec.with_capacity(ns)
+    for _i in 0..ns { sites.push(r.str()) }
+    let np = r.count(4)
+    let extra_pth_dirs: Vec<str> = Vec.with_capacity(np)
+    for _i in 0..np { extra_pth_dirs.push(r.str()) }
+    let pth_odd = r.u32() != 0u32
+    let ni = r.count(36)
+    let inputs: Vec<PyEnvInput> = Vec.with_capacity(ni)
+    for _i in 0..ni {
+        let path = r.str()
+        let kind = r.u32().to_u8()
+        let exists = r.u32() != 0u32
+        let mtime_ns = (r.u64() & 0x7fffffffffffffff).to_i64()
+        let size = r.u64()
+        let content_hash = r.u64()
+        if r.bad { return .None }
+        inputs.push(PyEnvInput { path, kind, exists, mtime_ns, size, content_hash })
+    }
+    if r.bad || r.i != body_end {
+        .None
+    } else {
+        .Some(PyEnvManifest { root, found, env_dir, how, version, interp, sites, extra_pth_dirs, pth_odd, inputs })
+    }
+}
+
+/// Validates a single cached input against current `(exists, mtime_ns, size)` and an optional
+/// Tier 2 content hash (only needed when Tier 1 stat differs on a file or symlink).
+pub fn py_env_check_input(cached: PyEnvInput, cur_exists: bool, cur_mtime_ns: i64, cur_size: u64, cur_hash: Option<u64>) -> PyEnvCheck {
+    if !cached.exists && !cur_exists { return .Tier1Hit }
+    if cached.exists != cur_exists { return .Miss }
+    if cached.mtime_ns == cur_mtime_ns && cached.size == cur_size { return .Tier1Hit }
+    if cached.kind == PENV_KIND_DIR { return .Miss }
+    if cur_hash is .Some(h) && h == cached.content_hash { .Tier2Hit } else { .Miss }
+}
+
+/// Pure 2-tier manifest validation against current `(exists, mtime_ns, size, optional_hash)` tuples.
+/// Updates `m.inputs` `(mtime_ns, size)` in place on Tier 2 hits.
+pub fn py_env_validate_pure(mut m: PyEnvManifest, cur: Vec<(bool, i64, u64, Option<u64>)>) -> PyEnvCheck {
+    if m.inputs.len() != cur.len() { return .Miss }
+    let any_tier2 = false
+    for i in 0..m.inputs.len() {
+        let c = cur[i]
+        match py_env_check_input(m.inputs[i], c.0, c.1, c.2, c.3) {
+            .Tier1Hit => {}
+            .Tier2Hit => {
+                m.inputs[i].mtime_ns = c.1
+                m.inputs[i].size = c.2
+                any_tier2 = true
+            }
+            .Miss => return .Miss
+        }
+    }
+    if any_tier2 { .Tier2Hit } else { .Tier1Hit }
+}
+
+priv fn py_env_stat_input(path: str, kind: u8) -> PyEnvInput needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) {
+        let h: u64 = if kind == PENV_KIND_FILE {
+            py_env_content_hash(std.sys.Fs.read(path) ?? [])
+        } else if kind == PENV_KIND_SYMLINK {
+            py_env_content_hash(std.bytes.of_str(std.sys.Fs.resolve(path) ?? ""))
+        } else {
+            0
+        }
+        PyEnvInput { path: path.clone(), kind, exists: true, mtime_ns: st.modified.ns, size: st.len, content_hash: h }
+    } else {
+        PyEnvInput { path: path.clone(), kind, exists: false, mtime_ns: 0, size: 0, content_hash: 0 }
+    }
+}
+
+/// Validates a cached manifest against the filesystem using Tier 1 stat fast-path and Tier 2
+/// content-hash fallback. Performs zero file reads on a Tier 1 hit.
+pub fn py_env_validate_fs(mut m: PyEnvManifest) -> PyEnvCheck needs { std.sys.Fs } {
+    let any_tier2 = false
+    for i in 0..m.inputs.len() {
+        let inp = m.inputs[i]
+        let st_res = try std.sys.Fs.stat(inp.path)
+        let cur_exists = st_res.is_ok()
+        if !inp.exists && !cur_exists { continue }
+        if inp.exists != cur_exists { return .Miss }
+        if st_res is .Ok(st) {
+            if inp.mtime_ns == st.modified.ns && inp.size == st.len { continue }
+            if inp.kind == PENV_KIND_DIR { return .Miss }
+            let h: u64 = if inp.kind == PENV_KIND_FILE {
+                py_env_content_hash(std.sys.Fs.read(inp.path) ?? [])
+            } else {
+                py_env_content_hash(std.bytes.of_str(std.sys.Fs.resolve(inp.path) ?? ""))
+            }
+            if h != inp.content_hash { return .Miss }
+            m.inputs[i].mtime_ns = st.modified.ns
+            m.inputs[i].size = st.len
+            any_tier2 = true
+        }
+    }
+    if any_tier2 { .Tier2Hit } else { .Tier1Hit }
+}
+
+pub fn py_env_cache_load(cache_dir: str, key: str) -> Option<PyEnvManifest> needs { std.sys.Fs } {
+    if cache_dir == "" { return .None }
+    let raw = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(py_env_cache_file(cache_dir, key), mut raw)).is_err() { return .None }
+    decode_py_env_manifest(raw)
+}
+
+pub fn py_env_cache_save(cache_dir: str, key: str, m: PyEnvManifest) needs { std.sys.Fs } {
+    if cache_dir == "" { return }
+    if (try std.sys.Fs.make_dir_all(cache_dir)).is_err() { return }
+    let encoded = encode_py_env_manifest(m)
+    let path = py_env_cache_file(cache_dir, key)
+    let f = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), 420u32) ?? return
+    let ok = (try std.sys.AtomicFile.write_all(f, encoded)).is_ok()
+    if ok { let _ = try std.sys.AtomicFile.commit_with(move f, .None) } else { std.sys.AtomicFile.abort(move f) }
+}
+
+priv fn py_env_interp_for(dir: str) -> str needs { std.sys.Fs } {
+    if dir == "" { return "" }
+    for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+        let p = "$dir/$rel"
+        if std.sys.Fs.exists(p) ?? false { return p }
+    }
+    ""
+}
+
+priv fn py_env_build_manifest(d: str, found_env: Option<PyEnv>) -> PyEnvManifest needs { std.sys.Fs } {
+    let inputs: Vec<PyEnvInput> = [
+        py_env_stat_input("$d/pyproject.toml", PENV_KIND_FILE),
+        py_env_stat_input("$d/build.gradle", PENV_KIND_FILE),
+        py_env_stat_input("$d/build.gradle.kts", PENV_KIND_FILE),
+        py_env_stat_input("$d/activate", PENV_KIND_SYMLINK)
+    ]
+    if found_env is .Some(e) {
+        inputs.push(py_env_stat_input("${e.dir}/pyvenv.cfg", PENV_KIND_FILE))
+        let extra: Vec<str> = []
+        let odd = false
+        for s in e.sites {
+            inputs.push(py_env_stat_input(s, PENV_KIND_DIR))
+            if py_with_paths(s, mut extra) { odd = true }
+        }
+        PyEnvManifest {
+            root: normal(d),
+            found: true,
+            env_dir: e.dir.clone(),
+            how: e.how.clone(),
+            version: e.version.clone(),
+            interp: py_env_interp_for(e.dir),
+            sites: e.sites.clone(),
+            extra_pth_dirs: extra,
+            pth_odd: odd,
+            inputs
+        }
+    } else {
+        PyEnvManifest { root: normal(d), found: false, inputs }
+    }
+}
+
+/// Resolves and caches the Python environment manifest for `d` using the 2-tier stat + content-hash cache.
+pub fn py_find_env_manifest(d: str, name: str, top: bool) -> PyEnvManifest needs { std.sys.Fs, std.sys.Env } {
+    let cache_dir = py_env_cache_dir()
+    let key = "${normal(d)}\n$name\n${if top { "1" } else { "0" }}\n${env("VIRTUAL_ENV")}\n${env("UV_PROJECT_ENVIRONMENT")}\n${env("CONDA_PREFIX")}"
+    if cache_dir != "" {
+        if py_env_cache_load(cache_dir, key) is .Some(m) {
+            match py_env_validate_fs(mut m) {
+                .Tier1Hit => return m
+                .Tier2Hit => {
+                    py_env_cache_save(cache_dir, key, m.clone())
+                    return m
+                }
+                .Miss => {}
+            }
+        }
+    }
+    let found = py_find_env_uncached(d, name, top)
+    let m = py_env_build_manifest(d, found)
+    if cache_dir != "" { py_env_cache_save(cache_dir, key, m.clone()) }
+    m
+}
+
 /// The environment for the project in `d`: the active one, then those the usual tools make.
+/// Uses the 2-tier stat + content-hash manifest cache when enabled.
 pub fn py_find_env(d: str, name: str, top: bool) -> Option<PyEnv> needs { std.sys.Fs, std.sys.Env } {
+    let m = py_find_env_manifest(d, name, top)
+    if !m.found { return .None }
+    .Some(PyEnv { dir: m.env_dir, how: m.how, version: m.version, sites: m.sites })
+}
+
+/// Uncached environment discovery for the project in `d`.
+fn py_find_env_uncached(d: str, name: str, top: bool) -> Option<PyEnv> needs { std.sys.Fs, std.sys.Env } {
     if top { if py_env_at(env("VIRTUAL_ENV"), "active environment") is .Some(e) { return .Some(e) } }
     let uv = env("UV_PROJECT_ENVIRONMENT")
     if uv != "" { if py_env_at(join_path(d, uv), "uv environment") is .Some(e) { return .Some(e) } }
