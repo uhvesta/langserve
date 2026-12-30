@@ -60,18 +60,59 @@ fn daemon_live_socket_path(root: str, mode: langserve.Mode, comprehensive: bool)
     daemon_socket_path_for_key(daemon_cache_root(), key)
 }
 
+/// Per-request CLI overrides forwarded from `--daemon` clients (`--noise`, `--checks`, `--diff-base`).
+@derive(Eq)
+pub struct DaemonReqOpts {
+    pub noise: str = ""
+    pub checks: Option<bool> = .None
+    pub diff_base: str = ""
+}
+
+/// Encodes a JSON-line request `{"cmd":...,"args":...}` with optional per-request overrides.
+pub fn daemon_encode_request_opts(cmd: str, args_json: str, opts: DaemonReqOpts) -> str {
+    let a = if args_json == "" { "{}" } else { args_json }
+    let o = "{\"cmd\":${std.json.encode(cmd)},\"args\":$a"
+    if opts.noise != "" {
+        o.push(",\"noise\":${std.json.encode(opts.noise)}")
+    }
+    if opts.checks is .Some(all) {
+        o.push(",\"checks\":${if all { "true" } else { "false" }}")
+    }
+    if opts.diff_base != "" {
+        o.push(",\"diff_base\":${std.json.encode(opts.diff_base)}")
+    }
+    o.push("}\n")
+    o
+}
+
 /// Encodes a JSON-line request `{"cmd":...,"args":...}\n`.
 pub fn daemon_encode_request(cmd: str, args_json: str) -> str {
-    let a = if args_json == "" { "{}" } else { args_json }
-    "{\"cmd\":${std.json.encode(cmd)},\"args\":$a}\n"
+    daemon_encode_request_opts(cmd, args_json, DaemonReqOpts {})
+}
+
+/// Parses a JSON-line request into `(cmd, args, opts)`.
+pub fn daemon_parse_request_opts(line: str) -> Option<(str, std.json.Value, DaemonReqOpts)> {
+    let v = std.json.Value.parse(line.trim()) ?? return .None
+    let cmd = jget(v, "cmd").as_str() ?? return .None
+    let args = jget(v, "args")
+    let noise = jget(v, "noise").as_str() ?? jget(args, "noise").as_str() ?? ""
+    let checks: Option<bool> = match jget(v, "checks") {
+        .Bool(b) => .Some(b),
+        .Str(s) => adapters.py_checks(s),
+        _ => match jget(args, "checks") {
+            .Bool(b) => .Some(b),
+            .Str(s) => adapters.py_checks(s),
+            _ => .None,
+        },
+    }
+    let diff_base = jget(v, "diff_base").as_str() ?? jget(args, "diff_base").as_str() ?? ""
+    .Some((cmd.clone(), args, DaemonReqOpts { noise: noise.clone(), checks, diff_base: diff_base.clone() }))
 }
 
 /// Parses a JSON-line request into `(cmd, args)`.
 pub fn daemon_parse_request(line: str) -> Option<(str, std.json.Value)> {
-    let v = std.json.Value.parse(line.trim()) ?? return .None
-    let cmd = jget(v, "cmd").as_str() ?? return .None
-    let args = jget(v, "args")
-    .Some((cmd.clone(), args))
+    let r = daemon_parse_request_opts(line) ?? return .None
+    .Some((r.0, r.1))
 }
 
 /// Encodes a JSON-line response `{"ok":...,"out":...}\n`.
@@ -87,23 +128,72 @@ pub fn daemon_parse_response(line: str) -> Option<(bool, str)> {
     .Some((ok, out.clone()))
 }
 
+/// Returns a change-detection stamp (`len:mtime_ns`) for `<root>/langserve.toml`, or `""` if absent.
+pub fn daemon_config_stamp(root: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat("$root/langserve.toml")).ok() is .Some(st) {
+        return "${st.len}:${st.modified.ns}"
+    }
+    ""
+}
+
+/// Reloads `langserve.toml` into `t` when its on-disk stamp differs from `prev_stamp`.
+/// Returns the current stamp.
+pub fn daemon_reload_config_if_changed(mut t: Tools, prev_stamp: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let cur = daemon_config_stamp(t.ws.root)
+    if cur == prev_stamp { return prev_stamp.clone() }
+    let fresh = adapters.read_config(t.ws.root)
+    t.conf = fresh
+    let types = std.sys.Env.var_non_empty("LANGSERVE_RUST_TYPES") ?? ""
+    t.ws.rust_reports = types != "0" && !t.conf.rust_off
+    t.ws.w.rs_off = !t.ws.rust_reports
+    t.ws.w.schemas = schema_globs(t.ws.root, t.conf)
+    t.ws.w.py_all = t.conf.py_all
+    if t.conf.gha_cache_dir != "" { t.ws.w.gha_cache = t.conf.gha_cache_dir.clone() }
+    cur
+}
+
 /// Dispatches one JSON-line request against `t`, returning `(keep_running, response_line)`.
 pub fn daemon_dispatch_line(mut t: Tools, line: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
-    let req = daemon_parse_request(line) ?? return (true, daemon_encode_response(false, "invalid daemon request"))
+    let req = daemon_parse_request_opts(line) ?? return (true, daemon_encode_response(false, "invalid daemon request"))
     let cmd = req.0
+    let args = req.1
+    let opts = req.2
     if cmd == "stop" {
         return (false, daemon_encode_response(true, "stopped"))
     }
     if cmd == "sync" {
         let paths: Vec<str> = []
-        for item in jlist(req.1, "paths") {
+        for item in jlist(args, "paths") {
             if item.as_str() is .Some(p) && p != "" { paths.push(p.clone()) }
         }
         let n = if paths.is_empty() { t.ws.sync() } else { t.ws.sync_changed_files(paths) }
         return (true, daemon_encode_response(true, "$n"))
     }
     let tool = daemon_tool_name(cmd) ?? cmd
-    let res = t.call(tool, req.1)
+    // In build/auto/redundant modes, run the initial build before answering (just like non-daemon CLI).
+    if !t.built && tool != "build" && (t.ws.mode is .Build || t.ws.mode is .Auto || t.ws.mode is .Redundant) {
+        let diag_flag = if t.ws.mode is .Redundant { "true" } else { "false" }
+        let _ = t.call("build", std.json.Value.parse("{\"diagnose\":$diag_flag}") ?? .Null)
+    }
+    let prev_noise = t.conf.noise
+    let prev_conf_py_all = t.conf.py_all
+    let prev_ws_py_all = t.ws.w.py_all
+    let prev_diff_base = t.conf.diff_base.clone()
+    if opts.noise != "" {
+        if adapters.Noise.parse(opts.noise) is .Some(n) { t.conf.noise = n }
+    }
+    if opts.checks is .Some(all) {
+        t.conf.py_all = all
+        t.ws.w.py_all = all
+    }
+    if opts.diff_base != "" {
+        t.conf.diff_base = opts.diff_base.clone()
+    }
+    let res = t.call(tool, args)
+    t.conf.noise = prev_noise
+    t.conf.py_all = prev_conf_py_all
+    t.ws.w.py_all = prev_ws_py_all
+    t.conf.diff_base = prev_diff_base
     (true, daemon_encode_response(res.0, res.1))
 }
 
@@ -160,6 +250,7 @@ pub fn serve_daemon(root: str, mode: langserve.Mode, conf: adapters.Config, prog
     t.ws.track = true
     t.auto_sync = true
     if t.cache { let _ = t.ws.save() }
+    let toml_stamp = daemon_config_stamp(root)
 
     let listener = match try std.sys.Unix.listen(sock, 16) {
         .Ok(fd) => fd
@@ -189,6 +280,7 @@ pub fn serve_daemon(root: str, mode: langserve.Mode, conf: adapters.Config, prog
             .Err(_) => continue
         }
         let line = read_line_fd(client)
+        toml_stamp = daemon_reload_config_if_changed(mut t, toml_stamp)
         let res = daemon_dispatch_line(mut t, line)
         running = res.0
         let _ = try std.sys.Net.send(client, std.bytes.of_str(res.1))
@@ -241,7 +333,7 @@ fn connect_with_retry(sock: str) -> Option<std.os.Fd> needs { std.sys.Host } {
 }
 
 /// Connects to the warm daemon for `root` (spawning it if needed), sends one request, and returns `(ok, out)`.
-pub fn daemon_request(root: str, mode: langserve.Mode, comprehensive: bool, cmd: str, args_json: str) -> Option<(bool, str)> needs { std.sys.Host } {
+pub fn daemon_request(root: str, mode: langserve.Mode, comprehensive: bool, cmd: str, args_json: str, noise: str = "", checks: Option<bool> = .None, diff_base: str = "") -> Option<(bool, str)> needs { std.sys.Host } {
     let sock = daemon_live_socket_path(root, mode, comprehensive)
     let conn = try std.sys.Unix.connect(sock)
     let fd = match move conn {
@@ -255,7 +347,7 @@ pub fn daemon_request(root: str, mode: langserve.Mode, comprehensive: bool, cmd:
             }
         }
     }
-    let req = daemon_encode_request(cmd, args_json)
+    let req = daemon_encode_request_opts(cmd, args_json, DaemonReqOpts { noise: noise.clone(), checks, diff_base: diff_base.clone() })
     if (try std.sys.Net.send(fd, std.bytes.of_str(req))).is_err() {
         std.sys.Net.close_quiet(move fd)
         return .None
