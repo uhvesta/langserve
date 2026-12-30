@@ -477,6 +477,37 @@ pub fn bep_read_binary(mut b: Bep, buf: [u8], mut out: Vec<str>) -> u64 {
     pos
 }
 
+/// Appends a new byte chunk to `tail`, decodes all complete length-delimited binary protobuf
+/// `BuildEvent` frames into `b` / `out`, and keeps any incomplete trailing frame in `tail`.
+/// Returns the number of bytes consumed from the combined buffer.
+pub fn bep_read_binary_chunk(mut b: Bep, mut tail: Vec<u8>, chunk: [u8], mut out: Vec<str>) -> u64 {
+    if chunk.len > 0 { tail.push_bytes(chunk) }
+    let consumed = bep_read_binary(mut b, tail.view_of(), mut out)
+    if consumed > 0 {
+        let rest: Vec<u8> = []
+        rest.push_bytes(tail[consumed..])
+        tail = rest
+    }
+    consumed
+}
+
+/// Incrementally tails a `--build_event_binary_file` at `path` from byte `offset`, decoding any
+/// newly written complete `BuildEvent` frames into `b` / `out` and keeping partial frames in `tail`.
+/// Returns the updated file byte offset.
+pub fn bep_read_binary_from(path: str, offset: u64, mut b: Bep, mut tail: Vec<u8>, mut out: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return offset
+    let at = offset
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let n: u64 = std.sys.Fs.read_at(fd, at, 1048576, mut buf) ?? 0
+        if n == 0 { break }
+        at += n
+        let _ = bep_read_binary_chunk(mut b, mut tail, buf.view_of(), mut out)
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    at
+}
+
 struct Link { from: u64, name: str, root: str }
 
 /// Resolved Java debug classpath and source roots from a build system adapter.
@@ -1007,12 +1038,36 @@ fn one_workspace(dir: str, ask: Ask, bconf: BazelConf, step: |Outcome|) -> Outco
     o
 }
 
+/// Counts `BUILD` / `BUILD.bazel` manifests under `dir` and resolves adaptive Bazel targets
+/// (plus an optional actionable notice for large monorepos > 500 BUILD files).
+pub fn bazel_adaptive_scope(dir: str, manifests: Vec<str>, bconf: BazelConf) -> (Vec<str>, Option<str>) {
+    let build_count: u64 = 0
+    let active_pkgs: Vec<str> = []
+    let norm_dir = langserve.normal(dir)
+    for m in manifests {
+        let b = langserve.base_of(m)
+        if b != "BUILD" && b != "BUILD.bazel" { continue }
+        let nm = langserve.normal(m)
+        if !langserve.under(nm, norm_dir) { continue }
+        build_count += 1
+        if active_pkgs.len() < 16 {
+            let d = langserve.dir_of(nm)
+            let rel = if d == norm_dir { "" } else if d.starts_with("$norm_dir/") { d[norm_dir.len() + 1..].clone() } else { "" }
+            if rel != "" && !active_pkgs.contains(rel) { active_pkgs.push(rel) }
+        }
+    }
+    adaptive_bazel_targets(build_count, active_pkgs, bconf.targets)
+}
+
 /// One build with the aspect. The flag says that the aspect itself could not be loaded.
 fn aspect_build(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all: bool, bconf: BazelConf, step: |Outcome|) -> (Outcome, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let build_files = std.sys.Env.var_non_empty("LANGSERVE_BAZEL_BUILD_FILES") is .Some(_)
     let groups = if ask.diagnose { "default,langserve_facts,langserve_java_deps,langserve_files" } else if build_files { "langserve_facts,langserve_java_deps,langserve_files" } else { "langserve_facts,langserve_java_deps" }
-    let (_, targets) = bazel_aspect_args("", bconf)
+    let (targets, notice) = bazel_adaptive_scope(dir, ask.manifests, bconf)
     let (o, bad, _) = aspect_run(dir, ask, p, t, mods, all, groups, targets, bconf.extra_aspects, step)
+    if notice is .Some(n) {
+        o.status.detail = if o.status.detail == "" { n } else { "${o.status.detail}; $n" }
+    }
     (o, bad)
 }
 
@@ -1093,29 +1148,29 @@ fn aspect_run(dir: str, ask: Ask, p: langserve.Project, t: Tool, mods: bool, all
 struct Reader { path: str, bep: Bep, facts: Facts, binary: bool = false, at: u64 = 0, tail: Vec<u8> = [] }
 
 fn Reader.more(mut r: Reader) needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(r.path, .Read) ?? return
-    loop {
-        let b = std.bytes.Bytes.new()
-        let n: u64 = std.sys.Fs.read_at(fd, r.at, 1048576, mut b) ?? 0
-        if n == 0 { break }
-        r.at += n
-        r.tail.push_bytes(b)
-    }
-    let _ = try std.sys.Fs.close(move fd)
-    let s: u64 = 0
     let files: Vec<str> = []
     if r.binary {
-        s = bep_read_binary(mut r.bep, r.tail.view_of(), mut files)
+        r.at = bep_read_binary_from(r.path, r.at, mut r.bep, mut r.tail, mut files)
     } else {
+        let fd = std.sys.Fs.open(r.path, .Read) ?? return
+        loop {
+            let b = std.bytes.Bytes.new()
+            let n: u64 = std.sys.Fs.read_at(fd, r.at, 1048576, mut b) ?? 0
+            if n == 0 { break }
+            r.at += n
+            r.tail.push_bytes(b)
+        }
+        let _ = try std.sys.Fs.close(move fd)
+        let s: u64 = 0
         for i in 0..r.tail.len() {
             if r.tail[i] != '\n' { continue }
             r.bep.event(std.text.from_utf8_lossy(r.tail[s..i]), mut files)
             s = i + 1
         }
+        let rest: Vec<u8> = []
+        rest.push_bytes(r.tail[s..])
+        r.tail = rest
     }
-    let rest: Vec<u8> = []
-    rest.push_bytes(r.tail[s..])
-    r.tail = rest
     r.facts.exec_root = r.bep.exec_root.clone()
     for x in files { if (try std.sys.Fs.read(x)).ok() is .Some(t) { r.facts.read(std.text.from_utf8_lossy(t)) } }
 }
