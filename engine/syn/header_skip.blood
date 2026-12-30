@@ -1,0 +1,726 @@
+/// SIMD-accelerated brace-skipping header-only external pre-scanner.
+///
+/// For external Go, Java, and Rust files, `strip_external_bodies` blanks the
+/// interiors of function/method/constructor bodies (and Rust `#[cfg(test)]`
+/// `mod` blocks) with ASCII spaces `' '` while preserving:
+/// - **Exact byte length** (`out.len() == src.len`) and **every `\n`**, so
+///   every declaration's `(at, end)` jump-to-definition span and line/column
+///   position remain 100% byte-identical to the original file.
+/// - All type/container declarations (`struct`, `enum`, `union`, `interface`,
+///   `trait`, `class`, `record`, `impl`, `mod`, `type`, `const`, `static`).
+/// - Rust functions returning opaque `impl Trait` (`-> impl ...`), so return
+///   type inference continues to work without needing a full re-parse.
+namespace langserve
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Returns a byte-length- and newline-preserving copy of `src` with external
+/// function/method/constructor bodies (and Rust `#[cfg(test)] mod` blocks)
+/// blanked to ASCII spaces `' '`.
+pub fn strip_external_bodies(lang: Lang, src: [u8]) -> Vec<u8> {
+    let n = src.len
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push(src[i])
+        i += 1
+    }
+    match lang {
+        .Go => strip_go(src, mut out),
+        .Java => strip_java(src, mut out),
+        .Rust => strip_rust(src, mut out),
+        _ => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shared SIMD helpers
+// ---------------------------------------------------------------------------
+
+priv fn hs_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80
+}
+
+priv fn hs_is_ident_cont(b: u8) -> bool {
+    hs_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn hs_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn hs_slice_eq(src: [u8], lo: u64, hi: u64, kw: [u8]) -> bool {
+    if hi - lo != kw.len { return false }
+    let i = 0u64
+    while i < kw.len {
+        if src[lo + i] != kw[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Blanks `out[lo..hi]` with ASCII space `' '`, preserving every `'\n'`.
+priv fn blank_preserving_newlines(mut out: Vec<u8>, src: [u8], lo: u64, hi: u64) {
+    let i = lo
+    while i < hi {
+        let nl = std.bytes.find_byte(src, i, hi, '\n')
+        let j = i
+        while j < nl {
+            out[j] = ' '
+            j += 1
+        }
+        i = if nl < hi { nl + 1 } else { hi }
+    }
+}
+
+/// Skips a `// ...` line comment starting at `i` (where `src[i] == '/' && src[i+1] == '/'`).
+/// Returns the index of `'\n'` (or `n` at EOF).
+priv fn skip_line_comment(src: [u8], i: u64, n: u64) -> u64 {
+    std.bytes.find_byte(src, i + 2, n, '\n')
+}
+
+/// Skips a `/* ... */` block comment starting at `i`. Supports nesting when `nested` is true (Rust).
+priv fn skip_block_comment(src: [u8], i: u64, n: u64, nested: bool) -> u64 {
+    let pos = i + 2
+    let depth = 1u32
+    while pos < n && depth > 0 {
+        if nested {
+            let hit = std.bytes.find_byte2(src, pos, n, '*', '/')
+            if hit >= n { return n }
+            if src[hit] == '/' && hit + 1 < n && src[hit + 1] == '*' {
+                depth += 1
+                pos = hit + 2
+            } else if src[hit] == '*' && hit + 1 < n && src[hit + 1] == '/' {
+                depth -= 1
+                pos = hit + 2
+            } else {
+                pos = hit + 1
+            }
+        } else {
+            let hit = std.bytes.find_byte(src, pos, n, '*')
+            if hit >= n { return n }
+            if hit + 1 < n && src[hit + 1] == '/' {
+                return hit + 2
+            }
+            pos = hit + 1
+        }
+    }
+    pos
+}
+
+/// Skips a double-quoted string `"..."` with `\` escapes starting at `i`.
+priv fn skip_quoted_string(src: [u8], i: u64, n: u64, quote: u8) -> u64 {
+    let pos = i + 1
+    while pos < n {
+        let hit = std.bytes.find_byte2(src, pos, n, quote, '\\')
+        if hit >= n { return n }
+        if src[hit] == '\\' {
+            pos = if hit + 2 <= n { hit + 2 } else { n }
+        } else {
+            return hit + 1
+        }
+    }
+    n
+}
+
+/// Skips a Java text block `""" ... """` starting at `i`.
+priv fn skip_java_text_block(src: [u8], i: u64, n: u64) -> u64 {
+    let pos = i + 3
+    while pos < n {
+        let hit = std.bytes.find_byte2(src, pos, n, '"', '\\')
+        if hit >= n { return n }
+        if src[hit] == '\\' {
+            pos = if hit + 2 <= n { hit + 2 } else { n }
+        } else if hit + 2 < n && src[hit + 1] == '"' && src[hit + 2] == '"' {
+            return hit + 3
+        } else {
+            pos = hit + 1
+        }
+    }
+    n
+}
+
+/// Skips a Go raw string `` `...` `` starting at `i`.
+priv fn skip_go_raw_string(src: [u8], i: u64, n: u64) -> u64 {
+    let hit = std.bytes.find_byte(src, i + 1, n, '`')
+    if hit < n { hit + 1 } else { n }
+}
+
+/// Attempts to skip a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`)
+/// starting at `i` (pointing at `'r'`). Returns the index after the closing delimiter,
+/// or `0` if `i` does not start a raw string.
+priv fn try_skip_rust_raw_string(src: [u8], i: u64, n: u64) -> u64 {
+    let pos = i + 1
+    let hashes = 0u64
+    while pos < n && src[pos] == '#' {
+        hashes += 1
+        pos += 1
+    }
+    if pos >= n || src[pos] != '"' { return 0 }
+    pos += 1
+    while pos < n {
+        let hit = std.bytes.find_byte(src, pos, n, '"')
+        if hit >= n { return n }
+        let k = 0u64
+        while k < hashes && hit + 1 + k < n && src[hit + 1 + k] == '#' {
+            k += 1
+        }
+        if k == hashes {
+            return hit + 1 + hashes
+        }
+        pos = hit + 1
+    }
+    n
+}
+
+/// Skips a Rust char literal `'x'`, `'\n'`, `'\u{...}'`, or leaves a lifetime `'a`
+/// by advancing just 1 byte.
+priv fn skip_rust_tick(src: [u8], i: u64, n: u64) -> u64 {
+    if i + 1 >= n { return n }
+    if src[i + 1] == '\\' {
+        return skip_quoted_string(src, i, n, '\'')
+    }
+    // Single UTF-8 scalar followed immediately by closing '\''
+    let pos = i + 1
+    let b = src[pos]
+    let char_len = if b < 0x80 {
+        1u64
+    } else if (b & 0xe0) == 0xc0 {
+        2u64
+    } else if (b & 0xf0) == 0xe0 {
+        3u64
+    } else {
+        4u64
+    }
+    if pos + char_len < n && src[pos + char_len] == '\'' {
+        return pos + char_len + 1
+    }
+    i + 1
+}
+
+/// Skips a string, char literal, or comment if one starts at `i`.
+/// Returns the new position if skipped, or `i` if `src[i]` is not a trivia/literal start.
+priv fn skip_trivia_or_literal(lang: Lang, src: [u8], i: u64, n: u64) -> u64 {
+    let b = src[i]
+    if b == '/' && i + 1 < n {
+        let nxt = src[i + 1]
+        if nxt == '/' { return skip_line_comment(src, i, n) }
+        if nxt == '*' {
+            let nested = match lang { .Rust => true, _ => false }
+            return skip_block_comment(src, i, n, nested)
+        }
+    } else if b == '"' {
+        match lang {
+            .Java => {
+                if i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"' {
+                    return skip_java_text_block(src, i, n)
+                }
+                return skip_quoted_string(src, i, n, '"')
+            }
+            _ => return skip_quoted_string(src, i, n, '"')
+        }
+    } else if b == '\'' {
+        match lang {
+            .Rust => return skip_rust_tick(src, i, n),
+            _ => return skip_quoted_string(src, i, n, '\'')
+        }
+    } else if b == '`' {
+        match lang {
+            .Go => return skip_go_raw_string(src, i, n),
+            _ => {}
+        }
+    } else if b == 'r' {
+        match lang {
+            .Rust => {
+                // Only treat as raw string if not part of a longer identifier (e.g. `foo_r#`)
+                let prev_ident = i > 0 && hs_is_ident_cont(src[i - 1])
+                let prev_bc = i > 0 && (src[i - 1] == 'b' || src[i - 1] == 'c') && !(i > 1 && hs_is_ident_cont(src[i - 2]))
+                if !prev_ident || prev_bc {
+                    let end = try_skip_rust_raw_string(src, i, n)
+                    if end > 0 { return end }
+                }
+            }
+            _ => {}
+        }
+    }
+    i
+}
+
+/// Skips whitespace and comments starting at `i`.
+priv fn skip_ws_and_comments(lang: Lang, src: [u8], i: u64, n: u64) -> u64 {
+    let pos = i
+    while pos < n {
+        let b = src[pos]
+        if hs_is_ws(b) {
+            pos += 1
+        } else if b == '/' && pos + 1 < n && (src[pos + 1] == '/' || src[pos + 1] == '*') {
+            pos = skip_trivia_or_literal(lang, src, pos, n)
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+/// Given `open_pos` pointing at `open_ch` (`'{'`, `'('`, or `'['`), returns the
+/// index of the matching `close_ch` (or `n` if unmatched), skipping strings and comments.
+priv fn find_matching_delim(lang: Lang, src: [u8], open_pos: u64, n: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let depth = 1u32
+    let i = open_pos + 1
+    while i < n {
+        let b = src[i]
+        if b == open_ch {
+            depth += 1
+            i += 1
+        } else if b == close_ch {
+            depth -= 1
+            if depth == 0 { return i }
+            i += 1
+        } else {
+            let next = skip_trivia_or_literal(lang, src, i, n)
+            i = if next > i { next } else { i + 1 }
+        }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Go body stripper
+// ---------------------------------------------------------------------------
+
+priv fn strip_go(src: [u8], mut out: Vec<u8>) {
+    let n = src.len
+    let i = 0u64
+    let depth = 0u32
+    while i < n {
+        let b = src[i]
+        if b == '{' {
+            depth += 1
+            i += 1
+        } else if b == '}' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+        } else if depth == 0 && hs_is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && hs_is_ident_cont(src[i]) { i += 1 }
+            if hs_slice_eq(src, start, i, b"func") {
+                i = strip_go_func(src, mut out, i, n)
+            }
+        } else {
+            let next = skip_trivia_or_literal(.Go, src, i, n)
+            i = if next > i { next } else { i + 1 }
+        }
+    }
+}
+
+/// Called right after top-level `func` keyword at `i`.
+/// Scans receiver, name, type params, parameter list, and return type;
+/// blanks the function body `{ ... }` while preserving inline `struct { ... }`
+/// or `interface { ... }` return types.
+priv fn strip_go_func(src: [u8], mut out: Vec<u8>, start: u64, n: u64) -> u64 {
+    let i = skip_ws_and_comments(.Go, src, start, n)
+    // Optional receiver `(r *T)`
+    if i < n && src[i] == '(' {
+        let close = find_matching_delim(.Go, src, i, n, '(', ')')
+        if close >= n { return n }
+        i = skip_ws_and_comments(.Go, src, close + 1, n)
+    }
+    // Function name
+    if i >= n || !hs_is_ident_start(src[i]) { return i }
+    while i < n && hs_is_ident_cont(src[i]) { i += 1 }
+    i = skip_ws_and_comments(.Go, src, i, n)
+    // Optional type parameters `[T any]`
+    if i < n && src[i] == '[' {
+        let close = find_matching_delim(.Go, src, i, n, '[', ']')
+        if close >= n { return n }
+        i = skip_ws_and_comments(.Go, src, close + 1, n)
+    }
+    // Parameter list `(...)`
+    if i >= n || src[i] != '(' { return i }
+    let pclose = find_matching_delim(.Go, src, i, n, '(', ')')
+    if pclose >= n { return n }
+    i = pclose + 1
+
+    // Scan return type until body `{`, or newline/semicolon (forward decl)
+    let last_was_type_kw = false
+    while i < n {
+        let b = src[i]
+        if b == '\n' || b == ';' {
+            return i + 1
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+        } else if b == '(' {
+            let c = find_matching_delim(.Go, src, i, n, '(', ')')
+            i = if c < n { c + 1 } else { n }
+            last_was_type_kw = false
+        } else if b == '[' {
+            let c = find_matching_delim(.Go, src, i, n, '[', ']')
+            i = if c < n { c + 1 } else { n }
+            last_was_type_kw = false
+        } else if b == '{' {
+            let close = find_matching_delim(.Go, src, i, n, '{', '}')
+            if last_was_type_kw {
+                // Inline `struct { ... }` or `interface { ... }` in return type — preserve!
+                last_was_type_kw = false
+                i = if close < n { close + 1 } else { n }
+            } else {
+                if close < n {
+                    blank_preserving_newlines(mut out, src, i + 1, close)
+                    return close + 1
+                }
+                return n
+            }
+        } else if hs_is_ident_start(b) {
+            let id_s = i
+            i += 1
+            while i < n && hs_is_ident_cont(src[i]) { i += 1 }
+            last_was_type_kw = hs_slice_eq(src, id_s, i, b"struct") || hs_slice_eq(src, id_s, i, b"interface")
+        } else {
+            let next = skip_trivia_or_literal(.Go, src, i, n)
+            if next > i {
+                i = next
+            } else {
+                i += 1
+                last_was_type_kw = false
+            }
+        }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Rust body stripper
+// ---------------------------------------------------------------------------
+
+/// Checks whether the attribute content inside `#[ ... ]` is `cfg(test)`
+/// (ignoring ASCII whitespace).
+priv fn is_cfg_test_attr(src: [u8], lo: u64, hi: u64) -> bool {
+    let i = skip_ws_and_comments(.Rust, src, lo, hi)
+    if i + 3 > hi || !hs_slice_eq(src, i, i + 3, b"cfg") { return false }
+    i = skip_ws_and_comments(.Rust, src, i + 3, hi)
+    if i >= hi || src[i] != '(' { return false }
+    i = skip_ws_and_comments(.Rust, src, i + 1, hi)
+    if i + 4 > hi || !hs_slice_eq(src, i, i + 4, b"test") { return false }
+    i = skip_ws_and_comments(.Rust, src, i + 4, hi)
+    if i >= hi || src[i] != ')' { return false }
+    i = skip_ws_and_comments(.Rust, src, i + 1, hi)
+    i == hi
+}
+
+priv fn strip_rust(src: [u8], mut out: Vec<u8>) {
+    let n = src.len
+    let i = 0u64
+    let pending_cfg_test = false
+    while i < n {
+        let b = src[i]
+        if hs_is_ws(b) {
+            i += 1
+        } else if b == '#' && i + 1 < n && src[i + 1] == '[' {
+            let close = find_matching_delim(.Rust, src, i + 1, n, '[', ']')
+            if close < n {
+                if is_cfg_test_attr(src, i + 2, close) {
+                    pending_cfg_test = true
+                }
+                i = close + 1
+            } else {
+                return
+            }
+        } else if b == '#' && i + 1 < n && src[i + 1] == '!' && i + 2 < n && src[i + 2] == '[' {
+            let close = find_matching_delim(.Rust, src, i + 2, n, '[', ']')
+            i = if close < n { close + 1 } else { n }
+        } else if hs_is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && hs_is_ident_cont(src[i]) { i += 1 }
+            if hs_slice_eq(src, start, i, b"fn") {
+                pending_cfg_test = false
+                i = strip_rust_fn(src, mut out, i, n)
+            } else if hs_slice_eq(src, start, i, b"mod") {
+                let is_test_mod = pending_cfg_test
+                pending_cfg_test = false
+                i = handle_rust_mod(src, mut out, i, n, is_test_mod)
+            } else if hs_slice_eq(src, start, i, b"struct") || hs_slice_eq(src, start, i, b"enum")
+                || hs_slice_eq(src, start, i, b"union") || hs_slice_eq(src, start, i, b"macro_rules") {
+                pending_cfg_test = false
+                i = skip_rust_item_body(src, i, n)
+            } else if hs_slice_eq(src, start, i, b"const") || hs_slice_eq(src, start, i, b"static")
+                || hs_slice_eq(src, start, i, b"type") || hs_slice_eq(src, start, i, b"use") {
+                // Note: `const fn` and `const unsafe fn` must still reach `fn`!
+                let peek = skip_ws_and_comments(.Rust, src, i, n)
+                let is_const_fn = hs_slice_eq(src, start, i, b"const")
+                    && peek < n && hs_is_ident_start(src[peek])
+                    && ((peek + 2 <= n && hs_slice_eq(src, peek, peek + 2, b"fn") && (peek + 2 == n || !hs_is_ident_cont(src[peek + 2])))
+                        || (peek + 6 <= n && hs_slice_eq(src, peek, peek + 6, b"unsafe") && (peek + 6 == n || !hs_is_ident_cont(src[peek + 6]))))
+                if !is_const_fn {
+                    pending_cfg_test = false
+                    i = skip_rust_stmt_or_block(src, i, n)
+                }
+            } else if hs_slice_eq(src, start, i, b"pub") || hs_slice_eq(src, start, i, b"unsafe")
+                || hs_slice_eq(src, start, i, b"async") || hs_slice_eq(src, start, i, b"extern")
+                || hs_slice_eq(src, start, i, b"default") {
+                // Modifiers before an item — keep `pending_cfg_test` intact.
+                // If `pub(...)`, skip the visibility path parens.
+                if hs_slice_eq(src, start, i, b"pub") {
+                    let peek = skip_ws_and_comments(.Rust, src, i, n)
+                    if peek < n && src[peek] == '(' {
+                        let c = find_matching_delim(.Rust, src, peek, n, '(', ')')
+                        i = if c < n { c + 1 } else { n }
+                    }
+                }
+            } else if hs_slice_eq(src, start, i, b"impl") || hs_slice_eq(src, start, i, b"trait") {
+                pending_cfg_test = false
+                // Descend into `impl` / `trait` `{ ... }` so their `fn` bodies are stripped.
+            } else {
+                // Other identifier (e.g. inside `impl` header)
+            }
+        } else {
+            let next = skip_trivia_or_literal(.Rust, src, i, n)
+            i = if next > i { next } else { i + 1 }
+        }
+    }
+}
+
+/// Handles `mod <ident> { ... }` or `mod <ident>;`.
+/// If `is_test_mod` is true, blanks the interior of `{ ... }`.
+/// Otherwise descends into `{ ... }` so nested `fn` bodies are stripped.
+priv fn handle_rust_mod(src: [u8], mut out: Vec<u8>, start: u64, n: u64, is_test_mod: bool) -> u64 {
+    let i = skip_ws_and_comments(.Rust, src, start, n)
+    if i >= n || !hs_is_ident_start(src[i]) { return i }
+    while i < n && hs_is_ident_cont(src[i]) { i += 1 }
+    i = skip_ws_and_comments(.Rust, src, i, n)
+    if i < n && src[i] == '{' {
+        if is_test_mod {
+            let close = find_matching_delim(.Rust, src, i, n, '{', '}')
+            if close < n {
+                blank_preserving_newlines(mut out, src, i + 1, close)
+                return close + 1
+            }
+            return n
+        }
+        return i + 1
+    }
+    i
+}
+
+/// Skips a `struct`/`enum`/`union`/`macro_rules!` item up to its `;` or closing `}` without blanking.
+priv fn skip_rust_item_body(src: [u8], start: u64, n: u64) -> u64 {
+    let i = start
+    while i < n {
+        let b = src[i]
+        if b == ';' {
+            return i + 1
+        } else if b == '{' {
+            let close = find_matching_delim(.Rust, src, i, n, '{', '}')
+            return if close < n { close + 1 } else { n }
+        } else if b == '(' {
+            let close = find_matching_delim(.Rust, src, i, n, '(', ')')
+            i = if close < n { close + 1 } else { n }
+        } else {
+            let next = skip_trivia_or_literal(.Rust, src, i, n)
+            i = if next > i { next } else { i + 1 }
+        }
+    }
+    n
+}
+
+/// Skips a `const`/`static`/`type`/`use` item up to `;` (skipping any balanced `{ ... }` inside).
+priv fn skip_rust_stmt_or_block(src: [u8], start: u64, n: u64) -> u64 {
+    let i = start
+    while i < n {
+        let b = src[i]
+        if b == ';' {
+            return i + 1
+        } else if b == '{' {
+            let close = find_matching_delim(.Rust, src, i, n, '{', '}')
+            i = if close < n { close + 1 } else { n }
+        } else if b == '(' {
+            let close = find_matching_delim(.Rust, src, i, n, '(', ')')
+            i = if close < n { close + 1 } else { n }
+        } else {
+            let next = skip_trivia_or_literal(.Rust, src, i, n)
+            i = if next > i { next } else { i + 1 }
+        }
+    }
+    n
+}
+
+/// Called right after `fn` keyword at `start`.
+/// Preserves the body if the return type contains opaque `impl ...`;
+/// otherwise blanks `{ ... }` while preserving exact byte offsets and newlines.
+priv fn strip_rust_fn(src: [u8], mut out: Vec<u8>, start: u64, n: u64) -> u64 {
+    let i = skip_ws_and_comments(.Rust, src, start, n)
+    // Function pointer type `fn(...)` has `(` directly after `fn`, not an identifier.
+    if i >= n || !hs_is_ident_start(src[i]) { return i }
+    while i < n && hs_is_ident_cont(src[i]) { i += 1 }
+    // Skip generics `<...>` and reach parameter list `(`
+    let angle = 0u32
+    while i < n {
+        let b = src[i]
+        if b == '<' {
+            angle += 1
+            i += 1
+        } else if b == '>' && angle > 0 {
+            angle -= 1
+            i += 1
+        } else if b == '(' && angle == 0 {
+            break
+        } else if b == ';' || b == '{' {
+            return i
+        } else {
+            let next = skip_trivia_or_literal(.Rust, src, i, n)
+            i = if next > i { next } else { i + 1 }
+        }
+    }
+    if i >= n || src[i] != '(' { return i }
+    let pclose = find_matching_delim(.Rust, src, i, n, '(', ')')
+    if pclose >= n { return n }
+    i = pclose + 1
+
+    // Scan return type and optional `where` clause until `;` or `{`
+    let in_ret = false
+    let has_impl_ret = false
+    while i < n {
+        let b = src[i]
+        if b == ';' {
+            return i + 1
+        } else if b == '{' {
+            let close = find_matching_delim(.Rust, src, i, n, '{', '}')
+            if close < n {
+                if !has_impl_ret {
+                    blank_preserving_newlines(mut out, src, i + 1, close)
+                }
+                return close + 1
+            }
+            return n
+        } else if b == '-' && i + 1 < n && src[i + 1] == '>' {
+            in_ret = true
+            i += 2
+        } else if hs_is_ident_start(b) {
+            let id_s = i
+            i += 1
+            while i < n && hs_is_ident_cont(src[i]) { i += 1 }
+            if in_ret && hs_slice_eq(src, id_s, i, b"where") {
+                in_ret = false
+            } else if in_ret && hs_slice_eq(src, id_s, i, b"impl") {
+                has_impl_ret = true
+            }
+        } else {
+            let next = skip_trivia_or_literal(.Rust, src, i, n)
+            i = if next > i { next } else { i + 1 }
+        }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Java body stripper
+// ---------------------------------------------------------------------------
+
+priv fn strip_java(src: [u8], mut out: Vec<u8>) {
+    let n = src.len
+    let i = 0u64
+    // State for the current header since the last `;`, `{`, or `}`
+    let saw_type_kw = false
+    let saw_eq = false
+    let saw_paren = false
+    let ident_before_paren = 0u32
+    let saw_modifier_before_paren = false
+    while i < n {
+        let b = src[i]
+        if hs_is_ws(b) {
+            i += 1
+        } else if b == ';' || b == '}' {
+            saw_type_kw = false
+            saw_eq = false
+            saw_paren = false
+            ident_before_paren = 0
+            saw_modifier_before_paren = false
+            i += 1
+        } else if b == '=' {
+            saw_eq = true
+            i += 1
+        } else if b == '@' {
+            // Skip annotation `@Name` or `@Name(...)`, unless it is `@interface`
+            let nxt = skip_ws_and_comments(.Java, src, i + 1, n)
+            if nxt + 9 <= n && hs_slice_eq(src, nxt, nxt + 9, b"interface")
+                && (nxt + 9 == n || !hs_is_ident_cont(src[nxt + 9])) {
+                saw_type_kw = true
+                i = nxt + 9
+            } else {
+                i = nxt
+                while i < n && (hs_is_ident_cont(src[i]) || src[i] == '.') { i += 1 }
+                let p = skip_ws_and_comments(.Java, src, i, n)
+                if p < n && src[p] == '(' {
+                    let c = find_matching_delim(.Java, src, p, n, '(', ')')
+                    i = if c < n { c + 1 } else { n }
+                }
+            }
+        } else if b == '(' {
+            let c = find_matching_delim(.Java, src, i, n, '(', ')')
+            if !saw_eq && !saw_type_kw {
+                saw_paren = true
+            }
+            i = if c < n { c + 1 } else { n }
+        } else if b == '{' {
+            if saw_type_kw {
+                // Class/interface/enum/record body — descend, NEVER blank!
+                saw_type_kw = false
+                saw_eq = false
+                saw_paren = false
+                ident_before_paren = 0
+                saw_modifier_before_paren = false
+                i += 1
+            } else if saw_eq {
+                // Field initializer (`int[] a = { 1, 2 };` or anonymous class) — skip without blanking
+                let close = find_matching_delim(.Java, src, i, n, '{', '}')
+                i = if close < n { close + 1 } else { n }
+            } else if saw_paren && (ident_before_paren >= 2 || saw_modifier_before_paren) {
+                // Method or constructor body — BLANK!
+                let close = find_matching_delim(.Java, src, i, n, '{', '}')
+                if close < n {
+                    blank_preserving_newlines(mut out, src, i + 1, close)
+                    saw_type_kw = false
+                    saw_eq = false
+                    saw_paren = false
+                    ident_before_paren = 0
+                    saw_modifier_before_paren = false
+                    i = close + 1
+                } else {
+                    return
+                }
+            } else {
+                // Enum constant body `X(1) { ... }` or initializer block — preserve
+                saw_type_kw = false
+                saw_eq = false
+                saw_paren = false
+                ident_before_paren = 0
+                saw_modifier_before_paren = false
+                i += 1
+            }
+        } else if hs_is_ident_start(b) {
+            let id_s = i
+            i += 1
+            while i < n && hs_is_ident_cont(src[i]) { i += 1 }
+            if hs_slice_eq(src, id_s, i, b"class") || hs_slice_eq(src, id_s, i, b"interface")
+                || hs_slice_eq(src, id_s, i, b"enum") || hs_slice_eq(src, id_s, i, b"record") {
+                saw_type_kw = true
+            } else if !saw_paren && !saw_eq {
+                if hs_slice_eq(src, id_s, i, b"public") || hs_slice_eq(src, id_s, i, b"protected")
+                    || hs_slice_eq(src, id_s, i, b"private") || hs_slice_eq(src, id_s, i, b"static")
+                    || hs_slice_eq(src, id_s, i, b"final") || hs_slice_eq(src, id_s, i, b"synchronized")
+                    || hs_slice_eq(src, id_s, i, b"default") || hs_slice_eq(src, id_s, i, b"abstract") {
+                    saw_modifier_before_paren = true
+                } else {
+                    ident_before_paren += 1
+                }
+            }
+        } else {
+            let next = skip_trivia_or_literal(.Java, src, i, n)
+            i = if next > i { next } else { i + 1 }
+        }
+    }
+}
