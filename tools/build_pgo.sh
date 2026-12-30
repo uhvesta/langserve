@@ -93,8 +93,8 @@ PROFDATA="$PROF_DIR/langserve.profdata"
 INSTR_BIN="$PROF_DIR/langserve-pgo-gen"
 mkdir -p "$PROFRAW_DIR"
 
-echo "==> [1/4] Building instrumented binary (--release --pgo=generate=$PROFRAW_DIR)"
-run_blood build app.main --release --pgo="generate=$PROFRAW_DIR" -o "$INSTR_BIN"
+echo "==> [1/4] Building instrumented binary (--release --lto=$LTO --pgo=generate=$PROFRAW_DIR)"
+run_blood build app.main --release --lto="$LTO" --pgo="generate=$PROFRAW_DIR" -o "$INSTR_BIN"
 
 echo "==> [2/4] Running PGO training workload"
 TRAIN_REPOS=()
