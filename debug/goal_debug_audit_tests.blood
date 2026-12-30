@@ -1,0 +1,142 @@
+/// Pure cached native audit tests reproducing & verifying debugger bugs (D1–D6).
+namespace debugger
+
+fn build_jdwp_composite(events_body: Vec<u8>, count: u32, policy: u8) -> Vec<u8> {
+    let total = 16 + events_body.len()
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_u32_be(total.to_u32())
+    b.push_u32_be(1)
+    b.push_byte(0)
+    b.push_byte(64)
+    b.push_byte(100)
+    b.push_byte(policy)
+    b.push_u32_be(count)
+    b.push_bytes(events_body.view_of())
+    b.into_vec()
+}
+
+fn append_class_prepare(mut b: std.bytes.Bytes, req_id: u32, thread_id: u64, type_id: u64, sig: str) {
+    b.push_byte(8)
+    b.push_u32_be(req_id)
+    b.push_u64_be(thread_id)
+    b.push_byte(1)
+    b.push_u64_be(type_id)
+    put_text(mut b, sig)
+    b.push_u32_be(7)
+}
+
+// D1: JExpr.number must accept Long.MAX_VALUE, 0xffffffffffffffffL, reject bare 0x and overflowing hex int.
+test "goal_debug_audit/d1_jexpr_number_long_bounds_and_hex" {
+    let x1 = JExpr { src: "9223372036854775807L", thread: 0, depth: 0 }
+    let r1 = try x1.number()
+    assert r1 is .Ok(v1) && v1.tag == 'J' && v1.bits.to_i64() == 9223372036854775807
+
+    let x2 = JExpr { src: "0xffffffffffffffffL", thread: 0, depth: 0 }
+    let r2 = try x2.number()
+    assert r2 is .Ok(v2) && v2.tag == 'J' && v2.bits == 0xffffffffffffffff
+
+    let x3 = JExpr { src: "0x", thread: 0, depth: 0 }
+    let r3 = try x3.number()
+    assert r3 is .Err(_)
+
+    let x4 = JExpr { src: "0x100000000", thread: 0, depth: 0 }
+    let r4 = try x4.number()
+    assert r4 is .Err(_)
+
+    // Valid twins: max unsigned 32-bit hex int and normal decimal int stay accepted.
+    let x5 = JExpr { src: "0xffffffff", thread: 0, depth: 0 }
+    let r5 = try x5.number()
+    assert r5 is .Ok(v5) && v5.tag == 'I' && v5.bits.to_i64() == -1
+}
+
+// D2: jconvert float/double -> int/short/byte/char saturates to int bounds per JLS 5.1.3.
+test "goal_debug_audit/d2_jconvert_float_narrowing_saturates" {
+    let big_f: f64 = 1.0e20
+    let neg_f: f64 = -1.0e20
+    let small_f: f64 = -42.9
+    let big_d = JVal { tag: 'D', bits: big_f.to_bits() }
+    let neg_d = JVal { tag: 'D', bits: neg_f.to_bits() }
+    let nan_d = JVal { tag: 'D', bits: 0x7ff8000000000000 }
+
+    let i_max = jconvert(big_d, 'I')
+    assert i_max.tag == 'I' && i_max.bits.to_i64() == 2147483647
+
+    let i_min = jconvert(neg_d, 'I')
+    assert i_min.tag == 'I' && i_min.bits.to_i64() == -2147483648
+
+    let i_nan = jconvert(nan_d, 'I')
+    assert i_nan.tag == 'I' && i_nan.bits.to_i64() == 0
+
+    let l_nan = jconvert(nan_d, 'J')
+    assert l_nan.tag == 'J' && l_nan.bits.to_i64() == 0
+
+    // Valid twin: in-range float conversion still truncates toward zero.
+    let small = JVal { tag: 'D', bits: small_f.to_bits() }
+    assert jconvert(small, 'I').bits.to_i64() == -42
+}
+
+// D3: jplain formats non-ASCII / control char values as 4-digit hex \uXXXX, not decimal.
+test "goal_debug_audit/d3_jplain_char_hex_escape" {
+    assert jplain(JVal { tag: 'C', bits: 10 }) == "'\\u000a'"
+    assert jplain(JVal { tag: 'C', bits: 233 }) == "'\\u00e9'"
+    assert jplain(JVal { tag: 'C', bits: 0 }) == "'\\u0000'"
+    // Valid twin: printable ASCII char still renders literally.
+    assert jplain(JVal { tag: 'C', bits: 65 }) == "'A'"
+}
+
+// D4: keep_eval_events preserves ClassPrepare events following FieldAccess (20) or ClassUnload (9).
+test "goal_debug_audit/d4_keep_eval_events_skips_field_access_and_class_unload" {
+    let body = std.bytes.Bytes.new()
+    // Event 1: FIELD_ACCESS (kind=20): req(4) + thread(8) + loc(25) + refTypeTag(1) + typeID(8) + fieldID(8) + taggedObjectID(1+8)
+    body.push_byte(20)
+    body.push_u32_be(7)
+    body.push_u64_be(101)
+    for _ in 0..25 { body.push_byte(0) }
+    body.push_byte(1)
+    body.push_u64_be(202)
+    body.push_u64_be(303)
+    put_value(mut body, JVal { tag: 'L', bits: 404 })
+    // Event 2: CLASS_UNLOAD (kind=9): req(4) + signature(str)
+    body.push_byte(9)
+    body.push_u32_be(8)
+    put_text(mut body, "Lcom/acme/Old;")
+    // Event 3: CLASS_PREPARE (kind=8)
+    append_class_prepare(mut body, 9, 101, 505, "Lcom/acme/Loaded;")
+
+    let pkt = build_jdwp_composite(body.into_vec(), 3, 2)
+    let kept = keep_eval_events(pkt)
+    assert kept is .Some(_)
+    if kept is .Some(out) {
+        let r = Rd { b: out, at: 11 }
+        assert r.u8() == 0
+        assert r.u32() == 1
+        assert r.u8() == 8
+        assert r.u32() == 9
+    }
+}
+
+// D5: unframe ignores stray preamble lines that happen to contain "content-length:" mid-line.
+test "goal_debug_audit/d5_unframe_ignores_midline_content_length_in_preamble" {
+    let raw = std.bytes.of_str("debug: warning content-length: invalid\r\nContent-Length: 2\r\n\r\n{}")
+    let f = unframe(raw)
+    assert f is .Message { .. }
+    if f is .Message { body, .. } {
+        assert std.text.from_utf8_lossy(body) == "{}"
+    }
+    // Valid twin: actual invalid Content-Length header line still returns .Garbage.
+    assert unframe(std.bytes.of_str("Content-Length: notanumber\r\n\r\n{}")) is .Garbage(_)
+}
+
+// D6: class_prepare_watches emits JVM $-separated ClassMatch patterns for nested class function breakpoints.
+test "goal_debug_audit/d6_class_prepare_watches_nested_class_function_bp" {
+    let w1 = class_prepare_watches("", "", [], "com.acme.Outer.Inner.run")
+    assert w1.contains((5, "com.acme.Outer$$Inner"))
+
+    let w2 = class_prepare_watches("", "", [], "Outer.Inner.run")
+    assert w2.contains((5, "*Outer$$Inner"))
+
+    // Valid twin: non-nested function breakpoint still includes exact and inner wildcard.
+    let w3 = class_prepare_watches("", "", [], "com.acme.Outer.run")
+    assert w3.contains((5, "com.acme.Outer"))
+    assert w3.contains((5, "com.acme.Outer$$*"))
+}
