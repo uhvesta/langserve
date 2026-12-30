@@ -67,12 +67,15 @@ fn Session.java(mut s: Session, command: str, args: std.json.Value) -> std.json.
 
 fn Session.jroots(mut s: Session, args: std.json.Value) {
     for p in strs_of(args, "sourcePaths") { s.jvm.roots.push(p.clone()) }
-    // Where Maven and Gradle keep the source of what is on the class path.
+    // Where Maven and Gradle keep the source of what is on the class path, plus classpath jars.
     for c in strs_of(args, "classpath") {
+        if c.ends_with(".jar") && !s.jvm.roots.contains(c) { s.jvm.roots.push(c.clone()) }
         for mark in ["/target/", "/build/", "/out/", "/bin/"] {
             if (try "$c/".find(mark)) is .Ok(i) { let top = "$c/"[..i].clone(); for p in ["/src/main/java", "/src/test/java", "/src", ""] { let r = "$top$p"; if !s.jvm.roots.contains(r) { s.jvm.roots.push(r) } } }
         }
     }
+    let prog = text_of(args, "program")
+    if prog.ends_with(".jar") && !s.jvm.roots.contains(prog) { s.jvm.roots.push(prog) }
     for p in ["", "/src/main/java", "/src/test/java", "/src", "/java", "/javatests"] { s.jvm.roots.push("${s.cwd}$p") }
 }
 
@@ -434,27 +437,115 @@ fn Session.jstep(mut s: Session, thread: u64, depth: u32) needs { std.sys.Host }
     s.jresume()?
 }
 
+/// Plans JDWP ExceptionRequest(s) for `filters`.
+/// Returns `(unhandled_mode, [(caught, uncaught, class_excludes)])`.
+/// Uncaught exceptions are never filtered by JDK class excludes so uncaught exceptions thrown
+/// inside `java.*`/`jdk.*`/`sun.*` are always caught even when `"all"` or `"caught"+"uncaught"` is set.
+pub fn exception_request_plans(filters: Vec<str>) -> (bool, Vec<(bool, bool, Vec<str>)>) {
+    let all = filters.contains("all")
+    let caught = all || filters.contains("caught")
+    let uncaught = all || filters.contains("uncaught")
+    let unhandled = filters.contains("unhandled") && !caught
+    let want_caught = caught || unhandled
+    let plans: Vec<(bool, bool, Vec<str>)> = []
+    if !want_caught && !uncaught { return (unhandled, plans) }
+    if want_caught && !unhandled {
+        // Class loading throws and catches inside the library all the time.
+        plans.push((true, false, ["java.*", "javax.*", "jdk.*", "sun.*", "com.sun.*"]))
+        if uncaught {
+            // Keep uncaught exceptions unfiltered so JDK-thrown uncaught exceptions are never missed.
+            plans.push((false, true, []))
+        }
+    } else {
+        plans.push((want_caught, uncaught, []))
+    }
+    (unhandled, plans)
+}
+
 fn Session.jset_catch(mut s: Session, filters: Vec<str>) needs { std.sys.Host } fails { Fault } {
-    if s.jvm.catcher != 0 { let q = s.jvm.catcher; s.jvm.catcher = 0; s.jclear(4, q) }
-    let caught = filters.contains("caught")
-    let uncaught = filters.contains("uncaught")
-    // For tests: stop as well when it is the test runner or the library that catches.
-    s.jvm.unhandled = filters.contains("unhandled") && !caught
-    let caught = caught || s.jvm.unhandled
-    if !caught && !uncaught { return }
-    let b = std.bytes.Bytes.new()
-    b.push_byte(4)
-    b.push_byte(2)
-    // Class loading throws and catches inside the library all the time.
-    let skip: Vec<str> = if caught && !s.jvm.unhandled { ["java.*", "javax.*", "jdk.*", "sun.*", "com.sun.*"] } else { [] }
-    b.push_u32_be(1 + skip.len().to_u32())
-    b.push_byte(8); b.push_u64_be(0); b.push_byte(if caught { 1 } else { 0 }); b.push_byte(if uncaught { 1 } else { 0 })
-    for p in skip { b.push_byte(6); put_text(mut b, p) }
-    let r = s.jcall(15, 1, b)?
-    s.jvm.catcher = r.u32()
+    let old_lo = s.jvm.catcher & 0xffffffff
+    let old_hi = s.jvm.catcher >> 32
+    s.jvm.catcher = 0
+    if old_lo != 0 { s.jclear(4, old_lo) }
+    if old_hi != 0 { s.jclear(4, old_hi) }
+    let (unhandled, plans) = exception_request_plans(filters)
+    s.jvm.unhandled = unhandled
+    let req_lo: u64 = 0
+    let req_hi: u64 = 0
+    for i in 0..plans.len() {
+        let (caught, uncaught, skip) = plans[i]
+        let b = std.bytes.Bytes.new()
+        b.push_byte(4)
+        b.push_byte(2)
+        b.push_u32_be(1 + skip.len().to_u32())
+        b.push_byte(8); b.push_u64_be(0); b.push_byte(if caught { 1 } else { 0 }); b.push_byte(if uncaught { 1 } else { 0 })
+        for p in skip { b.push_byte(6); put_text(mut b, p) }
+        let r = s.jcall(15, 1, b)?
+        let id = r.u32() & 0xffffffff
+        if i == 0 { req_lo = id } else { req_hi = id }
+    }
+    s.jvm.catcher = req_lo | (req_hi << 32)
 }
 
 // Breakpoints.
+
+/// Identity & hit-count metadata for matching updated breakpoints against previous ones.
+pub struct JBreakSpec {
+    pub id: i64 = 0
+    pub line: i64 = 0
+    pub function: str = ""
+    pub condition: str = ""
+    pub hit: str = ""
+    pub log: str = ""
+    pub count: u64 = 0
+}
+
+/// Assigns each new breakpoint a unique `(id, count)` by matching each previous breakpoint at most once:
+/// exact match on `(line, function, condition, hit, log)` first, then unused `(line, function)` match,
+/// then a fresh ID from `next_id`.
+pub fn match_previous_breaks(prev: Vec<JBreakSpec>, next: Vec<JBreakSpec>, next_id: i64) -> (Vec<(i64, u64)>, i64) {
+    let used: Vec<bool> = [false for _ in 0..prev.len()]
+    let out: Vec<(i64, u64)> = [(0, 0) for _ in 0..next.len()]
+    let assigned: Vec<bool> = [false for _ in 0..next.len()]
+    // Pass 1: exact match on all attributes.
+    for i in 0..next.len() {
+        for j in 0..prev.len() {
+            if !used[j]
+                && prev[j].line == next[i].line
+                && prev[j].function == next[i].function
+                && prev[j].condition == next[i].condition
+                && prev[j].hit == next[i].hit
+                && prev[j].log == next[i].log
+            {
+                used[j] = true
+                assigned[i] = true
+                out[i] = (prev[j].id, prev[j].count)
+                break
+            }
+        }
+    }
+    // Pass 2: fallback match on (line, function) for an edited breakpoint.
+    for i in 0..next.len() {
+        if assigned[i] { continue }
+        for j in 0..prev.len() {
+            if !used[j] && prev[j].line == next[i].line && prev[j].function == next[i].function {
+                used[j] = true
+                assigned[i] = true
+                out[i] = (prev[j].id, prev[j].count)
+                break
+            }
+        }
+    }
+    // Pass 3: allocate fresh unique IDs for any remaining breakpoints.
+    let cur = next_id
+    for i in 0..next.len() {
+        if !assigned[i] {
+            out[i] = (cur, 0)
+            cur += 1
+        }
+    }
+    (out, cur)
+}
 
 fn Session.jset_breaks(mut s: Session, args: std.json.Value) -> std.json.Value needs { std.sys.Host } fails { Fault } {
     let file = if args.get_view("source") is .Some(x) { text_of(x, "path") } else { "" }
@@ -462,12 +553,29 @@ fn Session.jset_breaks(mut s: Session, args: std.json.Value) -> std.json.Value n
     let gone: Vec<JBreak> = []
     for b in move old { if b.file == file && !b.entry { gone.push(b) } else { s.jvm.breaks.push(b) } }
     for b in gone { for q in b.requests { s.jclear(2, q) } }
-    let out: Vec<std.json.Value> = []
-    for i in 0..count_of(args, "breakpoints") {
+    let prev_specs: Vec<JBreakSpec> = [
+        JBreakSpec { id: g.id, line: g.line, function: g.function.clone(), condition: g.condition.clone(), hit: g.hit.clone(), log: g.log.clone(), count: g.count }
+        for g in gone
+    ]
+    let next_specs: Vec<JBreakSpec> = []
+    let n_bp = count_of(args, "breakpoints")
+    for i in 0..n_bp {
         let v = item_of(args, "breakpoints", i)
-        let b = JBreak { id: s.jvm.next_break, file: file.clone(), line: int_of(v, "line"), function: text_of(v, "name"), condition: text_of(v, "condition"), hit: text_of(v, "hitCondition"), log: text_of(v, "logMessage") }
-        for g in gone { if g.line == b.line && g.function == b.function { b.id = g.id; b.count = g.count } }
-        if b.id == s.jvm.next_break { s.jvm.next_break += 1 }
+        next_specs.push(JBreakSpec {
+            line: int_of(v, "line"),
+            function: text_of(v, "name"),
+            condition: text_of(v, "condition"),
+            hit: text_of(v, "hitCondition"),
+            log: text_of(v, "logMessage"),
+        })
+    }
+    let (matched, next_id) = match_previous_breaks(prev_specs, next_specs, s.jvm.next_break)
+    s.jvm.next_break = next_id
+    let out: Vec<std.json.Value> = []
+    for i in 0..n_bp {
+        let v = item_of(args, "breakpoints", i)
+        let (bid, bcount) = matched[i]
+        let b = JBreak { id: bid, file: file.clone(), line: int_of(v, "line"), function: text_of(v, "name"), condition: text_of(v, "condition"), hit: text_of(v, "hitCondition"), log: text_of(v, "logMessage"), count: bcount }
         s.jvm.breaks.push(b)
         let k = s.jvm.breaks.len() - 1
         let r = try s.jplace(k)
@@ -560,12 +668,38 @@ fn file_head(file: str) -> str needs { std.sys.Host } {
     std.text.from_utf8_lossy(b[..n])
 }
 
+/// JDWP `ClassPrepare` watch filters `(modifier_kind, pattern)` for a deferred breakpoint.
+/// Watches both `Outer` and `Outer$*` (as well as `SourceNameMatch` for file breakpoints)
+/// so breakpoints in nested, anonymous, and lambda classes bind as soon as those classes load.
+pub fn class_prepare_watches(file: str, pkg: str, types: Vec<str>, function: str) -> Vec<(u8, str)> {
+    let out: Vec<(u8, str)> = []
+    if file != "" {
+        let base = base_name(file)
+        if base != "" { out.push((12, base)) }
+        for t in types {
+            if t == "" { continue }
+            let fq = if pkg == "" { t.clone() } else { "$pkg.$t" }
+            out.push((5, fq.clone()))
+            out.push((5, "$fq$$*"))
+        }
+    } else {
+        let dot = function.len()
+        for i in 0..function.len() { if function.byte(i) == '.' { dot = i } }
+        if dot < function.len() {
+            let cls = function[..dot].clone()
+            let pat = if cls.contains(".") { cls } else { "*$cls" }
+            out.push((5, pat.clone()))
+            out.push((5, "$pat$$*"))
+        }
+    }
+    out
+}
+
 /// Binds breakpoint `k` in the classes loaded so far and watches for the rest.
 fn Session.jplace(mut s: Session, k: u64) needs { std.sys.Host } fails { Fault } {
     let file = s.jvm.breaks[k].file.clone()
     let heads: Vec<str> = []
-    let watch = ""
-    let kind: u8 = 12
+    let watches: Vec<(u8, str)> = []
     if file != "" {
         if is_synthetic_jar_stub(file, "") || is_synthetic_jar_stub(file, file_head(file)) {
             fail Fault { msg: JAR_STUB_BP_MSG.clone() }
@@ -573,14 +707,13 @@ fn Session.jplace(mut s: Session, k: u64) needs { std.sys.Host } fails { Fault }
         let (pkg, types) = java_outline(file)
         let at = pkg.replace(".", "/")
         for t in types { heads.push(if at == "" { "L$t" } else { "L$at/$t" }) }
-        watch = base_name(file)
+        watches = class_prepare_watches(file, pkg, types, "")
     } else {
         let f = s.jvm.breaks[k].function.clone()
         let dot = f.len()
         for i in 0..f.len() { if f.byte(i) == '.' { dot = i } }
         if dot == f.len() { fail Fault { msg: "write a Java function breakpoint as Class.method" } }
-        kind = 5
-        watch = if f[..dot].contains(".") { f[..dot].clone() } else { "*${f[..dot]}" }
+        watches = class_prepare_watches("", "", [], f)
     }
     let r = s.jcall(1, 3, std.bytes.Bytes.new())?
     for _ in 0..r.u32() {
@@ -592,11 +725,14 @@ fn Session.jplace(mut s: Session, k: u64) needs { std.sys.Host } fails { Fault }
         let mine = if file != "" { heads.any({ h => sig.len() > h.len() && sig.starts_with(h) && (sig.byte(h.len()) == ';' || sig.byte(h.len()) == '$') }) } else { class_fits(sig, s.jvm.breaks[k].function) }
         if mine { let c = s.jclass_add(id, sig); s.jbind(k, c)? }
     }
-    if !s.jvm.watched.contains(watch) {
-        let b = std.bytes.Bytes.new()
-        b.push_byte(8); b.push_byte(2); b.push_u32_be(1); b.push_byte(kind); put_text(mut b, watch)
-        let _ = s.jcall(15, 1, b)?
-        s.jvm.watched.push(watch)
+    for (kind, watch) in watches {
+        let key = "$kind:$watch"
+        if !s.jvm.watched.contains(key) {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(8); b.push_byte(2); b.push_u32_be(1); b.push_byte(kind); put_text(mut b, watch)
+            let _ = s.jcall(15, 1, b)?
+            s.jvm.watched.push(key)
+        }
     }
 }
 
@@ -677,30 +813,108 @@ fn Session.jbind(mut s: Session, k: u64, c: u64) needs { std.sys.Host } fails { 
     }
 }
 
-/// The first instruction of `line` in each method that has it.
+/// All distinct bytecode offsets mapped to `line` in a method's line table.
+/// A Java `finally` block is compiled into multiple bytecode ranges (normal path,
+/// early-exit paths, and exception-handler path) that all map to the same source line.
+pub fn line_pcs_for_line(lines: Vec<(u64, i64)>, line: i64) -> Vec<u64> {
+    let pcs: Vec<u64> = []
+    for (p, l) in lines {
+        if l == line && !pcs.contains(p) {
+            pcs.push(p)
+        }
+    }
+    pcs
+}
+
+/// All bytecode offsets of `line` in each method that has it.
 fn Session.jspots(s: Session, c: u64, line: i64) -> Vec<(u64, u64, i64)> {
     let out: Vec<(u64, u64, i64)> = []
     for m in 0..s.jvm.classes[c].methods.len() {
-        let pc: Option<u64> = .None
-        for (p, l) in s.jvm.classes[c].methods[m].lines { if l == line && (pc is .None || p < (pc ?? 0)) { pc = .Some(p) } }
-        if pc is .Some(p) { out.push((m, p, line)) }
+        for p in line_pcs_for_line(s.jvm.classes[c].methods[m].lines, line) {
+            out.push((m, p, line))
+        }
     }
     out
 }
 
 // Looking around.
 
-fn Session.jsource(mut s: Session, c: u64) -> str needs { std.sys.Host } {
-    let file = s.jfile(c)
-    if file == "" { return "" }
-    let sig = s.jvm.classes[c].sig.clone()
+/// Derives a relative source path (e.g. `com/acme/Foo.java`) from a JNI signature and optional
+/// `SourceFile` attribute; synthesizes `<Outer>.java` from `sig` when `source_file` is empty.
+pub fn fallback_source_rel(sig: str, source_file: str) -> str {
     let slash: u64 = 0
     for i in 0..sig.len() { if sig.byte(i) == '/' { slash = i } }
-    let rel = if slash == 0 { file.clone() } else { "${sig[1..slash]}/$file" }
-    for b in s.jvm.breaks { if b.file == rel || b.file.ends_with("/$rel") { return b.file.clone() }; if base_name(b.file) == file && !is_library(sig) && (std.sys.Fs.exists(b.file) ?? false) { let (pkg, _) = java_outline(b.file); if slash > 0 && pkg.replace(".", "/") == sig[1..slash] { return b.file.clone() } } }
-    if s.home != "" && !is_library(sig) { let p = "${s.home}/$file"; if std.sys.Fs.exists(p) ?? false { let (pkg, _) = java_outline(p); if pkg.replace(".", "/") == (if slash == 0 { "" } else { sig[1..slash].clone() }) { return p } } }
+    if source_file != "" {
+        return if slash == 0 { source_file.clone() } else { "${sig[1..slash]}/$source_file" }
+    }
+    if !sig.starts_with("L") { return "" }
+    let end = if sig.ends_with(";") { sig.len() - 1 } else { sig.len() }
+    let start = if slash > 0 { slash + 1 } else { 1 }
+    if start >= end { return "" }
+    let cls = sig[start..end].clone()
+    let outer = if (try cls.find("$$")) is .Ok(d) { cls[..d].clone() } else { cls }
+    if outer == "" { return "" }
+    if slash == 0 { "$outer.java" } else { "${sig[1..slash]}/$outer.java" }
+}
+
+fn jar_matches_rel(jar: str, rel: str) -> bool {
+    let low_jar = std.text.ascii_lower_str(base_name(jar))
+    let parts = rel.split("/")
+    if parts.len() <= 1 { return false }
+    for i in 0..parts.len() - 1 {
+        let seg = std.text.ascii_lower_str(parts[i])
+        if seg.len() < 3 || seg == "com" || seg == "org" || seg == "net" || seg == "java" || seg == "javax" { continue }
+        if low_jar.contains(seg) { return true }
+    }
+    false
+}
+
+/// Resolves a readable jar source location for `rel` when local workspace source is absent:
+/// prefers an existing `-sources.jar` (via `sources_jar_for_jar`), then a classpath `.jar` entry.
+pub fn pick_jar_source(rel: str, jars: Vec<str>, existing_sources_jars: Vec<str>) -> Option<str> {
+    if rel == "" { return .None }
+    for sj in existing_sources_jars {
+        if jar_matches_rel(sj, rel) { return .Some("$sj!/$rel") }
+    }
+    if existing_sources_jars.len() > 0 {
+        return .Some("${existing_sources_jars[0]}!/$rel")
+    }
+    for j in jars {
+        if jar_matches_rel(j, rel) { return .Some("$j!/$rel") }
+    }
+    if jars.len() > 0 {
+        return .Some("${jars[0]}!/$rel")
+    }
+    .None
+}
+
+fn Session.jsource(mut s: Session, c: u64) -> str needs { std.sys.Host } {
+    let file = s.jfile(c)
+    let sig = s.jvm.classes[c].sig.clone()
+    let rel = fallback_source_rel(sig, file)
+    if rel == "" { return "" }
+    let slash: u64 = 0
+    for i in 0..sig.len() { if sig.byte(i) == '/' { slash = i } }
+    if file != "" {
+        for b in s.jvm.breaks { if b.file == rel || b.file.ends_with("/$rel") { return b.file.clone() }; if base_name(b.file) == file && !is_library(sig) && (std.sys.Fs.exists(b.file) ?? false) { let (pkg, _) = java_outline(b.file); if slash > 0 && pkg.replace(".", "/") == sig[1..slash] { return b.file.clone() } } }
+        if s.home != "" && !is_library(sig) { let p = "${s.home}/$file"; if std.sys.Fs.exists(p) ?? false { let (pkg, _) = java_outline(p); if pkg.replace(".", "/") == (if slash == 0 { "" } else { sig[1..slash].clone() }) { return p } } }
+    }
     if is_library(sig) { return rel }
-    for r in s.jvm.roots { let p = "$r/$rel"; if std.sys.Fs.exists(p) ?? false { return p } }
+    let jars: Vec<str> = []
+    let src_jars: Vec<str> = []
+    for r in s.jvm.roots {
+        if r.ends_with(".jar") {
+            jars.push(r.clone())
+            if sources_jar_for_jar(r) is .Some(sj) && (std.sys.Fs.exists(sj) ?? false) && !src_jars.contains(sj) {
+                src_jars.push(sj)
+            }
+            continue
+        }
+        let p = "$r/$rel"
+        if std.sys.Fs.exists(p) ?? false { return p }
+    }
+    if pick_jar_source(rel, jars, src_jars) is .Some(loc) { return loc }
+    if file == "" { return "langserve:/jar/$rel" }
     rel
 }
 
@@ -800,8 +1014,8 @@ fn Session.jvariables(mut s: Session, args: std.json.Value) -> std.json.Value ne
         let sig = s.jvm.classes[c].sig.clone()
         let array: u64 = 0
         if sig.starts_with("[") { array = r.id }
-        else if sig.starts_with("Ljava/util/") {
-            // Library collections open as their elements.
+        else if sig.starts_with("Ljava/util/") && !s.jis_consumable(c) {
+            // Library collections open as their elements (never consume streams/iterators/spliterators).
             let none: Vec<JVal> = []
             let held = v
             if s.jcall_named(v, "entrySet", none) is .Some(e) { held = e }
@@ -866,12 +1080,67 @@ fn jplain(v: JVal) -> str {
     }
 }
 
+/// Whether a JNI class signature represents a single-use Java stream, iterator, or spliterator
+/// that must never be consumed (via `toArray()`, `iterator()`, `forEach()`, `toString()`, etc.)
+/// when inspecting variables.
+pub fn is_consumable_java_type(sig: str) -> bool {
+    if sig.starts_with("Ljava/util/stream/") { return true }
+    if sig == "Ljava/util/Iterator;"
+        || sig == "Ljava/util/ListIterator;"
+        || sig == "Ljava/util/PrimitiveIterator;"
+        || sig.starts_with("Ljava/util/PrimitiveIterator$$")
+        || sig == "Ljava/util/Spliterator;"
+        || sig.starts_with("Ljava/util/Spliterator$$")
+        || sig == "Ljava/util/Spliterators;"
+        || sig.starts_with("Ljava/util/Spliterators$$")
+        || sig == "Ljava/util/Scanner;"
+        || sig == "Ljava/util/Enumeration;"
+    {
+        return true
+    }
+    if sig.starts_with("Ljava/util/")
+        && (sig.ends_with("Iterator;") || sig.ends_with("Spliterator;") || sig.ends_with("$$Itr;") || sig.ends_with("$$ListItr;") || sig.ends_with("$$ArrayItr;"))
+    {
+        return true
+    }
+    if sig.ends_with("/BaseStream;")
+        || sig.ends_with("/Stream;")
+        || sig.ends_with("/IntStream;")
+        || sig.ends_with("/LongStream;")
+        || sig.ends_with("/DoubleStream;")
+        || sig.ends_with("/Iterator;")
+        || sig.ends_with("/Spliterator;")
+    {
+        return true
+    }
+    false
+}
+
+/// Safe non-consuming summary for a Stream / Iterator / Spliterator object.
+pub fn format_consumable_summary(sig: str, id: u64) -> str {
+    "${type_text(sig, true)}@$id (not evaluated to avoid consuming)"
+}
+
+fn Session.jis_consumable(mut s: Session, c: u64) -> bool needs { std.sys.Host } {
+    if is_consumable_java_type(s.jvm.classes[c].sig) { return true }
+    let q = c
+    for _ in 0..12 {
+        let _ = try s.jmembers(q)
+        let u = s.jvm.classes[q].parent
+        if u == 0 { break }
+        match try s.jclass(u) { .Ok(next) => q = next, .Err(_) => break }
+        if is_consumable_java_type(s.jvm.classes[q].sig) { return true }
+    }
+    false
+}
+
 /// An object on one line. `deep` also shows its fields.
 fn Session.jobject_text(mut s: Session, v: JVal, deep: bool) -> str needs { std.sys.Host } fails { Fault } {
     if !v.is_ref() || v.bits == 0 { return jplain(v) }
     if v.tag == 's' { return quoted(s.jtext(v.bits)?) }
     let c = s.jclass_of(v)?
     let sig = s.jvm.classes[c].sig.clone()
+    if is_consumable_java_type(sig) { return format_consumable_summary(sig, v.bits) }
     let name = type_text(sig, true)
     if sig.starts_with("[") {
         let n = s.jlength(v.bits)?
@@ -906,7 +1175,14 @@ fn Session.jobject_text(mut s: Session, v: JVal, deep: bool) -> str needs { std.
     }
     let throws = false
     let q = c
-    for _ in 0..12 { if s.jvm.classes[q].sig == "Ljava/lang/Throwable;" { throws = true }; let u = s.jvm.classes[q].parent; if u == 0 { break }; q = s.jclass(u)?; s.jmembers(q)? }
+    for _ in 0..12 {
+        if is_consumable_java_type(s.jvm.classes[q].sig) { return format_consumable_summary(sig, v.bits) }
+        if s.jvm.classes[q].sig == "Ljava/lang/Throwable;" { throws = true }
+        let u = s.jvm.classes[q].parent
+        if u == 0 { break }
+        q = s.jclass(u)?
+        s.jmembers(q)?
+    }
     if (deep || sig.starts_with("Ljava/lang/") || sig.starts_with("Ljava/time/") || sig.starts_with("Ljava/math/")) && (throws || is_library(sig)) && s.jvm.event_thread != 0 {
         let none: Vec<JVal> = []
         if s.jcall_named(v, "toString", none) is .Some(t) && t.tag == 's' { return clip(s.jtext(t.bits)?.replace("\n", " "), 300) }
@@ -946,7 +1222,7 @@ fn Session.jshow(mut s: Session, name: str, v: JVal) -> std.json.Value needs { s
         if c is .Some(k) {
             let sig = s.jvm.classes[k].sig.clone()
             o.s("type", type_text(sig, true))
-            if v.tag != 's' && !(sig.starts_with("Ljava/lang/")) { o.n("variablesReference", s.jref(R_OBJECT, 0, 0, v.bits)) }
+            if v.tag != 's' && !(sig.starts_with("Ljava/lang/")) && !s.jis_consumable(k) { o.n("variablesReference", s.jref(R_OBJECT, 0, 0, v.bits)) }
             if sig.starts_with("[") { o.n("indexedVariables", (s.jlength(v.bits) ?? 0).to_i64()) }
         }
     } else if !v.is_ref() {
