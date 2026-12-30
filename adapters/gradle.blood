@@ -77,29 +77,59 @@ pub fn gradle_java_debug_info(root: str, manifests: Vec<str>, offline: bool, tim
     info
 }
 
-/// Reads Gradle facts, including polyglot `lang_root` lines (`python`, `proto`, `go`, `rust`, `java`).
+/// Chooses the default Gradle RPC model strategy: `"action"` (`PhasedBuildAction`) for
+/// warm-daemon, configuration-cache-safe, zero-task-execution metadata, or `"init"` when
+/// `diagnose` is requested so compile diagnostics run in a single pass.
+pub fn gradle_default_strategy(diagnose: bool) -> str {
+    if diagnose { "init" } else { "action" }
+}
+
+/// Reads Gradle facts, including polyglot `lang_root` lines (`python`, `proto`, `go`, `rust`, `java`)
+/// and Python-specific `py_wheel`, `py_venv`, and `py_interp` lines.
 pub fn gradle_read_facts(text: str, mut o: Outcome) -> (bool, u64) {
     let (done, shaky) = read_facts(text, mut o)
     let seen: Set<str> = Set.new()
     for m in o.mods { seen.insert("${m.lang.id()}\t${m.dir}") }
     for l in std.text.split(text, "\n") {
         let f = std.text.split(l, "\t")
-        if f[0] != "lang_root" || f.len() < 5 { continue }
-        let lang_opt: Option<langserve.Lang> = match f[1] {
-            "python" => .Some(.Python)
-            "proto" => .Some(.Proto)
-            "go" => .Some(.Go)
-            "rust" => .Some(.Rust)
-            "java" => .Some(.Java)
-            _ => .None
-        }
-        if lang_opt is .Some(lang) {
-            let dir = langserve.normal(f[3])
-            let key = "${lang.id()}\t$dir"
+        if f[0] == "lang_root" && f.len() >= 3 {
+            let lang_opt: Option<langserve.Lang> = match f[1] {
+                "python" => .Some(.Python)
+                "proto" => .Some(.Proto)
+                "go" => .Some(.Go)
+                "rust" => .Some(.Rust)
+                "java" => .Some(.Java)
+                _ => .None
+            }
+            if lang_opt is .Some(lang) {
+                let name = if f.len() >= 5 { f[2].clone() } else { "" }
+                let raw_dir = if f.len() >= 5 { f[3].clone() } else { f[2].clone() }
+                let root = if f.len() >= 5 { f[4].clone() } else if f.len() == 4 { f[3].clone() } else { "main" }
+                let external = f.len() > 5 && f[5] == "true"
+                let dir = langserve.normal(raw_dir)
+                let key = "${lang.id()}\t$dir"
+                if seen.contains_str(key) { continue }
+                seen.insert(key)
+                o.mods.push(langserve.Module { lang, name, dir, root, external })
+            }
+        } else if f[0] == "py_wheel" && f.len() >= 2 && f[1] != "" {
+            let dir = langserve.normal(f[1])
+            let key = "${langserve.Lang.Python.id()}\t$dir"
             if seen.contains_str(key) { continue }
             seen.insert(key)
-            let external = f.len() > 5 && f[5] == "true"
-            o.mods.push(langserve.Module { lang, name: f[2].clone(), dir, root: f[4].clone(), external })
+            o.mods.push(langserve.Module { lang: .Python, name: "", dir, root: "wheel", external: true })
+        } else if f[0] == "py_venv" && f.len() >= 2 && f[1] != "" {
+            let dir = langserve.normal(f[1])
+            let key = "${langserve.Lang.Python.id()}\t$dir"
+            if seen.contains_str(key) { continue }
+            seen.insert(key)
+            o.mods.push(langserve.Module { lang: .Python, name: "", dir, root: "venv", external: true })
+        } else if f[0] == "py_interp" && f.len() >= 2 && f[1] != "" {
+            let dir = langserve.normal(f[1])
+            let key = "${langserve.Lang.Python.id()}\t$dir"
+            if seen.contains_str(key) { continue }
+            seen.insert(key)
+            o.mods.push(langserve.Module { lang: .Python, name: "", dir, root: "interp", external: true })
         }
     }
     (done, shaky)
@@ -109,9 +139,8 @@ priv fn gradle_build_rpc(mut rpc: JavaRpc, ask: Ask, dir: str, init: str, mut o:
     let use_wrapper = (std.sys.Fs.exists("$dir/gradlew") ?? false) && (!ask.offline || wrapper_ready(dir))
     let use_home = if use_wrapper { "" } else { rpc.gradle_home.clone() }
     let off_s = if ask.offline { "true" } else { "false" }
-    let diag_s = if ask.diagnose { "true" } else { "false" }
     let timeout_ms = ask.timeout_ns / 1000000
-    let params = "{\"dir\":${std.json.encode(dir)},\"offline\":$off_s,\"diagnose\":$diag_s,\"compileTasks\":[\"testClasses\"],\"timeoutMs\":$timeout_ms,\"initPath\":${std.json.encode(init)},\"gradleHome\":${std.json.encode(use_home)},\"strategy\":\"init\"}"
+    let params = gradle_model_params(dir, ask.offline, ask.diagnose, timeout_ms, init, use_home, "", gradle_default_strategy(ask.diagnose), ["testClasses"])
     let resp = rpc.call("gradle.model", params, ask.timeout_ns + 5000000000) ?? return false
     if !rpc_bool(resp, "ok", false) { return false }
     let facts = ""
@@ -362,7 +391,34 @@ def describe = { p ->
             def d = new File(p.projectDir, pair[0])
             if (d.isDirectory() && pSeen.add('python:' + d.path)) say('lang_root', 'python', '', d, pair[1], 'false')
         }
-        [new File(build, 'venv'), new File(build, '.venv'), new File(build, 'python/venv'), new File(p.projectDir, '.gradle/python')].each { vdir ->
+        def readProp = { obj, prop ->
+            if (obj == null) return null
+            try {
+                def cap = prop.substring(0, 1).toUpperCase() + prop.substring(1)
+                if (obj.respondsTo('get' + cap)) return obj."get${cap}"()
+                if (obj.hasProperty(prop)) return obj.getProperty(prop)
+            } catch (Throwable ignored) {}
+            null
+        }
+        def toFile = { obj, baseDir ->
+            if (obj == null) return null
+            if (obj instanceof File) return obj
+            if (obj.respondsTo('getAsFile')) return obj.getAsFile()
+            if (obj.respondsTo('getOrNull')) {
+                def v = obj.getOrNull()
+                if (v instanceof File) return v
+                if (v != null && v.respondsTo('getAsFile')) return v.getAsFile()
+                if (v != null) obj = v
+                else return null
+            }
+            def s = String.valueOf(obj).trim()
+            if (!s) return null
+            def f = new File(s)
+            f.isAbsolute() ? f : new File(baseDir, s)
+        }
+        def emitVenv = { File vdir ->
+            if (vdir == null) return
+            if (vdir.isDirectory() && pSeen.add('py_venv:' + vdir.path)) say('py_venv', vdir.path)
             def libDir = new File(vdir, 'lib')
             if (libDir.isDirectory()) {
                 libDir.listFiles()?.each { pyDir ->
@@ -372,6 +428,43 @@ def describe = { p ->
                     }
                 }
             }
+        }
+        def pyExt = p.extensions.findByName('python')
+        if (pyExt != null) {
+            def sd = toFile(readProp(pyExt, 'srcDir'), p.projectDir)
+            if (sd != null && sd.isDirectory() && pSeen.add('python:' + sd.path)) say('lang_root', 'python', sd.path)
+            def td = toFile(readProp(pyExt, 'testDir'), p.projectDir)
+            if (td != null && td.isDirectory() && pSeen.add('python:' + td.path)) say('lang_root', 'python', '', td, 'test', 'false')
+            def details = readProp(pyExt, 'details')
+            def ve = toFile(readProp(details, 'virtualEnv') ?: readProp(pyExt, 'virtualEnv'), p.projectDir)
+            if (ve != null) emitVenv(ve)
+            def pi = toFile(readProp(details, 'pythonInterpreter') ?: readProp(pyExt, 'pythonInterpreter'), p.projectDir)
+            if (pi != null && pSeen.add('py_interp:' + pi.path)) say('py_interp', pi.path)
+        }
+        def pyWheels = new LinkedHashSet()
+        p.configurations.each { c ->
+            if (!c.canBeResolved) return
+            def cname = c.name.toLowerCase()
+            def checkConf = pyExt != null || cname == 'python' || cname == 'test' || cname.contains('python')
+            if (!checkConf) return
+            quiet {
+                c.allDependencies.each { dep ->
+                    if (dep instanceof org.gradle.api.artifacts.ProjectDependency && dep.respondsTo('getDependencyProject')) {
+                        def dp = dep.dependencyProject
+                        def dExt = dp?.extensions?.findByName('python')
+                        def dSrc = dExt != null ? toFile(readProp(dExt, 'srcDir'), dp.projectDir) : new File(dp.projectDir, 'src/main/python')
+                        if (dSrc != null && dSrc.isDirectory() && pSeen.add('python:' + dSrc.path)) say('lang_root', 'python', dSrc.path)
+                    }
+                }
+                c.resolvedConfiguration.lenientConfiguration.files.each { f ->
+                    if (f != null && f.isFile() && (f.name.endsWith('.whl') || f.name.endsWith('.tar.gz'))) {
+                        if (pyWheels.add(f.path)) say('py_wheel', f.path)
+                    }
+                }
+            }
+        }
+        [new File(build, 'venv'), new File(build, '.venv'), new File(build, 'python/venv'), new File(p.projectDir, '.gradle/python')].each { vdir ->
+            emitVenv(vdir)
         }
     }
     quiet { emitPolyglot() }
