@@ -63,7 +63,9 @@ pub struct Server {
     /// Open files, the one opened or changed last at the end.
     recent: Vec<str> = []
     /// The client can show progress.
-    progress: bool
+    pub progress: bool
+    /// Whether deeper, more comprehensive checks were requested via LSP options/settings.
+    pub comprehensive: Option<bool> = .None
     /// Cursor for gradual background warming of external dependency headers on idle ticks.
     ext_warm_cursor: u64 = 0
 }
@@ -79,6 +81,34 @@ fn Server.refuse(mut s: Server, id: std.json.Value, code: i64, msg: str) {
     s.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id_json(id)},\"error\":{\"code\":$code,\"message\":${std.json.encode(msg)}}}")
 }
 pub fn Server.notify(mut s: Server, method: str, params: str) { s.out.push("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}") }
+
+/// Begins an LSP workDoneProgress token (`window/workDoneProgress/create` + `$/progress` begin).
+/// Strictly gated on `s.progress == true` (`capabilities.window.workDoneProgress`).
+pub fn Server.progress_begin(mut s: Server, token: str, title: str, message: str = "", pct: Option<u32> = .None) {
+    if !s.progress { return }
+    let tok = std.json.encode(token)
+    s.out.push("{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode("progress:$token")},\"method\":\"window/workDoneProgress/create\",\"params\":{\"token\":$tok}}")
+    let msg_part = if message != "" { ",\"message\":${std.json.encode(message)}" } else { "" }
+    let pct_part = if pct is .Some(p) { ",\"percentage\":$p" } else { "" }
+    s.notify("$/progress", "{\"token\":$tok,\"value\":{\"kind\":\"begin\",\"title\":${std.json.encode(title)}$msg_part$pct_part}}")
+}
+
+/// Reports incremental progress on an active LSP workDoneProgress token.
+/// Strictly gated on `s.progress == true`.
+pub fn Server.progress_report(mut s: Server, token: str, message: str = "", pct: Option<u32> = .None) {
+    if !s.progress { return }
+    let msg_part = if message != "" { ",\"message\":${std.json.encode(message)}" } else { "" }
+    let pct_part = if pct is .Some(p) { ",\"percentage\":$p" } else { "" }
+    s.notify("$/progress", "{\"token\":${std.json.encode(token)},\"value\":{\"kind\":\"report\"$msg_part$pct_part}}")
+}
+
+/// Ends an active LSP workDoneProgress token.
+/// Strictly gated on `s.progress == true`.
+pub fn Server.progress_end(mut s: Server, token: str, message: str = "") {
+    if !s.progress { return }
+    let msg_part = if message != "" { ",\"message\":${std.json.encode(message)}" } else { "" }
+    s.notify("$/progress", "{\"token\":${std.json.encode(token)},\"value\":{\"kind\":\"end\"$msg_part}}")
+}
 
 /// Generated declarations have no file, so they get one the editor can open.
 priv fn real_path(ws: langserve.Workspace, path: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -358,7 +388,11 @@ pub fn Server.handle(mut s: Server, m: std.json.Value) needs { std.sys.Process, 
             else if c == "langserve.diff" {
                 let args = jlist(p, "arguments")
                 let a = if args.len() > 0 { args[0].clone() } else { std.json.Value.Null }
+                let base_lbl = jstr(a, "base")
+                if base_lbl == "" { base_lbl = "HEAD" }
+                s.progress_begin("langserve/diff", "Checking diff against $base_lbl")
                 let (ok_r, out_r) = s.t.diff(a, 200)
+                s.progress_end("langserve/diff", if ok_r { "Diff check complete" } else { "Diff check failed" })
                 if ok_r { s.reply(id, std.json.encode(out_r)) } else { s.refuse(id, -32602, out_r) }
             }
             else if c == "langserve.diffBase" {
@@ -441,6 +475,7 @@ fn Server.initialize(mut s: Server, id: std.json.Value, p: std.json.Value) needs
     if adapters.py_checks(jstr(p, "initializationOptions.python.checks")) is .Some(all) { conf.py_all = all }
     if jbool(p, "initializationOptions.proto.generated") { conf.pb_generated = true }
     if adapters.rust_checks(jstr(p, "initializationOptions.rust.checks")) is .Some(off) { conf.rust_off = off }
+    if jget(p, "initializationOptions.comprehensive") is .Bool(b) { s.comprehensive = .Some(b) }
     s.root = root
     s.mode = mode
     s.t.conf = conf
@@ -455,14 +490,17 @@ fn Server.initialize(mut s: Server, id: std.json.Value, p: std.json.Value) needs
 
 /// Reads the workspace.
 pub fn Server.open_root(mut s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    s.progress_begin("langserve/index", "Indexing workspace", s.root)
     let t = Tools.open(s.root, s.mode, s.t.conf, s.program)
     s.opened(move t)
+    s.progress_end("langserve/index", "${s.t.ws.stats.files} files indexed")
 }
 
 /// Goes on with the workspace that was read.
 fn Server.opened(mut s: Server, move t: Tools) {
     s.pending = false
     s.t = t
+    if s.comprehensive is .Some(b) { s.t.ws.comprehensive = b }
     s.t.auto_sync = false
     s.ready = true
     s.want_build = s.mode is .Build || s.mode is .Auto || s.mode is .Redundant
@@ -693,6 +731,15 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
                 if langserve.Perf.parse(ps) is .Some(pf) { s.t.conf.performance = ps; s.t.ws.w.perf = pf; s.fixed = true }
                 else { s.notify("window/showMessage", "{\"type\":2,\"message\":${std.json.encode("langserve: unknown performance '$ps' (efficient, balanced or instant)")}}") }
             }
+            if jget(p, "settings.langserve.comprehensive") is .Bool(b) {
+                s.comprehensive = .Some(b)
+                s.t.ws.comprehensive = b
+                refresh_diags = true
+            } else if jget(p, "settings.comprehensive") is .Bool(b) {
+                s.comprehensive = .Some(b)
+                s.t.ws.comprehensive = b
+                refresh_diags = true
+            }
             if refresh_diags { for o in s.open.items_view() { let _ = s.dirty.insert(o.clone()) } }
             s.renew_hints()
         }
@@ -808,10 +855,13 @@ pub fn Server.idle(mut s: Server, bell: Option<view langserve.Bell> = .None) nee
     s.dirty.clear()
     if s.t.conf.diff_base != "" {
         if adapters.against(s.t.ws.root, s.t.conf.diff_base) is .Ok(g) {
+            let base_ref = s.t.conf.diff_base.clone()
+            s.progress_begin("langserve/diff", "Checking diff against $base_ref")
             let noise = s.t.conf.noise
             let ask = langserve.DiffAsk { hints: noise is .All, full: false, reach: false, breaks: noise.includes_breaks(), fails: noise.includes_fails(), unused: noise.includes_dead(), steps: 1, dead: s.t.conf.dead.clone() }
             let d = s.t.ws.diff(g.base, g.moved, ask)
             for p in paths { s.publish(p, diff_diags_for_file(d, p, noise)) }
+            s.progress_end("langserve/diff", "Diff check complete")
             return
         }
     }
@@ -1199,6 +1249,8 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                 if !building && s.want_build && s.ready && !s.down {
                     s.want_build = false
                     building = true
+                    s.progress_begin("langserve/build", "Loading build context")
+                    flush(mut s)
                     let ask = adapters.Ask { root: s.t.ws.root.clone(), manifests: s.t.ws.manifests.clone(), offline: s.t.conf.offline, diagnose: false, timeout_ns: s.t.conf.timeout_ns, gha_fetch: .Some(s.t.conf.gha_allowed()), gha_cache: s.t.ws.w.gha_cache.clone() }
                     jobs.send(Job { ask, conf: s.t.conf.clone(), diagnose: s.t.ws.mode is .Redundant })
                 }
@@ -1220,7 +1272,10 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                             flush(mut s)
                             // `initialize` is answered before the workspace is read.
                             if s.pending {
+                                s.progress_begin("langserve/index", "Indexing workspace", s.root)
+                                flush(mut s)
                                 later = s.open_beside(ch, bell)
+                                s.progress_end("langserve/index", "${s.t.ws.stats.files} files indexed")
                                 flush(mut s)
                                 let how = s.manner()
                                 manner.with({ m => m = .Some(how.clone()) })
@@ -1230,7 +1285,7 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                     }
                     .Opened => ()
                     .Built(o) => { let _ = s.fresh.push(o) }
-                    .BuildDone => { building = false; s.settle(); s.renew_hints(); s.notify("window/logMessage", "{\"type\":3,\"message\":${std.json.encode(s.t.status())}}") }
+                    .BuildDone => { building = false; s.settle(); s.renew_hints(); s.progress_end("langserve/build", "Build context ready"); s.notify("window/logMessage", "{\"type\":3,\"message\":${std.json.encode(s.t.status())}}") }
                     .Eof => { s.exit = true }
                 }
             } else { s.exit = true }
