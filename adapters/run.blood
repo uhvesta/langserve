@@ -292,6 +292,10 @@ priv fn run_builtin_conf(name: str, ask: Ask, conf: Config) -> Outcome needs { s
         let ga = ask.clone()
         ga.manifests = gradle_cache_manifests_fs(ask.root, ask.manifests)
         ga
+    } else if name == "bazel" {
+        let ba = ask.clone()
+        ba.manifests = bazel_cache_manifests_fs(ask.root, ask.manifests)
+        ba
     } else { ask.clone() }
     if use_cache {
         if outcome_cache_load(name, cache_ask) is .Some(cached) { return cached }
@@ -312,4 +316,191 @@ priv fn run_builtin_conf(name: str, ask: Ask, conf: Config) -> Outcome needs { s
 
 priv fn with_env_conf(vars: std.sys.EnvMap, name: str, ask: Ask, conf: Config) -> Outcome needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     provide { std.sys.Env.Fixed(vars.clone()) } { run_builtin_conf(name, ask, conf) }
+}
+
+// ---- Active build-tool child process tracking & clean shutdown (Bug #29)
+
+/// One tracked external build-tool process group.
+pub struct ActiveTool { pub pgid: u64, pub label: str }
+
+/// Pure state tracker for active build-tool child process groups.
+pub struct ActiveTools {
+    pub entries: Vec<ActiveTool> = []
+    pub shutting_down: bool = false
+}
+
+pub fn ActiveTools.new() -> ActiveTools { ActiveTools {} }
+
+/// Records an active build-tool process group ID (`pgid > 0`).
+pub fn ActiveTools.register(mut t: ActiveTools, pgid: u64, label: str) {
+    if pgid == 0 { return }
+    for e in t.entries { if e.pgid == pgid { return } }
+    t.entries.push(ActiveTool { pgid, label: label.clone() })
+}
+
+/// Removes a finished build-tool process group ID from the active set.
+pub fn ActiveTools.unregister(mut t: ActiveTools, pgid: u64) {
+    t.entries.retain({ e => e.pgid != pgid })
+}
+
+/// Marks shutdown in progress and drains all tracked process group IDs in sorted order.
+pub fn ActiveTools.drain_for_kill(mut t: ActiveTools) -> Vec<u64> {
+    t.shutting_down = true
+    let out: Vec<u64> = []
+    for e in t.entries {
+        if e.pgid > 0 && !out.contains(e.pgid) { out.push(e.pgid) }
+    }
+    t.entries = []
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// Parses a positive process-group ID from a tracking file's text.
+pub fn parse_active_pgid(text: str) -> Option<u64> {
+    let s = text.trim()
+    if s == "" { return .None }
+    let first = std.text.split(s, "\n")[0].trim()
+    let v = std.text.parse_u64(first) ?? return .None
+    if v == 0 { .None } else { .Some(v) }
+}
+
+/// Builds a POSIX `/bin/sh` script that sends `SIGTERM` to every tracked process group (`-<pgid>`),
+/// waits briefly for graceful exit, and escalates to `SIGKILL` for any surviving group.
+/// Returns `""` when `pgids` has no positive IDs.
+pub fn active_tool_kill_script(pgids: Vec<u64>) -> str {
+    let targets: Vec<str> = []
+    for g in pgids {
+        if g > 0 {
+            let s = "-$g"
+            if !targets.contains(s) { targets.push(s) }
+        }
+    }
+    if targets.len() == 0 { return "" }
+    let list = std.text.join(targets, " ")
+    "kill -TERM $list 2>/dev/null; sleep 0.2; kill -KILL $list 2>/dev/null; exit 0"
+}
+
+priv fn active_tools_dir() -> str needs { std.sys.Env } {
+    "${langserve.cache_root()}/active_tools/${std.os.current_pid()}"
+}
+
+/// Returns true once `kill_active_tools()` has initiated shutdown for this process.
+pub fn is_shutting_down() -> bool needs { std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.exists("${active_tools_dir()}/shutdown") ?? false
+}
+
+/// Registers an active child process group on disk for the current `langserve` PID.
+pub fn register_active_tool_pgid(pgid: u64, label: str) needs { std.sys.Fs, std.sys.Env } {
+    if pgid == 0 { return }
+    let dir = active_tools_dir()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.Fs.write_atomic("$dir/$pgid.pgid", std.bytes.of_str("$pgid\n$label\n"))
+}
+
+/// Unregisters a finished child process group for the current `langserve` PID.
+pub fn unregister_active_tool_pgid(pgid: u64) needs { std.sys.Fs, std.sys.Env } {
+    if pgid == 0 { return }
+    let _ = try std.sys.Fs.remove("${active_tools_dir()}/$pgid.pgid")
+}
+
+/// Runs an external tool in its own process group, tracks its PGID for shutdown cleanup,
+/// and kills the entire process group if the command times out or `kill_active_tools()` is called.
+pub fn run_tool_tracked(args: Vec<str>, cwd: str, timeout_ns: u64, move vars: Option<Vec<str>>) -> Ran needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if args.len() == 0 { return Ran { ok: false, out: "", err: "empty command", missing: true } }
+    if is_shutting_down() { return Ran { ok: false, out: "", err: "${args[0]}: cancelled on shutdown", timed_out: true } }
+    let dir = active_tools_dir()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let tag = std.text.fmt_hex_u64(std.hash.wyhash(std.bytes.of_str("${args[0]}|$cwd|${args.len()}"), std.os.current_pid().to_u64()), 16)
+    let pgid_file = "$dir/run_$tag.pgid"
+    let c = std.sys.command("/bin/sh")
+    c.args.push("-c")
+    c.args.push("echo $$ > \"$1\"; shift; command -v \"$1\" >/dev/null || exit 127; exec \"$@\"")
+    c.args.push("sh")
+    c.args.push(pgid_file.clone())
+    for a in args { c.args.push(a.clone()) }
+    c.cwd = cwd.clone()
+    c.timeout_ns = timeout_ns
+    c.env = vars
+    let started: Option<std.sys.IoChild> = (try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })).ok()
+    let Some(k) = move started else {
+        let _ = try std.sys.Fs.remove(pgid_file)
+        return Ran { ok: false, out: "", err: "${args[0]}: could not be started", missing: true }
+    }
+    let step_ns: u64 = 100000000
+    let waited_ns: u64 = 0
+    let aborted = false
+    let exit_code: i32 = -1
+    loop {
+        let w: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.wait_within(mut k, step_ns)
+        match w {
+            .Ok(.Some(st)) => {
+                exit_code = match st { std.sys.Exit.Code { code } => code, _ => -1 }
+                break
+            }
+            .Ok(.None) => {
+                waited_ns += step_ns
+                if is_shutting_down() || (timeout_ns > 0 && waited_ns >= timeout_ns) {
+                    aborted = true
+                    break
+                }
+            }
+            .Err(_) => {
+                aborted = true
+                break
+            }
+        }
+    }
+    let pgid_opt = if (try std.sys.Fs.read(pgid_file)).ok() is .Some(raw) {
+        parse_active_pgid(std.text.from_utf8_lossy(raw.view_of()))
+    } else { .None }
+    let _ = try std.sys.Fs.remove(pgid_file)
+    if aborted {
+        std.sys.IoChild.abort(move k)
+        if pgid_opt is .Some(pgid) {
+            let script = active_tool_kill_script([pgid])
+            if script != "" {
+                let kc = std.sys.command("/bin/sh")
+                kc.args = ["-c", script]
+                kc.timeout_ns = 3000000000
+                let _ = try std.sys.run_batch([kc], 1)
+            }
+        }
+        return Ran { ok: false, out: "", err: "${args[0]}: stopped", timed_out: true }
+    }
+    if (try std.sys.IoChild.close(move k)).ok() is .Some(x) {
+        if exit_code == 127 && x.stdout.len() == 0 && x.stderr.len() == 0 {
+            return Ran { ok: false, out: "", err: "${args[0]}: could not be started", missing: true }
+        }
+        Ran { ok: exit_code == 0, out: x.stdout, err: x.stderr, timed_out: false }
+    } else {
+        Ran { ok: false, out: "", err: "${args[0]}: could not be started", missing: true }
+    }
+}
+
+/// Shutdown hook for `cli` to call on exit: marks shutdown in progress and terminates all
+/// active tracked build-tool process groups (`SIGTERM`, then `SIGKILL`). Returns the number
+/// of process groups signalled.
+pub fn kill_active_tools() -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let dir = active_tools_dir()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.Fs.write_atomic("$dir/shutdown", std.bytes.of_str("1\n"))
+    let pgids: Vec<u64> = []
+    for ent in std.sys.Fs.list(dir) ?? [] {
+        if !ent.name.ends_with(".pgid") { continue }
+        let p = "$dir/${ent.name}"
+        if (try std.sys.Fs.read(p)).ok() is .Some(raw) {
+            if parse_active_pgid(std.text.from_utf8_lossy(raw.view_of())) is .Some(g) {
+                if !pgids.contains(g) { pgids.push(g) }
+            }
+        }
+        let _ = try std.sys.Fs.remove(p)
+    }
+    let script = active_tool_kill_script(pgids)
+    if script != "" {
+        let kc = std.sys.command("/bin/sh")
+        kc.args = ["-c", script]
+        kc.timeout_ns = 5000000000
+        let _ = try std.sys.run_batch([kc], 1)
+    }
+    pgids.len()
 }
