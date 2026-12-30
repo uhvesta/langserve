@@ -1,0 +1,137 @@
+/// Fire-and-forget visual sync bridge from `langserve`'s MCP debugger to a running `ycode` window.
+///
+/// Builds compact JSON events for breakpoints, stopped/stepped locations, continued, and terminated
+/// states, and delivers them best-effort over `ycode`'s Unix domain socket (or `YCODE_DEBUG_SOCK`).
+/// Never blocks and never fails a debug call; silently no-ops when `ycode` is not running.
+namespace debugger
+
+/// Encodes a string as a JSON string literal (with full escaping).
+pub fn ycode_quote(s: str) -> str {
+    std.json.Value.Str { value: s.clone() }.encode()
+}
+
+/// Pure JSON event for breakpoints in a single file.
+pub fn ycode_breakpoints_json(file: str, lines: Vec<u64>) -> str {
+    let nums: Vec<str> = ["$line" for line in lines]
+    "{\"event\":\"breakpoints\",\"file\":${ycode_quote(file)},\"lines\":[${std.text.join(nums, ",")}]}"
+}
+
+/// Pure JSON event for a stopped program (breakpoint hit, step, pause, exception).
+pub fn ycode_stopped_json(file: str, line: u64, reason: str, frames_json: str, vars_json: str) -> str {
+    let frames = if frames_json.trim() == "" { "[]" } else { frames_json.clone() }
+    let vars = if vars_json.trim() == "" { "[]" } else { vars_json.clone() }
+    "{\"event\":\"stopped\",\"file\":${ycode_quote(file)},\"line\":$line,\"reason\":${ycode_quote(reason)},\"frames\":$frames,\"vars\":$vars}"
+}
+
+/// Pure JSON event when execution resumes.
+pub fn ycode_continued_json() -> str {
+    "{\"event\":\"continued\"}"
+}
+
+/// Pure JSON event when a debug session ends.
+pub fn ycode_terminated_json() -> str {
+    "{\"event\":\"terminated\"}"
+}
+
+/// Serializes stack frames to a compact JSON array for `ycode_stopped_json`.
+pub fn ycode_frames_json(frames: Vec<Frame>) -> str {
+    let out: Vec<str> = []
+    for f in frames {
+        let line = if f.line > 0 { f.line.to_u64() } else { 0 }
+        out.push("{\"name\":${ycode_quote(f.name)},\"file\":${ycode_quote(f.file)},\"line\":$line}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Serializes top-level local variables from a `Tree` to a compact JSON array for `ycode_stopped_json`.
+pub fn ycode_vars_json(t: Tree) -> str {
+    let out: Vec<str> = []
+    for idx in t.roots {
+        if idx >= t.nodes.len() { continue }
+        let n = t.nodes[idx]
+        if n.name == "" { continue }
+        out.push("{\"name\":${ycode_quote(n.name)},\"type\":${ycode_quote(n.type_name)},\"value\":${ycode_quote(n.value)}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Default `ycode` socket directory (`$XDG_STATE_HOME/ycode` or `$HOME/.local/state/ycode`).
+fn ycode_door_folder() -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if set.starts_with("/") { return "$set/ycode" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home == "" { return "" }
+    "$home/.local/state/ycode"
+}
+
+/// Best-effort non-blocking write of one newline-delimited JSON payload to a Unix socket.
+fn ycode_send_sock(path: str, payload: str) needs { std.sys.Unix, std.sys.Net } {
+    if path == "" { return }
+    let .Some(fd) = (try std.sys.Unix.connect(path)).ok() else { return }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("$payload\n"))
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Non-blocking fire-and-forget delivery of a visual sync event to a running `ycode` window.
+/// Uses `YCODE_DEBUG_SOCK` if set; otherwise checks `ycode`'s socket directory.
+/// Silently no-ops when no socket is present.
+pub fn ycode_sync_send(payload: str) needs { std.sys.Host } {
+    let override_sock = std.sys.Env.var("YCODE_DEBUG_SOCK") ?? ""
+    if override_sock != "" {
+        ycode_send_sock(override_sock, payload)
+        return
+    }
+    let folder = ycode_door_folder()
+    if folder == "" { return }
+    let .Some(entries) = (try std.sys.Fs.list(folder)).ok() else { return }
+    for e in entries {
+        if e.name.ends_with(".sock") {
+            ycode_send_sock("$folder/${e.name}", payload)
+        }
+    }
+}
+
+/// Emits a visual sync event for a `Snapshot` returned by launch/attach/continue/step/pause/wait.
+pub fn ycode_sync_snapshot(snap: Snapshot) needs { std.sys.Host } {
+    match snap.phase {
+        .Stopped => {
+            if snap.frames.len() == 0 { return }
+            let idx = if snap.focus < snap.frames.len() { snap.focus } else { 0 }
+            let f = snap.frames[idx]
+            if f.file == "" || f.line <= 0 { return }
+            let frames = ycode_frames_json(snap.frames)
+            let vars = ycode_vars_json(snap.locals)
+            ycode_sync_send(ycode_stopped_json(f.file, f.line.to_u64(), snap.reason, frames, vars))
+        },
+        .Running => ycode_sync_send(ycode_continued_json()),
+        .Ended => ycode_sync_send(ycode_terminated_json()),
+        .Starting => (),
+    }
+}
+
+/// Emits visual sync events for the current breakpoint list, grouped by file.
+pub fn ycode_sync_breakpoints(all: Vec<Break>) needs { std.sys.Host } {
+    let files: Vec<str> = []
+    let groups: Vec<Vec<u64>> = []
+    for b in all {
+        if b.hidden || b.file == "" { continue }
+        let line = if b.at > 0 { b.at } else { b.line }
+        if line <= 0 { continue }
+        let found: u64 = files.len()
+        for i in 0..files.len() { if files[i] == b.file { found = i; break } }
+        if found == files.len() {
+            files.push(b.file.clone())
+            groups.push([line.to_u64()])
+        } else {
+            groups[found].push(line.to_u64())
+        }
+    }
+    if files.len() == 0 {
+        ycode_sync_send(ycode_breakpoints_json("", []))
+        return
+    }
+    for i in 0..files.len() {
+        ycode_sync_send(ycode_breakpoints_json(files[i], groups[i]))
+    }
+}
