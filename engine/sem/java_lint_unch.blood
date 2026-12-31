@@ -1,0 +1,402 @@
+/// `-Xlint:unchecked`: where a type argument is taken for granted (JLS 4.8, 5.1.9, 5.5, 8.4.1, 8.4.8.3, 15.12.2.6).
+namespace langserve
+
+/// Tells of the unchecked operations of the file; with only a note to give, ends at the first.
+fn JLintRun.seen(s: JLintRun) -> bool { (s.on & jl_bit(JL_UNCHECKED)) == 0 && (s.f.notes & jl_bit(JL_UNCHECKED)) != 0 || s.f.unsure != "" }
+
+pub fn Q.jl_unchecked(mut q: Q, cx: Cx, mut a: JAttr, mut s: JLintRun, m: JLintMarks) needs { Stop } {
+    let raw: Map<Ref, bool> = Map.new()
+    for i in 0..a.c.tree.nodes.len() {
+        if s.seen() { return }
+        let n = a.c.tree.nodes[i]
+        let id = i.to_u32()
+        match n.k {
+            J_CALL | J_NEW | J_ECONST => {
+                q.ju_call(cx, mut a, mut s, m, mut raw, id, n)
+                if n.k != J_ECONST { q.ju_given(cx, mut a, mut s, mut raw, id, n) }
+            }
+            J_NAME | J_FIELD | J_THIS | J_NEWARR | J_INDEX | J_ASSIGN | J_PAREN => q.ju_given(cx, mut a, mut s, mut raw, id, n)
+            J_CAST => { q.ju_cast(cx, mut a, mut s, id, n); q.ju_given(cx, mut a, mut s, mut raw, id, n) }
+            J_MREF => q.ju_mref(cx, mut a, mut s, mut raw, id, n)
+            J_FOREACH => q.ju_each(cx, mut a, mut s, mut raw, id, n)
+            J_CLASS if n.x == JV_RECORD => q.ju_record(cx, a, mut s, n)
+            J_METHOD => q.ju_method(cx, a, mut s, m, mut raw, id, n)
+            _ => {}
+        }
+        if n.k == J_ASSIGN { q.ju_store(cx, mut a, mut s, id, n) }
+    }
+}
+
+/// Whether some type without its arguments stands in `t`, or above it.
+priv fn Q.ju_rawish(mut q: Q, mut raw: Map<Ref, bool>, t: Ty) -> bool needs { Stop } {
+    if t.is_b("array") { return q.ju_rawish(mut raw, t.arg(0)) }
+    if t.is_b("&") { for x in t.args { if q.ju_rawish(mut raw, x) { return true } }; return false }
+    if t.k == TY_VAR { for b in q.java_bounds(t) { if b.k != TY_VAR && q.ju_rawish(mut raw, b) { return true } }; return false }
+    if t.k != TY_INST { return false }
+    if t.args.len() == 0 && q.w.x.sym(t.r).tparams.len > 0 { return true }
+    if raw.lookup(t.r) is .Some(v) { return v }
+    let li = q.java_line(t.r)
+    let any = !q.line(li).sure
+    for k in 0..q.line(li).kin.len() { let u = q.line(li).kin[k].args.len() == 0; if u && q.w.x.sym(q.line(li).kin_r[k]).tparams.len > 0 { any = true } }
+    if !q.line(li).missed { raw.insert(t.r, any) }
+    any
+}
+
+/// Whether `from` becomes `to` by an unchecked conversion (JLS 5.1.9).
+fn Q.ju_converts(mut q: Q, from: Ty, to: Ty) -> bool needs { Stop } {
+    if to.is_b("array") { return from.is_b("array") && q.ju_converts(from.arg(0), to.arg(0)) }
+    if to.k != TY_INST || to.args.len() == 0 { return false }
+    if !ju_binding(to) { return false }
+    if from.is_b("&") {
+        let any = false
+        for x in from.args { if x.k == TY_INST && q.java_is_sub(x.r, to.r) { if !q.ju_converts(x, to) { return false }; any = true } }
+        return any
+    }
+    if from.k == TY_VAR { for b in q.java_bounds(from) { if q.ju_converts(b, to) { return true } }; return false }
+    if from.k != TY_INST { return false }
+    let u = q.java_as(from, to.r) ?? return false
+    u.args.len() == 0
+}
+
+/// Whether `t` has a type argument that is more than `?`.
+priv fn ju_binding(t: Ty) -> bool {
+    for x in t.args { if !(x.w == W_EXTENDS && x.k == TY_INST && x.ptr == 1) { return true } }
+    false
+}
+
+/// Whether all of `t` is there when the program runs (JLS 4.7); none when that is not certain.
+fn Q.ju_whole(mut q: Q, t: Ty) -> Option<bool> needs { Stop } {
+    if t.is_b("array") { return q.ju_whole(t.arg(0)) }
+    if t.k == TY_VAR { return .Some(false) }
+    if t.is_b("&") || !t.known() || t.is_b("null") { return .None }
+    if t.k != TY_INST { return .Some(true) }
+    .Some(!ju_binding(t))
+}
+
+priv fn Q.ju_conversion(mut q: Q, cx: Cx, a: JAttr, mut s: JLintRun, id: u32, on: u32, from: Ty, to: Ty) needs { Stop } {
+    let t = jl_caret(cx, a, id)
+    if !s.wants(JL_UNCHECKED, t) { return }
+    q.jl_say(cx, mut s, JL_UNCHECKED, t, on, true, [.Text("unchecked conversion\n  required: "), .Type(to.clone()), .Text("\n  found:    "), .Found(from.clone())])
+}
+
+/// Expression `id` where a type is wanted, but not as an argument.
+priv fn Q.ju_given(mut q: Q, cx: Cx, mut a: JAttr, mut s: JLintRun, mut raw: Map<Ref, bool>, id: u32, n: JNode) needs { Stop } {
+    let pi = a.around(id)
+    if pi == NONE { return }
+    let p = a.c.tree.node(pi)
+    match p.k {
+        J_VAR | J_ASSIGN | J_ARRLIT | J_RETURN | J_LAMBDA | J_YIELD | J_EXPR | J_CASE | J_COND | J_PAREN => {}
+        _ => return
+    }
+    if p.k == J_EXPR && (a.around(pi) == NONE || a.c.tree.node(a.around(pi)).k != J_CASE) { return }
+    if n.k == J_PAREN { let x = a.c.tree.node(a.c.bare(id)); if x.k == J_COND || x.k == J_SWITCH || x.k == J_LAMBDA || x.k == J_MREF { return } }
+    let t = q.jattr_ty(cx, mut a, id)
+    q.ja_enter(cx)
+    if !t.known() { if n.k != J_NAME && n.k != J_FIELD { s.no("the type of an expression") }; return }
+    if !q.ju_rawish(mut raw, t) { return }
+    let (on, to) = q.ja_wanted(cx, mut a, id)
+    if !on { return }
+    // An argument is looked at with its call.
+    if q.ju_is_arg(a, id) { return }
+    if !to.known() { s.no("the type that a place wants"); return }
+    q.ja_enter(cx)
+    if q.ju_converts(t, to) { q.ju_conversion(cx, a, mut s, id, id, t, to) }
+}
+
+/// Whether the value of `id` is that of an argument.
+priv fn Q.ju_is_arg(q: Q, a: JAttr, id: u32) -> bool {
+    let _ = q
+    let (k, last) = (a.around(id), id)
+    while k != NONE {
+        let n = a.c.tree.node(k)
+        if n.k == J_CALL || n.k == J_NEW || n.k == J_ECONST { return true }
+        if n.k == J_COND && a.c.tree.kid(n, 0) == last { return false }
+        if n.k != J_PAREN && n.k != J_COND && n.k != J_SWITCH && n.k != J_CASE && n.k != J_YIELD && !(n.k == J_EXPR && a.around(k) != NONE && a.c.tree.node(a.around(k)).k == J_CASE) && n.k != J_BLOCK && n.k != J_IF && n.k != J_TRY { return false }
+        last = k
+        k = a.around(k)
+    }
+    false
+}
+
+/// Whether members of `site` are those of a raw type.
+priv fn Q.ju_raw_site(mut q: Q, site: Ty) -> bool needs { Stop } { site.k == TY_INST && site.args.len() == 0 && (q.w.x.sym(site.r).tparams.len > 0 || q.java_inner(site.r) && q.java_outer_towner(site.r).file != NONE) }
+
+/// Whether the parameters of `r` change when its class is raw.
+priv fn Q.ju_changes(mut q: Q, r: Ref) -> bool needs { Stop } {
+    for p in q.java_params_of(r) { let e = q.java_erased(p); if !inf_same(p, e) { return true } }
+    false
+}
+
+priv fn Q.ju_call(mut q: Q, cx: Cx, mut a: JAttr, mut s: JLintRun, m: JLintMarks, mut raw: Map<Ref, bool>, id: u32, n: JNode) needs { Stop } {
+    let first: u64 = if n.k == J_NEW { if n.f & JF_RECV != 0 { 2 } else { 1 } } else if n.f & JF_RECV != 0 && n.k == J_CALL { 1 } else { 0 }
+    let to = n.n.to_u64() - (if n.f & JF_BODY != 0 && n.k != J_CALL { 1 } else { 0 })
+    if to <= first && n.k != J_CALL { return }
+    // Without arguments only a variable arity can matter.
+    if to <= first && !m.many.contains(cx.toks[n.t.to_u64()].h) { return }
+    let c = q.jattr_call(cx, mut a, id)
+    if c.k == JM_NONE { s.no("a call that is not certain"); return }
+    if c.r.file == NONE || c.k == JM_ARRAY_CLONE { return }
+    q.ja_enter(cx)
+    let y = q.w.x.sym(c.r)
+    let at = if n.k == J_CALL || n.k == J_ECONST && n.x != NONE { n.x } else { n.t }
+    if !is_callable(y.kind) { if c.k != JM_DEFAULT_CTOR || y.flags & S_RECORD == 0 { return } }
+    else if y.flags & S_STATIC == 0 && q.ju_raw_site(c.site) {
+        if q.ju_changes(c.r) && s.wants(JL_UNCHECKED, at) { q.jl_say(cx, mut s, JL_UNCHECKED, at, id, true, [.Text("unchecked call to "), .Symbol(c.r), .Text(" as a member of the raw type "), .Type(q.java_erased(c.site))]) }
+        return
+    }
+    let bad: Vec<(u32, Ty, Ty)> = []
+    let many = a.inf.raws.lookup(id) ?? false
+    let given: Vec<Ty> = []
+    for k in first..to {
+        let i = k - first
+        let x = a.c.tree.kid(n, k)
+        let p = if c.spread && i + 1 >= c.params.len() { c.params[c.params.len() - 1].arg(0) } else if i < c.params.len() { c.params[i].clone() } else { s.no("an argument without a parameter"); return }
+        q.ju_arg(cx, mut a, mut s, mut raw, x, p, mut bad)
+        if s.f.unsure != "" { return }
+        given.push(q.jattr_ty(cx, mut a, x))
+        q.ja_enter(cx)
+    }
+    if (bad.len() > 0 || many) && s.wants(JL_UNCHECKED, at) {
+        let parts: Vec<JLintPart> = [.Text("unchecked method invocation: ${if y.kind == K_CTOR || c.k == JM_DEFAULT_CTOR { "constructor <init>" } else { "method ${q.w.x.name(c.r)}" }} in ${jl_kind(q.w.x.sym(if c.k == JM_DEFAULT_CTOR { c.r } else { Ref { file: c.r.file, sym: y.parent } }))} "), .Name(if c.k == JM_DEFAULT_CTOR { c.r } else { Ref { file: c.r.file, sym: y.parent } }), .Text(" is applied to given types\n  required: ")]
+        for i in 0..c.params.len() { if i > 0 { parts.push(.Text(",")) }; parts.push(.Type(c.params[i].clone())) }
+        parts.push(.Text("\n  found:    "))
+        parts.push(.Types(given))
+        q.jl_say(cx, mut s, JL_UNCHECKED, at, id, true, parts)
+        for b in bad { q.ju_conversion(cx, a, mut s, b.0, id, b.1, b.2) }
+    }
+    if c.spread && !q.ju_safe(m, c.r) {
+        let e = c.elem.clone()
+        let w = q.ju_whole(c.params[c.params.len() - 1].arg(0)) ?? false
+        if w { return }
+        let v = q.ju_whole(e) ?? { s.no("the array of a variable arity call"); return }
+        if !v && s.wants(JL_UNCHECKED, at) { q.jl_say(cx, mut s, JL_UNCHECKED, at, id, true, [.Text("unchecked generic array creation for varargs parameter of type "), .Type(e), .Text("[]")]); s.at[s.at.len() - 1].2 = n.b }
+    }
+}
+
+fn jl_kind(y: Sym) -> str { if y.kind == K_INTERFACE { "interface" } else if y.kind == K_ENUM { "enum" } else if y.flags & S_RECORD != 0 { "record" } else { "class" } }
+
+/// Argument `x` for a parameter declared as `p`.
+priv fn Q.ju_arg(mut q: Q, cx: Cx, mut a: JAttr, mut s: JLintRun, mut raw: Map<Ref, bool>, x: u32, p: Ty, mut bad: Vec<(u32, Ty, Ty)>) needs { Stop } {
+    if java_rank_of(p) != 99 || p.k == TY_VAR || q.is_java(p, JV_OBJECT) { return }
+    let n = a.c.tree.node(x)
+    if n.k == J_LAMBDA || n.k == J_MREF || n.k == J_LIT { return }
+    if n.k == J_COND || n.k == J_SWITCH { let arms: Vec<u32> = []; ja_arms(a, x, mut arms); for k in arms { q.ju_arg(cx, mut a, mut s, mut raw, k, p, mut bad) }; return }
+    let t = q.jattr_ty(cx, mut a, x)
+    q.ja_enter(cx)
+    if !t.known() { s.no("the type of an argument"); return }
+    if !q.ju_rawish(mut raw, t) || !q.ju_converts(t, p) { return }
+    if n.k == J_PAREN { q.ju_arg(cx, mut a, mut s, mut raw, a.c.tree.kid(n, 0), p, mut bad) }
+    bad.push((x, t, p.clone()))
+}
+
+priv fn Q.ju_safe(q: Q, m: JLintMarks, r: Ref) -> bool {
+    if q.w.class_facts.get_view(r.file) is .Some(t) { return if t.get(r.sym) is .Some(f) { f.flags & JF_SAFE.to_u32() != 0 } else { false } }
+    m.safe.contains(r)
+}
+
+/// A value put into a field of a raw type.
+priv fn Q.ju_store(mut q: Q, cx: Cx, mut a: JAttr, mut s: JLintRun, id: u32, n: JNode) needs { Stop } {
+    let l = a.c.bare(a.c.tree.kid(n, 0))
+    let x = a.c.tree.node(l)
+    if x.k != J_NAME && x.k != J_FIELD { return }
+    let r = q.jattr_name(cx, mut a, l)
+    if r.k == JN_NONE { s.no("a name that is not certain"); return }
+    if r.k != JN_FIELD || q.w.x.sym(r.r).flags & S_STATIC != 0 { return }
+    q.ja_enter(cx)
+    if !q.ju_raw_site(r.site) { return }
+    let t = q.java_sig(r.r)
+    let e = q.java_erased(t)
+    if inf_same(t, e) { return }
+    let at = jl_caret(cx, a, l)
+    if s.wants(JL_UNCHECKED, at) { let _ = id; q.jl_say(cx, mut s, JL_UNCHECKED, at, l, true, [.Text("unchecked assignment to variable "), .Name(r.r), .Text(" as member of raw type "), .Type(q.java_erased(r.site))]) }
+}
+
+priv fn Q.ju_mref(mut q: Q, cx: Cx, mut a: JAttr, mut s: JLintRun, mut raw: Map<Ref, bool>, id: u32, n: JNode) needs { Stop } {
+    let c = q.jattr_mref(cx, mut a, id)
+    if c.k == JR_NONE { s.no("a method reference that is not certain"); return }
+    if c.k == JR_ARRAY || c.r.file == NONE || !is_callable(q.w.x.sym(c.r).kind) { return }
+    q.ja_enter(cx)
+    let y = q.w.x.sym(c.r)
+    if y.flags & S_STATIC == 0 && c.k != JR_CTOR && c.site.k == TY_INST {
+        // Through a type name the arguments come from what it is given.
+        let site = c.site.clone()
+        if c.k != JR_UNBOUND {
+            let own = Ref { file: c.r.file, sym: y.parent }
+            let up = if q.java_as(site, own) is .Some(u) { u } else { site.clone() }
+            if q.ju_raw_site(up) && q.ju_changes(c.r) && s.wants(JL_UNCHECKED, n.a) { q.jl_say(cx, mut s, JL_UNCHECKED, n.a, id, true, [.Text("unchecked call to "), .Symbol(c.r), .Text(" as a member of the raw type "), .Type(q.java_erased(up))]) }
+        } else if q.ju_raw_site(site) && q.ju_changes(c.r) {
+            let f = q.jattr_sam(cx, mut a, id)
+            q.ja_enter(cx)
+            if !f.ok || f.params.len() == 0 { s.no("a method reference that is not certain"); return }
+            let g = q.java_as(f.params[0], site.r) ?? { s.no("a method reference that is not certain"); return }
+            if g.args.len() == 0 && s.wants(JL_UNCHECKED, n.a) { q.jl_say(cx, mut s, JL_UNCHECKED, n.a, id, true, [.Text("unchecked call to "), .Symbol(c.r), .Text(" as a member of the raw type "), .Type(q.java_erased(site))]) }
+        }
+    }
+    let f = q.jattr_sam(cx, mut a, id)
+    q.ja_enter(cx)
+    if !f.ok { return }
+    // What it gives, and what it is given.
+    if c.k != JR_CTOR && f.ret.known() && !f.ret.is_b("void") && f.ret.k == TY_INST && f.ret.args.len() > 0 {
+        let t = q.java_sig(c.r)
+        if t.known() && q.ju_rawish(mut raw, t) && q.ju_converts(t, f.ret) && s.wants(JL_UNCHECKED, n.a) { q.ju_conversion(cx, a, mut s, id, id, t, f.ret) }
+    }
+    let from: u64 = if c.k == JR_UNBOUND { 1 } else { 0 }
+    for i in from..f.params.len() {
+        let p = if c.spread && i - from + 1 >= c.params.len() { c.params[c.params.len() - 1].arg(0) } else if i - from < c.params.len() { c.params[i - from].clone() } else { continue }
+        if !f.params[i].known() { s.no("a method reference that is not certain"); return }
+        if q.ju_rawish(mut raw, f.params[i]) && q.ju_converts(f.params[i], p) && s.wants(JL_UNCHECKED, n.a) { s.no("an unchecked conversion in a method reference"); return }
+    }
+}
+
+priv fn Q.ju_each(mut q: Q, cx: Cx, mut a: JAttr, mut s: JLintRun, mut raw: Map<Ref, bool>, id: u32, n: JNode) needs { Stop } {
+    let v = a.c.tree.node(a.c.tree.kid(n, 0))
+    let e = a.c.tree.kid(n, 1)
+    if v.n == 0 || a.c.tree.node(a.c.tree.kid(v, 0)).k != J_TYPE { return }
+    let k = a.c.tree.node(a.c.tree.kid(v, 0))
+    q.ja_enter(cx)
+    let to = q.java_type_at(cx, k.a.to_u64(), k.b.to_u64())
+    if !to.known() || !(to.k == TY_INST && to.args.len() > 0 || to.is_b("array")) { return }
+    let t = q.jattr_ty(cx, mut a, e)
+    q.ja_enter(cx)
+    if !t.known() { s.no("the type of what a loop goes over"); return }
+    let of = Ty {}
+    if t.is_b("array") { of = t.arg(0) } else {
+        let i = q.java_lang("Iterable")
+        let all: Vec<Ty> = if t.k == TY_VAR { q.java_bounds(t) } else if t.is_b("&") { t.args.clone() } else { [t.clone()] }
+        for x in all { if x.k == TY_INST { if q.java_as(x, i.r) is .Some(u) { if u.args.len() > 0 { of = java_plain(u.args[0]) } } } }
+    }
+    if !of.known() { return }
+    if q.ju_rawish(mut raw, of) && q.ju_converts(of, to) { q.ju_conversion(cx, a, mut s, e, e, of, to) }
+    let _ = id
+}
+
+priv fn Q.ju_cast(mut q: Q, cx: Cx, mut a: JAttr, mut s: JLintRun, id: u32, n: JNode) needs { Stop } {
+    let e = a.c.tree.kid(n, n.n.to_u64() - 1)
+    let x = a.c.tree.node(a.c.bare(e))
+    if x.k == J_LAMBDA || x.k == J_MREF { return }
+    q.ja_enter(cx)
+    let ts: Vec<Ty> = []
+    for i in 0..n.n.to_u64() - 1 { let k = a.c.tree.node(a.c.tree.kid(n, i)); let t = q.java_type_at(cx, k.a.to_u64(), k.b.to_u64()); if !t.known() { s.no("the type of a cast"); return }; ts.push(t) }
+    let some = false
+    for t in ts { match q.ju_whole(t) { .Some(w) => { if !w { some = true } }, .None => { s.no("the type of a cast"); return } } }
+    if !some { return }
+    let from = q.jattr_ty(cx, mut a, e)
+    q.ja_enter(cx)
+    if !from.known() { s.no("the type of what is cast"); return }
+    if from.is_b("null") { return }
+    let bad = false
+    for t in ts { let b = q.ju_loses(t, from) ?? { s.no("a cast that is not certain"); return }; if b { bad = true } }
+    let at = jl_caret(cx, a, e)
+    if bad && s.wants(JL_UNCHECKED, at) { q.jl_say(cx, mut s, JL_UNCHECKED, at, id, true, [.Text("unchecked cast\n  required: "), .Type(if ts.len() == 1 { ts[0].clone() } else { Ty { k: TY_BUILTIN, name: "&", args: ts.clone() } }), .Text("\n  found:    "), .Found(from)]) }
+}
+
+/// Whether a cast of `from` to `to` cannot be checked when it runs (JLS 5.5). None when that is not certain.
+fn Q.ju_loses(mut q: Q, to: Ty, from: Ty) -> Option<bool> needs { Stop } {
+    if q.ju_whole(to) is .Some(w) { if w { return .Some(false) } }
+    if java_rank_of(from) != 99 { return .Some(to.k == TY_VAR) }
+    if inf_same(to, from) { return .Some(false) }
+    if to.is_b("array") { return if from.is_b("array") { if java_rank_of(from.arg(0)) != 99 { .Some(false) } else { q.ju_loses(to.arg(0), from.arg(0)) } } else { .Some(true) } }
+    if q.ju_converts(from, to) { return .Some(true) }
+    let fits = q.java_goes(to, from)
+    if fits == FITS { return .Some(false) }
+    if to.k == TY_VAR { return .Some(true) }
+    if to.k != TY_INST { return .None }
+    let froms: Vec<Ty> = if from.is_b("&") { from.args.clone() } else if from.k == TY_VAR { q.java_bounds(from) } else { [from.clone()] }
+    for f in froms {
+        if f.k == TY_VAR { return q.ju_loses(to, f) }
+        if f.k != TY_INST { continue }
+        // Up: another set of arguments than is known.
+        if q.java_is_sub(f.r, to.r) { return .Some(true) }
+        if f.args.len() == 0 || !q.java_is_sub(to.r, f.r) { continue }
+        let own = q.java_self(to.r)
+        let shape = q.java_as(own, f.r) ?? continue
+        let seen = q.java_as(to, f.r) ?? continue
+        let all = true
+        for i in 0..own.args.len() {
+            if i >= to.args.len() { return .None }
+            let w = to.args[i]
+            if w.w == W_EXTENDS && w.k == TY_INST && w.ptr == 1 { continue }
+            let hit = false
+            for z in shape.args { if ju_names(z, own.args[i]) { hit = true } }
+            if !hit { all = false }
+        }
+        if !all { continue }
+        if seen.args.len() != f.args.len() { continue }
+        let same = true
+        for i in 0..seen.args.len() { if !inf_same(seen.args[i], f.args[i]) { same = false } }
+        if same || q.java_goes(seen, f) == FITS { return .Some(false) }
+    }
+    .Some(true)
+}
+
+priv fn ju_names(t: Ty, v: Ty) -> bool {
+    if t.k == TY_VAR && t.r == v.r && t.ptr == v.ptr { return true }
+    for x in t.args { if ju_names(x, v) { return true } }
+    false
+}
+
+/// A variable arity parameter that is not there at run time, and a return type that only an unchecked conversion makes fit.
+priv fn Q.ju_method(mut q: Q, cx: Cx, a: JAttr, mut s: JLintRun, m: JLintMarks, mut raw: Map<Ref, bool>, id: u32, n: JNode) needs { Stop } {
+    let me = Ref { file: cx.file, sym: a.c.syms.lookup(cx.toks[n.t.to_u64()].at) ?? { s.no("a method without a symbol"); return } }
+    let y = q.w.x.sym(me)
+    if y.pmax == 255 && !m.safe.contains(me) {
+        q.ja_enter(cx)
+        let ps = q.java_params_of(me)
+        if ps.len() == 0 { s.no("the parameters of a method"); return }
+        let e = ps[ps.len() - 1].arg(0)
+        if !(q.ju_whole(e) ?? { s.no("the parameters of a method"); return }) {
+            // At the first of the parameters.
+            let last = NONE
+            for k in 0..n.n.to_u64() { let p = a.c.tree.node(a.c.tree.kid(n, k)); if p.k == J_PARAM && last == NONE { last = p.t } }
+            if last != NONE && s.wants(JL_UNCHECKED, last) { q.jl_say(cx, mut s, JL_UNCHECKED, last, id, false, [.Text("Possible heap pollution from parameterized vararg type "), .Type(e)]) }
+        }
+    }
+    if y.kind != K_METHOD || y.parent == NONE || y.flags & (S_STATIC | S_PRIVATE) != 0 { return }
+    q.ja_enter(cx)
+    let mine = q.java_sig(me)
+    if java_rank_of(mine) != 99 || mine.is_b("void") { return }
+    let own = Ref { file: cx.file, sym: y.parent }
+    let whole = q.java_self(own)
+    let li = q.java_line(own)
+    let k = q.line(li).kin_r.len()
+    for i in 0..k {
+        let up = q.line(li).kin_r[i]
+        if !q.java_cls_has(up, y.h) { continue }
+        let args = q.line(li).kin[i].args.clone()
+        let (from, to) = q.w.x.name_range(up.file, y.h)
+        for j in from..to {
+            let o = Ref { file: up.file, sym: q.w.x.files[up.file.to_u64()].by_name[j] }
+            let z = q.w.x.sym(o)
+            if z.parent != up.sym || z.kind != K_METHOD || z.pmax != y.pmax || z.flags & (S_STATIC | S_PRIVATE) != 0 { continue }
+            let theirs = q.java_sig(o)
+            if java_rank_of(theirs) != 99 || !has_var(theirs, o) && theirs.args.len() == 0 && theirs.k != TY_VAR { continue }
+            let raw_up = args.len() == 0 && q.java_arity(up) > 0
+            if raw_up { continue }
+            if !q.java_same_params(JCand { r: me, args: whole.args.clone() }, JCand { r: o, args: args.clone() }) { continue }
+            let t = java_subst(java_subst(theirs, up, args), o, q.java_self(me).args)
+            if y.tparams.len == 0 && has_var(theirs, o) { t = java_subst(theirs, up, args) }
+            let fits = q.ju_converts(mine, t) || q.java_goes(t, mine) != FITS
+            if fits && s.wants(JL_UNCHECKED, n.t) { q.ju_override(cx, mut s, me, o, own, up, mine, t, n.t, id) }
+        }
+    }
+    let _ = raw.len()
+}
+
+/// The constructor that a record has without writing its parameters.
+priv fn Q.ju_record(mut q: Q, cx: Cx, a: JAttr, mut s: JLintRun, n: JNode) needs { Stop } {
+    let me = Ref { file: cx.file, sym: a.c.syms.lookup(cx.toks[n.t.to_u64()].at) ?? { s.no("a record without a symbol"); return } }
+    if !q.ja_part_spreads(me) { return }
+    for k in 0..n.n.to_u64() {
+        let c = a.c.tree.node(a.c.tree.kid(n, k))
+        if c.k == J_METHOD && c.f & JF_CTOR != 0 && jd_find_ann(cx.toks, c.a.to_u64(), c.t.to_u64(), JL_SAFE) != NONE { return }
+    }
+    q.ja_enter(cx)
+    let ps = q.jp_parts(me)
+    if q.ju_whole(q.java_sig(ps[ps.len() - 1]).arg(0)) is .Some(w) { if w { return } }
+    if s.wants(JL_UNCHECKED, n.t) { s.no("the parameters of a record") }
+}
+
+priv fn Q.ju_override(mut q: Q, cx: Cx, mut s: JLintRun, me: Ref, o: Ref, own: Ref, up: Ref, mine: Ty, t: Ty, tok: u32, id: u32) needs { Stop } {
+    let how = if q.w.x.sym(up).kind == K_INTERFACE && q.w.x.sym(own).kind != K_INTERFACE { " implements " } else { " overrides " }
+    q.jl_say(cx, mut s, JL_UNCHECKED, tok, id, false, [.Symbol(me), .Text(" in "), .Name(own), .Text(how), .Symbol(o), .Text(" in "), .Name(up), .Text("\n  return type requires unchecked conversion from "), .Type(mine.clone()), .Text(" to "), .Type(t.clone())])
+}
