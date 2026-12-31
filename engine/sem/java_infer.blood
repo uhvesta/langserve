@@ -165,7 +165,7 @@ priv fn JInf.show_in(s: JInf, t: Ty, depth: u32, mut seen: Vec<u8>) -> Ty {
             let _ = try seen.pop()
             if u.known() { u.w = if c.low.known() { W_SUPER } else { W_EXTENDS }; if u.k == TY_INST && u.r == s.any.r && u.w == W_EXTENDS { u = s.any.clone() } }
             o.args.push(if a.w == 0 { u } else { Ty {} })
-        } else { o.args.push(s.show_in(a, depth + 1, mut seen)) }
+        } else if a.k == TY_INST && a.ptr == 1 && a.w == W_EXTENDS { o.args.push(a.clone()) } else { o.args.push(s.show_in(a, depth + 1, mut seen)) }
     }
     o
 }
@@ -409,10 +409,11 @@ fn Q.inf_lub(mut q: Q, s: JInf, ts: Vec<Ty>) -> Ty needs { Stop } {
         }
         if top && !q.doubt { return t.clone() }
     }
-    let acc = s.above(ts[0])
+    // Where their arguments differ they are wildcards, so captured ones are as good as those that they stand for.
+    let acc = s.show(s.above(ts[0]), 0)
     for i in 1..ts.len() {
-        let u = s.above(ts[i])
-        if !acc.known() || inf_has(acc, INF_C) || inf_has(u, INF_C) { return Ty {} }
+        let u = s.show(s.above(ts[i]), 0)
+        if !acc.known() || !u.known() || has_unknown(acc) || has_unknown(u) { return Ty {} }
         acc = q.java_lub_obj(acc, u)
     }
     if q.doubt || has_unknown(acc) { Ty {} } else { acc }
@@ -450,6 +451,7 @@ fn Q.ja_hit(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> JHit needs { Stop } {
     q.lam_given.truncate(mark)
     q.ja_enter(cx)
     if h.r.file == NONE || !h.ok || h.others.len() > 0 { if n.k == J_CALL { h = q.ja_only_hit(cx, mut a, id, n) }; if h.r.file == NONE { return none } }
+    if n.k == J_CALL { let first = q.ja_first(cx, mut a, id, n, h.r); q.ja_enter(cx); if first != h.r { h.r = first; h.args = []; if first.file == NONE { h.ok = false; return h } } }
     // What the receiver is an instance of, as inferred.
     let y = q.w.x.sym(h.r)
     if n.k == J_CALL && n.f & JF_RECV != 0 && y.flags & S_STATIC == 0 && y.kind == K_METHOD {
@@ -461,7 +463,25 @@ fn Q.ja_hit(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> JHit needs { Stop } {
                 let t = q.jattr_ty(cx, mut a, recv)
                 q.ja_enter(cx)
                 h.args = []
-                if q.ja_of(t, own, 0) is .Some(u) { h.args = u.args.clone() }
+                let s = JInf {}
+                let c = q.inf_capture(mut s, t)
+                if !s.bad { if q.ja_of(c, own, 0) is .Some(u) { h.args = s.show(u, 0).args.clone() } }
+            }
+        }
+    }
+    if n.k == J_CALL && n.f & JF_RECV == 0 && y.flags & S_STATIC == 0 && y.kind == K_METHOD {
+        // Of the innermost class around it that has the method.
+        let own = Ref { file: h.r.file, sym: y.parent }
+        if q.java_self(own).args.len() > 0 {
+            let k = a.around(id)
+            while k != NONE {
+                let c = a.c.tree.node(k)
+                if c.k == J_BODY || c.k == J_NEW && c.f & JF_BODY != 0 || c.k == J_ECONST { break }
+                if c.k == J_CLASS {
+                    let me = Ref { file: cx.file, sym: a.c.syms.lookup(cx.toks[c.t.to_u64()].at) ?? break }
+                    if q.java_as(q.java_self(me), own) is .Some(u) { h.args = u.args.clone(); break }
+                }
+                k = a.around(k)
             }
         }
     }
@@ -514,10 +534,98 @@ fn Q.ja_only_hit(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode) -> JHit need
     let none = JHit { r: Ref { file: NONE, sym: NONE }, args: [], ok: false }
     let (me, found) = q.ja_by_count(cx, mut a, id, n)
     let r = q.ja_only_of(found)
-    if r.file == NONE { return none }
+    if r.file == NONE {
+        // Unrelated types may declare the same method.
+        if me.file != NONE || found.len() < 2 || !q.java_abstract(found[0]) { return none }
+        r = q.ja_first(cx, mut a, id, n, found[0])
+        if r.file == NONE { return none }
+    }
     if me.file == NONE { return JHit { r, args: [], ok: true } }
     let up = q.java_as(q.java_self(me), Ref { file: r.file, sym: q.w.x.sym(r).parent }) ?? return none
     JHit { r, args: up.args.clone(), ok: true }
+}
+
+/// The method that call `id` names where unrelated types give its receiver the same abstract method as `m`: JLS 15.12.2.5
+/// leaves open which one it is, and javac's output shows it. The most specific result goes first, then an interface before a
+/// class, then the type with the shortest way up to `Object`, then the greater name. No method when that is not certain.
+fn Q.ja_first(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode, m: Ref) -> Ref needs { Stop } {
+    let y = q.w.x.sym(m)
+    if y.kind != K_METHOD || y.parent == NONE || n.f & JF_RECV == 0 || !q.java_abstract(m) { return m }
+    let on = q.jattr_ty(cx, mut a, a.c.tree.kid(n, 0))
+    q.ja_enter(cx)
+    let s = JInf {}
+    let c = q.inf_capture(mut s, on)
+    if s.bad { return m }
+    let all: Vec<Ref> = [m]
+    let sites: Vec<Ty> = if c.k == TY_VAR { if c.r == INF_C { let u = s.caps[c.ptr.to_u64()].up.clone(); if u.is_b("&") { u.args.clone() } else { [u] } } else { q.java_bounds(c) } } else { [c.clone()] }
+    if sites.len() == 1 && sites[0].r == (Ref { file: m.file, sym: y.parent }) { return m }
+    for x in sites {
+        if x.k != TY_INST { continue }
+        for o in q.ja_named(x.r, y.h, n.n.to_u64() - 1).1 { if !all.contains(o) && q.w.x.sym(o).flags & S_STATIC == 0 { all.push(o) } }
+    }
+    if all.len() == 1 { return m }
+    let seen: Vec<(Ref, Ty, Ref)> = []
+    let mine: Vec<Ty> = []
+    for i in 0..all.len() {
+        let o = all[i]
+        let own = Ref { file: o.file, sym: q.w.x.sym(o).parent }
+        let args: Vec<Ty> = []
+        let raw = false
+        for x in sites { if q.ja_of(x, own, 0) is .Some(u) { args = u.args.clone(); raw = args.len() == 0; break } }
+        let ps: Vec<Ty> = []
+        for p in q.java_params_of(o) { ps.push(if raw { q.java_erased(p) } else { java_subst(p, own, args) }) }
+        if i == 0 { mine = ps } else {
+            if ps.len() != mine.len() { continue }
+            let same = true
+            for j in 0..ps.len() { if !q.java_same_erased(mine[j], ps[j]) { same = false } }
+            if !same { continue }
+            // One with a body is taken before any without.
+            if !q.java_abstract(o) { return m }
+        }
+        let g = q.java_sig(o)
+        seen.push((o, if raw { q.java_erased(g) } else { java_subst(g, own, args) }, own))
+    }
+    // Those that another one overrides are not members.
+    let left: Vec<(Ref, Ty, Ref)> = []
+    for x in seen {
+        let under = false
+        for z in seen { if z.2 != x.2 && q.java_is_sub(z.2, x.2) { under = true } }
+        if !under { left.push(x.clone()) }
+    }
+    if left.len() == 0 { return m }
+    if left.len() == 1 { return left[0].0 }
+    let none = Ref { file: NONE, sym: NONE }
+    let same = true
+    for x in left { if q.jattr_method_desc(x.0) != q.jattr_method_desc(left[0].0) { same = false } }
+    if same { return if left.any(|x| x.0 == m) { m } else { left[0].0 } }
+    let best: u64 = 0
+    for i in 1..left.len() {
+        let (g, t) = (left[best].1.clone(), left[i].1.clone())
+        if q.w.x.sym(left[i].0).tparams.len > 0 || q.w.x.sym(left[best].0).tparams.len > 0 { return none }
+        if g.java_show(q.w.x) != t.java_show(q.w.x) {
+            if g.k != TY_INST || t.k != TY_INST || has_unknown(g) || has_unknown(t) { return none }
+            let (up, down) = (q.java_goes(g, t) == FITS, q.java_goes(t, g) == FITS)
+            if up == down { return none }
+            if up { best = i }
+            continue
+        }
+        let (bo, io) = (left[best].2, left[i].2)
+        let (bi, ii) = (q.w.x.sym(bo).kind == K_INTERFACE, q.w.x.sym(io).kind == K_INTERFACE)
+        if bi != ii { if ii { best = i }; continue }
+        let (bd, id2) = (q.ja_depth(bo, 0) ?? return none, q.ja_depth(io, 0) ?? return none)
+        if id2 < bd || id2 == bd && q.java_full_name(io) > q.java_full_name(bo) { best = i }
+    }
+    left[best].0
+}
+
+/// How long the longest way from type `r` up to `Object` is, when all of it is known.
+fn Q.ja_depth(mut q: Q, r: Ref, depth: u32) -> Option<u32> needs { Stop } {
+    if depth > 60 { return .None }
+    let (ups, sure) = q.java_bases(Ty { k: TY_INST, r })
+    if !sure { return .None }
+    let far: u32 = 0
+    for u in ups { let d = q.ja_depth(u.r, depth + 1)? + 1; if d > far { far = d } }
+    .Some(far)
 }
 
 /// Whether class `c` has methods named `h`, and those of them that take `many` arguments; none when not all are known.
@@ -956,7 +1064,7 @@ fn Q.inf_lambda(mut q: Q, cx: Cx, mut a: JAttr, mut s: JInf, id: u32, to0: Ty) n
     } else { f = q.inf_ground(mut s, f) }
     if s.bad { return }
     s.sams.push((id, f.clone()))
-    let (ps, g, _r) = q.inf_fun(mut s, f)
+    let (ps, g, fr) = q.inf_fun(mut s, f)
     if s.bad || ps.len() != names.len() { s.no(59); return }
     if ja_untyped(cx, n) {
         let known: Vec<(u32, Ty)> = []
@@ -968,10 +1076,95 @@ fn Q.inf_lambda(mut q: Q, cx: Cx, mut a: JAttr, mut s: JInf, id: u32, to0: Ty) n
         }
         a.lams.insert(id, known)
     }
+    let may = q.inf_thrown(mut s, f, fr)
+    if may.len() > 0 {
+        let out: Vec<Ty> = []
+        let whole = q.ja_thrown(cx, mut a, a.c.tree.kid(n, n.n.to_u64() - 1), mut out)
+        q.ja_enter(cx)
+        if !whole { s.no(301); return }
+        for x in out { for i in may { q.inf_low(mut s, i, x) } }
+    }
     if g.is_b("void") { return }
     let es: Vec<u32> = []
     ja_results(a, id, mut es)
     for e in es { q.inf_arg(cx, mut a, mut s, e, g); if s.bad { return } }
+}
+
+/// The variables that the function type `t`, whose method is `m`, may throw: they are `RuntimeException` unless something
+/// else is thrown (JLS 18.2.5).
+fn Q.inf_thrown(mut q: Q, mut s: JInf, t: Ty, m: Ref) -> Vec<u64> needs { Stop } {
+    let out: Vec<u64> = []
+    if s.bad || t.args.len() == 0 { return out }
+    let own = Ref { file: m.file, sym: q.w.x.sym(m).parent }
+    let up = q.java_as(t, own) ?? return out
+    let (ts, sure) = q.java_throws(m)
+    if !sure { s.no(302); return out }
+    for x in ts { let u = s.now(java_subst(x, own, up.args)); if u.k == TY_VAR && u.r == INF_V { out.push(u.ptr.to_u64()); s.vars[u.ptr.to_u64()].thrown = true } }
+    out
+}
+
+/// Whether `t` is an exception that has to be declared (JLS 11.1.1).
+fn Q.ja_checked(mut q: Q, t: Ty) -> bool needs { Stop } {
+    let u = java_plain(t)
+    let (a, b) = (q.java_lang("RuntimeException"), q.java_lang("Error"))
+    q.java_goes(a, u) != FITS && q.java_goes(b, u) != FITS
+}
+
+/// The checked exceptions that node `id` can throw; false when they are not all known.
+fn Q.ja_thrown(mut q: Q, cx: Cx, mut a: JAttr, id: u32, mut out: Vec<Ty>) -> bool needs { Stop } {
+    let n = a.c.tree.node(id)
+    if n.k == J_LAMBDA || n.k == J_CLASS || n.k == J_BODY || n.k == J_MREF { return true }
+    if n.k == J_TRY {
+        let (rs, cs) = ((n.x >> 16).to_u64(), (n.x & 0xffff).to_u64())
+        if rs > 0 { return false }
+        let inner: Vec<Ty> = []
+        if !q.ja_thrown(cx, mut a, a.c.tree.kid(n, 0), mut inner) { return false }
+        for k in 1..1 + cs {
+            let c = a.c.tree.node(a.c.tree.kid(n, k))
+            for j in 0..c.n.to_u64() - 1 {
+                if a.c.tree.node(a.c.tree.kid(c, j)).k != J_TYPE { continue }
+                let t = q.jattr_ty(cx, mut a, a.c.tree.kid(c, j)).instance()
+                q.ja_enter(cx)
+                if !t.known() { return false }
+                let left: Vec<Ty> = []
+                for x in inner { if q.java_goes(t, x) != FITS { left.push(x.clone()) } }
+                inner = left
+            }
+            if !q.ja_thrown(cx, mut a, a.c.tree.kid(c, c.n.to_u64() - 1), mut out) { return false }
+        }
+        for x in inner { out.push(x.clone()) }
+        for k in 1 + cs..n.n.to_u64() { if !q.ja_thrown(cx, mut a, a.c.tree.kid(n, k), mut out) { return false } }
+        return true
+    }
+    if n.k == J_THROW {
+        let e = a.c.bare(a.c.tree.kid(n, 0))
+        // The parameter of a `catch` may throw less than its type says (JLS 11.2.2).
+        if a.c.tree.node(e).k != J_NEW { return false }
+        let t = q.jattr_ty(cx, mut a, e)
+        q.ja_enter(cx)
+        if !t.known() { return false }
+        if q.ja_checked(t) { out.push(t) }
+    }
+    if n.k == J_CALL || n.k == J_NEW {
+        let h = q.ja_hit(cx, mut a, id)
+        let all: Vec<Ref> = if h.r.file != NONE { [h.r] } else if n.k == J_CALL { q.ja_by_count(cx, mut a, id, n).1 } else { [] }
+        q.ja_enter(cx)
+        if all.len() == 0 { return false }
+        for m in all {
+            if !is_callable(q.w.x.sym(m).kind) { continue }
+            let (ts, sure) = q.java_throws(m)
+            if !sure || h.r.file == NONE && ts.len() > 0 { return false }
+            let own = Ref { file: m.file, sym: q.w.x.sym(m).parent }
+            for t in ts {
+                let u = java_plain(java_subst(t, own, h.args))
+                if has_var(u, m) { let (sure, w) = q.ja_bound(cx, mut a, id, m, u.ptr.to_u64()); q.ja_enter(cx); if !sure || u.k != TY_VAR { return false }; u = w }
+                if !u.known() || has_unknown(u) { return false }
+                if q.ja_checked(u) { out.push(u) }
+            }
+        }
+    }
+    for i in 0..n.n.to_u64() { if !q.ja_thrown(cx, mut a, a.c.tree.kid(n, i), mut out) { return false } }
+    true
 }
 
 /// Whether method reference `id` is exact (JLS 15.13.1), and the method that it then names.
@@ -1040,16 +1233,17 @@ fn Q.inf_mref(mut q: Q, cx: Cx, mut a: JAttr, mut s: JInf, id: u32, to0: Ty) nee
     let f = q.inf_ground(mut s, s.now(to0))
     if s.bad { return }
     s.sams.push((id, f.clone()))
-    let (ps, g, _r) = q.inf_fun(mut s, f)
+    let (ps, g, fr) = q.inf_fun(mut s, f)
+    let may = q.inf_thrown(mut s, f, fr)
     if s.bad { return }
     let made = cx.toks[n.t.to_u64()].h == KW_NEW
     let on = q.ja_qualifier(cx, mut a, id)
     if !on.known() { s.no(61); return }
     let quiet = g.is_b("void") || !inf_has(g, INF_V) && !inf_has(g, INF_C)
     if made && on.is_b("array") { if !quiet { q.inf_below(mut s, on, g) }; return }
-    let (exact, er, eon) = q.ja_exact(cx, mut a, id)
+    let (exact, er, _) = q.ja_exact(cx, mut a, id)
     let m = er
-    if exact { on = if on.k == TY_VAR { eon } else { on } } else {
+    if !exact {
         let shown: Vec<Ty> = []
         for p in ps { let t = java_plain(s.show(s.now(p), 0)); if !t.known() || has_unknown(t) { s.no(62); return }; shown.push(t) }
         if quiet { return }
@@ -1066,17 +1260,20 @@ fn Q.inf_mref(mut q: Q, cx: Cx, mut a: JAttr, mut s: JInf, id: u32, to0: Ty) nee
     let from: u64 = 0
     let args: Vec<Ty> = []
     let vars = q.java_self(own).args
+    let is_type = on.k == TY_TYPE || on.k == TY_VAR && (a.c.tree.node(a.c.tree.kid(n, 0)).k == J_TYPE || q.jattr_name(cx, mut a, a.c.tree.kid(n, 0)).k == JN_TYPE)
+    q.ja_enter(cx)
+    let named = on.clone()
     if on.k == TY_VAR { let b = q.java_bounds(on); if b.len() != 1 { s.no(66); return }; on = b[0].clone() }
     if made {
         args = on.args.clone()
         if vars.len() > 0 && args.len() == 0 { for v in vars { let _ = v; args.push(s.fresh()) }; for i in 0..vars.len() { for b in q.java_bounds(vars[i]) { q.inf_below(mut s, args[i], java_subst(b, own, args)) } } }
     } else if y.flags & S_STATIC == 0 {
         let me = on.instance()
-        if on.k == TY_TYPE {
+        if is_type {
             if ps.len() == 0 { s.no(67); return }
             from = 1
             let p0 = s.now(ps[0])
-            if vars.len() > 0 || q.w.x.sym(on.r).tparams.len > 0 {
+            if q.w.x.sym(on.r).tparams.len > 0 {
                 let raw = me.args.len() == 0 || !me.args[0].known()
                 if raw {
                     if p0.k == TY_VAR && p0.r == INF_C { p0 = s.now(s.caps[p0.ptr.to_u64()].up) }
@@ -1086,7 +1283,7 @@ fn Q.inf_mref(mut q: Q, cx: Cx, mut a: JAttr, mut s: JInf, id: u32, to0: Ty) nee
                     me = q.java_as(p0, on.r) ?? { s.no(71); return }
                 }
             }
-            q.inf_below(mut s, ps[0], if me.args.len() == 0 { Ty { k: TY_INST, r: on.r } } else { me })
+            q.inf_below(mut s, ps[0], if named.k == TY_VAR { named } else if me.args.len() == 0 { Ty { k: TY_INST, r: on.r } } else { me })
         }
         me = q.inf_capture(mut s, java_plain(me))
         if s.bad || me.k != TY_INST { s.no(72); return }
@@ -1115,10 +1312,23 @@ fn Q.inf_mref(mut q: Q, cx: Cx, mut a: JAttr, mut s: JInf, id: u32, to0: Ty) nee
         if java_rank_of(t) < 99 { t = java_boxed(mut q, t); if p.k != TY_VAR || p.r != INF_V { continue } }
         q.inf_below(mut s, p, t)
     }
+    if may.len() > 0 && !s.bad {
+        let nothing: Vec<Ty> = []
+        let (ts, sure) = if bare { (nothing, true) } else { q.java_throws(m) }
+        if !sure { s.no(303); return }
+        for t in ts { let x = java_subst(java_subst(t, own, args), m, mine); if inf_has(x, INF_V) { s.no(304); return }; if q.ja_checked(x) { for i in may { q.inf_low(mut s, i, x) } } }
+    }
     if quiet || s.bad { return }
     if made { q.inf_gives(mut s, Ty { k: TY_INST, r: own, args }, g); return }
-    if y.name.len > 0 && us.len() == 0 && q.w.x.name(m) == "getClass" { s.no(77); return }
     let r = java_subst(java_subst(q.java_sig(m), own, args), m, mine)
+    if us.len() == 0 && y.flags & S_STATIC == 0 && q.w.x.name(m) == "getClass" && r.k == TY_INST {
+        // `Class<? extends |T|>` for what it is asked of (JLS 4.3.2).
+        let e = q.java_erased(on.instance())
+        if e.k != TY_INST { s.no(400); return }
+        e.w = W_EXTENDS
+        if q.is_java(e, JV_OBJECT) { e.ptr = 1 }
+        r.args = [e]
+    }
     if !r.known() || r.is_b("void") { s.no(78); return }
     q.inf_gives(mut s, r, g)
 }
@@ -1367,7 +1577,7 @@ fn Q.ja_infer(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> u8 needs { Stop } {
     if !s.bad && poly == .Some(true) {
         let (ctx, want) = q.ja_put_into(cx, mut a, mut s, root)
         q.ja_enter(cx)
-        if ctx { if !want.known() || want.is_b("&") || has_unknown(want) || java_has_lower(want) { s.no(79) } else { q.inf_gives(mut s, g, java_plain(want)) } }
+        if ctx && !want.is_b("void") { if !want.known() || want.is_b("&") || has_unknown(want) || java_has_lower(want) { s.no(79) } else { q.inf_gives(mut s, g, java_plain(want)) } }
     }
     if !s.bad { q.inf_waiting(cx, mut a, mut s) }
     for i in 0..s.vars.len() { if s.bad { break }; q.inf_resolve(mut s, i) }
@@ -1516,7 +1726,7 @@ fn Q.ja_sam_of(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> (bool, Ty) needs { St
 /// type, unknown when it is not certain.
 fn Q.ja_plain_call(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode) -> (bool, Ty) needs { Stop } {
     let t = cx.toks[n.t.to_u64()]
-    if n.f & JF_RECV == 0 || t.kind == T_IDENT && (t.h == KW_THIS || t.h == KW_SUPER) { return (false, Ty {}) }
+    if t.kind == T_IDENT && (t.h == KW_THIS || t.h == KW_SUPER) { return (false, Ty {}) }
     let h = q.ja_hit(cx, mut a, id)
     if h.r.file == NONE || q.w.x.sym(h.r).kind != K_METHOD { return (false, Ty {}) }
     let y = q.w.x.sym(h.r)
@@ -1525,6 +1735,7 @@ fn Q.ja_plain_call(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode) -> (bool, 
     if !g.known() || !has_var(g, own) || has_var(g, h.r) || y.flags & S_STATIC != 0 { return (false, Ty {}) }
     if h.args.len() == 0 {
         // On a raw type it is erased, which is told elsewhere.
+        if n.f & JF_RECV == 0 { return (false, Ty {}) }
         let on = q.jattr_ty(cx, mut a, a.c.tree.kid(n, 0))
         return (!on.known(), Ty {})
     }
@@ -1534,4 +1745,36 @@ fn Q.ja_plain_call(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode) -> (bool, 
     if s.bad { return (true, Ty {}) }
     let v = s.show(u, 0)
     (true, if has_unknown(v) || java_has_lower(v) { Ty {} } else { java_plain(v) })
+}
+
+/// What variable `id` that is declared as `var` is, when a call gives its value (JLS 14.4.1) or what it goes over (JLS
+/// 14.14.2): whether that is so, and the type, unknown when it is not certain.
+fn Q.ja_var_local(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> (bool, Ty) needs { Stop } {
+    let n = a.c.tree.node(id)
+    let di = a.around(id)
+    if di == NONE { return (false, Ty {}) }
+    let d = a.c.tree.node(di)
+    let ti = if n.k == J_VAR && d.k == J_LOCAL && d.n > 0 { a.c.tree.kid(d, 0) } else if n.k == J_PARAM && d.k == J_FOREACH && n.n > 0 { a.c.tree.kid(n, 0) } else { return (false, Ty {}) }
+    let ty = a.c.tree.node(ti)
+    if ty.b != ty.a + 1 || cx.toks[ty.a.to_u64()].h != JV_VAR { return (false, Ty {}) }
+    if n.k == J_VAR {
+        if n.n == 0 { return (false, Ty {}) }
+        let e = a.c.bare(a.c.tree.kid(n, 0))
+        if a.c.tree.node(e).k != J_CALL { return (false, Ty {}) }
+        return (true, q.jattr_ty(cx, mut a, e))
+    }
+    let e = a.c.bare(a.c.tree.kid(d, 1))
+    if a.c.tree.node(e).k != J_CALL { return (false, Ty {}) }
+    let t = q.jattr_ty(cx, mut a, e)
+    q.ja_enter(cx)
+    if t.is_b("array") { return (true, t.arg(0)) }
+    let it = q.java_lang("Iterable")
+    if !t.known() || it.k != TY_INST { return (true, Ty {}) }
+    let s = JInf {}
+    let c = q.inf_capture(mut s, t)
+    let u = q.ja_of(c, it.r, 0) ?? return (true, Ty {})
+    if s.bad { return (true, Ty {}) }
+    if u.args.len() == 0 { return (true, q.java_lang("Object")) }
+    let v = java_plain(s.show(u.args[0], 0))
+    (true, if has_unknown(v) || java_has_lower(v) { Ty {} } else { v })
 }
