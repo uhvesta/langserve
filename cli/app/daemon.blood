@@ -197,7 +197,7 @@ pub fn daemon_reload_config_if_changed(mut t: Tools, prev_stamp: str) -> str nee
     t.ws.w.rs_off = !t.ws.rust_reports
     t.ws.w.schemas = schema_globs(t.ws.root, t.conf)
     t.ws.w.py_all = t.conf.py_all
-    if t.conf.gha_cache_dir != "" { t.ws.w.gha_cache = t.conf.gha_cache_dir.clone() }
+    t.ws.w.gha_cache = if t.conf.gha_cache_dir != "" { t.conf.gha_cache_dir.clone() } else { "${langserve.cache_root()}/gha" }
     cur
 }
 
@@ -253,6 +253,24 @@ fn daemon_cache_root() -> str needs { std.sys.Env } {
     "/tmp/langserve-cache"
 }
 
+const DAEMON_MAX_REQ_BYTES: u64 = 16 * 1024 * 1024
+
+fn send_all_fd(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.from_vec(data.to_vec())
+    let sent: u64 = 0
+    while sent < buf.len() {
+        match try std.sys.Net.send_from(fd, buf, sent) {
+            .Ok(0) => return false
+            .Ok(n) => sent += n
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                return false
+            }
+        }
+    }
+    true
+}
+
 fn read_line_fd(fd: std.os.Fd) -> str needs { std.sys.Net } {
     let buf = std.bytes.Bytes.with_capacity(4096)
     let loops: u64 = 0
@@ -262,6 +280,7 @@ fn read_line_fd(fd: std.os.Fd) -> str needs { std.sys.Net } {
         match n {
             .Ok(k) => {
                 if k == 0 { break }
+                if buf.len() > DAEMON_MAX_REQ_BYTES { return "" }
                 let v = buf.view_of()
                 let idx = std.bytes.find(v, 0, v.len, b"\n")
                 if idx < v.len { break }
@@ -333,6 +352,15 @@ pub fn serve_daemon(root: str, mode: langserve.Mode, conf: adapters.Config, prog
         std.sys.Clock.sleep(std.time.millis(10))
     }
 
+    if !bind_locked {
+        if (try std.sys.Unix.connect(sock)) is .Ok(existing) {
+            std.sys.Net.close_quiet(move existing)
+            return 0
+        }
+        std.sys.Stdio.eprintln("langserve daemon: timed out acquiring bind lock for $sock")
+        return 1
+    }
+
     // Never replace a live daemon already listening on `sock`.
     if (try std.sys.Unix.connect(sock)) is .Ok(existing) {
         std.sys.Net.close_quiet(move existing)
@@ -366,7 +394,12 @@ pub fn serve_daemon(root: str, mode: langserve.Mode, conf: adapters.Config, prog
         .Err(_) => { std.sys.Net.close_quiet(move listener); let _ = try std.sys.Fs.remove(sock); return 1 }
     }
     let tok = std.sys.Token { raw: 1 }
-    let _ = try std.sys.Poll.register(mut poll, listen_raw, tok, std.sys.Interest.of(.Readable))
+    if (try std.sys.Poll.register(mut poll, listen_raw, tok, std.sys.Interest.of(.Readable))).is_err() {
+        let _ = try std.sys.Poll.close(mut poll)
+        std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Fs.remove(sock)
+        return 1
+    }
 
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
     let running = true
@@ -374,9 +407,12 @@ pub fn serve_daemon(root: str, mode: langserve.Mode, conf: adapters.Config, prog
         events.clear()
         let ready = match try std.sys.Poll.wait(mut poll, mut events, .Some(DAEMON_IDLE_NS)) {
             .Ok(n) => n
-            .Err(_) => 0
+            .Err(e) => {
+                if e.is_interrupted() { continue }
+                break
+            }
         }
-        // Idle timeout (15 min) or poll error: shut down cleanly.
+        // Idle timeout (15 min): shut down cleanly.
         if ready == 0 { break }
         let client = match try std.sys.Unix.accept(listener) {
             .Ok(fd) => fd
@@ -386,7 +422,7 @@ pub fn serve_daemon(root: str, mode: langserve.Mode, conf: adapters.Config, prog
         toml_stamp = daemon_reload_config_if_changed(mut t, toml_stamp)
         let res = daemon_dispatch_line(mut t, line)
         running = res.0
-        let _ = try std.sys.Net.send(client, std.bytes.of_str(res.1))
+        let _ = send_all_fd(client, std.bytes.of_str(res.1))
         let _ = try std.sys.Net.shutdown_write(client)
         std.sys.Net.close_quiet(move client)
     }
@@ -490,7 +526,7 @@ pub fn daemon_request(root: str, mode: langserve.Mode, comprehensive: bool, cmd:
         }
     }
     let req = daemon_encode_request_opts(cmd, args_json, DaemonReqOpts { noise: noise.clone(), checks, diff_base: diff_base.clone() })
-    if (try std.sys.Net.send(fd, std.bytes.of_str(req))).is_err() {
+    if !send_all_fd(fd, std.bytes.of_str(req)) {
         std.sys.Net.close_quiet(move fd)
         return .None
     }

@@ -83,11 +83,17 @@ pub fn tok_cache_sig(src: [u8]) -> u32 {
     if h == 0 { 1 } else { h }
 }
 
+@inline @overflow(wrap)
+priv fn tok_cache_sig64(src: [u8]) -> u64 {
+    let h = std.hash.wyhash(src, 0)
+    if h == 0 { 1 } else { h }
+}
+
 priv struct TokEntry {
     file_id: u32,
     lang_id: u8,
     src_len: u32,
-    src_sig: u32,
+    src_sig: u64,
     toks: Vec<Tok>,
 }
 
@@ -97,18 +103,19 @@ priv struct TokEntry {
 /// or zero-copy `take`), and drop right after `check` (`evict`, `clear`, or `shrink_to_empty`).
 pub struct TokCache {
     entries: Vec<TokEntry>,
+    index: Map<u32, u64>,
     hit_count: u64,
     miss_count: u64,
 }
 
 pub fn TokCache.new() -> TokCache {
-    TokCache { entries: [], hit_count: 0, miss_count: 0 }
+    TokCache { entries: [], index: Map.new(), hit_count: 0, miss_count: 0 }
 }
 
 pub fn TokCache.with_capacity(cap: u64) -> TokCache {
     let entries: Vec<TokEntry> = []
     entries.reserve(cap)
-    TokCache { entries, hit_count: 0, miss_count: 0 }
+    TokCache { entries, index: Map.new(), hit_count: 0, miss_count: 0 }
 }
 
 @inline
@@ -133,12 +140,7 @@ pub fn TokCache.live_tokens(c: TokCache) -> u64 {
 }
 
 priv fn TokCache.find_idx(c: TokCache, file_id: u32) -> Option<u64> {
-    let i: u64 = 0
-    while i < c.entries.len() {
-        if c.entries[i].file_id == file_id { return .Some(i) }
-        i += 1
-    }
-    .None
+    c.index.lookup(file_id)
 }
 
 /// Stores pre-lexed tokens for `file_id`, replacing any existing entry for that file.
@@ -147,13 +149,15 @@ pub fn TokCache.put(mut c: TokCache, file_id: u32, lang: Lang, src: [u8], move t
         file_id,
         lang_id: lang.id(),
         src_len: src.len().to_u32(),
-        src_sig: tok_cache_sig(src),
+        src_sig: tok_cache_sig64(src),
         toks,
     }
     if c.find_idx(file_id) is .Some(idx) {
         c.entries[idx] = entry
     } else {
+        let idx = c.entries.len()
         c.entries.push(entry)
+        c.index.insert(file_id, idx)
     }
 }
 
@@ -170,7 +174,7 @@ pub fn TokCache.lex_and_put(mut c: TokCache, file_id: u32, lang: Lang, src: [u8]
 pub fn TokCache.get(c: TokCache, file_id: u32, lang: Lang, src: [u8]) -> Option<[Tok]> {
     if c.find_idx(file_id) is .Some(idx) {
         let e = c.entries[idx]
-        if e.lang_id == lang.id() && e.src_len == src.len().to_u32() && e.src_sig == tok_cache_sig(src) {
+        if e.lang_id == lang.id() && e.src_len == src.len().to_u32() && e.src_sig == tok_cache_sig64(src) {
             return .Some(e.toks.view_of())
         }
     }
@@ -182,7 +186,7 @@ pub fn TokCache.get(c: TokCache, file_id: u32, lang: Lang, src: [u8]) -> Option<
 pub fn TokCache.get_or_lex(mut c: TokCache, file_id: u32, lang: Lang, src: [u8], mut out: Vec<Tok>) -> bool {
     if c.find_idx(file_id) is .Some(idx) {
         let e = c.entries[idx]
-        if e.lang_id == lang.id() && e.src_len == src.len().to_u32() && e.src_sig == tok_cache_sig(src) {
+        if e.lang_id == lang.id() && e.src_len == src.len().to_u32() && e.src_sig == tok_cache_sig64(src) {
             c.hit_count += 1
             out.clear()
             out.reserve(e.toks.len())
@@ -203,16 +207,23 @@ pub fn TokCache.get_or_lex(mut c: TokCache, file_id: u32, lang: Lang, src: [u8],
 /// from `open` to `check`). Returns `.None` on miss or stale content.
 pub fn TokCache.take(mut c: TokCache, file_id: u32, lang: Lang, src: [u8]) -> Option<Vec<Tok>> {
     if c.find_idx(file_id) is .Some(idx) {
-        let matched = c.entries[idx].lang_id == lang.id() && c.entries[idx].src_len == src.len().to_u32() && c.entries[idx].src_sig == tok_cache_sig(src)
-        if matched {
-            let out: Vec<Tok> = []
-            out.reserve(c.entries[idx].toks.len())
-            for t in c.entries[idx].toks { out.push(t) }
-            let _ = c.evict(file_id)
-            c.hit_count += 1
-            return .Some(out)
+        let matched = c.entries[idx].lang_id == lang.id() && c.entries[idx].src_len == src.len().to_u32() && c.entries[idx].src_sig == tok_cache_sig64(src)
+        let last = c.entries.len() - 1
+        let _ = c.index.remove(file_id)
+        let popped: Option<TokEntry> = try { .Some(c.entries.pop()?) } catch { std.NotFound { .. } => .None }
+        if popped is .Some(last_e) {
+            let entry = if idx == last {
+                last_e
+            } else {
+                c.index.insert(last_e.file_id, idx)
+                std.mem.replace<TokEntry>(mut c.entries[idx], last_e)
+            }
+            if matched {
+                c.hit_count += 1
+                let TokEntry { toks, .. } = move entry
+                return .Some(toks)
+            }
         }
-        let _ = c.evict(file_id)
     }
     c.miss_count += 1
     .None
@@ -221,10 +232,12 @@ pub fn TokCache.take(mut c: TokCache, file_id: u32, lang: Lang, src: [u8]) -> Op
 /// Evicts a single file's cached tokens immediately after `check`.
 pub fn TokCache.evict(mut c: TokCache, file_id: u32) -> bool {
     if c.find_idx(file_id) is .Some(idx) {
+        let _ = c.index.remove(file_id)
         let last = c.entries.len() - 1
         let popped: Option<TokEntry> = try { .Some(c.entries.pop()?) } catch { std.NotFound { .. } => .None }
         if idx != last {
             if popped is .Some(last_e) {
+                c.index.insert(last_e.file_id, idx)
                 c.entries[idx] = last_e
             }
         }
@@ -236,10 +249,12 @@ pub fn TokCache.evict(mut c: TokCache, file_id: u32) -> bool {
 /// Drops all cached entries.
 pub fn TokCache.clear(mut c: TokCache) {
     c.entries.clear()
+    c.index.clear()
 }
 
 /// Drops all cached entries and replaces the backing storage with an empty `Vec` so
 /// steady-state RSS returns to zero.
 pub fn TokCache.shrink_to_empty(mut c: TokCache) {
     c.entries = []
+    c.index = Map.new()
 }

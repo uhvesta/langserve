@@ -14,6 +14,9 @@ struct JavaRpcEnv {
     cds_archive: str = ""
 }
 
+/// Maximum number of concurrent helper JVMs kept warm in `JavaRpcPool` (LRU eviction).
+pub const JAVA_RPC_POOL_MAX: u64 = 4
+
 /// Maximum idle duration (in milliseconds) before the shared helper JVM is cleanly shut down.
 pub const JAVA_RPC_IDLE_TIMEOUT_MS: u64 = 180000
 
@@ -183,17 +186,35 @@ priv fn find_tooling_jars() -> (str, str, str) needs { std.sys.Fs, std.sys.Env }
     (t, s, ghome)
 }
 
+priv fn sha256_file(path: str, cwd: str) -> str needs { std.sys.Process } {
+    let r = tool(["sha256sum", path.clone()], cwd, 30000000000)
+    let out = if r.ok { r.out } else {
+        let r2 = tool(["shasum", "-a", "256", path.clone()], cwd, 30000000000)
+        if !r2.ok { return "" }
+        r2.out
+    }
+    let trimmed = out.trim()
+    let sp = std.text.find(trimmed, " ") ?? trimmed.len()
+    trimmed[0..sp].lower()
+}
+
 priv fn try_download_rpc(cache_dir: str) -> Option<JavaRpcEnv> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let url = getenv("LANGSERVE_JAVA_RPC_URL")
-    if url == "" { return .None }
+    if url == "" || !url.starts_with("https://") { return .None }
+    let want_sha = getenv("LANGSERVE_JAVA_RPC_SHA256").trim().lower()
+    if want_sha.len() != 64 { return .None }
     let parent = langserve.dir_of(cache_dir)
     let _ = try std.sys.Fs.make_dir_all(parent)
     let run = run_dir()
     let tgz = "$run/java-rpc.tar.gz"
     let stage = "$run/stage"
     let _ = try std.sys.Fs.make_dir_all(stage)
-    let dl = tool(["curl", "-fsSL", "-o", tgz.clone(), url], run, 120000000000)
+    let dl = tool(["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o", tgz.clone(), url], run, 120000000000)
     if !dl.ok {
+        let _ = try std.sys.Fs.remove_tree(run)
+        return .None
+    }
+    if sha256_file(tgz.clone(), run) != want_sha {
         let _ = try std.sys.Fs.remove_tree(run)
         return .None
     }
@@ -303,6 +324,7 @@ pub fn JavaRpc.call(mut rpc: JavaRpc, method: str, params_json: str, timeout_ns:
     if (try rpc.child[0].write_all(std.bytes.of_str(req))).is_err() { return .None }
     let waited: u64 = 0
     let step: u64 = 200000000
+    let min_tick: u64 = 1000000
     while waited < timeout_ns {
         let v = rpc.buf.view_of()
         if std.bytes.find_byte_opt(v, '\n') is .Some(nl) {
@@ -312,12 +334,16 @@ pub fn JavaRpc.call(mut rpc: JavaRpc, method: str, params_json: str, timeout_ns:
                 let got_id = if parsed.get_view("id") is .Some(iv) { iv.as_i64() ?? -1 } else { -1 }
                 if got_id == id.to_i64() { return .Some(parsed) }
             }
+            waited += min_tick
             continue
         }
         let r = try rpc.child[0].read_stdout_within(mut rpc.buf, step)
         rpc.drain_err()
         match r {
-            .Ok(n) => { if n == 0 { return .None } },
+            .Ok(n) => {
+                if n == 0 { return .None }
+                waited += min_tick
+            },
             .Err(e) => {
                 if e.kind is .TimedOut || e.is_interrupted() { waited += step }
                 else { return .None }
@@ -338,13 +364,19 @@ pub fn JavaRpc.close(move rpc: JavaRpc) needs { std.sys.Process } {
     }
 }
 
-/// Evicts the pooled helper JVM if it has been idle for at least `JAVA_RPC_IDLE_TIMEOUT_MS`
-/// or has served at least `JAVA_RPC_MAX_REQUESTS` requests.
+/// Evicts any pooled helper JVMs that have been idle for at least `JAVA_RPC_IDLE_TIMEOUT_MS`
+/// or have served at least `JAVA_RPC_MAX_REQUESTS` requests.
 pub fn JavaRpcPool.evict_if_stale(mut pool: JavaRpcPool, now_ms: u64) needs { std.sys.Process } {
     if pool.live.len() == 0 { return }
-    let idle_ms = if now_ms >= pool.live[0].last_used_ms { now_ms - pool.live[0].last_used_ms } else { 0 }
-    if should_recycle_jvm(pool.live[0].requests, idle_ms) {
-        if move (try pool.live.pop()) is .Ok(old) { old.close() }
+    let old: Vec<JavaRpc> = Vec.new_linear()
+    while move (try pool.live.pop()) is .Ok(r) { old.push_linear(r) }
+    for r in move old {
+        let idle_ms = if now_ms >= r.last_used_ms { now_ms - r.last_used_ms } else { 0 }
+        if should_recycle_jvm(r.requests, idle_ms) {
+            r.close()
+        } else {
+            pool.live.push_linear(r)
+        }
     }
 }
 
@@ -352,22 +384,55 @@ pub fn JavaRpcPool.evict_if_stale(mut pool: JavaRpcPool, now_ms: u64) needs { st
 /// `javac.plugins`, etc.) through the shared persistent helper JVM keyed by `jdk_home`.
 pub fn JavaRpcPool.call(mut pool: JavaRpcPool, jdk_home: str, offline: bool, now_ms: u64, method: str, params_json: str, timeout_ns: u64) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let want_key = java_rpc_pool_key(jdk_home)
-    if pool.live.len() > 0 {
-        let idle_ms = if now_ms >= pool.live[0].last_used_ms { now_ms - pool.live[0].last_used_ms } else { 0 }
-        if pool.live[0].jdk_key != want_key || should_recycle_jvm(pool.live[0].requests, idle_ms) {
-            if move (try pool.live.pop()) is .Ok(old) { old.close() }
+    pool.evict_if_stale(now_ms)
+    let found: Option<u64> = .None
+    for i in 0..pool.live.len() {
+        if pool.live[i].jdk_key == want_key {
+            found = .Some(i)
+            break
         }
     }
-    if pool.live.len() == 0 {
-        let started = JavaRpc.start_for_jdk(jdk_home, offline)
-        if move started is .Some(r) {
-            pool.live.push_linear(r)
-        } else {
-            return .None
-        }
+    let idx: u64 = match found {
+        .Some(i) => i,
+        .None => {
+            if pool.live.len() >= JAVA_RPC_POOL_MAX {
+                let lru_idx: u64 = 0
+                let lru_ms: u64 = pool.live[0].last_used_ms
+                for i in 1..pool.live.len() {
+                    if pool.live[i].last_used_ms < lru_ms {
+                        lru_ms = pool.live[i].last_used_ms
+                        lru_idx = i
+                    }
+                }
+                let kept: Vec<JavaRpc> = Vec.new_linear()
+                let cur: u64 = pool.live.len()
+                while move (try pool.live.pop()) is .Ok(r) {
+                    cur -= 1
+                    if cur == lru_idx { r.close() } else { kept.push_linear(r) }
+                }
+                for r in move kept { pool.live.push_linear(r) }
+            }
+            let started = JavaRpc.start_for_jdk(jdk_home, offline)
+            if move started is .Some(r) {
+                pool.live.push_linear(r)
+                pool.live.len() - 1
+            } else {
+                return .None
+            }
+        },
     }
-    pool.live[0].last_used_ms = now_ms
-    pool.live[0].call(method, params_json, timeout_ns)
+    pool.live[idx].last_used_ms = now_ms
+    let res = pool.live[idx].call(method, params_json, timeout_ns)
+    if res is .None {
+        let kept: Vec<JavaRpc> = Vec.new_linear()
+        let cur: u64 = pool.live.len()
+        while move (try pool.live.pop()) is .Ok(r) {
+            cur -= 1
+            if cur == idx { r.close() } else { kept.push_linear(r) }
+        }
+        for r in move kept { pool.live.push_linear(r) }
+    }
+    res
 }
 
 /// Shuts down any active helper JVM in the pool.
@@ -401,10 +466,11 @@ priv fn rpc_parse_problems(res: std.json.Value) -> Vec<langserve.Problem> {
                 let kind = langserve.json_text(d, "kind")
                 let sev = if kind == "warning" || kind == "mandatory_warning" { langserve.D_WARN } else if kind == "note" { langserve.D_INFO } else { langserve.D_ERROR }
                 let ln: u32 = if d.get_view("line") is .Some(lv) { let n = lv.as_i64() ?? 1; if n > 0 { n.to_u32() } else { 1 } } else { 1 }
+                let col: u32 = if d.get_view("col") is .Some(cv) { let n = cv.as_i64() ?? 0; if n > 0 { n.to_u32() } else { 0 } } else { 0 }
                 let msg = langserve.json_text(d, "message")
                 let code = langserve.json_text(d, "code")
                 let full = if code != "" { "$msg [$code]" } else { msg }
-                out.push(langserve.Problem { path: langserve.normal(path), at: ln, end: 0, sev: sev | UNPLACED, msg: full })
+                out.push(langserve.Problem { path: langserve.normal(path), at: ln, end: col, sev: sev | UNPLACED, msg: full })
             }
         }
     }

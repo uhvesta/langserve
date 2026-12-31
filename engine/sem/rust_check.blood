@@ -266,18 +266,18 @@ priv fn rust_elided_check(d: Doc, y: Sym, mut out: Vec<Diag>) {
     if bad == d.toks.len() { return }
     let refs: u32 = 0
     let maybe = false
+    let lts: Vec<u32> = []
     for j in i + 1..e - 1 {
         let t = d.toks[j]
         // A trait object, function type or path may hide a lifetime of its own.
         if t.kind == T_IDENT && !is_punct(d.toks[j + 1], COLON) && !has(RS_PRIMS_H, t.h) && t.h != RS_MUT { maybe = true }
         if t.kind == T_IDENT && (t.h == RS_FN || t.h == RS_SELF || t.h == hash(b"Fn") || t.h == hash(b"FnMut") || t.h == hash(b"FnOnce") || t.h == hash(b"AsyncFn") || t.h == hash(b"AsyncFnMut") || t.h == hash(b"AsyncFnOnce")) { return }
-        if t.kind == T_LIFETIME { refs += 1 }
+        if t.kind == T_LIFETIME && !lts.contains(t.h) { lts.push(t.h); refs += 1 }
         if is_punct(t, AMP) && d.toks[j + 1].kind != T_LIFETIME { refs += 1 }
         if is_punct(t, pk("&&")) { refs += 2 }
         // `&mut` in a pattern counts for nothing.
         if is_punct(t, AMP) && (is_punct(d.toks[j - 1], LP) || is_punct(d.toks[j - 1], COMMA)) { return }
     }
-    for j in i + 1..e - 1 { if d.toks[j].kind == T_LIFETIME { return } }
     if refs >= 2 || refs == 0 && !maybe { out.push(rs_err(d.toks[bad], "missing-lifetime", if refs == 0 { "this reference needs a lifetime: there is nothing it could borrow from" } else { "this reference needs a lifetime: it could borrow from any of $refs parameters" })) }
 }
 
@@ -757,6 +757,13 @@ priv fn Q.rust_macro_check(mut q: Q, d: Doc, i: u64, mut out: Vec<Diag>) needs {
     if !q.rust_closed(d.file) { return }
     // Macros also come from `#[macro_use]` crates and from the library versions we do not list.
     if q.rust_macro(d.file, NONE, t.h).found() || d.f.mentions(hash(b"macro_use")) || has(RS_STD_MACROS, t.h) { return }
+    let owner = rust_enclosing(d.f, t.at)
+    while owner != NONE {
+        for y in d.f.syms {
+            if y.h == t.h && y.kind == K_MACRO && y.flags & S_OFF == 0 && y.flags & S_LOCAL != 0 && y.parent == owner && y.at <= t.at { return }
+        }
+        owner = d.f.syms[owner.to_u64()].parent
+    }
     if q.w.proj.owner(.Rust, q.w.x.path(d.file)) is .Some(m) { if q.w.proj.mods[m].deps.len() > 0 { return } } else { return }
     if q.rust_written(t.h, S_OPAQUE, false) { return }
     out.push(rs_err(t, "undefined", "macro '${d.tok_text(i)}!' is not defined"))
@@ -795,6 +802,22 @@ fn Q.rust_written(mut q: Q, h: u32, what: u16 = S_OPAQUE, far: bool = true) -> b
     for f in q.rust_makers_of(what, h) { if far || !q.w.x.files[f.to_u64()].external { b = true; break } }
     q.facts.written.insert((h, what, far), b)
     b
+}
+
+/// Whether a file that mentions `h` has a non-attribute macro (bang macro or `macro_rules!`) that
+/// may write declarations. Used where an item-level `#[derive(...)]` elsewhere in the file cannot
+/// alter an unrelated plain type.
+fn Q.rust_written_bang(mut q: Q, h: u32) -> bool {
+    for f in q.rust_makers_of(S_OPAQUE, h) {
+        let lang_ok = q.w.x.files[f.to_u64()].file.lang is .Rust
+        if !lang_ok { continue }
+        for y in q.w.x.files[f.to_u64()].file.syms { if y.kind == K_MACRO && y.flags & S_OPAQUE != 0 { return true } }
+        for i in 0..q.w.x.files[f.to_u64()].file.imports.len() {
+            let m = q.w.x.files[f.to_u64()].file.imports[i]
+            if m.flags & I_MACRO != 0 && m.level != L_ATTR && !q.rust_harmless(f, m, S_OPAQUE) { return true }
+        }
+    }
+    false
 }
 
 /// Whether a file has macros that write declarations: their names are nowhere to be read.
@@ -1176,42 +1199,71 @@ priv fn Q.rust_uninit_check(mut q: Q, d: Doc, mut out: Vec<Diag>) {
                 j = if k < bend { k + 1 } else { bend }
                 continue
             }
-            // `if cond { ... }` (without `else`)
+            // `if cond { ... } [else if cond { ... }]* [else { ... }]`
             if rs_kw(t, RS_IF) {
-                let k = j + 1
-                while k < bend && !is_punct(d.toks[k], LC) {
-                    if is_open(d.toks[k]) { k = past_group(d.toks, k); continue }
-                    k += 1
-                }
-                if k < bend && is_punct(d.toks[k], LC) {
-                    let ie = past_group(d.toks, k)
-                    let has_else = ie < bend && rs_kw(d.toks[ie], RS_ELSE)
-                    if !has_else {
-                        let m = k + 1
-                        while m + 1 < ie {
-                            if rs_is_plain_assign(d.toks, m, k + 1) {
-                                if state.lookup(d.toks[m].h) is .Some(st) { if st == 0 { state.insert(d.toks[m].h, 2) } }
-                            }
-                            m += 1
+                let branches: Vec<Set<u32>> = []
+                let any_assigned: Vec<u32> = []
+                let has_final_else = false
+                let cur = j
+                while cur < bend {
+                    let k = cur + 1
+                    while k < bend && !is_punct(d.toks[k], LC) {
+                        if is_open(d.toks[k]) { k = past_group(d.toks, k); continue }
+                        k += 1
+                    }
+                    if k >= bend || !is_punct(d.toks[k], LC) { cur = k; break }
+                    let be = past_group(d.toks, k)
+                    let bs: Set<u32> = Set.new()
+                    let m = k + 1
+                    while m + 1 < be {
+                        if rs_is_plain_assign(d.toks, m, k + 1) {
+                            let h = d.toks[m].h
+                            if bs.insert(h) && !any_assigned.contains(h) { any_assigned.push(h) }
                         }
-                        j = ie
-                        continue
-                    } else {
-                        // Has `else`: skip both branches and mark any assigned vars as initialized.
-                        let ek = ie + 1
+                        m += 1
+                    }
+                    branches.push(bs)
+                    cur = be
+                    if cur < bend && rs_kw(d.toks[cur], RS_ELSE) {
+                        if cur + 1 < bend && rs_kw(d.toks[cur + 1], RS_IF) {
+                            cur = cur + 1
+                            continue
+                        }
+                        // Terminal `else { ... }`
+                        let ek = cur + 1
                         while ek < bend && !is_punct(d.toks[ek], LC) { ek += 1 }
-                        let ee = if ek < bend { past_group(d.toks, ek) } else { ie + 1 }
-                        let m = k + 1
-                        while m + 1 < ee {
-                            if rs_is_plain_assign(d.toks, m, k + 1) {
-                                if state.lookup(d.toks[m].h) is .Some(st) { if st != 3 { state.insert(d.toks[m].h, 1) } }
+                        if ek < bend && is_punct(d.toks[ek], LC) {
+                            let ee = past_group(d.toks, ek)
+                            let bs2: Set<u32> = Set.new()
+                            let m2 = ek + 1
+                            while m2 + 1 < ee {
+                                if rs_is_plain_assign(d.toks, m2, ek + 1) {
+                                    let h = d.toks[m2].h
+                                    if bs2.insert(h) && !any_assigned.contains(h) { any_assigned.push(h) }
+                                }
+                                m2 += 1
                             }
-                            m += 1
+                            branches.push(bs2)
+                            has_final_else = true
+                            cur = ee
                         }
-                        j = ee
-                        continue
+                        break
+                    }
+                    break
+                }
+                for h in any_assigned {
+                    if state.lookup(h) is .Some(st) {
+                        if st == 3 { continue }
+                        let in_all = has_final_else
+                        if in_all {
+                            for b in branches { if !b.contains(h) { in_all = false; break } }
+                        }
+                        if in_all { state.insert(h, 1) }
+                        else if st == 0 { state.insert(h, 2) }
                     }
                 }
+                j = cur
+                continue
             }
             // `loop { ... }` without `break`/`return` after assignment to an uninit immutable var.
             if rs_kw(t, RS_LOOP) && j + 1 < bend && is_punct(d.toks[j + 1], LC) {
@@ -1295,10 +1347,10 @@ priv fn Q.rust_uninit_check(mut q: Q, d: Doc, mut out: Vec<Diag>) {
                 j += 2
                 continue
             }
-            // Use of a variable that was only conditionally initialized (`state == 2`).
-            if t.kind == T_IDENT && (j == body + 1 || !is_punct(d.toks[j - 1], DOT) && !is_punct(d.toks[j - 1], PATHSEP)) {
+            // Use of a variable that is uninitialized (`state == 0`) or only conditionally initialized (`state == 2`).
+            if t.kind == T_IDENT && (j == body + 1 || !is_punct(d.toks[j - 1], DOT) && !is_punct(d.toks[j - 1], PATHSEP)) && !(j + 1 < bend && (is_punct(d.toks[j + 1], COLON) || is_punct(d.toks[j + 1], PATHSEP) || is_punct(d.toks[j + 1], LC))) {
                 if state.lookup(t.h) is .Some(st) {
-                    if st == 2 {
+                    if st == 0 || st == 2 {
                         out.push(rs_err(t, "E0381", "used binding `${d.tok_text(j)}` is possibly uninitialized"))
                         state.insert(t.h, 1)
                     }
