@@ -4,9 +4,13 @@ namespace langserve
 
 pub struct Jar {
     pub path: str
-    /// Class path without `.class`, `/`-separated, to its directory record.
+    /// The directory of a zip as the file has it. Most jars of a class path are never read from, so no more is made of it at first.
+    cd: Vec<u8> = []
+    /// After `Jar.index`: the records of `cd` that are of classes, by the hash of the name, each one higher; 0 is a free place.
+    table: Vec<u32> = []
+    /// Instead of `cd`, for what is no zip: class path without `.class`, `/`-separated, to its directory record.
     dir: Map<str, JarEntry>
-    /// Its top-level classes: `class_key`, and the position in `dir`.
+    /// Its top-level classes: `class_key`, and the position in `dir`, or of the record in `cd`.
     pub tops: Vec<(u64, u32)>
     base: u64
     /// The runtime image its classes are in, for a module that is no file of its own.
@@ -42,6 +46,7 @@ pub fn Jar.open_with_cache(path: str, cache_dir: str) -> Option<Jar> needs { std
     }
     let j = Jar.open_uncached(path) ?? return .None
     if cache_dir != "" {
+        j = j.listed()
         let sources: Vec<(u32, str)> = Vec.with_capacity(j.tops.len())
         for t in j.tops {
             let (_, src) = j.source(t.1)
@@ -55,32 +60,163 @@ pub fn Jar.open_with_cache(path: str, cache_dir: str) -> Option<Jar> needs { std
 
 /// Reads the directory of a jar or `.jmod` directly from disk without consulting the jar cache.
 pub fn Jar.open_uncached(path: str) -> Option<Jar> needs { std.sys.Fs } {
-    let real = std.sys.Fs.resolve(path) ?? return .None
-    let st = std.sys.Fs.stat(real) ?? return .None
-    if st.kind is .Dir { return .Some(Jar.of_files(path, class_files(real))) }
-    let size = st.len
-    let jmod = path.ends_with(".jmod")
-    let base: u64 = if jmod { 4 } else { 0 }
-    let cd = zip_directory_at(path, size, base) ?? return .None
-    let j = Jar { path: path.clone(), dir: Map.new(), tops: [], base }
+    let j = Jar.open_plain(path) ?? return .None
+    j.index()
+    .Some(j)
+}
+
+/// The same, but classes are not looked up quickly before `Jar.index`.
+pub fn Jar.open_plain(path: str) -> Option<Jar> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return .None
+    let st = std.sys.Fs.stat_fd(fd) ?? { std.sys.Fs.close_quiet(move fd); return .None }
+    if st.kind is .Dir {
+        std.sys.Fs.close_quiet(move fd)
+        return .Some(Jar.of_files(path, class_files(std.sys.Fs.resolve(path) ?? return .None)))
+    }
+    let j = Jar.of_file(path, fd, st.len)
+    std.sys.Fs.close_quiet(move fd)
+    j
+}
+
+/// The jar that is open as `fd` and has `size` bytes.
+fn Jar.of_file(path: str, fd: std.os.Fd, size: u64) -> Option<Jar> needs { std.sys.Fs } {
+    let base: u64 = if path.ends_with(".jmod") { 4 } else { 0 }
+    let cd = zip_directory_of(fd, size, base) ?? return .None
+    .Some(Jar.of_directory(path, move cd, base))
+}
+
+/// The jar with directory `cd`, which stands at `base` in its file.
+fn Jar.of_directory(path: str, move cd: Vec<u8>, base: u64) -> Jar {
+    let tops = zip_tops(cd.view_of(), if base == 0 { 0 } else { 8 })
+    Jar { path: path.clone(), cd, dir: Map.new(), tops, base }
+}
+
+/// The top-level classes that the zip directory `cd` has below a prefix of `skip` bytes, each with its record.
+fn zip_tops(cd: [u8], skip: u64) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = Vec.with_capacity(cd.len / 128)
+    let dir = PkgHash { b: cd }
     let p: u64 = 0
-    while p + 46 <= cd.len() && le32(cd, p) == 0x02014b50 {
-        let n = le16(cd, p + 28)
-        let next = p + 46 + n + le16(cd, p + 30) + le16(cd, p + 32)
-        if next > cd.len() { break }
-        let name = cd[p + 46..p + 46 + n]
-        let skip: u64 = if jmod { 8 } else { 0 }
-        if n > skip + 6 && std.bytes.eq(name[n - 6..], b".class") {
-            let nm = std.text.from_utf8_lossy(name[skip..n - 6])
-            let e = JarEntry { off: le32(cd, p + 42) + base, csize: le32(cd, p + 20).to_u32(), size: le32(cd, p + 24).to_u32(), method: le16(cd, p + 10).to_u16() }
-            let at = j.dir.len()
-            j.dir.insert(nm, e)
-            // A repeated entry replaces the first and adds no position.
-            if j.dir.len() > at && top_class(name[skip..n - 6]) is .Some(k) { j.tops.push((k, at.to_u32())) }
+    while p + 46 <= cd.len && le32(cd, p) == 0x02014b50 {
+        let from = p + 46 + skip
+        let to = p + 46 + le16(cd, p + 28)
+        let next = to + le16(cd, p + 30) + le16(cd, p + 32)
+        if next > cd.len { break }
+        if is_class_name(cd, from, to) {
+            let end = to - 6
+            let c = end
+            while c > from { let x = cd[c - 1]; if x == '/' || x == '$' || x == '-' { break }; c -= 1 }
+            if c == from || cd[c - 1] == '/' { out.push((class_key(dir.of(from, c), hash(cd[c..end])), p.to_u32())) }
         }
         p = next
     }
-    .Some(j)
+    out
+}
+
+/// Whether the name in `from..to` of `b` ends in `.class` and has something before it.
+@inline
+fn is_class_name(b: [u8], from: u64, to: u64) -> bool {
+    to > from + 6 && b[to - 1] == 's' && b[to - 2] == 's' && b[to - 3] == 'a' && b[to - 4] == 'l' && b[to - 5] == 'c' && b[to - 6] == '.'
+}
+
+/// The hash of a package. The classes of one stand together in a directory, so the last answer is mostly the next.
+struct PkgHash { b: [u8], from: u64 = 0, to: u64 = 0, h: u32 = 0, known: bool = false }
+
+/// Of the package whose path with its last `/` is in `from..to`; empty for the one without a name.
+fn PkgHash.of(mut k: PkgHash, from: u64, to: u64) -> u32 {
+    if k.known && to - from == k.to - k.from && std.bytes.eq(k.b[from..to], k.b[k.from..k.to]) { return k.h }
+    let h: u32 = hash(b"")
+    if to > from { for x in k.b[from..to - 1] { h = hash_more(h, if x == '/' { '.' } else { x }) } }
+    k.from = from
+    k.to = to
+    k.h = h
+    k.known = true
+    h
+}
+
+fn Jar.skip(j: Jar) -> u64 { if j.base == 0 { 0 } else { 8 } }
+
+/// The name of the class whose record is at `p` of the directory.
+fn Jar.name_at(j: Jar, p: u64) -> [u8] { j.cd.view_of()[p + 46 + j.skip()..p + 40 + le16(j.cd, p + 28)] }
+
+/// Makes `Jar.entry` quick.
+fn Jar.index(mut j: Jar) {
+    if j.cd.is_empty() || j.table.len() > 0 { return }
+    let cd: [u8] = j.cd.view_of()
+    let skip = j.skip()
+    let at: Vec<u32> = Vec.with_capacity(cd.len / 128)
+    let p: u64 = 0
+    while p + 46 <= cd.len && le32(cd, p) == 0x02014b50 {
+        let to = p + 46 + le16(cd, p + 28)
+        let next = to + le16(cd, p + 30) + le16(cd, p + 32)
+        if next > cd.len { break }
+        if is_class_name(cd, p + 46 + skip, to) { at.push(p.to_u32()) }
+        p = next
+    }
+    let size: u64 = 16
+    while size < 2 * at.len() { size *= 2 }
+    let table = Vec.filled<u32>(size, 0)
+    for r in at {
+        let name = j.name_at(r.to_u64())
+        let i = std.hash.wyhash(name, 0) & (size - 1)
+        // A repeated entry replaces the first.
+        while table[i] != 0 && !std.bytes.eq(j.name_at(table[i].to_u64() - 1), name) { i = (i + 1) & (size - 1) }
+        table[i] = r + 1
+    }
+    j.table = table
+}
+
+/// Where class `name` is.
+fn Jar.entry(j: Jar, name: str) -> Option<JarEntry> {
+    if j.cd.is_empty() { return j.dir.lookup_str(name) }
+    let b: [u8] = name
+    let found: Option<u64> = .None
+    if j.table.len() > 0 {
+        let last = j.table.len() - 1
+        let i = std.hash.wyhash(b, 0) & last
+        while j.table[i] != 0 {
+            let p = j.table[i].to_u64() - 1
+            if std.bytes.eq(j.name_at(p), b) { found = .Some(p); break }
+            i = (i + 1) & last
+        }
+    } else {
+        let cd: [u8] = j.cd.view_of()
+        let n = b.len + j.skip() + 6
+        let p: u64 = 0
+        while p + 46 <= cd.len && le32(cd, p) == 0x02014b50 {
+            let m = le16(cd, p + 28)
+            let next = p + 46 + m + le16(cd, p + 30) + le16(cd, p + 32)
+            if next > cd.len { break }
+            if m == n && is_class_name(cd, p + 46, p + 46 + m) && std.bytes.eq(j.name_at(p), b) { found = .Some(p) }
+            p = next
+        }
+    }
+    let p = found ?? return .None
+    .Some(JarEntry { off: le32(j.cd, p + 42) + j.base, csize: le32(j.cd, p + 20).to_u32(), size: le32(j.cd, p + 24).to_u32(), method: le16(j.cd, p + 10).to_u16() })
+}
+
+/// The name of the class at `at`, as `tops` has it.
+fn Jar.name(j: Jar, at: u32) -> str { if j.cd.is_empty() { j.dir.keys_view()[at.to_u64()].clone() } else { std.text.from_utf8_lossy(j.name_at(at.to_u64())) } }
+
+/// The same jar with its classes in `dir`, by position.
+fn Jar.listed(j: Jar) -> Jar {
+    if j.cd.is_empty() { return j.clone() }
+    let o = Jar { path: j.path.clone(), dir: Map.new(), tops: [], base: j.base }
+    let cd: [u8] = j.cd.view_of()
+    let p: u64 = 0
+    while p + 46 <= cd.len && le32(cd, p) == 0x02014b50 {
+        let to = p + 46 + le16(cd, p + 28)
+        let next = to + le16(cd, p + 30) + le16(cd, p + 32)
+        if next > cd.len { break }
+        if is_class_name(cd, p + 46 + j.skip(), to) {
+            let at = o.dir.len()
+            let nm = std.text.from_utf8_lossy(j.name_at(p))
+            if j.entry(nm) is .Some(e) { o.dir.insert(nm, e) }
+            // A repeated entry adds no position.
+            if o.dir.len() > at && top_class(j.name_at(p)) is .Some(k) { o.tops.push((k, at.to_u32())) }
+        }
+        p = next
+    }
+    o
 }
 
 /// The directory `path` as a jar with the classes `names`, `/`-separated, without `.class`.
@@ -108,13 +244,9 @@ priv fn class_files(root: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-/// The directory of the zip at `path`.
-fn zip_directory(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } { zip_directory_at(path, (std.sys.Fs.stat(path) ?? return .None).len, 0) }
-
-/// The same of a file of `size` bytes whose zip begins at `base`.
-fn zip_directory_at(path: str, size: u64, base: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+/// The directory of the zip of `size` bytes that is open as `fd` and begins at `base`.
+fn zip_directory_of(fd: std.os.Fd, size: u64, base: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if size < 22 { return .None }
-    let fd = std.sys.Fs.open(path, .Read) ?? return .None
     // Mostly there is no comment behind the end record, so the first try is short.
     for most in [4096u64, 65557] {
         let tail_len: u64 = if size < most { size } else { most }
@@ -126,11 +258,10 @@ fn zip_directory_at(path: str, size: u64, base: u64) -> Option<Vec<u8>> needs { 
         let len = le32(tail, i + 12)
         let off = le32(tail, i + 16) + base
         if off + len > size { break }
-        let cd = std.sys.Fs.read_exact_at(fd, off, len) ?? []
-        std.sys.Fs.close_quiet(move fd)
-        return .Some(cd)
+        // A small one is in what was read.
+        if off >= size - tail_len { let a = off + tail_len - size; return .Some(tail[a..a + len].to_vec()) }
+        return .Some(std.sys.Fs.read_exact_at(fd, off, len) ?? [])
     }
-    std.sys.Fs.close_quiet(move fd)
     .None
 }
 
@@ -139,6 +270,8 @@ fn zip_directory_at(path: str, size: u64, base: u64) -> Option<Vec<u8>> needs { 
 /// strings these name, and the contents. Since JDK 24 a JDK may come without `jmods/`, and then this is all there is.
 pub struct Image {
     path: str
+    /// How many resources.
+    n: u64
     /// The attributes and the strings.
     b: Vec<u8>
     /// Where in `b` the strings begin, and where in the file the contents.
@@ -176,8 +309,23 @@ fn Image.text(m: Image, at: u64) -> [u8] {
 }
 
 pub fn Image.open(path: str) -> Option<Image> needs { std.sys.Fs } {
-    let real = std.sys.Fs.resolve(path) ?? return .None
-    let st = std.sys.Fs.stat(real) ?? return .None
+    let m = Image.load(path) ?? return .None
+    let of: Map<u64, u64> = Map.new()
+    let by: Vec<(u64, Vec<u32>)> = []
+    let end = m.strings
+    for i in 0..m.n {
+        let at = 4 * m.n + le32(m.b, 4 * i)
+        if at >= end { return .None }
+        let k = ImageAt.read(m.b[0..end], at).module
+        if of.lookup(k) is .Some(w) { by[w].1.push(at.to_u32()) } else { of.insert(k, by.len()); by.push((k, [at.to_u32()])) }
+    }
+    for e in move by { let (k, v) = move e; let name = std.text.from_utf8_lossy(m.text(k)); m.mods.insert(name, v) }
+    .Some(m)
+}
+
+/// The same without `mods`.
+fn Image.load(path: str) -> Option<Image> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
     let h = read_at(path, 0, 28)
     // Major version 1; the numbers are in the order of the machine the JDK is for.
     if h.len() < 28 || le32(h, 0) != 0xCAFEDADA || le32(h, 4) >> 16 != 1 { return .None }
@@ -187,18 +335,7 @@ pub fn Image.open(path: str) -> Option<Image> needs { std.sys.Fs } {
     if data > st.len || data > 256000000 { return .None }
     let all = read_at(path, 28 + 4 * n, data - 28 - 4 * n)
     if all.len() + 28 + 4 * n != data { return .None }
-    let m = Image { path: path.clone(), b: all, strings: 4 * n + attrs, data, mods: Map.new() }
-    let of: Map<u64, u64> = Map.new()
-    let by: Vec<(u64, Vec<u32>)> = []
-    let end = m.strings
-    for i in 0..n {
-        let at = 4 * n + le32(m.b, 4 * i)
-        if at >= end { return .None }
-        let k = ImageAt.read(m.b[0..end], at).module
-        if of.lookup(k) is .Some(w) { by[w].1.push(at.to_u32()) } else { of.insert(k, by.len()); by.push((k, [at.to_u32()])) }
-    }
-    for e in move by { let (k, v) = move e; let name = std.text.from_utf8_lossy(m.text(k)); m.mods.insert(name, v) }
-    .Some(m)
+    .Some(Image { path: path.clone(), n, b: all, strings: 4 * n + attrs, data, mods: Map.new() })
 }
 
 /// The classes of module `name` as a jar, whose path is what the module's own file would be called.
@@ -257,18 +394,34 @@ fn read_at(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
 }
 
 pub fn Jar.bytes(j: Jar, name: str) -> Vec<u8> needs { std.sys.Fs } {
-    let e = j.dir.lookup_str(name) ?? return []
     if j.folder { return std.sys.Fs.read("${j.path}/$name.class") ?? [] }
+    let e = j.entry(name) ?? return []
+    let fd = std.sys.Fs.open(if j.image != "" { j.image } else { j.path }, .Read) ?? return []
+    let b = j.bytes_of(fd, e, name.len())
+    std.sys.Fs.close_quiet(move fd)
+    b
+}
+
+/// The contents of entry `e`, whose name has `len` bytes, out of the file that is open as `fd`.
+fn Jar.bytes_of(j: Jar, fd: std.os.Fd, e: JarEntry, len: u64) -> Vec<u8> needs { std.sys.Fs } {
     if e.csize > 16000000 || e.size > 64000000 { return [] }
+    let csize = e.csize.to_u64()
     if j.image != "" {
-        let raw = read_at(j.image, e.off, if e.csize > 0 { e.csize } else { e.size }.to_u64())
-        return if e.csize > 0 { unpack(raw, e.size.to_u64()) } else { raw }
+        let raw = std.sys.Fs.read_exact_at(fd, e.off, if csize > 0 { csize } else { e.size.to_u64() }) ?? []
+        return if csize > 0 { unpack(raw, e.size.to_u64()) } else { raw }
     }
-    // The local header repeats the name with its own extra length.
-    let raw = read_at(j.path, e.off, 30)
+    // The local header repeats the name with its own extra field, which is mostly small.
+    let raw = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, e.off, 30 + j.skip() + len + 6 + 64 + csize, mut raw) ?? return []
     if raw.len() < 30 { return [] }
-    let data = read_at(j.path, e.off + 30 + le16(raw, 26) + le16(raw, 28), e.csize.to_u64())
-    if e.method == 0 { return data }
+    let at = 30 + le16(raw.view_of(), 26) + le16(raw.view_of(), 28)
+    if at + csize > raw.len() {
+        raw.clear()
+        let _ = std.sys.Fs.read_at(fd, e.off, at + csize, mut raw) ?? return []
+        if at + csize > raw.len() { return [] }
+    }
+    let data = raw.view_of()[at..at + csize]
+    if e.method == 0 { return data.to_vec() }
     let r = try std.compress.deflate.inflate_consumed(data, std.compress.deflate.Options { max_out: e.size.to_u64(), size_hint: e.size.to_u64() }, std.compress.deflate.WINDOW)
     if move r is .Ok(x) { x.bytes } else { [] }
 }
@@ -276,7 +429,7 @@ pub fn Jar.bytes(j: Jar, name: str) -> Vec<u8> needs { std.sys.Fs } {
 /// The path of the top-level class at position `at` of the directory, and its declaration with
 /// everything nested in it, as source.
 pub fn Jar.source(j: Jar, at: u32) -> (str, str) needs { std.sys.Fs } {
-    let name = j.dir.keys_view()[at.to_u64()].clone()
+    let name = j.name(at)
     if j.cached_sources.lookup(at) is .Some(src) { return (name, src.clone()) }
     let (o, _) = class_source(j.unit(name), name, false)
     (name, o)
@@ -284,14 +437,22 @@ pub fn Jar.source(j: Jar, at: u32) -> (str, str) needs { std.sys.Fs } {
 
 /// The same, with what the source does not say; none of that when the source comes from the cache.
 pub fn Jar.source_facts(j: Jar, at: u32) -> (str, str, ClassFacts) needs { std.sys.Fs } {
-    let name = j.dir.keys_view()[at.to_u64()].clone()
+    let name = j.name(at)
     let (o, facts) = class_source(j.unit(name), name, true)
     (name, o, move facts)
 }
 
 /// Class `name` and all nested in it that others may use, by name.
 fn Jar.unit(j: Jar, name: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
-    let out: Vec<(str, Vec<u8>)> = [(name.clone(), j.bytes(name))]
+    if j.folder { return class_unit(name, { n => j.bytes(n) }) }
+    let fd = std.sys.Fs.open(if j.image != "" { j.image } else { j.path }, .Read) ?? return [(name.clone(), [])]
+    let out = class_unit(name, { n => if j.entry(n) is .Some(e) { j.bytes_of(fd, e, n.len()) } else { [] } })
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
+
+fn class_unit(name: str, get: str -> Vec<u8> from { get }) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = [(name.clone(), get(name))]
     let k: u64 = 0
     while k < out.len() {
         let kids: Vec<str> = []
@@ -301,7 +462,7 @@ fn Jar.unit(j: Jar, name: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
             kids.push(c.sup.clone())
             for n in c.ifs { kids.push(n.clone()) }
         }
-        for n in move kids { for m in around(n, name) { if !has_class(out, m) { let b = j.bytes(m); out.push((m.clone(), b)) } } }
+        for n in move kids { for m in around(n, name) { if !has_class(out, m) { let b = get(m); out.push((m.clone(), b)) } } }
         k += 1
     }
     out
