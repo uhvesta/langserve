@@ -1087,7 +1087,9 @@ pub fn Server.sweep(mut s: Server, bell: Option<view langserve.Bell> = .None) ->
                     s.last_bad_diff_base = ""
                     let noise = s.t.conf.noise
                     let ask = langserve.DiffAsk { hints: noise is .All, full: false, reach: false, breaks: noise.includes_breaks(), fails: noise.includes_fails(), unused: noise.includes_dead(), steps: 1, dead: s.t.conf.dead.clone() }
-                    let d = s.t.ws.diff(g.base, g.moved, ask)
+                    let d = if g.now.is_empty() { s.t.ws.diff(g.base, g.moved, ask) } else {
+                    provide { langserve.FsAsOf(g.now) } { s.t.ws.diff(g.base, g.moved, ask) }
+                }
                     s.store_diff_cache(d.clone())
                     diff_opt = .Some(d)
                 }
@@ -1245,11 +1247,12 @@ fn Server.note(mut s: Server, method: str, p: std.json.Value) needs { std.sys.Pr
         }
         "textDocument/didSave" => {
             s.invalidate_diff_cache()
-            if is_watched_manifest_name(langserve.base_of(path)) {
+            let is_manifest = is_watched_manifest_name(langserve.base_of(path))
+            if is_manifest {
                 s.reload_project_config()
             }
             s.affected()
-            if s.mode is .Build || s.mode is .Auto || s.mode is .Redundant { s.want_build = true }
+            if (is_manifest && (s.mode is .Build || s.mode is .Auto)) || s.mode is .Redundant { s.want_build = true }
         }
         "workspace/didChangeConfiguration" => {
             s.apply_config(p)
@@ -1582,7 +1585,9 @@ pub fn Server.idle(mut s: Server, bell: Option<view langserve.Bell> = .None) nee
                 s.last_bad_diff_base = ""
                 s.progress_begin("langserve/diff", "Checking diff against $base_ref")
                 let ask = langserve.DiffAsk { hints: noise is .All, full: false, reach: false, breaks: noise.includes_breaks(), fails: noise.includes_fails(), unused: noise.includes_dead(), steps: 1, dead: s.t.conf.dead.clone() }
-                let d = s.t.ws.diff(g.base, g.moved, ask)
+                let d = if g.now.is_empty() { s.t.ws.diff(g.base, g.moved, ask) } else {
+                    provide { langserve.FsAsOf(g.now) } { s.t.ws.diff(g.base, g.moved, ask) }
+                }
                 s.store_diff_cache(d.clone())
                 for p in paths { s.publish(p, diff_diags_for_file(d, p, noise, s.t.ws.text(p) ?? [])) }
                 s.progress_end("langserve/diff", "Diff check complete")
@@ -1664,21 +1669,20 @@ fn Server.completion(mut s: Server, id: std.json.Value, p: std.json.Value) needs
     if s.where_at(p) is .Some(w) && s.t.ws.w.x.find(w.0) is .Some(f) {
         let _ = adapters.gha_ensure_at(mut s.t.ws, w.0, w.1, s.t.conf)
         let at = w.1
-        let text: Vec<u8> = []
-        for i in s.t.ws.complete(f, at) {
+        let src = s.t.ws.text(w.0) ?? []
+        let ls = Lines.new(src)
+        let have = s.t.ws.complete(f, at)
+        for i in have {
             if n == 500 { break }
             if n > 0 { o.push(",") }
             let edit = ""
             if i.from != langserve.NONE {
-                if text.is_empty() { text = s.t.ws.text(w.0) ?? [] }
-                edit = ",\"textEdit\":{\"range\":${s.span(text, Lines.new(text), i.from, at)},\"newText\":${std.json.encode(i.name)}}"
+                edit = ",\"textEdit\":{\"range\":${s.span(src, ls, i.from, at)},\"newText\":${std.json.encode(i.name)}}"
             }
             o.push("{\"label\":${std.json.encode(i.name)},\"kind\":${item_kind(i.kind)},\"detail\":${std.json.encode(i.detail)},\"sortText\":\"${1000 + n}\"$edit}")
             n += 1
         }
-        let src = s.t.ws.text(w.0) ?? []
-        let ls = Lines.new(src)
-        let extra = s.t.ws.settle({ q => { let have = q.complete(f, at); q.complete_far(f, at, have) } })
+        let extra = s.t.ws.settle({ q => q.complete_far(f, at, have) })
         far = extra.len() >= 40
         for i in extra {
             if n > 0 { o.push(",") }
@@ -1844,7 +1848,8 @@ fn Server.rename(mut s: Server, id: std.json.Value, p: std.json.Value) needs { s
             if edits.is_empty() { s.refuse(id, -32602, "nothing to rename here"); return }
             let mapped: Vec<RenameEdit> = []
             for e in edits { mapped.push(RenameEdit { path: e.loc.path.clone(), at: e.loc.at, end: e.loc.end, new_text: e.new_text.clone() }) }
-            s.reply(id, s.rename_changes_json(mapped))
+            if mapped.is_empty() { s.refuse(id, -32602, "nothing to rename here"); return }
+    s.reply(id, s.rename_changes_json(mapped))
             return
         }
         .None => {}
@@ -1867,6 +1872,7 @@ fn Server.rename(mut s: Server, id: std.json.Value, p: std.json.Value) needs { s
         if !u.sure { maybe += 1; continue }
         mapped.push(RenameEdit { path: u.loc.path.clone(), at: u.loc.at, end: u.loc.end, new_text: to.clone() })
     }
+    if mapped.is_empty() { s.refuse(id, -32602, "nothing to rename here"); return }
     s.reply(id, s.rename_changes_json(mapped))
     if maybe > 0 { s.notify("window/showMessage", "{\"type\":2,\"message\":\"$maybe possible use(s) could not be resolved and were left alone\"}") }
 }
@@ -2021,12 +2027,19 @@ priv fn run_test_worker_loop(test_jobs_ch: std.sync.Channel<TestJob>, test_done_
     }
 }
 
+priv layer NoTty: std.sys.Tty {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTTY, "") }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTTY, "") }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTTY, "") }
+}
+
 pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", noise: str = "", diff_base: str = "", fixed_mode: bool = false) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     adapters.reset_active_tools_shutdown()
     let ch: std.sync.Channel<adapters.News> = std.sync.Channel.new(0)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let test_jobs_ch: std.sync.Channel<TestJob> = std.sync.Channel.new(0)
     let test_done_ch: std.sync.Channel<TestDone> = std.sync.Channel.new(0)
+    let debug_jobs_ch: std.sync.Channel<InteractiveDebugJob> = std.sync.Channel.new(0)
     let cancels = TestCancelRegistry.new()
     let bell = langserve.Bell.new()
     let manner: std.sync.Mutex<Option<Manner>> = std.sync.Mutex.new(.None)
@@ -2073,6 +2086,51 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
         let test_worker_2 = fork { provide { std.sys.Env.Fixed(vars.clone()) } { run_test_worker_loop(test_jobs_ch, test_done_ch, ch, cancels) } }
         let test_worker_3 = fork { provide { std.sys.Env.Fixed(vars.clone()) } { run_test_worker_loop(test_jobs_ch, test_done_ch, ch, cancels) } }
         let test_worker_4 = fork { provide { std.sys.Env.Fixed(vars.clone()) } { run_test_worker_loop(test_jobs_ch, test_done_ch, ch, cancels) } }
+        let debug_worker = fork {
+            provide { std.sys.Env.Fixed(vars.clone()), NoTty } {
+                loop {
+                    let r = try debug_jobs_ch.recv()
+                    if move r is .Ok(dj) {
+                        if dj.use_interactive {
+                            if try_run_interactive_debug_test(
+                                dj.lang,
+                                dj.full_path,
+                                dj.test_name,
+                                dj.cwd,
+                                dj.venv_python,
+                                dj.breakpoints,
+                                dj.stop_on_entry,
+                                dj.conf,
+                            ) is .Some(res) {
+                                let _ = test_done_ch.send(TestDone {
+                                    id: dj.id,
+                                    id_key: dj.id_key,
+                                    ok: res.ok,
+                                    cancelled: false,
+                                    is_debug: true,
+                                    tool_name: res.tool,
+                                    command: res.command,
+                                    summary: res.summary,
+                                    output: res.output,
+                                })
+                                let _ = ch.send(.Opened)
+                                continue
+                            }
+                        }
+                        let _ = test_jobs_ch.send(TestJob {
+                            id: dj.id,
+                            id_key: dj.id_key,
+                            title: dj.title,
+                            argv: dj.fallback_plan.argv,
+                            cwd: dj.cwd,
+                            is_debug: true,
+                            tool_name: dj.fallback_plan.tool,
+                            summary: dj.fallback_plan.summary,
+                        })
+                    } else { break }
+                }
+            }
+        }
         let s = Server.new(root, mode)
         s.fixed_mode = fixed_mode
         s.program = program
@@ -2163,36 +2221,7 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
                             }
                             if !s.debug_jobs.is_empty() {
                                 let djobs = std.mem.replace<Vec<InteractiveDebugJob>>(mut s.debug_jobs, [])
-                                for dj in move djobs {
-                                    if dj.use_interactive {
-                                        if try_run_interactive_debug_test(
-                                            dj.lang,
-                                            dj.full_path,
-                                            dj.test_name,
-                                            dj.cwd,
-                                            dj.venv_python,
-                                            dj.breakpoints,
-                                            dj.stop_on_entry,
-                                            dj.conf,
-                                        ) is .Some(res) {
-                                            s.progress_end(test_progress_token(dj.id_key), if res.ok { "Passed" } else { "Failed" })
-                                            let body = format_debug_test_result_json(res.ok, res.mode, res.tool, res.command, res.summary, res.output)
-                                            s.out.push("{\"jsonrpc\":\"2.0\",\"id\":${dj.id.encode()},\"result\":$body}")
-                                            flush(mut s)
-                                            continue
-                                        }
-                                    }
-                                    let _ = test_jobs_ch.send(TestJob {
-                                        id: dj.id,
-                                        id_key: dj.id_key,
-                                        title: dj.title,
-                                        argv: dj.fallback_plan.argv,
-                                        cwd: dj.cwd,
-                                        is_debug: true,
-                                        tool_name: dj.fallback_plan.tool,
-                                        summary: dj.fallback_plan.summary,
-                                    })
-                                }
+                                for dj in move djobs { let _ = debug_jobs_ch.send(dj) }
                             }
                             flush(mut s)
                             // `initialize` is answered before the workspace is read.
@@ -2244,11 +2273,13 @@ pub fn serve_lsp(root: str, mode: langserve.Mode, program: u64, perf: str = "", 
         let _ = std.tasks.Task.join(move test_worker_2)
         let _ = std.tasks.Task.join(move test_worker_3)
         let _ = std.tasks.Task.join(move test_worker_4)
+        let _ = std.tasks.Task.join(move debug_worker)
     }
     std.sync.Channel.release(move ch)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move test_jobs_ch)
     std.sync.Channel.release(move test_done_ch)
+    std.sync.Channel.release(move debug_jobs_ch)
     TestCancelRegistry.close(move cancels)
     langserve.Bell.close(move bell)
     let _ = std.sync.Mutex.into_inner(move manner)

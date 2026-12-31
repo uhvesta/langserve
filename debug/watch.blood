@@ -4,11 +4,11 @@ namespace debugger
 /// Compares the watched expressions on every line that runs, through `sys.monitoring`, and stops
 /// where one has changed. Python has nothing else that sees all writes.
 const PY_WATCH: str = r#"
-import sys, types, threading, reprlib
+import sys, os, json, types, threading, reprlib
 m = sys.modules.get('_ls_watch')
 if m is None:
     m = types.ModuleType('_ls_watch')
-    m.w = {}; m.hit = []; m.prev = {}; m.tool = None
+    m.w = {}; m.hit = []; m.prev = {}; m.tool = None; m.lock = threading.Lock()
     def show(v):
         try: t = repr(v)
         except Exception as e: t = '<%s>' % type(e).__name__
@@ -23,36 +23,53 @@ if m is None:
     def line(code, no):
         n = code.co_filename
         if '/pydevd' in n or '/debugpy/' in n or '/lib/python3' in n or n.startswith('<'): return sys.monitoring.DISABLE
-        t = threading.get_ident(); p = m.prev.get(t); m.prev[t] = (n, no, code.co_name)
-        for k, x in list(m.w.items()):
+        t = threading.get_ident()
+        stop = False
+        with m.lock:
+            p = m.prev.get(t); m.prev[t] = (n, no, code.co_name)
+            items = list(m.w.items())
+        for k, x in items:
             now = read(x)
-            if now[0] != x[2]:
-                m.hit.append((k, x[3], now[1], p)); x[2], x[3] = now
-                import pydevd
-                pydevd.settrace(suspend=True, trace_only_current_thread=True, stop_at_frame=sys._getframe(1))
+            with m.lock:
+                cur = m.w.get(k)
+                if cur is x and now[0] != x[2]:
+                    m.hit.append((k, x[3], now[1], p)); x[2], x[3] = now
+                    stop = True
+        if stop:
+            import pydevd
+            pydevd.settrace(suspend=True, trace_only_current_thread=True, stop_at_frame=sys._getframe(1))
     def add(k, file, no, text):
+        want = os.path.normpath(file)
+        frames = sys._current_frames()
+        tid = threading.get_ident()
+        order = ([frames[tid]] if tid in frames else []) + [f for i, f in frames.items() if i != tid]
         frame = None
-        for f in sys._current_frames().values():
+        for f in order:
             while f and frame is None:
-                if f.f_lineno == no and f.f_code.co_filename.endswith(file.rsplit('/', 1)[-1]): frame = f
+                if f.f_lineno == no:
+                    fn = os.path.normpath(f.f_code.co_filename)
+                    if fn == want or fn.endswith(os.sep + want): frame = f
                 f = f.f_back
         if frame is None: raise ValueError('that frame was not found')
         x = [frame, compile(text, '<watch>', 'eval'), None, None]
         x[2], x[3] = read(x)
         if x[2] == 'gone': raise ValueError('cannot read ' + text + ' here: ' + x[3])
-        m.w[k] = x
-        if m.tool is None:
-            M = sys.monitoring
-            m.tool = next(i for i in (4, 3, 2, 1) if M.get_tool(i) is None)
-            M.use_tool_id(m.tool, 'watch'); M.register_callback(m.tool, M.events.LINE, line)
-        sys.monitoring.set_events(m.tool, sys.monitoring.events.LINE); sys.monitoring.restart_events()
+        with m.lock:
+            m.w[k] = x
+            if m.tool is None:
+                M = sys.monitoring
+                m.tool = next(i for i in (4, 3, 2, 1) if M.get_tool(i) is None)
+                M.use_tool_id(m.tool, 'watch'); M.register_callback(m.tool, M.events.LINE, line)
+            sys.monitoring.set_events(m.tool, sys.monitoring.events.LINE); sys.monitoring.restart_events()
         return x[3]
     def drop(k):
-        m.w.pop(k, None)
-        if not m.w and m.tool is not None: sys.monitoring.set_events(m.tool, 0)
+        with m.lock:
+            m.w.pop(k, None)
+            if not m.w and m.tool is not None: sys.monitoring.set_events(m.tool, 0)
     def take():
-        h, m.hit = m.hit, []
-        return '\x1e'.join('\x1f'.join([str(k), a, b] + ([p[0], str(p[1]), p[2]] if p else ['', '0', ''])) for k, a, b, p in h)
+        with m.lock:
+            h, m.hit = m.hit, []
+        return json.dumps([[str(k), a, b] + ([p[0], str(p[1]), p[2]] if p else ['', '0', '']) for k, a, b, p in h])
     m.add, m.drop, m.take = add, drop, take
     sys.modules['_ls_watch'] = m
 "#
@@ -189,21 +206,48 @@ fn Session.explain_watch(mut s: Session, mut snap: Snapshot) needs { std.sys.Hos
         let f = s.frames[0].id
         let said: str = s.python("__import__('sys').modules['_ls_watch'].take()", f) ?? return
         let v = said.clone()
-        // The answer is a Python literal.
+        // The answer is a Python string literal holding a JSON array.
         if v.len() >= 2 && (v.starts_with("'") || v.starts_with("\"")) {
-            v = said[1..said.len() - 1].clone()
-            for (a, b) in [("\\x1e", "\u{1e}"), ("\\x1f", "\u{1f}"), ("\\\\", "\\"), ("\\'", "'")] { let w = v.replace(a, b); v = w.clone() }
+            let inner = said[1..said.len() - 1]
+            let out = ""
+            let k: u64 = 0
+            while k < inner.len() {
+                if inner.byte(k) == '\\' && k + 1 < inner.len() {
+                    let c = inner.byte(k + 1)
+                    if c == '\\' { out.push("\\") }
+                    else if c == '\'' { out.push("'") }
+                    else if c == '"' { out.push("\"") }
+                    else if c == 'n' { out.push("\n") }
+                    else if c == 'r' { out.push("\r") }
+                    else if c == 't' { out.push("\t") }
+                    else { out.push(inner[k..k + 2]) }
+                    k += 2
+                } else {
+                    out.push(inner[k..k + 1])
+                    k += 1
+                }
+            }
+            v = out
         }
-        for one in v.split("\u{1e}") {
-            let p = one.split("\u{1f}")
-            if p.len() < 6 { continue }
-            for i in 0..s.breaks.len() {
-                if s.breaks[i].watch == "" || "${s.breaks[i].id}" != p[0] { continue }
-                let more = snap.reason == "watchpoint"
-                snap.reason = "watchpoint"
-                snap.hits.push(s.breaks[i].id)
-                s.breaks[i].last = p[2].clone()
-                s.detail = "${if more { "${s.detail}; " } else { "" }}${s.breaks[i].watch}: ${p[1]} -> ${p[2]}${if p[3] == "" { "" } else { ", written by the line before: ${place(Frame { id: 0, name: "", file: p[3].clone(), line: std.num.parse_i64(p[4]) ?? 0 }, s.cwd)[4..]} in ${p[5]}" }}"
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(v)
+        if parsed is .Some(arr) {
+            for idx in 0..arr.len() {
+                let row = arr.at_view(idx) ?? continue
+                if row.len() < 6 { continue }
+                let p0 = if row.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+                let p1 = if row.at_view(1) is .Some(x) { x.as_str() ?? "" } else { "" }
+                let p2 = if row.at_view(2) is .Some(x) { x.as_str() ?? "" } else { "" }
+                let p3 = if row.at_view(3) is .Some(x) { x.as_str() ?? "" } else { "" }
+                let p4 = if row.at_view(4) is .Some(x) { x.as_str() ?? "" } else { "" }
+                let p5 = if row.at_view(5) is .Some(x) { x.as_str() ?? "" } else { "" }
+                for i in 0..s.breaks.len() {
+                    if s.breaks[i].watch == "" || "${s.breaks[i].id}" != p0 { continue }
+                    let more = snap.reason == "watchpoint"
+                    snap.reason = "watchpoint"
+                    snap.hits.push(s.breaks[i].id)
+                    s.breaks[i].last = p2.clone()
+                    s.detail = "${if more { "${s.detail}; " } else { "" }}${s.breaks[i].watch}: $p1 -> $p2${if p3 == "" { "" } else { ", written by the line before: ${place(Frame { id: 0, name: "", file: p3.clone(), line: std.num.parse_i64(p4) ?? 0 }, s.cwd)[4..]} in $p5" }}"
+                }
             }
         }
         return

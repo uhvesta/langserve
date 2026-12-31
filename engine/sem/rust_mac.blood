@@ -7,6 +7,8 @@ const RSM_CRATE_H: u32 = hash(b"crate")
 const RSM_RULES: u32 = hash(b"macro_rules")
 /// On `org`: the token went through an expansion.
 pub const RSM_DEEP: u32 = 1u32 << 31
+/// On macro ID: stored in `RsMacs.locals` rather than `RsMacs.list`.
+const RSM_LOCAL_BIT: u32 = 1u32 << 30
 /// Calls inside calls, and tokens a body may grow to.
 const RSM_DEPTH: u32 = 128
 const RSM_TOKENS: u64 = 200000
@@ -66,10 +68,22 @@ pub struct RsMac {
     pub local: bool = false
 }
 
+/// Key for `RsMacs.bodies`.
+@derive(Copy, Eq, Hash)
+pub struct RsBodyKey {
+    pub file: u32
+    pub gen: u32
+    pub a: u64
+    pub b: u64
+    pub owner: u32
+}
+
 /// Expansions made so far: for each the file its macro is in, and the mark of the text the macro is
 /// part of, `NONE` when that is not the body at hand.
 pub struct RsMacs {
     pub list: Vec<RsMac> = []
+    /// Local `macro_rules!` definitions for the current splice; cleared after each splice.
+    pub locals: Vec<RsMac> = []
     pub of: Map<Ref, u32> = Map.new()
     pub marks: Vec<(u32, u32)> = []
     /// What `$crate` is written as, and the root it stands for.
@@ -81,9 +95,9 @@ pub struct RsMacs {
     pub open: u32 = NONE
     pub src: Vec<u8> = []
     pub toks: Vec<Tok> = []
-    /// Bodies with their macros expanded, by file, its generation and first token, with their marks
-    /// and what `$crate` is written as in them.
-    pub bodies: Map<(u32, u32, u64), RsBody> = Map.new()
+    /// Bodies with their macros expanded, by file, its generation, token range and owner, with their
+    /// marks and what `$crate` is written as in them.
+    pub bodies: Map<RsBodyKey, RsBody> = Map.new()
     pub v_file: u32 = NONE
     /// What the name of a macro leads to, by file, module and name, where nothing was missing.
     pub named: Map<(u32, u32, u32), Hit> = Map.new()
@@ -482,7 +496,7 @@ priv fn RsHold.emit(s: RsHold, m: RsXp, a: u64, b: u64, env: Vec<(u32, u32)>, x:
                     let v = rsm_get(env, m.toks[k + 1].h)
                     if v == NONE || !s.vals[v.to_u64()].many { continue }
                     let c = s.vals[v.to_u64()].kids.len()
-                    if count == NOPOS || c < count { count = c }
+                    if count == NOPOS { count = c } else if c != count { p.bad = true; return }
                 }
                 if count != NOPOS {
                     for k in 0..count {
@@ -508,24 +522,31 @@ priv fn RsHold.emit(s: RsHold, m: RsXp, a: u64, b: u64, env: Vec<(u32, u32)>, x:
 
 /// What macro `mac` makes of tokens `[a, b)` of `x`.
 fn Q.rsm_expand(mut q: Q, mac: u32, x: RsXp, a: u64, b: u64) -> Option<RsXp> {
-    let k = mac.to_u64()
-    let home = q.rs.macs.list[k].home
+    let is_local = (mac & RSM_LOCAL_BIT) != 0
+    let k = (mac & (RSM_LOCAL_BIT ^ 0xffff_ffff)).to_u64()
+    let home = if is_local { q.rs.macs.locals[k].home } else { q.rs.macs.list[k].home }
+    let mfile = if is_local { q.rs.macs.locals[k].file } else { q.rs.macs.list[k].file }
+    let mlocal = if is_local { q.rs.macs.locals[k].local } else { q.rs.macs.list[k].local }
+    let n_rules = if is_local { q.rs.macs.locals[k].rules.len() } else { q.rs.macs.list[k].rules.len() }
     let name = rsm_dollar(home)
     let d = hash(std.bytes.of_str(name))
     q.rs.macs.dollar.insert(d, home)
     let ends: Map<(u64, u64, u32), u64> = Map.new()
-    for ri in 0..q.rs.macs.list[k].rules.len() {
-        let r = q.rs.macs.list[k].rules[ri]
+    for ri in 0..n_rules {
+        let r = if is_local { q.rs.macs.locals[k].rules[ri] } else { q.rs.macs.list[k].rules[ri] }
+        let plain = if is_local { q.rs.macs.locals[k].plain[ri] } else { q.rs.macs.list[k].plain[ri] }
         // Some macros count with a rule for each number: those without variables have one length.
-        if q.rs.macs.list[k].plain[ri] && r.1 - r.0 != b - a { continue }
-        if r.0 < r.1 && r.0 + 1 < r.1 && a < b { let t = q.rs.macs.list[k].x.toks[r.0]; if t.kind == T_IDENT && (x.toks[a].kind != T_IDENT || x.toks[a].h != t.h) { continue } }
+        if plain && r.1 - r.0 != b - a { continue }
+        if r.0 < r.1 && r.0 + 1 < r.1 && a < b { let t = if is_local { q.rs.macs.locals[k].x.toks[r.0] } else { q.rs.macs.list[k].x.toks[r.0] }; if t.kind == T_IDENT && (x.toks[a].kind != T_IDENT || x.toks[a].h != t.h) { continue } }
         let s = RsHold { ends: std.mem.replace<Map<(u64, u64, u32), u64>>(mut ends, Map.new()) }
-        if s.seq(q.rs.macs.list[k].x, r.0, r.1, x, a, b, true) == NOPOS { std.mem.swap(mut ends, mut s.ends); if s.fuel == 0 { return .None }; continue }
+        let matched = if is_local { s.seq(q.rs.macs.locals[k].x, r.0, r.1, x, a, b, true) } else { s.seq(q.rs.macs.list[k].x, r.0, r.1, x, a, b, true) }
+        if matched == NOPOS { std.mem.swap(mut ends, mut s.ends); if s.fuel == 0 { return .None }; continue }
         let mk = q.rs.macs.marks.len().to_u32() + 1
-        q.rs.macs.marks.push((q.rs.macs.list[k].file, if q.rs.macs.list[k].local && r.2 < r.3 { q.rs.macs.list[k].x.mk[r.2] } else { NONE }))
+        let mk_src = if mlocal && r.2 < r.3 { if is_local { q.rs.macs.locals[k].x.mk[r.2] } else { q.rs.macs.list[k].x.mk[r.2] } } else { NONE }
+        q.rs.macs.marks.push((mfile, mk_src))
         let p = RsPut { out: RsXp {}, mk, dollar: d, name }
         let env = s.env.clone()
-        s.emit(q.rs.macs.list[k].x, r.2, r.3, env, x, mut p)
+        if is_local { s.emit(q.rs.macs.locals[k].x, r.2, r.3, env, x, mut p) } else { s.emit(q.rs.macs.list[k].x, r.2, r.3, env, x, mut p) }
         if p.bad { return .None }
         let RsPut { out, .. } = move p
         out.close()
@@ -865,23 +886,23 @@ priv fn Q.rsm_expand_select(mut q: Q, mut w: RsWalk, x: RsXp, a: u64, b: u64, mu
         }
         if !first { out.put_str(b" else ") }
         first = false
-        out.put_str(b"if let ")
-        q.rsm_walk(mut w, x, p, eq, false, mut out, depth + 1)
-        out.put_str(b" = (")
-        q.rsm_walk(mut w, x, eq + 1, fut_end, false, mut out, depth + 1)
-        out.put_str(b").await { ")
         if guard_comma < arrow {
             out.put_str(b"if ")
             q.rsm_walk(mut w, x, guard_comma + 2, arrow, false, mut out, depth + 1)
             out.put_str(b" { ")
         }
+        out.put_str(b"if let ")
+        q.rsm_walk(mut w, x, p, eq, false, mut out, depth + 1)
+        out.put_str(b" = (")
+        q.rsm_walk(mut w, x, eq + 1, fut_end, false, mut out, depth + 1)
+        out.put_str(b").await { ")
         if bs < be && is_punct(x.toks[bs], LC) && be == x.past(bs) {
             q.rsm_walk(mut w, x, bs + 1, be - 1, true, mut out, depth + 1)
         } else {
             q.rsm_walk(mut w, x, bs, be, false, mut out, depth + 1)
         }
-        if guard_comma < arrow { out.put_str(b" } else { loop {} }") }
         out.put_str(b" }")
+        if guard_comma < arrow { out.put_str(b" else { loop {} } }") }
         p = be
         if p < b && is_punct(x.toks[p], COMMA) { p += 1 }
     }
@@ -912,8 +933,8 @@ fn Q.rsm_walk(mut q: Q, mut w: RsWalk, x: RsXp, a: u64, b: u64, block: bool, mut
             // The locals it sees are those of the text around it.
             m.file = q.rs.macs.mark(x.mk[i + 2]).0
             if m.file == NONE { m.file = w.file } else { m.home = q.rsm_root(m.file) }
-            q.rs.macs.list.push(move m)
-            w.macs.push((x.toks[i + 2].h, (q.rs.macs.list.len() - 1).to_u32()))
+            q.rs.macs.locals.push(move m)
+            w.macs.push((x.toks[i + 2].h, ((q.rs.macs.locals.len() - 1).to_u32()) | RSM_LOCAL_BIT))
             i = e
             if i < b && is_punct(x.toks[i], SEMI) { if w.items { out.take(x, i, true, 0) }; i += 1 }
             fresh = true
@@ -969,7 +990,7 @@ fn Q.rsm_walk(mut q: Q, mut w: RsWalk, x: RsXp, a: u64, b: u64, block: bool, mut
                     let y = if m == NONE { Option<RsXp>.None } else { q.rsm_expand(m, x, k + 3, e - 1) }
                     if y is .Some(sub) {
                         w.any = true
-                        let mf = q.rs.macs.list[m.to_u64()].file
+                        let mf = if (m & RSM_LOCAL_BIT) != 0 { q.rs.macs.locals[(m & (RSM_LOCAL_BIT ^ 0xffff_ffff)).to_u64()].file } else { q.rs.macs.list[m.to_u64()].file }
                         if w.items && !w.files.contains(mf) { w.files.push(mf) }
                         let n = sub.toks.len() - 1
                         let brace = is_punct(x.toks[k + 2], LC)
@@ -1095,7 +1116,7 @@ fn Q.rsm_walk(mut q: Q, mut w: RsWalk, x: RsXp, a: u64, b: u64, block: bool, mut
 pub fn Q.rsm_splice(mut q: Q, d: Doc, owner: u32, a: u64, b: u64) -> Option<RsXp> needs { Stop } {
     let made = q.rs.macs.v_file == d.file && q.rs.macs.v_org.len() >= b
     if !made && !q.rsm_calls(d.toks, a, b) { return .None }
-    let key = (d.file, q.w.x.files[d.file.to_u64()].gen, a)
+    let key = RsBodyKey { file: d.file, gen: q.w.x.files[d.file.to_u64()].gen, a, b, owner }
     let before = q.missed
     if !made { if q.rs.macs.bodies.get_view(key) is .Some(o) {
         if o.edits == q.w.x.edits {
@@ -1109,13 +1130,14 @@ pub fn Q.rsm_splice(mut q: Q, d: Doc, owner: u32, a: u64, b: u64) -> Option<RsXp
     // What was made for the body before.
     q.rs.macs.marks.clear()
     if made { q.rs.macs.marks = q.rs.macs.v_marks.clone() }
-    while q.rs.macs.list.len() > 0 && q.rs.macs.list[q.rs.macs.list.len() - 1].local { let _ = q.rs.macs.list.try_pop() }
+    q.rs.macs.locals.clear()
     let x = RsXp {}
     for i in a..b { x.put(d.src, d.toks[i], i > a && d.toks[i - 1].end == d.toks[i].at, if made { q.rs.macs.v_org[i] } else { i.to_u32() }, if made { q.rs.macs.v_mk[i] } else { 0 }) }
     x.close()
     let w = RsWalk { file: d.file, owner }
     let out = RsXp {}
     q.rsm_walk(mut w, x, 0, b - a, false, mut out, 0)
+    q.rs.macs.locals.clear()
     if !made && q.missed == before {
         if q.rs.macs.bodies.len() > 256 { q.rs.macs.bodies = Map.new() }
         let y = RsBody { edits: q.w.x.edits }
@@ -1210,12 +1232,21 @@ pub fn rsm_doc(d: Doc, move x: RsXp) -> (Doc, Vec<u32>, Vec<u32>) {
 
 // ---- Format strings
 
+priv fn rs_is_fmt_macro(name: [u8]) -> bool {
+    name == b"format" || name == b"print" || name == b"println" || name == b"eprint" || name == b"eprintln"
+        || name == b"write" || name == b"writeln" || name == b"panic" || name == b"format_args"
+        || name == b"assert" || name == b"assert_eq" || name == b"assert_ne"
+        || name == b"debug_assert" || name == b"debug_assert_eq" || name == b"debug_assert_ne"
+        || name == b"todo" || name == b"unimplemented" || name == b"unreachable"
+}
+
 /// Appends the names that format strings take from around them, `{name}` and `{name:?}`, as tokens.
 pub fn rs_captures(src: [u8], mut toks: Vec<Tok>) {
     let n = toks.len()
     let i: u64 = 0
     while i + 3 < n {
         if !(is_punct(toks[i], BANG) && is_open(toks[i + 1])) { i += 1; continue }
+        if i == 0 || toks[i - 1].kind != T_IDENT || !rs_is_fmt_macro(src[toks[i - 1].at.to_u64()..toks[i - 1].end.to_u64()]) { i += 2; continue }
         // The first text among the arguments.
         let k = i + 2
         let e = past_group(toks, i + 1)
