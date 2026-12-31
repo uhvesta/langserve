@@ -1,0 +1,306 @@
+/// Where a compilation of Java finds classes and sources that are not named: the class path and the source path, as the
+/// documentation of javac tells it ("Searching for Module, Package and Type Declarations") and as javac does it.
+///
+/// Directories are not gone through as a whole. The name of every package that a program uses is spelled out somewhere, in a
+/// source or in a class file, so a directory is listed only once its name has turned up as an identifier.
+namespace langserve
+
+/// The number that `World.jar_classes` gives a source file instead of a jar's.
+pub const SOURCE_JAR: u64 = 0x20000000
+
+/// What the options of the compiler say.
+pub struct JavaPlaces {
+    pub classpath: Vec<str>
+    /// Where sources are looked for; None: on the class path too.
+    pub sourcepath: Option<Vec<str>> = .None
+    /// Of a source and a class file the source counts, whichever is newer.
+    pub prefer_source: bool = false
+    /// The modules, when there is an option about them or a module is compiled.
+    pub graph: Option<ModuleGraph> = .None
+    /// The directory of the classes, in which a module finds its own.
+    pub output: str = ""
+}
+
+/// One entry of a path. `at` is its position among the entries of all paths, the earlier one first.
+struct JPlace { dir: str, jar: u64, classes: bool, sources: bool }
+
+/// The best class file and the best source for one class, each with its place and its time.
+struct JFound { place: u64, time: i64, in_jar: bool, at: u64 }
+
+pub struct JavaTree {
+    places: Vec<JPlace> = []
+    prefer_source: bool = false
+    words: Set<u32> = Set.new()
+    /// Packages (`a/b`) with a directory that was not listed yet, by the hash of its name.
+    waiting: Map<u32, Vec<str>> = Map.new()
+    /// The files that `jar_classes` numbers. One in a jar has the jar's number.
+    files: Vec<(str, Option<u64>)> = []
+    /// Classes that a source declares which is part of the compilation.
+    own: Set<u64> = Set.new()
+    /// The best source among those in jars, by class.
+    jar_sources: Map<u64, (u64, u64)> = Map.new()
+    /// The sources taken in, by number.
+    pub taken: Vec<u32> = []
+    /// Why it is not certain that the compiler would take the same files.
+    pub odd: str = ""
+}
+
+/// The class files and the sources in the directory, by name without the ending, and the directories in it.
+struct JListing { classes: Vec<str> = [], sources: Vec<str> = [], dirs: Vec<str> = [] }
+
+fn list_java(dir: str) -> JListing needs { std.sys.Fs } {
+    let out = JListing {}
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.ends_with(".class") { out.classes.push(e.name[0..e.name.len() - 6].clone()); continue }
+        if e.name.ends_with(".java") { out.sources.push(e.name[0..e.name.len() - 5].clone()); continue }
+        if e.name.contains(".") || e.name.contains("-") { continue }
+        let is_dir = match e.kind {
+            .Dir => true
+            .Symlink => (try std.sys.Fs.list("$dir/${e.name}")).is_ok()
+            _ => false
+        }
+        if is_dir { out.dirs.push(e.name.clone()) }
+    }
+    out
+}
+
+/// When the file was changed, in milliseconds, which is what the compiler compares.
+fn file_time(path: str) -> i64 needs { std.sys.Fs } { let st = std.sys.Fs.stat(path) ?? return 0; st.modified.ns / 1000000 }
+
+/// Whether a file found later, of the other kind, takes the place of the one found first.
+fn takes_over(first: JFound, later: JFound, later_is_source: bool, prefer_source: bool) -> bool { if prefer_source { later_is_source } else { later.time > first.time } }
+
+/// Opens the jars of `p` into `ws`, puts the classes of the JDK `l` before them, and gets ready to look into the directories.
+pub fn Workspace.java_tree(mut ws: Workspace, l: JdkLayer, p: JavaPlaces) -> JavaTree needs { std.sys.Fs } {
+    let t = JavaTree { prefer_source: p.prefer_source }
+    let named = if p.graph is .Some(g) { g.named } else { false }
+    let mixed = p.sourcepath is .None && !named
+    let view = ModuleView {}
+    if p.graph is .Some(g) {
+        view.unnamed = g.unnamed
+        if named && p.output != "" { t.add(mut ws, p.output, true, false); if ws.jars.len() == 1 { view.own.insert(0) } }
+        let places: Map<str, u64> = Map.new()
+        for m in g.paths { let n = ws.jars.len(); t.add(mut ws, m.1, true, false); if ws.jars.len() > n { places.insert(m.0.clone(), n) } }
+        for o in g.opens { view.open.insert(hash(std.bytes.of_str(o.0)), places.lookup_str(o.1) ?? JDK_JAR) }
+        view.unnamed_from = ws.jars.len()
+    }
+    for c in p.classpath { t.add(mut ws, c, true, mixed) }
+    if p.sourcepath is .Some(ss) { for c in ss { t.add(mut ws, c, false, true) } }
+    if p.graph is .Some(_) { ws.w.java_view = .Some(move view) }
+    ws.w.offer_jdk(l)
+    for k in t.jar_sources.keys() { t.settle(mut ws.w, l, k, .None, .None) }
+    t.visit(mut ws, l, "")
+    t
+}
+
+fn JavaTree.add(mut t: JavaTree, mut ws: Workspace, path: str, classes: bool, sources: bool) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return
+    let n = ws.jars.len()
+    if st.kind is .Dir {
+        if classes { ws.add_jar(.Some(Jar.of_files(path, []))) }
+        t.places.push(JPlace { dir: path.clone(), jar: n, classes, sources })
+        return
+    }
+    let j = Jar.open(path) ?? return
+    if sources { for i in 0..j.sources.len() { let s = j.sources[i]; if !t.jar_sources.contains(s.0) { t.jar_sources.insert(s.0, (n, i)) } } }
+    if classes || j.sources.len() > 0 { t.places.push(JPlace { dir: "", jar: n, classes, sources }) }
+    if !classes { j.tops = [] }
+    ws.add_jar(.Some(move j))
+}
+
+fn JavaTree.place_of(t: JavaTree, jar: u64) -> u64 { for i in 0..t.places.len() { if t.places[i].jar == jar { return i } }; t.places.len() }
+
+/// Decides what class `k` is, given the best in directories, and what jars have.
+fn JavaTree.settle(mut t: JavaTree, mut w: World, l: JdkLayer, k: u64, cls: Option<JFound>, src: Option<(JFound, str)>) {
+    let pkg = (k >> 32).to_u32()
+    // A package that a module of the JDK exports is that module's alone.
+    if t.own.contains(k) || w.jdk_only(l, pkg) { return }
+    let had = w.jar_classes.lookup(k)
+    if had is .Some(at) { if at >> 32 == JDK_JAR && !(w.java_view is .Some(_)) && !l.shut.contains(pkg) { return } }
+    let c = cls
+    if had is .Some(at) {
+        let n = at >> 32
+        if n < SOURCE_JAR { let p = t.place_of(n); if c is .Some(x) { if p < x.place { c = .None } }; if c is .None { c = .Some(JFound { place: p, time: 0, in_jar: true, at }) } }
+    }
+    let s: Option<JFound> = .None
+    let path = ""
+    if src is .Some(x) { s = .Some(x.0.clone()); path = x.1.clone() }
+    if t.jar_sources.lookup(k) is .Some(e) {
+        let p = t.place_of(e.0)
+        let first = if s is .Some(x) { p < x.place } else { true }
+        if first { s = .Some(JFound { place: p, time: 0, in_jar: true, at: 0 }); path = "" }
+    }
+    let use_source = false
+    if s is .Some(y) {
+        use_source = true
+        if c is .Some(x) {
+            // The times in a zip are local ones of two seconds each.
+            if !t.prefer_source && (x.in_jar || y.in_jar) { if t.odd == "" { t.odd = "a class and its source, one of them in a jar" } }
+            use_source = if x.place <= y.place { takes_over(x, y, true, t.prefer_source) } else { !takes_over(y, x, false, t.prefer_source) }
+        }
+    }
+    if use_source {
+        let jar: Option<u64> = .None
+        if path == "" { if t.jar_sources.lookup(k) is .Some(e) { jar = .Some(e.0); path = "${e.1}" } }
+        t.files.push((path, jar))
+        w.jar_classes.insert(k, SOURCE_JAR << 32 | (t.files.len() - 1))
+    } else if c is .Some(x) { w.jar_classes.insert(k, x.at) }
+}
+
+/// Lists package `pkg` (`a/b`, "" for the unnamed one) in every directory.
+fn JavaTree.visit(mut t: JavaTree, mut ws: Workspace, l: JdkLayer, pkg: str) needs { std.sys.Fs } {
+    let todo: Vec<str> = [pkg.clone()]
+    while (try todo.pop()).ok() is .Some(p) {
+        let ph = hash(std.bytes.of_str(p.replace("/", ".")))
+        let names: Vec<str> = []
+        let at: Map<str, u64> = Map.new()
+        let best: Vec<(Option<JFound>, Option<(JFound, str)>)> = []
+        let subs: Set<str> = Set.new()
+        for i in 0..t.places.len() {
+            let (dir, jar, classes, sources) = (t.places[i].dir.clone(), t.places[i].jar, t.places[i].classes, t.places[i].sources)
+            if dir == "" { continue }
+            let here = if p == "" { dir.clone() } else { "$dir/$p" }
+            let ls = list_java(here)
+            for d in ls.dirs { subs.insert(d.clone()) }
+            if classes {
+                for c in ls.classes {
+                    let full = if p == "" { c.clone() } else { "$p/$c" }
+                    let n = ws.jars[jar].dir.len()
+                    ws.jars[jar].dir.insert(full.clone(), JarEntry { off: 0, csize: 0, size: 0, method: 0 })
+                    if ws.jars[jar].dir.len() == n || c.contains("$$") { continue }
+                    if !at.contains(c) { at.insert(c.clone(), names.len()); names.push(c.clone()); best.push((.None, .None)) }
+                    let b = at.lookup(c) ?? 0
+                    if best[b].0 is .None { best[b].0 = .Some(JFound { place: i, time: file_time("$here/$c.class"), in_jar: false, at: jar << 32 | n }) }
+                }
+            }
+            if sources {
+                for c in ls.sources {
+                    if c.contains("$$") || c.contains("-") || c.contains(".") { continue }
+                    if !at.contains(c) { at.insert(c.clone(), names.len()); names.push(c.clone()); best.push((.None, .None)) }
+                    let b = at.lookup(c) ?? 0
+                    if best[b].1 is .None { best[b].1 = .Some((JFound { place: i, time: file_time("$here/$c.java"), in_jar: false, at: 0 }, "$here/$c.java")) }
+                }
+            }
+        }
+        for i in 0..names.len() { t.settle(mut ws.w, l, class_key(ph, hash(std.bytes.of_str(names[i]))), best[i].0.clone(), best[i].1.clone()) }
+        for s in subs.items() {
+            let h = hash(std.bytes.of_str(s))
+            let sub = if p == "" { s.clone() } else { "$p/$s" }
+            if t.words.contains(h) { todo.push(sub); continue }
+            let v = t.waiting.lookup(h) ?? []
+            let v2 = v.clone()
+            v2.push(sub)
+            t.waiting.insert(h, v2)
+        }
+    }
+}
+
+/// Lists the packages whose names turn up in the files from `from` on.
+pub fn JavaTree.heed(mut t: JavaTree, mut ws: Workspace, l: JdkLayer, from: u64) needs { std.sys.Fs } {
+    if t.waiting.is_empty() { return }
+    let now: Vec<str> = []
+    for i in from..ws.w.x.files.len() {
+        for j in 0..ws.w.x.files[i].file.uses.len() {
+            let h = ws.w.x.files[i].file.uses[j]
+            if !t.words.insert(h) { continue }
+            if t.waiting.remove(h) is .Some(v) { for p in v { now.push(p.clone()) } }
+        }
+    }
+    for p in now { t.visit(mut ws, l, p) }
+}
+
+/// The classes that the sources `ids` declare are theirs.
+pub fn JavaTree.claim(mut t: JavaTree, mut w: World, ids: Vec<u32>) {
+    for id in ids {
+        let e = w.x.files[id.to_u64()]
+        for y in e.file.syms { if y.parent == NONE && is_type_kind(y.kind) { t.own.insert(class_key(e.pkg_h, y.h)) } }
+    }
+    w.own_java(ids)
+}
+
+/// Loads what `wants` asks for. The sources among it become part of the compilation: `taken` has them. How much was loaded.
+pub fn Workspace.load_java(mut ws: Workspace, l: JdkLayer, mut t: JavaTree, wants: Vec<Want>, mut read: Vec<(u64, u32)>) -> u64 needs { std.sys.Fs } {
+    let from = ws.w.x.files.len()
+    let n: u64 = 0
+    let rest: Vec<Want> = []
+    for x in wants {
+        let source: Option<u64> = .None
+        if x is .Class(k) { if ws.w.jar_classes.lookup(k) is .Some(at) { if at >> 32 == SOURCE_JAR { source = .Some(at & 0xffffffff) } } }
+        let i = source ?? { rest.push(x.clone()); continue }
+        if ws.w.tried.contains(x) { continue }
+        ws.w.tried.insert(x.clone())
+        n += 1
+        t.take(mut ws, i, x)
+    }
+    n += ws.load_classes(l, rest, mut read)
+    t.heed(mut ws, l, from)
+    n
+}
+
+fn JavaTree.take(mut t: JavaTree, mut ws: Workspace, i: u64, x: Want) needs { std.sys.Fs } {
+    let path = t.files[i].0.clone()
+    let bytes: Option<Vec<u8>> = .None
+    if t.files[i].1 is .Some(j) {
+        let at = (try std.text.parse_u64(path)).ok() ?? 0
+        let s = ws.jars[j].sources[at]
+        path = "${ws.jars[j].path}(/${s.1}.java)"
+        bytes = .Some(ws.jars[j].entry(s.2))
+    } else { bytes = (try std.sys.Fs.read(path)).ok() }
+    let text = (try std.text.from_utf8(bytes ?? { t.odd = "$path cannot be read"; return })).ok() ?? { t.odd = "$path is not UTF-8"; return }
+    // One that is there already was named, and declares something else than its place says.
+    if ws.w.x.find(path) is .Some(_) { t.odd = "$path does not have the class of its name"; return }
+    let _ = ws.put(path, text)
+    let id = ws.w.x.find(path) ?? { t.odd = "$path is not indexed"; return }
+    let has = false
+    for y in ws.w.x.files[id.to_u64()].file.syms {
+        if y.parent != NONE || !is_type_kind(y.kind) { continue }
+        let k = class_key(ws.w.x.files[id.to_u64()].pkg_h, y.h)
+        if x is .Class(want) { if want == k { has = true; continue } }
+        // Which of the two the compiler takes depends on what it needs first.
+        if t.own.contains(k) || (ws.w.jar_classes.lookup(k) ?? 0) >> 32 == SOURCE_JAR { t.odd = "$path has a class that another source has too" }
+    }
+    if !has { t.odd = "$path does not have the class of its name"; return }
+    t.claim(mut ws.w, [id])
+    t.taken.push(id)
+}
+
+/// The file of class `k` that would be taken, if it is a source.
+pub fn JavaTree.source_of(t: JavaTree, w: World, k: u64) -> Option<str> {
+    let at = w.jar_classes.lookup(k) ?? return .None
+    if at >> 32 != SOURCE_JAR { return .None }
+    .Some(t.files[at & 0xffffffff].0.clone())
+}
+
+/// Whether the JDK alone can have package `pkg` for the sources.
+fn World.jdk_only(w: World, l: JdkLayer, pkg: u32) -> bool {
+    if w.java_view is .Some(v) { return v.open.lookup(pkg) == .Some(JDK_JAR) }
+    l.open.contains(pkg)
+}
+
+/// Whether the class `k` that a jar or the JDK has cannot be named by a source.
+pub fn World.java_hidden(w: World, k: u64) -> bool {
+    let n = (w.jar_classes.lookup(k) ?? return false) >> 32
+    let pkg = (k >> 32).to_u32()
+    let v = if w.java_view is .Some(v) { v } else { return n == JDK_JAR && w.jdk_shut.contains(pkg) }
+    if n == SOURCE_JAR || v.own.contains(n) { return false }
+    if v.open.lookup(pkg) is .Some(at) { return at != n }
+    n == JDK_JAR || n < v.unnamed_from || !v.unnamed
+}
+
+/// Says in `odd` when a source of `ids` imports a whole package that it cannot see.
+pub fn JavaTree.check_imports(mut t: JavaTree, w: World, ids: Vec<u32>) {
+    let hidden: Set<u32> = Set.new()
+    for k in w.jar_classes.keys_view() { if w.java_hidden(k) { hidden.insert((k >> 32).to_u32()) } }
+    for id in ids {
+        let f = w.x.files[id.to_u64()].file
+        for m in f.imports {
+            if m.flags & I_STAR == 0 || m.flags & I_STATIC != 0 { continue }
+            let p = hash(f.bytes(m.path))
+            if !hidden.contains(p) { continue }
+            let seen = false
+            for k in w.jar_classes.keys_view() { if (k >> 32).to_u32() == p && !w.java_hidden(k) { seen = true; break } }
+            for k in t.own.items_view() { if (k >> 32).to_u32() == p { seen = true; break } }
+            if !seen { t.odd = "import of a package that is not visible" }
+        }
+    }
+}
