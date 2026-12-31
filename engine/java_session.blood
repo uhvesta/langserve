@@ -41,28 +41,97 @@ pub fn binary_key(name: str) -> u64 {
     class_key(hash(std.bytes.of_str(pkg)), hash(b[c..end]))
 }
 
-/// Loads the classes among `wants`, those of the JDK out of `l` with their superclasses and interfaces, and adds to `read` which of its classes were not kept there:
-/// their number and their file. How many were loaded.
+/// Maximum number of additional classes preloaded speculatively via non-JDK member signature references.
+const PRELOAD_REF_LIMIT: u64 = 2048
+
+const JAVA_IO: u32 = hash(b"java.io")
+const JAVA_SERIALIZABLE: u32 = hash(b"Serializable")
+const JAVA_IMPLICIT_LANG: [u32; 11] = [
+    hash(b"Object"),
+    hash(b"String"),
+    hash(b"Cloneable"),
+    hash(b"Throwable"),
+    hash(b"Exception"),
+    hash(b"RuntimeException"),
+    hash(b"Error"),
+    hash(b"Iterable"),
+    hash(b"Enum"),
+    hash(b"Class"),
+    hash(b"Void"),
+]
+
+/// Loads the classes among `wants`, those above them (outer and nested classes plus `@Repeatable`
+/// containers), and signature-referenced classes of non-JDK classes when facts are kept (up to
+/// `PRELOAD_REF_LIMIT`). Adds to `read` which JDK classes were not kept yet: their number and file.
+/// How many were loaded.
 pub fn Workspace.load_classes(mut ws: Workspace, l: JdkLayer, wants: Vec<Want>, mut read: Vec<(u64, u32)>) -> u64 needs { std.sys.Fs } {
     let n: u64 = 0
+    let track = ws.w.track_wants
+    let round: u32 = 0
+    if track {
+        ws.w.want_rounds += 1
+        round = ws.w.want_rounds
+    }
     let todo: Vec<Want> = []
     for i in 0..wants.len() { todo.push(wants[wants.len() - 1 - i].clone()) }
+    let ref_loaded: u64 = 0
+    let ref_seen: Set<u64> = Set.new()
     while (try todo.pop()).ok() is .Some(w) {
         if ws.w.tried.contains(w) { continue }
         ws.w.tried.insert(w.clone())
         if w is .Class(k) {
             let at = ws.w.jar_classes.lookup(k) ?? continue
+            if track && !ref_seen.contains(k) { ws.w.want_log.push((round, k)) }
             n += 1
-            if at >> 32 != JDK_JAR { ws.put_class(read_class(ws.jars, .None, at, .None, ws.w.keep_facts)); continue }
+            if at >> 32 != JDK_JAR {
+                let id = ws.w.x.files.len().to_u32()
+                ws.put_class(read_class(ws.jars, .None, at, .None, ws.w.keep_facts))
+                if ws.w.keep_facts && ws.w.x.files.len() > id.to_u64() {
+                    let refs_above: Vec<str> = []
+                    let refs_sig: Vec<str> = []
+                    if ws.w.class_facts.get_view(id) is .Some(cf) {
+                        refs_above = cf.all_above()
+                        if ref_loaded < PRELOAD_REF_LIMIT { refs_sig = cf.sig_refs() }
+                    }
+                    for x in refs_above {
+                        let bk = binary_key(x)
+                        if ws.w.jar_classes.contains(bk) && !ws.w.tried.contains(.Class(bk)) {
+                            let _ = ref_seen.insert(bk)
+                            todo.push(.Class(bk))
+                        }
+                    }
+                    for x in refs_sig {
+                        if ref_loaded >= PRELOAD_REF_LIMIT { break }
+                        let bk = binary_key(x)
+                        if ws.w.jar_classes.contains(bk) && !ws.w.tried.contains(.Class(bk)) && ref_seen.insert(bk) {
+                            todo.push(.Class(bk))
+                            ref_loaded += 1
+                        }
+                    }
+                }
+                continue
+            }
             let i = at & 0xffffffff
             if l.kept(i) is .Some(c) {
-                for x in c.facts.above() { todo.push(.Class(binary_key(x))) }
+                for x in c.facts.all_above() {
+                    let bk = binary_key(x)
+                    if ws.w.jar_classes.contains(bk) {
+                        let _ = ref_seen.insert(bk)
+                        todo.push(.Class(bk))
+                    }
+                }
                 ws.put_class(Class { path: c.path.clone(), src: c.src.clone(), file: c.file.clone(), facts: if ws.w.keep_facts { .Some(c.facts.clone()) } else { .None } })
                 continue
             }
             let id = ws.w.x.files.len().to_u32()
             let c = l.read(i, true)
-            for x in c.facts.above() { todo.push(.Class(binary_key(x))) }
+            for x in c.facts.all_above() {
+                let bk = binary_key(x)
+                if ws.w.jar_classes.contains(bk) {
+                    let _ = ref_seen.insert(bk)
+                    todo.push(.Class(bk))
+                }
+            }
             ws.put_class(Class { path: c.path, src: c.src, file: c.file, facts: .Some(c.facts) })
             if ws.w.x.files.len() > id.to_u64() { read.push((i, id)) }
         }
@@ -91,28 +160,73 @@ pub fn World.own_java(mut w: World, files: Vec<u32>) {
     for k in ks { let _ = w.jar_classes.remove(k) }
 }
 
-/// The classes that the sources `files` name in imports, and in `java.lang`: what a check asks for first.
+/// Walks a dotted import path `a.b.Outer.Inner` and pushes every `class_key(pkg, cls)` prefix
+/// present in `w.jar_classes` (covering nested type imports, static star imports, and static
+/// member imports of nested classes).
+@overflow(wrap)
+priv fn push_path_classes(p: [u8], w: World, mut ks: Vec<u64>) {
+    let pkg_h: u32 = 2166136261
+    let all_h: u32 = 2166136261
+    let seg_h: u32 = 2166136261
+    let seen_dot = false
+    for i in 0..p.len {
+        let b = p[i]
+        if b == '.' {
+            if seen_dot {
+                let k = class_key(pkg_h, seg_h)
+                if w.jar_classes.contains(k) { ks.push(k) }
+            }
+            seen_dot = true
+            pkg_h = all_h
+            seg_h = 2166136261
+        } else {
+            seg_h = hash_more(seg_h, b)
+        }
+        all_h = hash_more(all_h, b)
+    }
+    if seen_dot {
+        let k = class_key(pkg_h, seg_h)
+        if w.jar_classes.contains(k) { ks.push(k) }
+    }
+}
+
+/// The classes that the sources `files` name in imports, in `java.lang`, in full (`java_full_of`),
+/// and core JDK classes queried unconditionally by the checker: what a check asks for first.
 pub fn World.java_named(w: World, files: Vec<u32>) -> Vec<Want> {
     let out: Vec<Want> = []
     let seen: Set<u64> = Set.new()
+    let ks: Vec<u64> = []
     for id in files {
         let f = w.x.files[id.to_u64()].file
-        let ks: Vec<u64> = []
         for m in f.imports {
             if m.flags & I_STAR != 0 {
-                if m.flags & I_STATIC == 0 { let p = hash(f.bytes(m.path)); for h in f.uses { ks.push(class_key(p, h)) } }
+                let path = f.bytes(m.path)
+                if m.flags & I_STATIC == 0 {
+                    let p = hash(path)
+                    for h in f.uses { ks.push(class_key(p, h)) }
+                }
+                push_path_classes(path, w, mut ks)
             } else if m.flags & I_STATIC != 0 {
-                let p = f.bytes(m.path)
-                let dot = p.len
-                while dot > 0 && p[dot - 1] != '.' { dot -= 1 }
-                if dot > 1 { ks.push(class_key(hash(p[0..dot - 1]), hash(p[dot..]))) }
-            } else { ks.push(class_key(hash(f.bytes(m.path)), hash(f.bytes(m.name)))) }
+                push_path_classes(f.bytes(m.path), w, mut ks)
+            } else {
+                let path = f.bytes(m.path)
+                ks.push(class_key(hash(path), hash(f.bytes(m.name))))
+                push_path_classes(path, w, mut ks)
+            }
         }
         for h in f.uses { ks.push(class_key(JAVA_LANG, h)) }
-        for k in ks {
-            if !w.jar_classes.contains(k) || w.jdk_shut.contains((k >> 32).to_u32()) || !seen.insert(k) { continue }
-            out.push(.Class(k))
+        if w.java_full_of.get_view(id) is .Some(full) {
+            for i in 0..full.len() { ks.push(full[i]) }
         }
+    }
+    if files.len() > 0 {
+        for h in JAVA_IMPLICIT_LANG { ks.push(class_key(JAVA_LANG, h)) }
+        ks.push(class_key(JAVA_IO, JAVA_SERIALIZABLE))
+    }
+    for k in ks {
+        let at = w.jar_classes.lookup(k) ?? continue
+        if (at >> 32 == JDK_JAR && w.jdk_shut.contains((k >> 32).to_u32())) || !seen.insert(k) { continue }
+        out.push(.Class(k))
     }
     out
 }

@@ -99,7 +99,7 @@ fn JarShelf.drop(mut s: JarShelf, name: str) {
     }
 }
 
-fn JdkClass.bytes(c: JdkClass) -> u64 { 2 * c.src.len() + c.file.text.len() + 80 * c.file.syms.len() + 64 * c.facts.facts.len() + 512 }
+fn JdkClass.bytes(c: JdkClass) -> u64 { 2 * c.src.len() + c.file.text.len() + 80 * c.file.syms.len() + 64 * c.facts.facts.len() + 8 * c.refs.len() + 512 }
 fn class_again(c: JdkClass) -> Class {
     let (path, src, file, facts) = (c.path.clone(), c.src.clone(), c.file.clone(), c.facts.clone())
     Class { path, src, file, facts: .Some(facts) }
@@ -130,13 +130,14 @@ pub fn Workspace.for_shelf(l: JdkLayer, s: JarShelf, classpath: Vec<str>) -> Wor
 
 /// Adds the sources, which are not there yet, and hides the classes of the class path that they declare. Their numbers.
 pub fn Workspace.put_sources(mut ws: Workspace, move all: Vec<(str, Vec<u8>)>) -> Vec<u32> needs { std.tasks.Tasks } {
-    let made = std.tasks.par_map_dynamic(all.view_of(), 1, { a => let sc = Scratch.new(); let f = parse(.Java, a.1, false, mut sc); let b = file_lombok(f, a.1); (move f, b) })
+    let made = std.tasks.par_map_dynamic(all.view_of(), 1, { a => let sc = Scratch.new(); let f = parse(.Java, a.1, false, mut sc); let b = file_lombok(f, a.1); let full = java_full_classes(a.1, sc.toks.view_of()); (move f, b, move full) })
     let ids: Vec<u32> = []
     let k: u64 = 0
     for m in move made {
-        let (f, lombok) = move m
+        let (f, lombok, full) = move m
         let id = ws.w.x.put(all[k].0, move f, false, .Some(all[k].1.clone()), 0, 0)
         ws.w.x.files[id.to_u64()].lombok = if lombok { 2 } else { 1 }
+        ws.w.java_full_of.insert(id, move full)
         ids.push(id)
         k += 1
     }
@@ -144,29 +145,75 @@ pub fn Workspace.put_sources(mut ws: Workspace, move all: Vec<(str, Vec<u8>)>) -
     ids
 }
 
+/// The top-level classes that `toks` write with their package (`pkg.sub.Class`), by the custom
+/// that class names begin with an ASCII capital letter.
+@overflow(wrap)
+pub fn java_full_classes(src: [u8], toks: [Tok]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let i: u64 = 0
+    while i + 2 < toks.len {
+        if toks[i].kind != T_IDENT || toks[i + 1].kind != T_PUNCT || toks[i + 1].h != DOT { i += 1; continue }
+        // Hash the package prefix segments with dots between them, matching `hash` on the package string.
+        let h = toks[i].h
+        let k = i + 2
+        while k < toks.len && toks[k].kind == T_IDENT {
+            let c = src[toks[k].at.to_u64()]
+            if c >= 'A' && c <= 'Z' {
+                let key = class_key(h, toks[k].h)
+                if seen.insert(key) { out.push(key) }
+                k += 1
+                break
+            }
+            if k + 2 >= toks.len || toks[k + 1].kind != T_PUNCT || toks[k + 1].h != DOT { break }
+            h = hash_more(h, '.')
+            for x in toks[k].at.to_u64()..toks[k].end.to_u64() { h = hash_more(h, src[x]) }
+            k += 2
+        }
+        i = k
+    }
+    out
+}
+
 /// Replaces the text of sources that are there.
 pub fn Workspace.patch_sources(mut ws: Workspace, move all: Vec<(u32, Vec<u8>)>) needs { std.tasks.Tasks } {
-    let made = std.tasks.par_map_dynamic(all.view_of(), 1, { a => let sc = Scratch.new(); let f = parse(.Java, a.1, false, mut sc); let b = file_lombok(f, a.1); (move f, b) })
+    let made = std.tasks.par_map_dynamic(all.view_of(), 1, { a => let sc = Scratch.new(); let f = parse(.Java, a.1, false, mut sc); let b = file_lombok(f, a.1); let full = java_full_classes(a.1, sc.toks.view_of()); (move f, b, move full) })
     let k: u64 = 0
     for m in move made {
-        let (f, lombok) = move m
+        let (f, lombok, full) = move m
         let id = all[k].0
         let e = id.to_u64()
         ws.w.x.files[e].text = .Some(all[k].1.clone())
         ws.w.x.files[e].content_hash = std.hash.wyhash(all[k].1, 0)
         ws.w.x.patch_file(id, move f)
         ws.w.x.files[e].lombok = if lombok { 2 } else { 1 }
+        ws.w.java_full_of.insert(id, move full)
         k += 1
     }
     ws.w.unlink()
 }
 
-/// Loads the classes among `wants` and those above them, out of the JDK `l` and the jars of `s`, which keep what is read.
-/// How many were loaded.
+/// Loads the classes among `wants`, those above them (outer and nested classes plus `@Repeatable`
+/// containers), and signature-referenced classes of non-JDK classes (up to `PRELOAD_REF_LIMIT`),
+/// out of the JDK `l` and the jars of `s`, which keep what is read. How many were loaded.
 pub fn Workspace.load_kept(mut ws: Workspace, mut l: JdkLayer, mut s: JarShelf, wants: Vec<Want>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
     let n: u64 = 0
+    let track = ws.w.track_wants
+    let round: u32 = 0
+    if track {
+        ws.w.want_rounds += 1
+        round = ws.w.want_rounds
+    }
     let keys: Vec<u64> = []
-    for w in wants { if ws.w.tried.contains(w) { continue }; ws.w.tried.insert(w.clone()); if w is .Class(k) { keys.push(k) } }
+    for w in wants {
+        if ws.w.tried.contains(w) { continue }
+        ws.w.tried.insert(w.clone())
+        if w is .Class(k) {
+            if track && ws.w.jar_classes.contains(k) { ws.w.want_log.push((round, k)) }
+            keys.push(k)
+        }
+    }
+    let ref_loaded: u64 = 0
     while keys.len() > 0 {
         let at: Vec<u64> = []
         for k in keys { at.push(ws.w.jar_classes.lookup(k) ?? continue) }
@@ -193,7 +240,25 @@ pub fn Workspace.load_kept(mut ws: Workspace, mut l: JdkLayer, mut s: JarShelf, 
         let next: Vec<u64> = []
         for a in at {
             let c = shelf_class(l, s, ws.on_shelf.view_of(), a) ?? continue
-            for x in c.facts.above() { let w: Want = .Class(binary_key(x)); if !ws.w.tried.contains(w) { ws.w.tried.insert(w.clone()); next.push(binary_key(x)) } }
+            for x in c.facts.all_above() {
+                let bk = binary_key(x)
+                if !ws.w.jar_classes.contains(bk) { continue }
+                let w: Want = .Class(bk)
+                if !ws.w.tried.contains(w) { ws.w.tried.insert(w); next.push(bk) }
+            }
+            if a >> 32 != JDK_JAR && ref_loaded < PRELOAD_REF_LIMIT {
+                for ri in 0..c.refs.len() {
+                    if ref_loaded >= PRELOAD_REF_LIMIT { break }
+                    let bk = c.refs[ri]
+                    if !ws.w.jar_classes.contains(bk) { continue }
+                    let w: Want = .Class(bk)
+                    if !ws.w.tried.contains(w) {
+                        ws.w.tried.insert(w)
+                        next.push(bk)
+                        ref_loaded += 1
+                    }
+                }
+            }
         }
         let shelf = ws.on_shelf.view_of()
         let copies = std.tasks.par_map_dynamic(at.view_of(), 8, { a =>
@@ -204,6 +269,29 @@ pub fn Workspace.load_kept(mut ws: Workspace, mut l: JdkLayer, mut s: JarShelf, 
         keys = next
     }
     n
+}
+
+/// Resolves a `class_key` to its binary name across the JDK layer and shelf jars, empty when unknown.
+pub fn Workspace.class_key_name(ws: Workspace, l: JdkLayer, s: JarShelf, k: u64) -> str {
+    let a = ws.w.jar_classes.lookup(k) ?? return ""
+    if a >> 32 == JDK_JAR { return l.class_name(k) }
+    let jar_idx = a >> 32
+    if jar_idx >= ws.on_shelf.len() { return "" }
+    let j = s.jars.get_view_str(ws.on_shelf[jar_idx]) ?? return ""
+    if j.jar is .Some(x) {
+        let entry = (a & 0xffffffff).to_u64()
+        let ks = x.dir.keys_view()
+        if entry < ks.len { return ks[entry].clone() }
+    }
+    ""
+}
+
+/// Returns `(round, binary_name)` entries recorded while `ws.w.track_wants` is enabled.
+/// Round 1 is the initial preload call; rounds >= 2 are retry rounds.
+pub fn Workspace.java_want_report(ws: Workspace, l: JdkLayer, s: JarShelf) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = Vec.with_capacity(ws.w.want_log.len())
+    for e in ws.w.want_log { out.push((e.0, ws.class_key_name(l, s, e.1))) }
+    out
 }
 
 priv fn shelf_class(l: JdkLayer, s: JarShelf, names: [str], a: u64) -> Option<view JdkClass> {
@@ -221,7 +309,8 @@ priv fn read_shelf(l: JdkLayer, s: JarShelf, names: [str], a: u64) -> JdkClass n
             let sc = Scratch.new()
             let file = parse(.Java, src, false, mut sc)
             fs.join(file)
-            return JdkClass { path: "langserve:/jar/${base_of(x.path)}/$name.java", src, file, facts: move fs }
+            let refs = java_full_classes(src.view_of(), sc.toks.view_of())
+            return JdkClass { path: "langserve:/jar/${base_of(x.path)}/$name.java", src, file, facts: move fs, refs }
         }
     }
     JdkClass { path: "langserve:/jar/none.jar/$a.java", src: [], file: File.new(.Java), facts: ClassFacts {} }
