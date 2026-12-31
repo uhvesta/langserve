@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Compares what `jdkapi` (java_frontend/tool) reads of a JDK with what the compiler of that JDK says of the same release.
+"""Compares what `jdkapi` reads of a JDK with what the compiler of that JDK says of the same release.
 
-    blood build java_frontend.tool.main -o build/jdkapi
+    blood build jdkapi.main -o build/jdkapi
     python3 tests/jdkapi/compare.py build/jdkapi JAVA_HOME [-r 8,11,17,21,24] [-m java.base,...|all] [-v N]
 
 Release 0 is the JDK without `--release`. A class or member counts when it is public or protected, and so is all around it,
