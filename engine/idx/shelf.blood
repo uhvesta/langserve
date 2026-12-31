@@ -1,0 +1,194 @@
+/// Jars that stay open between compilations, with the classes read out of them.
+///
+/// Whoever compiles says of each jar what tells its contents: a digest that a build tool gave, compared only for equality. Where
+/// there is none, size and time of the file stand in. A jar whose mark is still the same is neither opened nor looked at.
+namespace langserve
+
+pub struct JarShelf {
+    jars: Map<str, ShelfJar> = Map.new()
+    now: u64 = 0
+    /// About how many bytes the classes read take.
+    pub bytes: u64 = 0
+    /// How many jars were opened, and how many classes read out of jars.
+    pub opened: u64 = 0
+    pub read: u64 = 0
+}
+
+struct ShelfJar { mark: Vec<u8>, jar: Option<Jar>, made: Map<u32, JdkClass> = Map.new(), bytes: u64 = 0, used: u64 = 0 }
+
+/// One entry of a class path: the name it goes by, where it is now, and the digest of it, empty when none is known.
+pub struct JarAt { pub name: str, pub path: str, pub digest: Vec<u8> }
+
+pub fn JarShelf.new() -> JarShelf { JarShelf {} }
+
+/// What tells the contents of a file without reading it; empty for a directory, whose time does not tell of changes further down.
+priv fn file_mark(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? return std.bytes.of_str("none")
+    let st = std.sys.Fs.stat(real) ?? return std.bytes.of_str("none")
+    if st.kind is .Dir { [] } else { std.bytes.of_str("$real ${st.len} ${st.modified.ns}") }
+}
+
+/// Opens the jars among `at` that are not open yet or are no longer what they were. The marks by which another compilation can
+/// tell that the class path is the same; a directory never is.
+pub fn JarShelf.hold(mut s: JarShelf, at: Vec<JarAt>) -> Vec<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } {
+    s.now += 1
+    let marks = std.tasks.par_map_dynamic(at.view_of(), 16, { a => if a.digest.len() > 0 { a.digest.clone() } else { file_mark(a.path) } })
+    let todo: Vec<u64> = []
+    for i in 0..at.len() {
+        if marks[i].len() > 0 && s.jars.get_view_str(at[i].name) is .Some(j) { if j.mark == marks[i] { continue } }
+        todo.push(i)
+    }
+    let opened = std.tasks.par_map_dynamic(todo.view_of(), 1, { i => Jar.open(at[i].path) })
+    s.opened += todo.len()
+    let k: u64 = 0
+    for j in move opened {
+        let i = todo[k]
+        k += 1
+        if s.jars.get_view_str(at[i].name) is .Some(old) { s.bytes -= old.bytes }
+        s.jars.insert(at[i].name.clone(), ShelfJar { mark: marks[i].clone(), jar: move j })
+    }
+    for a in at {
+        // The same jar can be elsewhere the next time, as each request in a sandbox has a directory of its own.
+        let now = s.now
+        let path = a.path
+        let _ = s.jars.modify(a.name, { mut j =>
+            j.used = now
+            let held = std.mem.replace(mut j.jar, .None)
+            if move held is .Some(x) { if x.path != path { x.path = path.clone() }; j.jar = .Some(move x) }
+        })
+    }
+    marks
+}
+
+/// Forgets the jars used longest ago, but none of the last `hold`, until the classes take less than `most` bytes.
+pub fn JarShelf.shrink(mut s: JarShelf, most: u64) {
+    while s.bytes > most {
+        let (at, used) = ("", s.now)
+        s.jars.for_each { n, j => if j.used < used && j.bytes > 0 { at = n.clone(); used = j.used } }
+        if used == s.now { return }
+        if move s.jars.remove(at) is .Some(j) { s.bytes -= j.bytes }
+    }
+}
+
+fn JdkClass.bytes(c: JdkClass) -> u64 { 2 * c.src.len() + c.file.text.len() + 80 * c.file.syms.len() + 64 * c.facts.facts.len() + 512 }
+fn class_again(c: JdkClass) -> Class { Class { path: c.path.clone(), src: c.src.clone(), file: c.file.to_owned(), facts: .Some(c.facts.to_owned()) } }
+
+/// A workspace for sources in memory with the JDK `l` and the jars `classpath` of `s`, by name.
+pub fn Workspace.for_shelf(l: JdkLayer, s: JarShelf, classpath: Vec<str>) -> Workspace {
+    let ws = Workspace.over(World.new())
+    ws.w.proj.java_home = l.home.clone()
+    ws.w.proj.sure = 1u16 << Lang.Java.id()
+    ws.w.proj.classpath = classpath.clone()
+    ws.w.keep_facts = true
+    for i in 0..classpath.len() {
+        let p = classpath[i]
+        let j = s.jars.get_view_str(p) ?? continue
+        if j.jar is .Some(x) {
+            let n = ws.on_shelf.len()
+            for t in x.tops { if !ws.w.jar_classes.contains(t.0) { ws.w.jar_classes.insert(t.0, (n << 32) | t.1.to_u64()) } }
+            ws.w.jar_names.push(artifact_name(p))
+            ws.w.jar_at.push(if p.ends_with(".jar") { i.to_u32() } else { NONE })
+            ws.on_shelf.push(p.clone())
+        }
+    }
+    ws.w.offer_jdk(l)
+    ws.w.jars_known = true
+    ws
+}
+
+/// Adds the sources, which are not there yet, and hides the classes of the class path that they declare. Their numbers.
+pub fn Workspace.put_sources(mut ws: Workspace, move all: Vec<(str, Vec<u8>)>) -> Vec<u32> needs { std.tasks.Tasks } {
+    let made = std.tasks.par_map_dynamic(all.view_of(), 1, { a => let sc = Scratch.new(); let f = parse(.Java, a.1, false, mut sc); let b = file_lombok(f, a.1); (move f, b) })
+    let ids: Vec<u32> = []
+    let k: u64 = 0
+    for m in move made {
+        let (f, lombok) = move m
+        let id = ws.w.x.put(all[k].0, move f, false, .Some(all[k].1.clone()), 0, 0)
+        ws.w.x.files[id.to_u64()].lombok = if lombok { 2 } else { 1 }
+        ids.push(id)
+        k += 1
+    }
+    ws.w.own_java(ids)
+    ids
+}
+
+/// Replaces the text of sources that are there.
+pub fn Workspace.patch_sources(mut ws: Workspace, move all: Vec<(u32, Vec<u8>)>) needs { std.tasks.Tasks } {
+    let made = std.tasks.par_map_dynamic(all.view_of(), 1, { a => let sc = Scratch.new(); let f = parse(.Java, a.1, false, mut sc); let b = file_lombok(f, a.1); (move f, b) })
+    let k: u64 = 0
+    for m in move made {
+        let (f, lombok) = move m
+        let id = all[k].0
+        let e = id.to_u64()
+        ws.w.x.files[e].text = .Some(all[k].1.clone())
+        ws.w.x.files[e].content_hash = std.hash.wyhash(all[k].1, 0)
+        ws.w.x.patch_file(id, move f)
+        ws.w.x.files[e].lombok = if lombok { 2 } else { 1 }
+        k += 1
+    }
+    ws.w.unlink()
+}
+
+/// Loads the classes among `wants` and those above them, out of the JDK `l` and the jars of `s`, which keep what is read.
+/// How many were loaded.
+pub fn Workspace.load_kept(mut ws: Workspace, mut l: JdkLayer, mut s: JarShelf, wants: Vec<Want>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let n: u64 = 0
+    let keys: Vec<u64> = []
+    for w in wants { if ws.w.tried.contains(w) { continue }; ws.w.tried.insert(w.clone()); if w is .Class(k) { keys.push(k) } }
+    while keys.len() > 0 {
+        let at: Vec<u64> = []
+        for k in keys { at.push(ws.w.jar_classes.lookup(k) ?? continue) }
+        n += at.len()
+        let new: Vec<u64> = []
+        for a in at {
+            if a >> 32 == JDK_JAR { if l.slot[a & 0xffffffff] == 0 { new.push(a) } }
+            else if s.jars.get_view_str(ws.on_shelf[a >> 32]) is .Some(j) { if !j.made.contains((a & 0xffffffff).to_u32()) { new.push(a) } }
+        }
+        let names = ws.on_shelf.view_of()
+        let got = std.tasks.par_map_dynamic(new.view_of(), 2, { a => read_shelf(l, s, names, a) })
+        let i: u64 = 0
+        for c in move got {
+            let a = new[i]
+            i += 1
+            if a >> 32 == JDK_JAR { l.bytes += c.bytes(); l.keep(a & 0xffffffff, move c); continue }
+            let size = c.bytes()
+            s.bytes += size
+            s.read += 1
+            let _ = s.jars.modify(ws.on_shelf[a >> 32], { mut j => j.bytes += size; j.made.insert((a & 0xffffffff).to_u32(), c) })
+        }
+        let next: Vec<u64> = []
+        for a in at {
+            let c = shelf_class(l, s, ws.on_shelf.view_of(), a) ?? continue
+            for x in c.facts.above() { let w: Want = .Class(binary_key(x)); if !ws.w.tried.contains(w) { ws.w.tried.insert(w.clone()); next.push(binary_key(x)) } }
+        }
+        let shelf = ws.on_shelf.view_of()
+        let copies = std.tasks.par_map_dynamic(at.view_of(), 8, { a =>
+            let o: Option<Class> = if shelf_class(l, s, shelf, a) is .Some(c) { .Some(class_again(c)) } else { .None }
+            o
+        })
+        for c in move copies { if move c is .Some(x) { ws.put_class(move x) } }
+        keys = next
+    }
+    n
+}
+
+priv fn shelf_class(l: JdkLayer, s: JarShelf, names: [str], a: u64) -> Option<view JdkClass> {
+    if a >> 32 == JDK_JAR { return l.kept(a & 0xffffffff) }
+    let j = s.jars.get_view_str(names[a >> 32]) ?? return .None
+    j.made.get_view((a & 0xffffffff).to_u32())
+}
+
+priv fn read_shelf(l: JdkLayer, s: JarShelf, names: [str], a: u64) -> JdkClass needs { std.sys.Fs } {
+    if a >> 32 == JDK_JAR { return l.read(a & 0xffffffff, true) }
+    if s.jars.get_view_str(names[a >> 32]) is .Some(j) {
+        if j.jar is .Some(x) {
+            let (name, text, fs) = x.source_facts((a & 0xffffffff).to_u32())
+            let src: Vec<u8> = std.bytes.of_str(text)
+            let sc = Scratch.new()
+            let file = parse(.Java, src, false, mut sc)
+            fs.join(file)
+            return JdkClass { path: "langserve:/jar/${base_of(x.path)}/$name.java", src, file, facts: move fs }
+        }
+    }
+    JdkClass { path: "langserve:/jar/none.jar/$a.java", src: [], file: File.new(.Java), facts: ClassFacts {} }
+}
