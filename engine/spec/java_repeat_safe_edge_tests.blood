@@ -1,0 +1,844 @@
+/// Edge-case unit tests for sound memoization of `Q.jattr_ty` (`JAttr.tys`) and `Q.jattr_method_desc` (`JPool.mdesc_memo`).
+namespace langserve
+
+priv const JRS_LANG: str = r#"package java.lang;
+public class Object { public Object() {} public String toString() { return ""; } public int hashCode() { return 0; } }
+public final class String implements java.io.Serializable, Comparable<String>, CharSequence { public int length() { return 0; } public boolean isEmpty() { return false; } }
+public interface CharSequence { int length(); }
+public interface Comparable<T> { int compareTo(T o); }
+public interface Runnable { void run(); }
+public interface Cloneable { }
+public abstract class Number implements java.io.Serializable { }
+public final class Integer extends Number implements Comparable<Integer> { public static final int MAX_VALUE = 0x7fffffff; }
+public final class Character implements java.io.Serializable, Comparable<Character> { }
+public final class Long extends Number implements Comparable<Long> { }
+public final class Class<T> { }
+public class Enum<E extends Enum<E>> implements Comparable<E> { public final int ordinal() { return 0; } }
+public class Record { }
+public class Throwable { }
+public class RuntimeException extends Throwable { }
+"#
+
+priv const JRS_IO: str = "package java.io; public interface Serializable { }"
+
+priv const JRS_FUN: str = r#"package fn;
+public interface Sup<T> { T get(); }
+public interface Fun<A, B> { B on(A a); }
+"#
+
+priv fn jrs_put(mut w: World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let parsed = parse_java_only(bytes.view_of(), false)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn jrs_world(closed: bool, jars_known: bool) -> World {
+    let w = World.new()
+    w.root = "/w"
+    w.closed = closed
+    w.jars_known = jars_known
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w.proj.jdk_ver = 25
+    jrs_put(mut w, "/jdk/src/java/lang/Lang.java", JRS_LANG)
+    jrs_put(mut w, "/jdk/src/java/io/Io.java", JRS_IO)
+    jrs_put(mut w, "/jdk/src/fn/Fun.java", JRS_FUN)
+    w
+}
+
+priv fn jrs_find_node_k(cx: Cx, a: JAttr, text: str, kind: u8) -> u32 {
+    let i = a.c.tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        let n = a.c.tree.nodes[i]
+        if n.k == kind && n.b > n.a && std.text.from_utf8_lossy(cx.src[cx.toks[n.a.to_u64()].at.to_u64()..cx.toks[n.b.to_u64() - 1].end.to_u64()]) == text {
+            return i.to_u32()
+        }
+    }
+    NONE
+}
+
+priv fn jrs_find_nodes_k(cx: Cx, a: JAttr, text: str, kind: u8) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..a.c.tree.nodes.len() {
+        let n = a.c.tree.nodes[i]
+        if n.k == kind && n.b > n.a && std.text.from_utf8_lossy(cx.src[cx.toks[n.a.to_u64()].at.to_u64()..cx.toks[n.b.to_u64() - 1].end.to_u64()]) == text {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+priv fn jrs_find_sym(w: World, fid: u32, name: str, kind: u8) -> Ref {
+    let n = w.x.files[fid.to_u64()].file.syms.len()
+    for i in 0..n {
+        let r = Ref { file: fid, sym: i.to_u32() }
+        if w.x.sym(r).kind == kind && w.x.name(r) == name { return r }
+    }
+    NOWHERE
+}
+
+priv fn jrs_find_syms(w: World, fid: u32, name: str, kind: u8) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    let n = w.x.files[fid.to_u64()].file.syms.len()
+    for i in 0..n {
+        let r = Ref { file: fid, sym: i.to_u32() }
+        if w.x.sym(r).kind == kind && w.x.name(r) == name { out.push(r) }
+    }
+    out
+}
+
+priv fn jrs_desc(mut q: Q, t: Ty) -> str needs { Stop } {
+    q.jattr_desc(t) ?? "?"
+}
+
+test "java/repeat_safe_cx_file_and_env_isolation" {
+    // Same token layout so cross-file `Cx` indices stay in-bounds while `cx.file != a.d.file`.
+    let code_a = "package p;\nclass A { int f() { return 42; } }\n"
+    let code_b = "package p;\nclass B { long f() { return 42L; } }\n"
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/A.java", code_a)
+        jrs_put(mut w, "/w/p/B.java", code_b)
+        let fid_a = w.x.find("/w/p/A.java") ?? { assert false; return }
+        let fid_b = w.x.find("/w/p/B.java") ?? { assert false; return }
+        assert fid_a != fid_b
+        let ref_a = jrs_find_sym(w, fid_a, "f", K_METHOD)
+        let ref_b = jrs_find_sym(w, fid_b, "f", K_METHOD)
+        assert ref_a.file == fid_a && ref_b.file == fid_b
+
+        let q = Q.new(w)
+        let d_a = Doc.open(fid_a, .Java, std.bytes.of_str(code_a))
+        let d_b = Doc.open(fid_b, .Java, std.bytes.of_str(code_b))
+        let a_a = JAttr.open(fid_a, std.bytes.of_str(code_a))
+        let a_b = JAttr.open(fid_b, std.bytes.of_str(code_b))
+        let cx_a = d_a.cx()
+        let cx_b = d_b.cx()
+        let lit_a = jrs_find_node_k(cx_a, a_a, "42", J_LIT)
+        let lit_b = jrs_find_node_k(cx_b, a_b, "42L", J_LIT)
+        assert lit_a != NONE && lit_b != NONE
+
+        // Different `cx.file`: poisoned `a_a.tys[lit_a]` must not be read, and miss must not insert.
+        a_a.tys.insert(lit_a, Ty.builtin("double"))
+        assert q.jattr_ty(cx_b, mut a_a, lit_a).is_b("long")
+        let _ = a_a.tys.remove(lit_a)
+        assert q.jattr_ty(cx_b, mut a_a, lit_a).is_b("long")
+        assert a_a.tys.get_view(lit_a) is .None
+
+        // Distinct type-parameter bindings in `cx.env` bypass both lookup and insert in `a_a.tys`.
+        let cx_env1 = d_a.cx()
+        cx_env1.env.hs.push(hash(b"T"))
+        cx_env1.env.ts.push(q.java_lang("String"))
+        let cx_env2 = d_a.cx()
+        cx_env2.env.hs.push(hash(b"T"))
+        cx_env2.env.ts.push(Ty.builtin("int"))
+
+        a_a.tys.insert(lit_a, Ty.builtin("double"))
+        assert q.jattr_ty(cx_env1, mut a_a, lit_a).is_b("int")
+        assert q.jattr_ty(cx_env2, mut a_a, lit_a).is_b("int")
+        let _ = a_a.tys.remove(lit_a)
+        assert q.jattr_ty(cx_env1, mut a_a, lit_a).is_b("int")
+        assert q.jattr_ty(cx_env2, mut a_a, lit_a).is_b("int")
+        assert a_a.tys.get_view(lit_a) is .None
+
+        // Clean queries populate separate `JAttr.tys` maps and distinct `Ref` keys in `mdesc_memo`.
+        assert q.jattr_ty(cx_a, mut a_a, lit_a).is_b("int")
+        assert q.jattr_ty(cx_b, mut a_b, lit_b).is_b("long")
+        assert a_a.tys.get_view(lit_a) is .Some(_)
+        assert a_b.tys.get_view(lit_b) is .Some(_)
+
+        assert (q.jattr_method_desc(ref_a) ?? "") == "()I"
+        assert (q.jattr_method_desc(ref_b) ?? "") == "()J"
+        assert (q.jattr_method_desc(ref_a) ?? "") == "()I"
+        assert (q.jattr_method_desc(ref_b) ?? "") == "()J"
+    }
+}
+
+test "java/repeat_safe_edit_patch_and_q_reset_isolation" {
+    let v1 = "package p;\nclass Edit { int val() { return 1; } }\n"
+    let v2 = "package p;\nclass Edit { long val(String s) { return 1L; } }\n"
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/Edit.java", v1)
+        let fid = w.x.find("/w/p/Edit.java") ?? { assert false; return }
+        let m1 = jrs_find_sym(w, fid, "val", K_METHOD)
+        assert m1.file != NONE
+
+        {
+            let q1 = Q.new(w)
+            let d1 = Doc.open(fid, .Java, std.bytes.of_str(v1))
+            let a1 = JAttr.open(fid, std.bytes.of_str(v1))
+            let cx1 = d1.cx()
+            let lit1 = jrs_find_node_k(cx1, a1, "1", J_LIT)
+            assert lit1 != NONE
+            assert q1.jattr_ty(cx1, mut a1, lit1).is_b("int")
+            assert a1.tys.get_view(lit1) is .Some(_)
+            assert (q1.jattr_method_desc(m1) ?? "") == "()I"
+            assert q1.jt.mdesc_memo.get_view(m1) is .Some(_)
+
+            // Clean `java_reset` preserves `mdesc_memo`; `q.tired` and `q.jt.tired` invalidate it.
+            q1.java_reset("/w/p/Edit.java")
+            assert q1.jt.mdesc_memo.get_view(m1) is .Some(_)
+            q1.tired = true
+            q1.java_reset("/w/p/Edit.java")
+            assert q1.jt.mdesc_memo.len() == 0
+            q1.tired = false
+            assert (q1.jattr_method_desc(m1) ?? "") == "()I"
+            assert q1.jt.mdesc_memo.get_view(m1) is .Some(_)
+            q1.jt.tired = true
+            q1.java_reset("/w/p/Edit.java")
+            assert q1.jt.mdesc_memo.len() == 0
+            q1.jt.tired = false
+            assert (q1.jattr_method_desc(m1) ?? "") == "()I"
+            assert q1.jt.mdesc_memo.get_view(m1) is .Some(_)
+
+            // `Q.inherit` isolates dirty/missed predecessors and preserves clean `mdesc_memo`.
+            let q_inh_clean = Q.new(w)
+            q_inh_clean.inherit(mut q1)
+            assert q_inh_clean.jt.mdesc_memo.get_view(m1) is .Some(_)
+            assert (q_inh_clean.jattr_method_desc(m1) ?? "") == "()I"
+
+            q_inh_clean.tired = true
+            let q_inh_tired = Q.new(w)
+            q_inh_tired.inherit(mut q_inh_clean)
+            assert q_inh_tired.jt.mdesc_memo.len() == 0
+
+            assert (q_inh_tired.jattr_method_desc(m1) ?? "") == "()I"
+            q_inh_tired.jt.tired = true
+            let q_inh_jt_tired = Q.new(w)
+            q_inh_jt_tired.inherit(mut q_inh_tired)
+            assert q_inh_jt_tired.jt.mdesc_memo.len() == 0
+
+            assert (q_inh_jt_tired.jattr_method_desc(m1) ?? "") == "()I"
+            q_inh_jt_tired.batch_missed = true
+            let q_inh_missed = Q.new(w)
+            q_inh_missed.inherit(mut q_inh_jt_tired)
+            assert q_inh_missed.jt.mdesc_memo.len() == 0
+        }
+
+        // Replacing the file text at the same path keeps `fid` stable; fresh `JAttr`/`Q` see the new signature.
+        let bytes2 = std.bytes.of_str(v2)
+        let parsed2 = parse_java_only(bytes2.view_of(), false)
+        let fid2 = w.x.put("/w/p/Edit.java", move parsed2, false, .Some(move bytes2), 1, 0)
+        assert fid2 == fid
+        let m2 = jrs_find_sym(w, fid2, "val", K_METHOD)
+        assert m2.file != NONE
+        let q2 = Q.new(w)
+        let d2 = Doc.open(fid2, .Java, std.bytes.of_str(v2))
+        let a2 = JAttr.open(fid2, std.bytes.of_str(v2))
+        let cx2 = d2.cx()
+        let lit2 = jrs_find_node_k(cx2, a2, "1L", J_LIT)
+        assert lit2 != NONE
+        assert a2.tys.get_view(lit2) is .None
+        assert q2.jt.mdesc_memo.get_view(m2) is .None
+        assert q2.jattr_ty(cx2, mut a2, lit2).is_b("long")
+        assert (q2.jattr_method_desc(m2) ?? "") == "(Ljava/lang/String;)J"
+    }
+}
+
+test "java/repeat_safe_fuel_doubt_and_invalid_refs" {
+    let code = r#"package p;
+class Guard {
+    Guard() { }
+    int f() { return 42; }
+    int fld;
+}
+"#
+    let miss_code = r#"package p;
+class Miss {
+    Miss(Missing m) { }
+    Missing ret() { return null; }
+    Missing fld;
+}
+"#
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/Guard.java", code)
+        let fid = w.x.find("/w/p/Guard.java") ?? { assert false; return }
+        let ctor = jrs_find_sym(w, fid, "Guard", K_CTOR)
+        let cls = jrs_find_sym(w, fid, "Guard", K_CLASS)
+        let m = jrs_find_sym(w, fid, "f", K_METHOD)
+        let fld = jrs_find_sym(w, fid, "fld", K_FIELD)
+        assert ctor.file != NONE && cls.file != NONE && m.file != NONE && fld.file != NONE
+
+        let q = Q.new(w)
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+        let lit_id = jrs_find_node_k(cx, a, "42", J_LIT)
+        assert lit_id != NONE
+
+        // Invalid refs and type declarations return `.None` without polluting `mdesc_memo`.
+        assert q.jattr_method_desc(NOWHERE) is .None
+        assert q.jattr_method_desc(Ref { file: fid, sym: NONE }) is .None
+        assert q.jattr_method_desc(Ref { file: NONE, sym: 0 }) is .None
+        assert q.jattr_method_desc(cls) is .None
+        assert q.jt.mdesc_memo.len() == 0
+
+        // Exhausted `q.fuel` prevents caching in both `JAttr.tys` and `JPool.mdesc_memo`.
+        q.fuel = 0
+        assert q.jattr_ty(cx, mut a, lit_id).is_b("int")
+        assert a.tys.get_view(lit_id) is .None
+        assert (q.jattr_method_desc(ctor) ?? "") == "()V"
+        assert q.jt.mdesc_memo.get_view(ctor) is .None
+        q.fuel = 4000
+
+        // Active `q.doubt` blocks inserting into `mdesc_memo`, while preserving lookup of clean cached entries.
+        q.doubt = true
+        assert (q.jattr_method_desc(m) ?? "") == "()I"
+        assert q.jt.mdesc_memo.get_view(m) is .None
+        assert (q.jattr_method_desc(fld) ?? "") == "I"
+        assert q.jt.mdesc_memo.get_view(fld) is .None
+        q.doubt = false
+
+        assert q.jattr_ty(cx, mut a, lit_id).is_b("int")
+        assert a.tys.get_view(lit_id) is .Some(_)
+        assert (q.jattr_method_desc(m) ?? "") == "()I"
+        assert (q.jattr_method_desc(fld) ?? "") == "I"
+        assert q.jt.mdesc_memo.get_view(m) is .Some(_)
+        assert q.jt.mdesc_memo.get_view(fld) is .Some(_)
+        q.doubt = true
+        assert (q.jattr_method_desc(m) ?? "") == "()I"
+        assert (q.jattr_method_desc(fld) ?? "") == "I"
+        q.doubt = false
+
+        // Open world with missing ctor param, return type, and field type never caches partial descriptors.
+        let wm = jrs_world(false, false)
+        jrs_put(mut wm, "/w/p/Miss.java", miss_code)
+        let fid_m = wm.x.find("/w/p/Miss.java") ?? { assert false; return }
+        let m_ctor = jrs_find_sym(wm, fid_m, "Miss", K_CTOR)
+        let m_ret = jrs_find_sym(wm, fid_m, "ret", K_METHOD)
+        let m_fld = jrs_find_sym(wm, fid_m, "fld", K_FIELD)
+        assert m_ctor.file != NONE && m_ret.file != NONE && m_fld.file != NONE
+        let qm = Q.new(wm)
+        assert qm.jattr_method_desc(m_ctor) is .None
+        assert qm.jattr_method_desc(m_ret) is .None
+        assert qm.jattr_method_desc(m_fld) is .None
+        assert qm.jt.mdesc_memo.len() == 0
+    }
+}
+
+test "java/repeat_safe_primitives_arrays_and_varargs_mdesc" {
+    let code = r#"package p;
+class Descs {
+    boolean flag;
+    int[][] grid;
+    void pv() { }
+    int pAll(boolean a, byte b, char c, short s, int i, long j, float f, double d) { return i; }
+    String[][] arr2(int[] a, String[][] b, Object[][][] c) { return b; }
+    void vaStr(String... xs) { }
+    void vaInt(int a, int... xs) { }
+    void vaArr(String[]... xs) { }
+    <T extends CharSequence> T vaGen(T... xs) { return xs[0]; }
+}
+"#
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/Descs.java", code)
+        let fid = w.x.find("/w/p/Descs.java") ?? { assert false; return }
+        let flag = jrs_find_sym(w, fid, "flag", K_FIELD)
+        let grid = jrs_find_sym(w, fid, "grid", K_FIELD)
+        let pv = jrs_find_sym(w, fid, "pv", K_METHOD)
+        let pall = jrs_find_sym(w, fid, "pAll", K_METHOD)
+        let arr2 = jrs_find_sym(w, fid, "arr2", K_METHOD)
+        let va_str = jrs_find_sym(w, fid, "vaStr", K_METHOD)
+        let va_int = jrs_find_sym(w, fid, "vaInt", K_METHOD)
+        let va_arr = jrs_find_sym(w, fid, "vaArr", K_METHOD)
+        let va_gen = jrs_find_sym(w, fid, "vaGen", K_METHOD)
+        let q = Q.new(w)
+
+        let checks: Vec<(Ref, str)> = [
+            (flag, "Z"),
+            (grid, "[[I"),
+            (pv, "()V"),
+            (pall, "(ZBCSIJFD)I"),
+            (arr2, "([I[[Ljava/lang/String;[[[Ljava/lang/Object;)[[Ljava/lang/String;"),
+            (va_str, "([Ljava/lang/String;)V"),
+            (va_int, "(I[I)V"),
+            (va_arr, "([[Ljava/lang/String;)V"),
+            (va_gen, "([Ljava/lang/CharSequence;)Ljava/lang/CharSequence;"),
+        ]
+        for idx in 0..checks.len() {
+            let r = checks[idx].0
+            let want = checks[idx].1
+            assert r.file != NONE
+            assert (q.jattr_method_desc(r) ?? "") == want
+            assert q.jt.mdesc_memo.get_view(r) is .Some(_)
+        }
+        // Reverse-order repeat verifies memo hits match with no cross-contamination.
+        let i = checks.len()
+        while i > 0 {
+            i -= 1
+            let r = checks[i].0
+            let want = checks[i].1
+            assert (q.jattr_method_desc(r) ?? "") == want
+        }
+    }
+}
+
+test "java/repeat_safe_generics_bounds_raw_and_nested_classes_mdesc" {
+    let code = r#"package p;
+class Box<E> {
+    E get() { return null; }
+}
+class Outer<A> {
+    class Inner<B> { }
+    Inner<String> mk(Inner<Integer> x) { return null; }
+    <T> T id(T x) { return x; }
+    <T extends Number> T num(T x) { return x; }
+    <T extends Number & Comparable<T>> T cmp(T x) { return x; }
+    Box raw(Box b) { return b; }
+    Box<String> param(Box<String> b) { return b; }
+    fn.Fun<fn.Sup<String>, fn.Sup<Integer>> compose(fn.Fun<String, Integer> f) { return null; }
+}
+"#
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/Outer.java", code)
+        let fid = w.x.find("/w/p/Outer.java") ?? { assert false; return }
+        let mk = jrs_find_sym(w, fid, "mk", K_METHOD)
+        let id = jrs_find_sym(w, fid, "id", K_METHOD)
+        let num = jrs_find_sym(w, fid, "num", K_METHOD)
+        let cmp = jrs_find_sym(w, fid, "cmp", K_METHOD)
+        let raw = jrs_find_sym(w, fid, "raw", K_METHOD)
+        let param = jrs_find_sym(w, fid, "param", K_METHOD)
+        let compose = jrs_find_sym(w, fid, "compose", K_METHOD)
+        let q = Q.new(w)
+
+        let checks: Vec<(Ref, str)> = [
+            (mk, "(Lp/Outer$$Inner;)Lp/Outer$$Inner;"),
+            (id, "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            (num, "(Ljava/lang/Number;)Ljava/lang/Number;"),
+            (cmp, "(Ljava/lang/Number;)Ljava/lang/Number;"),
+            (raw, "(Lp/Box;)Lp/Box;"),
+            (param, "(Lp/Box;)Lp/Box;"),
+            (compose, "(Lfn/Fun;)Lfn/Fun;"),
+        ]
+        for idx in 0..checks.len() {
+            let r = checks[idx].0
+            let want = checks[idx].1
+            assert r.file != NONE
+            assert (q.jattr_method_desc(r) ?? "") == want
+            assert q.jt.mdesc_memo.get_view(r) is .Some(_)
+        }
+        // Repeat in reverse order.
+        let i = checks.len()
+        while i > 0 {
+            i -= 1
+            let r = checks[i].0
+            let want = checks[i].1
+            assert (q.jattr_method_desc(r) ?? "") == want
+        }
+    }
+}
+
+test "java/repeat_safe_overloads_distinct_refs_no_cross_contamination" {
+    let code = r#"package p;
+class Over {
+    Over() { }
+    Over(int x) { }
+    Over(String s) { }
+    int pick() { return 0; }
+    int pick(int a) { return a; }
+    long pick(long a) { return a; }
+    String pick(String s) { return s; }
+    Object pick(int a, String... rest) { return rest; }
+    void callAll() {
+        int a = pick(1);
+        long b = pick(1L);
+        String c = pick("x");
+    }
+}
+"#
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/Over.java", code)
+        let fid = w.x.find("/w/p/Over.java") ?? { assert false; return }
+        let picks = jrs_find_syms(w, fid, "pick", K_METHOD)
+        let ctors = jrs_find_syms(w, fid, "Over", K_CTOR)
+        assert picks.len() == 5
+        assert ctors.len() == 3
+
+        let q = Q.new(w)
+        let descs: Vec<str> = []
+        for idx in 0..picks.len() {
+            let r = picks[idx]
+            let d = q.jattr_method_desc(r) ?? ""
+            assert d != ""
+            assert q.jt.mdesc_memo.get_view(r) is .Some(_)
+            descs.push(d)
+        }
+        assert descs.len() == 5
+        // Every expected overload descriptor appears exactly once across the 5 distinct Refs.
+        let expected: Vec<str> = [
+            "()I",
+            "(I)I",
+            "(J)J",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            "(I[Ljava/lang/String;)Ljava/lang/Object;",
+        ]
+        for ei in 0..expected.len() {
+            let count: u64 = 0
+            for di in 0..descs.len() { if descs[di] == expected[ei] { count += 1 } }
+            assert count == 1
+        }
+        // Reverse-order repeat preserves each Ref's own descriptor.
+        let i = picks.len()
+        while i > 0 {
+            i -= 1
+            assert (q.jattr_method_desc(picks[i]) ?? "") == descs[i]
+        }
+
+        let cdescs: Vec<str> = []
+        for idx in 0..ctors.len() {
+            let r = ctors[idx]
+            let d = q.jattr_method_desc(r) ?? ""
+            assert d != ""
+            assert q.jt.mdesc_memo.get_view(r) is .Some(_)
+            cdescs.push(d)
+        }
+        let cexp: Vec<str> = ["()V", "(I)V", "(Ljava/lang/String;)V"]
+        for ei in 0..cexp.len() {
+            let count: u64 = 0
+            for di in 0..cdescs.len() { if cdescs[di] == cexp[ei] { count += 1 } }
+            assert count == 1
+        }
+
+        let doc = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = doc.cx()
+        let c_int = jrs_find_node_k(cx, a, "pick(1)", J_CALL)
+        let c_long = jrs_find_node_k(cx, a, "pick(1L)", J_CALL)
+        let c_str = jrs_find_node_k(cx, a, "pick(\"x\")", J_CALL)
+        assert c_int != NONE && c_long != NONE && c_str != NONE
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, c_int)) == "I"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, c_long)) == "J"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, c_str)) == "Ljava/lang/String;"
+        // Reverse-order repeat.
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, c_str)) == "Ljava/lang/String;"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, c_long)) == "J"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, c_int)) == "I"
+    }
+}
+
+test "java/repeat_safe_nested_generics_and_diamond_jattr_ty" {
+    let code = r#"package p;
+class L<E> {
+    L(E e) { }
+}
+class Gen {
+    static <E> L<E> one(E e) { return null; }
+    static <X> void two(L<? extends X> a, X b) { }
+    static <A> A rs(Class<A> c) { return null; }
+    void calls(String s, Object o) {
+        two(one(s), o);
+        L<String> d = new L<>("hi");
+        rs(int[][].class).clone();
+        rs(String[].class);
+    }
+    fn.Sup<String> anon() {
+        return new fn.Sup<>() { public String get() { return ""; } };
+    }
+}
+"#
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/Gen.java", code)
+        let fid = w.x.find("/w/p/Gen.java") ?? { assert false; return }
+        let q = Q.new(w)
+        let doc = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = doc.cx()
+
+        let one_id = jrs_find_node_k(cx, a, "one(s)", J_CALL)
+        let dia_id = jrs_find_node_k(cx, a, "new L<>(\"hi\")", J_NEW)
+        let clone_id = jrs_find_node_k(cx, a, "rs(int[][].class).clone()", J_CALL)
+        let arr_id = jrs_find_node_k(cx, a, "rs(String[].class)", J_CALL)
+        let anon_new = jrs_find_node_k(cx, a, "new fn.Sup<>() { public String get() { return \"\"; } }", J_NEW)
+        assert one_id != NONE && dia_id != NONE && clone_id != NONE && arr_id != NONE && anon_new != NONE
+        let anon_super = a.c.tree.kid(a.c.tree.node(anon_new), 0)
+
+        // Nested generic call retains contextual inference across repeated `jattr_ty` queries.
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, one_id)) == "Lp/L;"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, one_id)) == "Lp/L;"
+        let call_one = q.jattr_call(cx, mut a, one_id)
+        assert call_one.actual.len() == 1
+        assert jrs_desc(mut q, call_one.actual[0]) == "Ljava/lang/String;"
+
+        // Diamond constructor, array class literals, and array `.clone()` remain stable across repeats.
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, dia_id)) == "Lp/L;"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, dia_id)) == "Lp/L;"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, clone_id)) == "[[I"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, clone_id)) == "[[I"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, arr_id)) == "[Ljava/lang/String;"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, arr_id)) == "[Ljava/lang/String;"
+
+        // Anonymous diamond inferred supertype remains intact on repeat queries.
+        let sup1 = q.jattr_ty(cx, mut a, anon_super)
+        let sup2 = q.jattr_ty(cx, mut a, anon_super)
+        assert jrs_desc(mut q, sup1) == "Lfn/Sup;"
+        assert jrs_desc(mut q, sup2) == "Lfn/Sup;"
+        assert sup1.args.len() == 1 && sup2.args.len() == 1
+        assert jrs_desc(mut q, sup1.args[0]) == "Ljava/lang/String;"
+        assert jrs_desc(mut q, sup2.args[0]) == "Ljava/lang/String;"
+    }
+}
+
+test "java/repeat_safe_lambdas_contextual_isolation" {
+    let code = r#"package p;
+class Lam {
+    interface P<X> { boolean test(X x); }
+    static class C<Y> { C(P<Y> p) { } }
+    static class S { boolean any(P<S> p) { return true; } }
+    static <E> E mr(C<? super E> c, E e) { return e; }
+    int useStr(fn.Fun<String, Integer> f) { return f.on("a"); }
+    String useInt(fn.Fun<Integer, String> f) { return f.on(1); }
+    void run(S v) {
+        useStr(x -> x.length());
+        useInt(x -> x.toString());
+        mr(new C<>(x -> x.any(y -> y == x)), v);
+    }
+}
+"#
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/Lam.java", code)
+        let fid = w.x.find("/w/p/Lam.java") ?? { assert false; return }
+        let q = Q.new(w)
+        let doc = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = doc.cx()
+
+        let call_len = jrs_find_node_k(cx, a, "x.length()", J_CALL)
+        let call_str = jrs_find_node_k(cx, a, "x.toString()", J_CALL)
+        let lam_s = jrs_find_node_k(cx, a, "x -> x.length()", J_LAMBDA)
+        let lam_i = jrs_find_node_k(cx, a, "x -> x.toString()", J_LAMBDA)
+        let lam_nested = jrs_find_node_k(cx, a, "y -> y == x", J_LAMBDA)
+        assert call_len != NONE && call_str != NONE && lam_s != NONE && lam_i != NONE && lam_nested != NONE
+
+        // Same lambda param name `x` under distinct targets must never bleed between lambdas.
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, call_len)) == "I"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, call_str)) == "Ljava/lang/String;"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, call_str)) == "Ljava/lang/String;"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, call_len)) == "I"
+
+        let sam_s = q.jattr_sam(cx, mut a, lam_s)
+        let sam_i = q.jattr_sam(cx, mut a, lam_i)
+        assert sam_s.ok && sam_i.ok
+        assert sam_s.params.len() == 1 && sam_i.params.len() == 1
+        assert jrs_desc(mut q, sam_s.params[0]) == "Ljava/lang/String;"
+        assert jrs_desc(mut q, sam_i.params[0]) == "Ljava/lang/Integer;"
+
+        let sam_n1 = q.jattr_sam(cx, mut a, lam_nested)
+        let sam_n2 = q.jattr_sam(cx, mut a, lam_nested)
+        assert sam_n1.ok && sam_n2.ok
+        assert jrs_desc(mut q, sam_n1.target) == "Lp/Lam$$P;"
+        assert jrs_desc(mut q, sam_n2.target) == "Lp/Lam$$P;"
+        assert q.lam_given.len() == 0
+    }
+}
+
+test "java/repeat_safe_raw_types_and_primitives_jattr_ty" {
+    let code = r#"package p;
+class RawBox<T> { T val; }
+class Prims {
+    void f(RawBox raw, RawBox<String> param) {
+        int i = 1;
+        long l = 1L;
+        float fl = 1.0f;
+        double db = 1.0;
+        char c = 'a';
+        boolean b = true;
+        String s = "ok";
+        int p = (42);
+        Object rv = raw.val;
+        String pv = param.val;
+    }
+}
+"#
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/Prims.java", code)
+        let fid = w.x.find("/w/p/Prims.java") ?? { assert false; return }
+        let q = Q.new(w)
+        let doc = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = doc.cx()
+
+        let id_i = jrs_find_node_k(cx, a, "1", J_LIT)
+        let id_l = jrs_find_node_k(cx, a, "1L", J_LIT)
+        let id_f = jrs_find_node_k(cx, a, "1.0f", J_LIT)
+        let id_d = jrs_find_node_k(cx, a, "1.0", J_LIT)
+        let id_c = jrs_find_node_k(cx, a, "'a'", J_LIT)
+        let id_b = jrs_find_node_k(cx, a, "true", J_LIT)
+        let id_s = jrs_find_node_k(cx, a, "\"ok\"", J_LIT)
+        let id_p = jrs_find_node_k(cx, a, "(42)", J_PAREN)
+        let id_raw = jrs_find_node_k(cx, a, "raw.val", J_FIELD)
+        let id_par = jrs_find_node_k(cx, a, "param.val", J_FIELD)
+
+        let checks: Vec<(u32, str)> = [
+            (id_i, "I"),
+            (id_l, "J"),
+            (id_f, "F"),
+            (id_d, "D"),
+            (id_c, "C"),
+            (id_b, "Z"),
+            (id_s, "Ljava/lang/String;"),
+            (id_p, "I"),
+            (id_raw, "Ljava/lang/Object;"),
+            (id_par, "Ljava/lang/String;"),
+        ]
+        for idx in 0..checks.len() {
+            let id = checks[idx].0
+            let want = checks[idx].1
+            assert id != NONE
+            assert jrs_desc(mut q, q.jattr_ty(cx, mut a, id)) == want
+            assert a.tys.get_view(id) is .Some(_)
+        }
+        // Reverse-order repeat confirms raw vs parameterized fields and primitives stay isolated.
+        let i = checks.len()
+        while i > 0 {
+            i -= 1
+            let id = checks[i].0
+            let want = checks[i].1
+            assert jrs_desc(mut q, q.jattr_ty(cx, mut a, id)) == want
+        }
+    }
+}
+
+test "java/repeat_safe_recursive_methods_and_self_referential_classes" {
+    let code = r#"package p;
+class Node<T extends Node<T>> {
+    T next;
+    T self(T t) { return t; }
+}
+class MutA<X extends MutB<X>> { X getB() { return null; } }
+class MutB<Y extends MutA<Y>> { Y getA() { return null; } }
+class Cyc<T extends T> { T bad(T x) { return x; } }
+class Cyc2<A extends B, B extends A> { A loop(B b) { return null; } }
+class Rec {
+    int fact(int n) { return n <= 1 ? 1 : n * fact(n - 1); }
+    Rec chain(Rec r) { return r == null ? this : chain(r.chain(null)); }
+}
+"#
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/Rec.java", code)
+        let fid = w.x.find("/w/p/Rec.java") ?? { assert false; return }
+        let next = jrs_find_sym(w, fid, "next", K_FIELD)
+        let self_m = jrs_find_sym(w, fid, "self", K_METHOD)
+        let get_b = jrs_find_sym(w, fid, "getB", K_METHOD)
+        let get_a = jrs_find_sym(w, fid, "getA", K_METHOD)
+        let fact = jrs_find_sym(w, fid, "fact", K_METHOD)
+        let chain = jrs_find_sym(w, fid, "chain", K_METHOD)
+        let bad = jrs_find_sym(w, fid, "bad", K_METHOD)
+        let loop_m = jrs_find_sym(w, fid, "loop", K_METHOD)
+        assert next.file != NONE && self_m.file != NONE && get_b.file != NONE && get_a.file != NONE && fact.file != NONE && chain.file != NONE
+        assert bad.file != NONE && loop_m.file != NONE
+
+        let q = Q.new(w)
+        // F-bounded and mutually recursive generic classes resolve and memoize cleanly.
+        assert (q.jattr_method_desc(next) ?? "") == "Lp/Node;"
+        assert (q.jattr_method_desc(self_m) ?? "") == "(Lp/Node;)Lp/Node;"
+        assert (q.jattr_method_desc(get_b) ?? "") == "()Lp/MutB;"
+        assert (q.jattr_method_desc(get_a) ?? "") == "()Lp/MutA;"
+        assert (q.jattr_method_desc(fact) ?? "") == "(I)I"
+        assert (q.jattr_method_desc(chain) ?? "") == "(Lp/Rec;)Lp/Rec;"
+        // Repeat checks match identically.
+        assert (q.jattr_method_desc(self_m) ?? "") == "(Lp/Node;)Lp/Node;"
+        assert (q.jattr_method_desc(get_b) ?? "") == "()Lp/MutB;"
+        assert (q.jattr_method_desc(get_a) ?? "") == "()Lp/MutA;"
+        assert (q.jattr_method_desc(chain) ?? "") == "(Lp/Rec;)Lp/Rec;"
+
+        // Cyclic type-variable bounds abort without leaking a stale partial entry into `mdesc_memo`.
+        assert q.jattr_method_desc(bad) is .None
+        assert q.jt.mdesc_memo.get_view(bad) is .None
+        assert q.jattr_method_desc(bad) is .None
+        assert q.jt.mdesc_memo.get_view(bad) is .None
+        assert q.jattr_method_desc(loop_m) is .None
+        assert q.jt.mdesc_memo.get_view(loop_m) is .None
+
+        // Recursive call expressions cache cleanly without leaving cycle state behind.
+        let doc = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = doc.cx()
+        let fact_call = jrs_find_node_k(cx, a, "fact(n - 1)", J_CALL)
+        let inner_chain = jrs_find_node_k(cx, a, "r.chain(null)", J_CALL)
+        let outer_chain = jrs_find_node_k(cx, a, "chain(r.chain(null))", J_CALL)
+        assert fact_call != NONE && inner_chain != NONE && outer_chain != NONE
+
+        // Active cycle markers prevent both reading poisoned entries and leaking partial memos.
+        a.tys.insert(fact_call, Ty.builtin("double"))
+        a.solving.push(fact_call)
+        assert q.jattr_ty(cx, mut a, fact_call).is_b("int")
+        let _ = try a.solving.pop()
+        a.asked.push(fact_call)
+        assert q.jattr_ty(cx, mut a, fact_call).is_b("int")
+        let _ = try a.asked.pop()
+        let _ = a.tys.remove(fact_call)
+
+        a.solving.push(fact_call)
+        assert q.jattr_ty(cx, mut a, fact_call).is_b("int")
+        assert a.tys.get_view(fact_call) is .None
+        let _ = try a.solving.pop()
+
+        assert q.jattr_ty(cx, mut a, fact_call).is_b("int")
+        assert a.tys.get_view(fact_call) is .Some(_)
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, inner_chain)) == "Lp/Rec;"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, outer_chain)) == "Lp/Rec;"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, outer_chain)) == "Lp/Rec;"
+        assert jrs_desc(mut q, q.jattr_ty(cx, mut a, inner_chain)) == "Lp/Rec;"
+    }
+}
+
+test "java/repeat_safe_distinct_node_ids_and_method_ids" {
+    let code = r#"package p;
+class Dup {
+    int a() { return 42; }
+    int b() { return 42; }
+    int c() { return id(42); }
+    int id(int x) { return x; }
+}
+"#
+    provide { Never } {
+        let w = jrs_world(true, true)
+        jrs_put(mut w, "/w/p/Dup.java", code)
+        let fid = w.x.find("/w/p/Dup.java") ?? { assert false; return }
+        let ma = jrs_find_sym(w, fid, "a", K_METHOD)
+        let mb = jrs_find_sym(w, fid, "b", K_METHOD)
+        assert ma.file == fid && mb.file == fid && ma.sym != mb.sym
+
+        let q = Q.new(w)
+        let doc = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = doc.cx()
+
+        // Three distinct `J_LIT` nodes with identical text `"42"` must not cross-contaminate in `a.tys`.
+        let lits = jrs_find_nodes_k(cx, a, "42", J_LIT)
+        assert lits.len() == 3
+        let id0 = lits[0]
+        let id1 = lits[1]
+        let id2 = lits[2]
+        assert id0 != id1 && id1 != id2 && id0 != id2
+
+        assert q.jattr_ty(cx, mut a, id0).is_b("int")
+        a.tys.insert(id0, Ty.builtin("double"))
+        assert q.jattr_ty(cx, mut a, id0).is_b("double")
+        assert q.jattr_ty(cx, mut a, id1).is_b("int")
+        assert q.jattr_ty(cx, mut a, id2).is_b("int")
+        let _ = a.tys.remove(id0)
+        assert q.jattr_ty(cx, mut a, id0).is_b("int")
+        assert q.jattr_ty(cx, mut a, id1).is_b("int")
+        assert q.jattr_ty(cx, mut a, id2).is_b("int")
+
+        // Distinct method `Ref`s with identical descriptors `()I` must not cross-contaminate in `mdesc_memo`.
+        assert (q.jattr_method_desc(ma) ?? "") == "()I"
+        assert (q.jattr_method_desc(mb) ?? "") == "()I"
+        q.jt.mdesc_memo.insert(ma, "()D")
+        assert (q.jattr_method_desc(ma) ?? "") == "()D"
+        assert (q.jattr_method_desc(mb) ?? "") == "()I"
+        let _ = q.jt.mdesc_memo.remove(ma)
+        assert (q.jattr_method_desc(ma) ?? "") == "()I"
+        assert (q.jattr_method_desc(mb) ?? "") == "()I"
+    }
+}

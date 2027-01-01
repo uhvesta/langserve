@@ -1,0 +1,1008 @@
+/// Pure cached unit tests for `java_anno.blood` (annotation resolution, `@Target`, `@Retention`,
+/// `@Repeatable`, defaults, constant expressions, element types, nested/type-use, cross-file and
+/// `ClassFacts` lookups) and `java_keep.blood` (contextual memoization, dependency tracking,
+/// invalidation, eviction, and `jk_free`/`jk_holds`).
+namespace langserve
+
+priv const JAKE_LANG: str = r#"package java.lang;
+public class Object { public Object() {} public String toString() { return ""; } public int hashCode() { return 0; } }
+public final class String implements java.io.Serializable, Comparable<String>, CharSequence { public int length() { return 0; } }
+public interface CharSequence { int length(); }
+public interface Comparable<T> { int compareTo(T o); }
+public interface Runnable { void run(); }
+public interface Cloneable { }
+public abstract class Number implements java.io.Serializable { }
+public final class Boolean implements java.io.Serializable, Comparable<Boolean> { }
+public final class Byte extends Number implements Comparable<Byte> { }
+public final class Short extends Number implements Comparable<Short> { }
+public final class Integer extends Number implements Comparable<Integer> { public static final int MAX_VALUE = 0x7fffffff; }
+public final class Character implements java.io.Serializable, Comparable<Character> { }
+public final class Long extends Number implements Comparable<Long> { }
+public final class Float extends Number implements Comparable<Float> { }
+public final class Double extends Number implements Comparable<Double> { }
+public final class Class<T> { }
+public class Enum<E extends Enum<E>> implements Comparable<E> { public final int ordinal() { return 0; } }
+public class Record { }
+public class Throwable { }
+public class RuntimeException extends Throwable { }
+"#
+
+priv const JAKE_IO: str = "package java.io; public interface Serializable { }"
+
+priv const JAKE_ANNO: str = r#"package java.lang.annotation;
+public interface Annotation { }
+public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+public enum ElementType {
+    TYPE, FIELD, METHOD, PARAMETER, CONSTRUCTOR, LOCAL_VARIABLE,
+    ANNOTATION_TYPE, PACKAGE, TYPE_PARAMETER, TYPE_USE, MODULE, RECORD_COMPONENT
+}
+@Retention(RetentionPolicy.RUNTIME) public @interface Retention { RetentionPolicy value(); }
+@Retention(RetentionPolicy.RUNTIME) public @interface Target { ElementType[] value(); }
+@Retention(RetentionPolicy.RUNTIME) public @interface Repeatable { Class<? extends Annotation> value(); }
+@Retention(RetentionPolicy.RUNTIME) public @interface Documented { }
+@Retention(RetentionPolicy.RUNTIME) public @interface Inherited { }
+"#
+
+priv fn jake_put(mut w: World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let parsed = parse_java_only(bytes.view_of(), false)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn jake_world() -> World {
+    let w = World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w.proj.jdk_ver = 25
+    jake_put(mut w, "/jdk/src/java/lang/Lang.java", JAKE_LANG)
+    jake_put(mut w, "/jdk/src/java/io/Io.java", JAKE_IO)
+    jake_put(mut w, "/jdk/src/java/lang/annotation/Anno.java", JAKE_ANNO)
+    w
+}
+
+priv fn jake_tag(tag: u8) -> str {
+    match tag {
+        'B' => "B"
+        'C' => "C"
+        'D' => "D"
+        'F' => "F"
+        'I' => "I"
+        'J' => "J"
+        'S' => "S"
+        'Z' => "Z"
+        's' => "s"
+        _ => "?"
+    }
+}
+
+priv fn jake_fmt_val(q: Q, v: JAnnoValue) -> str {
+    match v {
+        .Const(tag, c) => "${jake_tag(tag)}:$c"
+        .Enum(t, n) => "$t.$n"
+        .Class(d) => "class:${d.clone()}"
+        .Anno(x) => {
+            let o = "@${q.w.x.name(x.r)}(${if x.decl { "d" } else { "-" }}${if x.type_use { "t" } else { "-" }}"
+            for y in x.args { o.push(" ${y.1}=${jake_fmt_val(q, y.2)}") }
+            o.push(")")
+            o
+        }
+        .Array(xs) => {
+            let o = "["
+            for i in 0..xs.len() {
+                if i > 0 { o.push(",") }
+                o.push(jake_fmt_val(q, xs[i]))
+            }
+            o.push("]")
+            o
+        }
+    }
+}
+
+priv fn jake_fmt_annos(q: Q, v: Option<Vec<JAnno>>) -> str {
+    let xs = v ?? return "?"
+    let o = ""
+    for i in 0..xs.len() {
+        let x = xs[i]
+        if i > 0 { o.push("; ") }
+        o.push("${q.w.x.name(x.r)} ${x.keep}${if x.decl { " decl" } else { "" }}${if x.type_use { " type" } else { "" }}")
+        if x.box_.file != NONE {
+            o.push(" box=${q.w.x.name(x.box_)}/${x.box_keep}${if x.box_decl { "/d" } else { "" }}${if x.box_type_use { "/t" } else { "" }}")
+        }
+        for y in x.args { o.push(" ${y.1}=${jake_fmt_val(q, y.2)}") }
+    }
+    o
+}
+
+priv fn jake_tok_at(cx: Cx, pos: u32) -> u64 {
+    for i in 0..cx.toks.len { if cx.toks[i].at >= pos { return i } }
+    cx.toks.len
+}
+
+priv fn jake_span(code: str, cx: Cx, a_mark: str, b_mark: str) -> (u64, u64) {
+    let pa = (std.text.find_from(code, a_mark, 0) ?? 0) + a_mark.len()
+    let pb = (std.text.find_from(code, b_mark, pa) ?? pa) + b_mark.len()
+    (jake_tok_at(cx, pa.to_u32()), jake_tok_at(cx, pb.to_u32()))
+}
+
+priv fn jake_find_node(cx: Cx, a: JAttr, text: str) -> Option<u32> {
+    let i = a.c.tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        let n = a.c.tree.nodes[i]
+        if n.b > n.a && std.text.from_utf8_lossy(cx.src[cx.toks[n.a.to_u64()].at.to_u64()..cx.toks[n.b.to_u64() - 1].end.to_u64()]) == text {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn jake_annos_marks(code: str, a_mark: str, b_mark: str, on: u16) -> str { provide { Never } {
+    let w = jake_world()
+    jake_put(mut w, "/w/T.java", code)
+    let q = Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return "no file"
+    let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+    let a = JAttr.open(fid, std.bytes.of_str(code))
+    let cx = d.cx()
+    let (ta, tb) = jake_span(code, cx, a_mark, b_mark)
+    jake_fmt_annos(q, q.jattr_annos(cx, mut a, ta, tb, on))
+} }
+
+priv fn jake_annos_multi(files: [(str, str)], main_path: str, a_mark: str, b_mark: str, on: u16) -> str { provide { Never } {
+    let w = jake_world()
+    let code = ""
+    for f in files {
+        jake_put(mut w, f.0, f.1)
+        if f.0 == main_path { code = f.1.clone() }
+    }
+    let q = Q.new(w)
+    let fid = q.w.x.find(main_path) ?? return "no file"
+    let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+    let a = JAttr.open(fid, std.bytes.of_str(code))
+    let cx = d.cx()
+    let (ta, tb) = jake_span(code, cx, a_mark, b_mark)
+    jake_fmt_annos(q, q.jattr_annos(cx, mut a, ta, tb, on))
+} }
+
+priv fn jake_default_of(code: str, text: str) -> str { provide { Never } {
+    let w = jake_world()
+    jake_put(mut w, "/w/T.java", code)
+    let q = Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return "no file"
+    let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+    let a = JAttr.open(fid, std.bytes.of_str(code))
+    let cx = d.cx()
+    let id = jake_find_node(cx, a, text) ?? return "no node"
+    let v = q.jattr_default(cx, mut a, id) ?? return "?"
+    if v is .Some(x) { jake_fmt_val(q, x) } else { "none" }
+} }
+
+priv fn jake_keeps_marks(code: str, a_mark: str, b_mark: str) -> str { provide { Never } {
+    let w = jake_world()
+    jake_put(mut w, "/w/T.java", code)
+    let q = Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return "no file"
+    let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+    let a = JAttr.open(fid, std.bytes.of_str(code))
+    let cx = d.cx()
+    let (ta, tb) = jake_span(code, cx, a_mark, b_mark)
+    match q.jattr_keeps_anno(cx, mut a, ta, tb) {
+        .Some(true) => "true"
+        .Some(false) => "false"
+        .None => "?"
+    }
+} }
+
+priv fn jake_sym_at(w: World, fid: u32, name: str) -> Option<u32> {
+    let f = w.x.files[fid.to_u64()].file
+    for i in 0..f.syms.len() {
+        if f.sym_name(i.to_u32()) == name { return .Some(f.syms[i].at) }
+    }
+    .None
+}
+
+priv fn jake_annos_facts(code: str, anno_keep: u8, anno_targets: u16, box_name: str, box_keep: u8, box_targets: u16, on: u16) -> str { provide { Never } {
+    let w = jake_world()
+    jake_put(mut w, "/w/lib/FactAnno.java", "package lib; public @interface FactAnno { }")
+    jake_put(mut w, "/w/lib/Outer.java", "package lib; public class Outer { public @interface Inner { FactAnno[] value(); } }")
+    jake_put(mut w, "/w/T.java", code)
+    let afid = w.x.find("/w/lib/FactAnno.java") ?? return "no anno file"
+    let aat = jake_sym_at(w, afid, "FactAnno") ?? return "no anno sym"
+    let acf = ClassFacts.new()
+    acf.facts.push(ClassFact { at: aat, flags: 0 })
+    acf.annos.push((0, AnnoSays { keep: anno_keep, targets: anno_targets, box_: box_name.clone() }))
+    acf.join(w.x.files[afid.to_u64()].file)
+    w.class_facts.insert(afid, acf)
+    let bfid = w.x.find("/w/lib/Outer.java") ?? return "no outer file"
+    let bat = jake_sym_at(w, bfid, "Inner") ?? return "no inner sym"
+    let bcf = ClassFacts.new()
+    bcf.facts.push(ClassFact { at: bat, flags: 0 })
+    bcf.annos.push((0, AnnoSays { keep: box_keep, targets: box_targets, box_: "" }))
+    bcf.join(w.x.files[bfid.to_u64()].file)
+    w.class_facts.insert(bfid, bcf)
+    let q = Q.new(w)
+    let fid = q.w.x.find("/w/T.java") ?? return "no file"
+    let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+    let a = JAttr.open(fid, std.bytes.of_str(code))
+    let cx = d.cx()
+    let (ta, tb) = jake_span(code, cx, "/*a*/", "/*b*/")
+    jake_fmt_annos(q, q.jattr_annos(cx, mut a, ta, tb, on))
+} }
+
+priv fn jake_doc(fid: u32) -> Doc { Doc.open(fid, .Java, std.bytes.of_str("class T { int f = 1 + 2; }")) }
+
+priv fn jake_nodoc_cx(d: Doc) -> Cx from { d } {
+    Cx { src: d.src.view_of(), toks: d.toks.view_of(), locals: d.f.locals.view_of(), order: d.order.view_of(), file: d.file, lang: d.lang, owner: NONE, env: Env {}, doc: false, go: .None }
+}
+
+priv fn jake_ty_str(t: Option<Ty>) -> str {
+    if t is .Some(x) {
+        if x.k == TY_BUILTIN { "b:${x.name}" } else { "k:${x.k}:${x.r.file}:${x.r.sym}" }
+    } else {
+        "none"
+    }
+}
+
+priv fn jake_hit_str(h: Option<Hit>) -> str {
+    if h is .Some(x) { "h:${x.def}:${x.path}" } else { "none" }
+}
+
+priv fn jake_binds_str(b: Option<Vec<Ty>>) -> str {
+    if b is .Some(xs) {
+        let o = ""
+        for i in 0..xs.len() {
+            if i > 0 { o.push(",") }
+            o.push(xs[i].name)
+        }
+        o
+    } else {
+        "none"
+    }
+}
+
+// =========================================================================
+// `java_anno.blood` edge tests
+// =========================================================================
+
+test "java/anno_edge_retention_policies" {
+    let hdr = "import java.lang.annotation.*; @interface Def { int value(); } @Retention(RetentionPolicy.SOURCE) @interface Src { int value(); } @Retention(RetentionPolicy.CLASS) @interface Cls { int value(); } @Retention(RetentionPolicy.RUNTIME) @interface Rt { int value(); } @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) @interface QRt { int value(); } @Retention(RetentionPolicy.BOGUS) @interface Bad { }"
+    assert jake_annos_marks("$hdr class T { /*a*/@Def(1)/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "Def 1 decl value=I:${JConst.Int(1)}"
+    // SOURCE-retained annotations keep empty args list.
+    assert jake_annos_marks("$hdr class T { /*a*/@Src(1)/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "Src 0 decl"
+    assert jake_annos_marks("$hdr class T { /*a*/@Cls(2)/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "Cls 1 decl value=I:${JConst.Int(2)}"
+    assert jake_annos_marks("$hdr class T { /*a*/@Rt(3)/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "Rt 2 decl value=I:${JConst.Int(3)}"
+    assert jake_annos_marks("$hdr class T { /*a*/@QRt(4)/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "QRt 2 decl value=I:${JConst.Int(4)}"
+    assert jake_annos_marks("$hdr class T { /*a*/@Bad/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "?"
+}
+
+test "java/anno_edge_target_applicability" {
+    let hdr = "import java.lang.annotation.*; @interface Any { } @Target({}) @interface NoneT { } @Target(ElementType.FIELD) @interface Fld { } @Target(ElementType.TYPE) @interface Typ { } @Target(ElementType.METHOD) @interface Mtd { } @Target(ElementType.TYPE_USE) @interface TU { } @Target({ElementType.FIELD, ElementType.TYPE_USE}) @interface FTU { } @Target(ElementType.BOGUS) @interface BadT { }"
+    assert jake_annos_marks("$hdr class T { /*a*/@Any/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "Any 1 decl"
+    assert jake_annos_marks("$hdr class T { /*a*/@Any/*b*/ int f; }", "/*a*/", "/*b*/", AT_RECORD_COMPONENT) == "Any 1 decl"
+    assert jake_annos_marks("$hdr class T { /*a*/@NoneT/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "NoneT 1"
+    // FIELD applies to enum constants; TYPE applies to annotation types.
+    assert jake_annos_marks("$hdr enum E { /*a*/@Fld/*b*/ ONE }", "/*a*/", "/*b*/", AT_ENUM_CONSTANT) == "Fld 1 decl"
+    assert jake_annos_marks("$hdr /*a*/@Typ/*b*/ @interface Sub { }", "/*a*/", "/*b*/", AT_ANNOTATION_TYPE) == "Typ 1 decl"
+    assert jake_annos_marks("$hdr class T { /*a*/@Mtd/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "Mtd 1"
+    assert jake_annos_marks("$hdr class T { /*a*/@Mtd/*b*/ T() { } }", "/*a*/", "/*b*/", AT_CONSTRUCTOR) == "Mtd 1"
+    // TYPE_USE counts as decl on TYPE, ANNOTATION_TYPE, TYPE_PARAMETER, and ENUM_CONSTANT.
+    assert jake_annos_marks("$hdr /*a*/@TU/*b*/ class T { }", "/*a*/", "/*b*/", AT_TYPE) == "TU 1 decl"
+    assert jake_annos_marks("$hdr /*a*/@TU/*b*/ @interface Sub { }", "/*a*/", "/*b*/", AT_ANNOTATION_TYPE) == "TU 1 decl"
+    assert jake_annos_marks("$hdr class T</*a*/@TU/*b*/ X> { }", "/*a*/", "/*b*/", AT_TYPE_PARAMETER) == "TU 1 decl"
+    assert jake_annos_marks("$hdr enum E { /*a*/@TU/*b*/ ONE }", "/*a*/", "/*b*/", AT_ENUM_CONSTANT) == "TU 1 decl"
+    // FIELD + TYPE_USE sets both decl and type_use on a typed field.
+    assert jake_annos_marks("$hdr class T { /*a*/@FTU/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "FTU 1 decl type"
+    assert jake_annos_marks("$hdr class T { /*a*/@BadT/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "?"
+    // Direct JAnnoKind.on checks across target flags.
+    let k_any = JAnnoKind { any: true }
+    let k_none = JAnnoKind { any: false, targets: 0 }
+    let k_fld = JAnnoKind { any: false, targets: AT_FIELD }
+    let k_typ = JAnnoKind { any: false, targets: AT_TYPE }
+    let k_ann = JAnnoKind { any: false, targets: AT_ANNOTATION_TYPE }
+    let k_tu = JAnnoKind { any: false, targets: AT_TYPE_USE }
+    assert k_any.on(AT_PACKAGE)
+    assert !k_none.on(AT_TYPE)
+    assert k_fld.on(AT_ENUM_CONSTANT)
+    assert k_typ.on(AT_ANNOTATION_TYPE)
+    assert !k_ann.on(AT_TYPE)
+    assert k_tu.on(AT_TYPE_PARAMETER)
+    assert !k_tu.on(AT_FIELD)
+}
+
+test "java/anno_edge_type_use_positions" {
+    let hdr = "import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @interface TU { } @interface Other { }"
+    assert jake_annos_marks("$hdr class T { /*a*/@TU/*b*/ void m() { } }", "/*a*/", "/*b*/", AT_METHOD) == "TU 1"
+    assert jake_annos_marks("$hdr class T { /*a*/@TU/*b*/ <X> void m() { } }", "/*a*/", "/*b*/", AT_METHOD) == "TU 1"
+    assert jake_annos_marks("$hdr class T { /*a*/@TU/*b*/ <X> X m() { return null; } }", "/*a*/", "/*b*/", AT_METHOD) == "TU 1 type"
+    // `tb` points to `@Other`: `ja_takes_type_anno` skips `@Other` to see `int`.
+    assert jake_annos_marks("$hdr class T { /*a*/@TU/*b*/ @Other int m() { return 0; } }", "/*a*/", "/*b*/", AT_METHOD) == "TU 1 type"
+    assert jake_annos_marks("$hdr class T { void m() { /*a*/@TU/*b*/ var x = 1; } }", "/*a*/", "/*b*/", AT_LOCAL_VARIABLE) == "TU 1"
+    assert jake_annos_marks("$hdr class T { void m() { /*a*/@TU/*b*/ int x = 1; } }", "/*a*/", "/*b*/", AT_LOCAL_VARIABLE) == "TU 1 type"
+    assert jake_annos_marks("$hdr class T { /*a*/@TU/*b*/ T() { } }", "/*a*/", "/*b*/", AT_CONSTRUCTOR) == "TU 1 type"
+    assert jake_annos_marks("$hdr class T { void m(/*a*/@TU/*b*/ int p) { } }", "/*a*/", "/*b*/", AT_PARAMETER) == "TU 1 type"
+    assert jake_annos_marks("$hdr record R(/*a*/@TU/*b*/ int x) { }", "/*a*/", "/*b*/", AT_RECORD_COMPONENT) == "TU 1 type"
+    // Missing type token after `tb` yields None.
+    assert jake_annos_marks("$hdr class T { /*a*/@TU/*b*/", "/*a*/", "/*b*/", AT_FIELD) == "?"
+}
+
+test "java/anno_edge_repeatable" {
+    let hdr = "import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Repeatable(As.class) @interface A { int value() default 0; } @Retention(RetentionPolicy.RUNTIME) @interface As { A[] value(); } @Repeatable(value = Bs.class) @Target({ElementType.FIELD, ElementType.TYPE_USE}) @interface B { } @Target(ElementType.TYPE_USE) @interface Bs { B[] value(); } @java.lang.annotation.Repeatable(Cs.class) @Target(ElementType.FIELD) @interface C { } @Target(ElementType.METHOD) @interface Cs { C[] value(); } @interface Plain { } @Repeatable(int.class) @interface BadRep { }"
+    assert jake_annos_marks("$hdr class T { /*a*/@A(1) @A(2)/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "A 1 decl box=As/2/d value=I:${JConst.Int(1)}; A 1 decl box=As/2/d value=I:${JConst.Int(2)}"
+    assert jake_annos_marks("$hdr class T { /*a*/@B/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "B 1 decl type box=Bs/1/t"
+    assert jake_annos_marks("$hdr class T { /*a*/@B/*b*/ void m() { } }", "/*a*/", "/*b*/", AT_METHOD) == "B 1 box=Bs/1"
+    assert jake_annos_marks("$hdr class T { /*a*/@C/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "C 1 decl box=Cs/1"
+    assert jake_annos_marks("$hdr class T { /*a*/@Plain @Plain/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "Plain 1 decl; Plain 1 decl"
+    assert jake_annos_marks("$hdr class T { /*a*/@BadRep/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "?"
+}
+
+test "java/anno_edge_all_element_tags_and_consts" {
+    let decl = "@interface All { byte b(); short s(); char c(); int i(); long l(); float f(); double d(); boolean z(); String t(); } @interface Sh { String value(); } @interface Ord { int z() default 0; int a() default 0; }"
+    let use_ = "class T { static final int K = 1 << 4; int dyn = 1; /*a*/@All(b = 'A', s = (short) 42, c = 66, i = (1 + 2) * 3, l = K + 1, f = 1.5f, d = 2.5, z = true ? false : true, t = \"a\" + 'b' + 1 + false)/*b*/ int x; }"
+    let got = jake_annos_marks("$decl $use_", "/*a*/", "/*b*/", AT_FIELD)
+    let want = "All 1 decl b=B:${JConst.Byte(65)} s=S:${JConst.Short(42)} c=C:${JConst.Char(66)} i=I:${JConst.Int(9)} l=J:${JConst.Long(17)} f=F:${JConst.Float(1.5f64.to_f32().to_bits())} d=D:${JConst.Double(2.5f64.to_bits())} z=Z:${JConst.Bool(false)} t=s:${JConst.Str("ab1false")}"
+    assert got == want
+    // Shorthand single element, order preservation, empty parens.
+    assert jake_annos_marks("$decl class T { /*a*/@Sh(\"ok\")/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "Sh 1 decl value=s:${JConst.Str("ok")}"
+    assert jake_annos_marks("$decl class T { /*a*/@Ord(z = 1, a = 2)/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "Ord 1 decl z=I:${JConst.Int(1)} a=I:${JConst.Int(2)}"
+    assert jake_annos_marks("$decl class T { /*a*/@Ord()/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "Ord 1 decl"
+    // Non-constant values and unknown element names return None.
+    assert jake_annos_marks("$decl class T { int dyn = 1; /*a*/@Ord(z = dyn)/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "?"
+    assert jake_annos_marks("$decl class T { /*a*/@Sh(null)/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "?"
+    assert jake_annos_marks("$decl class T { static int g() { return 1; } /*a*/@Ord(z = g())/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "?"
+    assert jake_annos_marks("$decl class T { /*a*/@Ord(missing = 1)/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "?"
+}
+
+test "java/anno_edge_enum_class_nested_array" {
+    let decl = "enum Mode { SLOW, FAST } @interface Inner { int v(); } @interface Other { } @interface Rich { Mode m(); Class<?> c1(); Class<?> c2(); Class<?> c3(); Class<?> c4(); Class<?> c5(); Inner in(); int[] empty(); int[] trail(); int[] single(); Inner[] ins(); Class<?>[] cs(); }"
+    let use_ = "class T { /*a*/@Rich(m = Mode.FAST, c1 = void.class, c2 = int.class, c3 = String.class, c4 = int[].class, c5 = String[][].class, in = @Inner(v = 7), empty = {}, trail = {1, 2,}, single = 9, ins = {@Inner(v = 1), @Inner(v = 2)}, cs = {void.class, String.class})/*b*/ int f; }"
+    let got = jake_annos_marks("$decl $use_", "/*a*/", "/*b*/", AT_FIELD)
+    let want = "Rich 1 decl m=LMode;.FAST c1=class:V c2=class:I c3=class:Ljava/lang/String; c4=class:[I c5=class:[[Ljava/lang/String; in=@Inner(-- v=I:${JConst.Int(7)}) empty=[] trail=[I:${JConst.Int(1)},I:${JConst.Int(2)}] single=[I:${JConst.Int(9)}] ins=[@Inner(-- v=I:${JConst.Int(1)}),@Inner(-- v=I:${JConst.Int(2)})] cs=[class:V,class:Ljava/lang/String;]"
+    assert got == want
+    // Mismatched nested annotation type returns None.
+    assert jake_annos_marks("$decl @interface Wrap { Inner in(); } class T { /*a*/@Wrap(in = @Other())/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "?"
+    // Nesting depth > 20 guard returns None.
+    let deep = "0"
+    for _ in 0..22 { deep = "@N($deep)" }
+    assert jake_annos_marks("@interface N { N value(); } class T { /*a*/$deep/*b*/ int f; }", "/*a*/", "/*b*/", AT_FIELD) == "?"
+}
+
+test "java/anno_edge_defaults" {
+    let code = "enum Mode { A, B } @interface S { String value(); } @interface Inner { int x(); } @interface D { int plain(); int expr() default 1 + 2; String str() default \"a\" + 'b'; boolean z() default true; float f() default 1.5f; double d() default 2.5; short sh() default 3; char ch() default 'z'; long l() default 9L; byte b() default 'a'; Mode m() default Mode.B; Class<?> cv() default void.class; Class<?> ca() default String[].class; int[] empty() default {}; int[] trail() default {1, 2,}; int[] single() default 5; Inner in() default @Inner(x = 4); @S(\"default\") int marked() default 42; @S(\"default\") int markedNone(); }"
+    assert jake_default_of(code, "int plain();") == "none"
+    assert jake_default_of(code, "int expr() default 1 + 2;") == "I:${JConst.Int(3)}"
+    assert jake_default_of(code, "String str() default \"a\" + 'b';") == "s:${JConst.Str("ab")}"
+    assert jake_default_of(code, "boolean z() default true;") == "Z:${JConst.Bool(true)}"
+    assert jake_default_of(code, "float f() default 1.5f;") == "F:${JConst.Float(1.5f64.to_f32().to_bits())}"
+    assert jake_default_of(code, "double d() default 2.5;") == "D:${JConst.Double(2.5f64.to_bits())}"
+    assert jake_default_of(code, "short sh() default 3;") == "S:${JConst.Short(3)}"
+    assert jake_default_of(code, "char ch() default 'z';") == "C:${JConst.Char(122)}"
+    assert jake_default_of(code, "long l() default 9L;") == "J:${JConst.Long(9)}"
+    assert jake_default_of(code, "byte b() default 'a';") == "B:${JConst.Byte(97)}"
+    assert jake_default_of(code, "Mode m() default Mode.B;") == "LMode;.B"
+    assert jake_default_of(code, "Class<?> cv() default void.class;") == "class:V"
+    assert jake_default_of(code, "Class<?> ca() default String[].class;") == "class:[Ljava/lang/String;"
+    assert jake_default_of(code, "int[] empty() default {};") == "[]"
+    assert jake_default_of(code, "int[] trail() default {1, 2,};") == "[I:${JConst.Int(1)},I:${JConst.Int(2)}]"
+    assert jake_default_of(code, "int[] single() default 5;") == "[I:${JConst.Int(5)}]"
+    assert jake_default_of(code, "Inner in() default @Inner(x = 4);") == "@Inner(-- x=I:${JConst.Int(4)})"
+    // `@S("default")` before actual `default` keyword is skipped cleanly.
+    assert jake_default_of(code, "@S(\"default\") int marked() default 42;") == "I:${JConst.Int(42)}"
+    assert jake_default_of(code, "@S(\"default\") int markedNone();") == "none"
+    // Non-method nodes yield `.Some(.None)`.
+    assert jake_default_of("class T { int f = 1; }", "int f = 1;") == "none"
+}
+
+test "java/anno_edge_keeps_anno" {
+    let hdr = "import java.lang.annotation.*; @Retention(RetentionPolicy.SOURCE) @interface Src { Cls value() default @Cls; } @Retention(RetentionPolicy.CLASS) @interface Cls { } @Retention(RetentionPolicy.RUNTIME) @interface Rt { }"
+    assert jake_keeps_marks("$hdr class T { /*a*//*b*/ int f; }", "/*a*/", "/*b*/") == "false"
+    assert jake_keeps_marks("$hdr class T { /*a*/@Src/*b*/ int f; }", "/*a*/", "/*b*/") == "false"
+    // `@Cls` nested inside `@Src(...)` is skipped because `past_ann` advances past `@Src(...)`.
+    assert jake_keeps_marks("$hdr class T { /*a*/@Src(@Cls)/*b*/ int f; }", "/*a*/", "/*b*/") == "false"
+    assert jake_keeps_marks("$hdr class T { /*a*/@Src @Cls/*b*/ int f; }", "/*a*/", "/*b*/") == "true"
+    assert jake_keeps_marks("$hdr class T { /*a*/@Rt/*b*/ int f; }", "/*a*/", "/*b*/") == "true"
+    assert jake_keeps_marks("$hdr class T { /*a*/@Missing/*b*/ int f; }", "/*a*/", "/*b*/") == "?"
+    assert jake_keeps_marks("$hdr /*a*/@interface A { }/*b*/", "/*a*/", "/*b*/") == "false"
+}
+
+test "java/anno_edge_cross_file_and_class_facts" {
+    // Cross-file `@interface` exercises `ja_other` state save/restore and `q.jt.annos` caching.
+    let files = [
+        ("/w/other/Ext.java", "package other; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.FIELD) public @interface Ext { int value(); }"),
+        ("/w/T.java", "import other.Ext; class T { /*a*/@Ext(7)/*b*/ int f; }"),
+    ]
+    assert jake_annos_multi(files, "/w/T.java", "/*a*/", "/*b*/", AT_FIELD) == "Ext 2 decl value=I:${JConst.Int(7)}"
+    // ClassFacts path: AT_NONE_SAID means any target.
+    assert jake_annos_facts("import lib.FactAnno; class T { /*a*/@FactAnno/*b*/ int f; }", JK_RUNTIME, AT_NONE_SAID, "", JK_CLASS, AT_NONE_SAID, AT_FIELD) == "FactAnno 2 decl"
+    // ClassFacts path: `$$` in binary name maps to `.` for nested container class.
+    assert jake_annos_facts("import lib.FactAnno; class T { /*a*/@FactAnno/*b*/ int m() { return 0; } }", JK_CLASS, AT_METHOD | AT_TYPE_USE, "lib/Outer$$Inner", JK_RUNTIME, AT_METHOD, AT_METHOD) == "FactAnno 1 decl type box=Inner/2/d"
+    assert jake_annos_facts("import lib.FactAnno; class T { /*a*/@FactAnno/*b*/ int f; }", JK_CLASS, AT_METHOD | AT_TYPE_USE, "", JK_CLASS, AT_NONE_SAID, AT_FIELD) == "FactAnno 1 type"
+    // ClassFacts path: missing container class returns None.
+    assert jake_annos_facts("import lib.FactAnno; class T { /*a*/@FactAnno/*b*/ int f; }", JK_CLASS, AT_FIELD, "lib/NoSuchBox", JK_CLASS, AT_FIELD, AT_FIELD) == "?"
+}
+
+test "java/anno_edge_direct_validation" {
+    assert java_direct_case([
+        ("Main.java", r#"import java.lang.annotation.*;
+@interface Inner { int x(); }
+@interface Outer { Inner in(); }
+
+@Target(ElementType.ANNOTATION_TYPE)
+@interface AnnTypeCtr { AnnTypeRep[] value(); }
+@Target(ElementType.TYPE)
+@Repeatable(AnnTypeCtr.class)
+@interface AnnTypeRep {}
+
+@Target(ElementType.TYPE_USE)
+@interface TuCtr { TuRep[] value(); }
+@Target(ElementType.METHOD)
+@Repeatable(TuCtr.class) // ERROR containing annotation interface (TuCtr) is applicable to more targets
+@interface TuRep {}
+
+@Repeatable(String.class) // ERROR containing annotation interface is not an annotation interface
+@interface NonAnnCtr {}
+
+@interface ValCtr { ValRep[] value(); }
+@Repeatable(value = ValCtr.class)
+@interface ValRep {}
+
+class Main {
+    @Outer(in = @Inner(x = 1, x = 2)) // ERROR duplicate element 'x'
+    int dupNested;
+
+    @ValRep @ValRep
+    int okExplicitRepeatable;
+}
+"#),
+    ]) == ""
+}
+
+// =========================================================================
+// `java_keep.blood` pure caching / invalidation edge tests
+// =========================================================================
+
+test "java/keep_edge_small_key_filter" {
+    let w = World.new()
+    let q = Q.new(w)
+    let d = jake_doc(1)
+    let cx = d.cx()
+    let fr = q.jk_begin(cx)
+    // JW_EXPR / JW_RANGE with length < 3 are skipped.
+    q.jk_put_ty(cx, fr, JW_EXPR, 10, 10, Ty.builtin("int"))
+    q.jk_put_ty(cx, fr, JW_EXPR, 10, 11, Ty.builtin("int"))
+    q.jk_put_ty(cx, fr, JW_EXPR, 10, 12, Ty.builtin("int"))
+    q.jk_put_ty(cx, fr, JW_RANGE, 10, 12, Ty.builtin("int"))
+    q.jk_put_own(cx, fr, JW_EXPR, 20, 22, Ty.builtin("long"))
+    assert q.jk.ty_c.len() == 0
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 10, 12)) == "none"
+    assert jake_ty_str(q.jk_ty(cx, JW_RANGE, 10, 12)) == "none"
+    // Length == 3, JW_LOCAL, and JW_TARGET are kept.
+    q.jk_put_ty(cx, fr, JW_EXPR, 10, 13, Ty.builtin("int"))
+    q.jk_put_ty(cx, fr, JW_RANGE, 10, 13, Ty.builtin("byte"))
+    q.jk_put_own(cx, fr, JW_EXPR, 20, 23, Ty.builtin("long"))
+    q.jk_put_ty(cx, fr, JW_LOCAL, 5, 0, Ty.builtin("boolean"))
+    q.jk_put_ty(cx, fr, JW_TARGET, 7, 0, Ty.builtin("short"))
+    assert q.jk.ty_c.len() == 5
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 10, 13)) == "b:int"
+    assert jake_ty_str(q.jk_ty(cx, JW_RANGE, 10, 13)) == "b:byte"
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 20, 23)) == "b:long"
+    assert jake_ty_str(q.jk_ty(cx, JW_LOCAL, 5, 0)) == "b:boolean"
+    assert jake_ty_str(q.jk_ty(cx, JW_TARGET, 7, 0)) == "b:short"
+}
+
+test "java/keep_edge_begin_end_guards" {
+    let w = World.new()
+    let q = Q.new(w)
+    let d = jake_doc(1)
+    let cx = d.cx()
+    let nd = jake_nodoc_cx(d)
+    // `!cx.doc` blocks caching and lookup.
+    let f1 = q.jk_begin(nd)
+    q.jk_put_ty(nd, f1, JW_EXPR, 1, 5, Ty.builtin("int"))
+    assert q.jk_free(f1) == 0
+    q.jk_end(f1)
+    assert q.jk.ty_c.len() == 0
+    // `q.going != 0` blocks caching.
+    q.going = 1
+    let f2 = q.jk_begin(cx)
+    q.jk_put_ty(cx, f2, JW_EXPR, 1, 5, Ty.builtin("int"))
+    assert q.jk_free(f2) == 0
+    q.jk_end(f2)
+    q.going = 0
+    assert q.jk.ty_c.len() == 0
+    // `q.argc != NONE` blocks caching and lookup.
+    q.argc = 1
+    let f3 = q.jk_begin(cx)
+    q.jk_put_ty(cx, f3, JW_EXPR, 1, 5, Ty.builtin("int"))
+    assert q.jk_free(f3) == 0
+    q.jk_end(f3)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "none"
+    q.argc = NONE
+    // Changing `q.argc` mid-frame skips `JW_TARGET` in `jk_put_own`.
+    let f4 = q.jk_begin(cx)
+    q.argc = 2
+    q.jk_put_own(cx, f4, JW_TARGET, 9, 0, Ty.builtin("int"))
+    q.argc = NONE
+    q.jk_end(f4)
+    assert q.jk.ty_c.len() == 0
+    // `NONE` lambda binding (`!lam_plain`) blocks caching, lookup, and `jk_holds`.
+    q.lam_given.push((NONE, Ty.builtin("int")))
+    let f5 = q.jk_begin(cx)
+    q.jk_put_ty(cx, f5, JW_EXPR, 1, 5, Ty.builtin("int"))
+    assert q.jk_free(f5) == 0
+    assert !q.jk_holds(65535)
+    q.jk_end(f5)
+    let _ = q.lam_given.pop()
+    assert q.jk.ty_c.len() == 0
+    // `missed` change and `fuel == 0` block caching.
+    let f6 = q.jk_begin(cx)
+    q.missed += 1
+    q.jk_put_ty(cx, f6, JW_EXPR, 1, 5, Ty.builtin("int"))
+    assert q.jk_free(f6) == 0
+    q.jk_end(f6)
+    let f7 = q.jk_begin(cx)
+    let was_fuel = q.fuel
+    q.fuel = 0
+    q.jk_put_ty(cx, f7, JW_EXPR, 1, 5, Ty.builtin("int"))
+    assert q.jk_free(f7) == 0
+    q.fuel = was_fuel
+    q.jk_end(f7)
+    assert q.jk.ty_c.len() == 0
+    // `loose` save/restore semantics in `jk_begin`/`jk_end`.
+    q.loose = true
+    let fl = q.jk_begin(cx)
+    assert !q.loose
+    q.jk_end(fl)
+    assert q.loose
+    q.loose = false
+    let fl2 = q.jk_begin(cx)
+    q.loose = true
+    q.jk_end(fl2)
+    assert q.loose
+}
+
+test "java/keep_edge_busy_deps_and_overflow" {
+    let w = World.new()
+    let q = Q.new(w)
+    let d = jake_doc(1)
+    let cx = d.cx()
+    // Absent `is_busy(101)` recorded in `gone`.
+    let f1 = q.jk_begin(cx)
+    assert !q.is_busy(101)
+    q.jk_put_ty(cx, f1, JW_EXPR, 1, 5, Ty.builtin("int"))
+    q.jk_end(f1)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "b:int"
+    q.busy.push(202)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "b:int"
+    q.busy.push(101)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "none"
+    q.busy.clear()
+    // Entry pushed inside the frame (`i >= base`) is NOT a condition.
+    let f2 = q.jk_begin(cx)
+    q.busy.push(55)
+    assert q.is_busy(55)
+    q.jk_put_ty(cx, f2, JW_EXPR, 2, 6, Ty.builtin("long"))
+    let _ = q.busy.pop()
+    q.jk_end(f2)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 2, 6)) == "b:long"
+    // Entry pushed before the frame (`i < base`) IS a condition (index-independent).
+    q.busy.push(10)
+    let f3 = q.jk_begin(cx)
+    assert q.is_busy(10)
+    assert !q.is_busy(999)
+    q.jk_put_ty(cx, f3, JW_EXPR, 3, 7, Ty.builtin("char"))
+    q.jk_end(f3)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 3, 7)) == "b:char"
+    q.busy.clear()
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 3, 7)) == "none"
+    q.busy.push(77)
+    q.busy.push(10)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 3, 7)) == "b:char"
+    q.busy.clear()
+    // Exactly 8 busy hits below `base` fits; 9th sets `more` and refuses caching.
+    for i in 0..8u64 { q.busy.push(1000 + i) }
+    let f8 = q.jk_begin(cx)
+    for i in 0..8u64 { assert q.is_busy(1000 + i) }
+    q.jk_put_ty(cx, f8, JW_EXPR, 4, 8, Ty.builtin("byte"))
+    q.jk_end(f8)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 4, 8)) == "b:byte"
+    q.busy.push(1008)
+    let f9 = q.jk_begin(cx)
+    for i in 0..9u64 { assert q.is_busy(1000 + i) }
+    assert q.dep.more != NONE
+    q.jk_put_ty(cx, f9, JW_EXPR, 5, 9, Ty.builtin("short"))
+    assert q.jk_free(f9) == 0
+    q.jk_end(f9)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 5, 9)) == "none"
+    // `JDep.join` propagates `e.more` only when `e.more < d.base`.
+    let fout_prop = q.jk_begin(cx)
+    q.busy.push(1009)
+    let fin_prop = q.jk_begin(cx)
+    for i in 0..9u64 { assert q.is_busy(1000 + i) }
+    assert q.dep.more == 8
+    q.jk_end(fin_prop)
+    assert q.dep.more == 8
+    q.jk_put_ty(cx, fout_prop, JW_EXPR, 6, 10, Ty.builtin("double"))
+    q.jk_end(fout_prop)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 6, 10)) == "none"
+    q.busy.clear()
+    let fout_drop = q.jk_begin(cx)
+    for i in 0..9u64 { q.busy.push(2000 + i) }
+    let fin_drop = q.jk_begin(cx)
+    for i in 0..9u64 { assert q.is_busy(2000 + i) }
+    assert q.dep.more == 8
+    q.jk_end(fin_drop)
+    assert q.dep.more == NONE
+    q.jk_put_ty(cx, fout_drop, JW_EXPR, 7, 11, Ty.builtin("float"))
+    q.jk_end(fout_drop)
+    q.busy.clear()
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 7, 11)) == "b:float"
+}
+
+test "java/keep_edge_nesting_and_depth_bounds" {
+    let w = World.new()
+    let q = Q.new(w)
+    let d = jake_doc(1)
+    let cx = d.cx()
+    // `over(5)` false at nesting 2 => valid for 0..=5, invalid at 6.
+    q.nesting = 2
+    let f1 = q.jk_begin(cx)
+    assert !q.over(5)
+    q.jk_put_ty(cx, f1, JW_EXPR, 1, 5, Ty.builtin("int"))
+    q.jk_end(f1)
+    q.nesting = 0; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "b:int"
+    q.nesting = 5; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "b:int"
+    q.nesting = 6; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "none"
+    // `over(5)` true at nesting 6 => valid for 6..+, invalid at 5.
+    q.nesting = 6
+    let f2 = q.jk_begin(cx)
+    assert q.over(5)
+    q.jk_put_ty(cx, f2, JW_EXPR, 2, 6, Ty.builtin("long"))
+    q.jk_end(f2)
+    q.nesting = 5; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 2, 6)) == "none"
+    q.nesting = 6; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 2, 6)) == "b:long"
+    q.nesting = 10; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 2, 6)) == "b:long"
+    // Combined nest_lo and nest_hi at nesting 4 => valid for 3..=6 only.
+    q.nesting = 4
+    let f3 = q.jk_begin(cx)
+    assert q.over(2)
+    assert !q.over(6)
+    q.jk_put_ty(cx, f3, JW_EXPR, 3, 7, Ty.builtin("byte"))
+    q.jk_end(f3)
+    q.nesting = 2; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 3, 7)) == "none"
+    q.nesting = 3; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 3, 7)) == "b:byte"
+    q.nesting = 6; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 3, 7)) == "b:byte"
+    q.nesting = 7; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 3, 7)) == "none"
+    // `below(4)` false at depth 1 => valid for 0..=4, invalid at 5.
+    q.nesting = 0
+    q.depth = 1
+    let f4 = q.jk_begin(cx)
+    assert !q.below(4)
+    q.jk_put_ty(cx, f4, JW_EXPR, 4, 8, Ty.builtin("short"))
+    q.jk_end(f4)
+    q.depth = 0; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 4, 8)) == "b:short"
+    q.depth = 4; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 4, 8)) == "b:short"
+    q.depth = 5; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 4, 8)) == "none"
+    // `below(4)` true at depth 6 => valid for 5..+, invalid at 4.
+    q.depth = 6
+    let f5 = q.jk_begin(cx)
+    assert q.below(4)
+    q.jk_put_ty(cx, f5, JW_EXPR, 5, 9, Ty.builtin("char"))
+    q.jk_end(f5)
+    q.depth = 4; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 5, 9)) == "none"
+    q.depth = 5; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 5, 9)) == "b:char"
+    q.depth = 10; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 5, 9)) == "b:char"
+    // Bound tightening through `jk_use` across different `nesting`.
+    q.depth = 0
+    q.nesting = 1
+    let fc = q.jk_begin(cx)
+    assert !q.over(4)
+    q.jk_put_ty(cx, fc, JW_EXPR, 6, 10, Ty.builtin("float"))
+    q.jk_end(fc)
+    q.nesting = 2
+    let fp = q.jk_begin(cx)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 6, 10)) == "b:float"
+    q.jk_put_ty(cx, fp, JW_EXPR, 7, 11, Ty.builtin("double"))
+    q.jk_end(fp)
+    q.nesting = 4; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 7, 11)) == "b:double"
+    q.nesting = 5; assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 7, 11)) == "none"
+}
+
+test "java/keep_edge_lambda_deps" {
+    let w = World.new()
+    let q = Q.new(w)
+    let d = jake_doc(1)
+    let cx = d.cx()
+    // Absent `lam_of(100)` recorded in `lam_gone`.
+    let f1 = q.jk_begin(cx)
+    assert jake_ty_str(q.lam_of(100)) == "none"
+    q.jk_put_ty(cx, f1, JW_EXPR, 1, 5, Ty.builtin("int"))
+    q.jk_end(f1)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "b:int"
+    q.lam_given.push((200, Ty.builtin("long")))
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "b:int"
+    q.lam_given.push((100, Ty.builtin("byte")))
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "none"
+    // Present outer lambda param (`k < f.lam`) prevents caching and `jk_free`.
+    let f2 = q.jk_begin(cx)
+    assert jake_ty_str(q.lam_of(100)) == "b:byte"
+    q.jk_put_ty(cx, f2, JW_EXPR, 2, 6, Ty.builtin("char"))
+    assert q.jk_free(f2) == 0
+    q.jk_end(f2)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 2, 6)) == "none"
+    q.lam_given.clear()
+    // Present inner lambda param (`k >= f.lam`) allows caching even when removed later.
+    let f3 = q.jk_begin(cx)
+    q.lam_given.push((300, Ty.builtin("short")))
+    assert jake_ty_str(q.lam_of(300)) == "b:short"
+    q.jk_put_ty(cx, f3, JW_EXPR, 3, 7, Ty.builtin("boolean"))
+    assert q.jk_free(f3) == 0
+    let _ = q.lam_given.pop()
+    q.jk_end(f3)
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 3, 7)) == "b:boolean"
+}
+
+test "java/keep_edge_state_match_and_effects" {
+    let w = World.new()
+    let q = Q.new(w)
+    let d = jake_doc(1)
+    let cx = d.cx()
+    q.at_file = 1
+    q.at_sym = 10
+    q.doubt = false
+    q.loose = false
+    q.shared = 3
+    let f = q.jk_begin(cx)
+    q.at_file = 2
+    q.at_sym = 20
+    q.doubt = true
+    q.loose = true
+    q.shared = 8
+    q.jk_put_ty(cx, f, JW_EXPR, 1, 5, Ty.builtin("int"))
+    q.jk_end(f)
+    // Mismatches on `at_sym`, `at_file`, and `doubt` all miss.
+    q.at_file = 1; q.at_sym = 11; q.doubt = false
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "none"
+    q.at_file = 9; q.at_sym = 10; q.doubt = false
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "none"
+    q.at_file = 1; q.at_sym = 10; q.doubt = true
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "none"
+    // Exact match hits and replays `to_file`, `to_sym`, `to_doubt`, `to_loose`, and `shared` delta (+5).
+    q.at_file = 1; q.at_sym = 10; q.doubt = false; q.loose = false; q.shared = 100
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1, 5)) == "b:int"
+    assert q.at_file == 2
+    assert q.at_sym == 20
+    assert q.doubt
+    assert q.loose
+    assert q.shared == 105
+}
+
+test "java/keep_edge_tries_eviction_and_file_reset" {
+    let w = World.new()
+    let q = Q.new(w)
+    let d1 = jake_doc(1)
+    let d2 = jake_doc(2)
+    let cx1 = d1.cx()
+    let cx2 = d2.cx()
+    // Fill all 24 slots for the same key.
+    for i in 1..25u32 {
+        q.at_sym = i
+        let f = q.jk_begin(cx1)
+        q.jk_put_ty(cx1, f, JW_EXPR, 10, 15, Ty.builtin("t$i"))
+        q.jk_end(f)
+    }
+    assert q.jk.ty_c.len() == 24
+    q.at_sym = 1; assert jake_ty_str(q.jk_ty(cx1, JW_EXPR, 10, 15)) == "b:t1"
+    q.at_sym = 24; assert jake_ty_str(q.jk_ty(cx1, JW_EXPR, 10, 15)) == "b:t24"
+    // 25th entry evicts the oldest (`at_sym = 1`) and reuses its slot.
+    q.at_sym = 25
+    let f25 = q.jk_begin(cx1)
+    q.jk_put_ty(cx1, f25, JW_EXPR, 10, 15, Ty.builtin("t25"))
+    q.jk_end(f25)
+    assert q.jk.ty_c.len() == 24
+    q.at_sym = 1; assert jake_ty_str(q.jk_ty(cx1, JW_EXPR, 10, 15)) == "none"
+    q.at_sym = 2; assert jake_ty_str(q.jk_ty(cx1, JW_EXPR, 10, 15)) == "b:t2"
+    q.at_sym = 25; assert jake_ty_str(q.jk_ty(cx1, JW_EXPR, 10, 15)) == "b:t25"
+    // Reading with another file misses without clearing file 1; writing resets to file 2.
+    assert jake_ty_str(q.jk_ty(cx2, JW_EXPR, 10, 15)) == "none"
+    assert q.jk.file == 1
+    assert q.jk.ty_c.len() == 24
+    let fx = q.jk_begin(cx2)
+    q.jk_put_ty(cx2, fx, JW_EXPR, 10, 15, Ty.builtin("other"))
+    q.jk_end(fx)
+    assert q.jk.file == 2
+    assert q.jk.ty_c.len() == 1
+    assert jake_ty_str(q.jk_ty(cx2, JW_EXPR, 10, 15)) == "b:other"
+    assert jake_ty_str(q.jk_ty(cx1, JW_EXPR, 10, 15)) == "none"
+}
+
+test "java/keep_edge_rest_and_full_invalidation" {
+    let w = World.new()
+    let q = Q.new(w)
+    let d = jake_doc(1)
+    let cx = d.cx()
+    // Exactly `JK_MOST` (500) entries survive `jk_rest`.
+    for i in 0..500u64 {
+        let f = q.jk_begin(cx)
+        q.jk_put_ty(cx, f, JW_EXPR, i, i + 4, Ty.builtin("int"))
+        q.jk_end(f)
+    }
+    assert q.jk.ty_c.len() == 500
+    q.jk_rest()
+    assert q.jk.ty_c.len() == 500
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 0, 4)) == "b:int"
+    // One entry past `JK_MOST` clears on `jk_rest`.
+    let f501 = q.jk_begin(cx)
+    q.jk_put_ty(cx, f501, JW_EXPR, 500, 504, Ty.builtin("int"))
+    q.jk_end(f501)
+    assert q.jk.ty_c.len() == 501
+    q.jk_rest()
+    assert q.jk.ty_c.len() == 0
+    assert q.jk.file == NONE
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 0, 4)) == "none"
+    // `JKept.clear` on an already-cleared cache is a no-op.
+    q.jk.clear()
+    assert q.jk.file == NONE
+    // Filling to `JK_FULL` (1500) and adding one more clears and retains only the new entry.
+    for i in 0..1500u64 {
+        let f = q.jk_begin(cx)
+        q.jk_put_ty(cx, f, JW_EXPR, i, i + 4, Ty.builtin("long"))
+        q.jk_end(f)
+    }
+    assert q.jk.ty_c.len() == 1500
+    let fover = q.jk_begin(cx)
+    q.jk_put_ty(cx, fover, JW_EXPR, 1500, 1504, Ty.builtin("byte"))
+    q.jk_end(fover)
+    assert q.jk.ty_c.len() == 1
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 0, 4)) == "none"
+    assert jake_ty_str(q.jk_ty(cx, JW_EXPR, 1500, 1504)) == "b:byte"
+}
+
+test "java/keep_edge_same_and_binds" {
+    let a = Ty { k: TY_INST, r: Ref { file: 1, sym: 2 }, name: "M", ptr: 1, w: 2, args: [Ty.builtin("int")] }
+    let a_eq = Ty { k: TY_INST, r: Ref { file: 1, sym: 2 }, name: "M", ptr: 1, w: 2, args: [Ty.builtin("int")] }
+    assert jk_same(a, a_eq)
+    assert !jk_same(a, Ty { k: TY_TYPE, r: Ref { file: 1, sym: 2 }, name: "M", ptr: 1, w: 2, args: [Ty.builtin("int")] })
+    assert !jk_same(a, Ty { k: TY_INST, r: Ref { file: 9, sym: 2 }, name: "M", ptr: 1, w: 2, args: [Ty.builtin("int")] })
+    assert !jk_same(a, Ty { k: TY_INST, r: Ref { file: 1, sym: 9 }, name: "M", ptr: 1, w: 2, args: [Ty.builtin("int")] })
+    assert !jk_same(a, Ty { k: TY_INST, r: Ref { file: 1, sym: 2 }, name: "N", ptr: 1, w: 2, args: [Ty.builtin("int")] })
+    assert !jk_same(a, Ty { k: TY_INST, r: Ref { file: 1, sym: 2 }, name: "M", ptr: 0, w: 2, args: [Ty.builtin("int")] })
+    assert !jk_same(a, Ty { k: TY_INST, r: Ref { file: 1, sym: 2 }, name: "M", ptr: 1, w: 0, args: [Ty.builtin("int")] })
+    assert !jk_same(a, Ty { k: TY_INST, r: Ref { file: 1, sym: 2 }, name: "M", ptr: 1, w: 2, args: [] })
+    assert !jk_same(a, Ty { k: TY_INST, r: Ref { file: 1, sym: 2 }, name: "M", ptr: 1, w: 2, args: [Ty.builtin("long")] })
+
+    let w = World.new()
+    let q = Q.new(w)
+    let d = jake_doc(1)
+    let cx = d.cx()
+    let m1 = Ty { k: TY_FUNC, r: Ref { file: 1, sym: 1 } }
+    let m2 = Ty { k: TY_FUNC, r: Ref { file: 1, sym: 2 } }
+    let f1 = q.jk_begin(cx)
+    q.shared = 4
+    q.jk_put_binds(cx, f1, m1.clone(), 42, false, [Ty.builtin("int"), Ty.builtin("byte")])
+    q.jk_end(f1)
+    let f2 = q.jk_begin(cx)
+    q.jk_put_binds(cx, f2, m2.clone(), 42, false, [Ty.builtin("long")])
+    q.jk_end(f2)
+    let f3 = q.jk_begin(cx)
+    q.jk_put_binds(cx, f3, m1.clone(), 42, true, [Ty.builtin("char")])
+    q.jk_end(f3)
+    q.shared = 0
+    assert jake_binds_str(q.jk_binds(cx, m1.clone(), 42, false)) == "int,byte"
+    assert q.shared == 4
+    assert jake_binds_str(q.jk_binds(cx, m2.clone(), 42, false)) == "long"
+    assert jake_binds_str(q.jk_binds(cx, m1.clone(), 42, true)) == "char"
+    assert jake_binds_str(q.jk_binds(cx, m2.clone(), 42, true)) == "none"
+    q.argc = 0
+    assert jake_binds_str(q.jk_binds(cx, m1.clone(), 42, false)) == "none"
+    q.argc = NONE
+}
+
+test "java/keep_edge_hit_cache" {
+    let w = World.new()
+    let q = Q.new(w)
+    let d1 = jake_doc(1)
+    let d2 = jake_doc(2)
+    let cx1 = d1.cx()
+    let cx2 = d2.cx()
+    // Token index 0 is cached (no `jk_small` restriction on hits).
+    let f0 = q.jk_begin(cx1)
+    q.shared = 2
+    q.jk_put_hit(cx1, f0, 0, Hit.builtin("zero", Ty.builtin("int")))
+    q.jk_end(f0)
+    q.shared = 10
+    assert jake_hit_str(q.jk_hit(cx1, 0)) == "h:4:zero"
+    assert q.shared == 12
+    assert jake_hit_str(q.jk_hit(cx2, 0)) == "none"
+    assert jake_hit_str(q.jk_hit(jake_nodoc_cx(d1), 0)) == "none"
+    // `JK_TRIES` (24) eviction ring for `jk_put_hit` / `jk_hit`.
+    for i in 1..26u32 {
+        q.at_sym = i
+        let f = q.jk_begin(cx1)
+        q.jk_put_hit(cx1, f, 7, Hit.builtin("s$i", Ty.builtin("int")))
+        q.jk_end(f)
+    }
+    assert q.jk.hit_c.len() == 25
+    q.at_sym = 1; assert jake_hit_str(q.jk_hit(cx1, 7)) == "none"
+    q.at_sym = 2; assert jake_hit_str(q.jk_hit(cx1, 7)) == "h:4:s2"
+    q.at_sym = 25; assert jake_hit_str(q.jk_hit(cx1, 7)) == "h:4:s25"
+    // `jk_rest` sums both `ty_c` and `hit_c` against `JK_MOST`.
+    for i in 0..476u64 {
+        let f = q.jk_begin(cx1)
+        q.jk_put_ty(cx1, f, JW_EXPR, i, i + 4, Ty.builtin("int"))
+        q.jk_end(f)
+    }
+    // 476 + 1 + 24 = 501 > JK_MOST (500) => cleared.
+    assert q.jk.ty_c.len() + q.jk.hit_c.len() == 501
+    q.jk_rest()
+    assert q.jk.ty_c.len() == 0
+    assert q.jk.hit_c.len() == 0
+}
+
+test "java/keep_edge_free_holds_and_plain" {
+    let w = World.new()
+    let q = Q.new(w)
+    let d = jake_doc(1)
+    let cx = d.cx()
+    let empty_dep = JDep {}
+    assert empty_dep.plain()
+    // Clean frame yields unlimited sentinel `(255 << 8) | 255`.
+    let fc = q.jk_begin(cx)
+    assert q.dep.plain()
+    assert q.jk_free(fc) == (255u32 << 8) | 255
+    q.jk_end(fc)
+    // Upper limits only produce exact packed `(nest_lim << 8) | deep_lim`.
+    q.nesting = 3
+    q.depth = 2
+    let fl = q.jk_begin(cx)
+    assert !q.over(10)
+    assert !q.dep.plain()
+    assert q.jk_free(fl) == (10u32 << 8) | 255
+    assert !q.below(7)
+    assert q.jk_free(fl) == (10u32 << 8) | 7
+    q.jk_end(fl)
+    // Values > 254 cap to 255.
+    let fcap = q.jk_begin(cx)
+    assert !q.over(300)
+    assert !q.below(300)
+    assert q.jk_free(fcap) == (255u32 << 8) | 255
+    q.jk_end(fcap)
+    // Any lower bound, busy dep, or lambda dep disables `jk_free`.
+    let fno1 = q.jk_begin(cx)
+    assert q.over(1)
+    assert q.jk_free(fno1) == 0
+    q.jk_end(fno1)
+    let fno2 = q.jk_begin(cx)
+    assert q.below(1)
+    assert q.jk_free(fno2) == 0
+    q.jk_end(fno2)
+    let fno3 = q.jk_begin(cx)
+    assert !q.is_busy(42)
+    assert q.jk_free(fno3) == 0
+    q.jk_end(fno3)
+    let fno4 = q.jk_begin(cx)
+    assert jake_ty_str(q.lam_of(42)) == "none"
+    assert q.jk_free(fno4) == 0
+    q.jk_end(fno4)
+    q.busy.push(9)
+    let fno5 = q.jk_begin(cx)
+    assert q.is_busy(9)
+    assert q.jk_free(fno5) == 0
+    q.jk_end(fno5)
+    q.busy.clear()
+    // `jk_holds` boundary and narrowing behavior.
+    assert !q.jk_holds(0)
+    let lim = (10u32 << 8) | 7
+    q.nesting = 10; q.depth = 7; assert q.jk_holds(lim)
+    q.nesting = 11; q.depth = 7; assert !q.jk_holds(lim)
+    q.nesting = 10; q.depth = 8; assert !q.jk_holds(lim)
+    q.nesting = 3; q.depth = 50
+    q.argc = 1; assert !q.jk_holds((10u32 << 8) | 255)
+    q.argc = NONE
+    let fh = q.jk_begin(cx)
+    assert q.jk_holds((10u32 << 8) | 255)
+    // `255` sentinel in the low byte leaves `deep_hi` uncapped while `nest_hi` narrows to `7`.
+    assert q.jk_free(fh) == (10u32 << 8) | 255
+    q.jk_end(fh)
+}
