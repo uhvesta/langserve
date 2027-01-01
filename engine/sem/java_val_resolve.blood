@@ -1,0 +1,134 @@
+namespace langserve
+
+// ---- Lombok `val` site validation and strict type resolution
+//
+// Pure, read-only helpers layered on top of `Q.java_source_ty` for resolving `lombok.val`
+// declarations (`val x = expr;`, `for (val x : expr)`, `try (val r = expr)`).
+// Matches the contract documented in `docs/3b-lombok-val-delegate-api.md` (conceptually following
+// Lombok's MIT-licensed `val` specification: inferred type becomes `final <FQN>`, `null` maps to
+// `java.lang.Object`, and any non-denotable or ambiguous site is refused so callers fall back).
+
+/// Kind of `lombok.val` declaration site (`val x = expr;`).
+pub const VAL_LOCAL: u8 = 1
+/// Kind of `lombok.val` declaration site (`for (val x : expr)`).
+pub const VAL_FOREACH: u8 = 2
+/// Kind of `lombok.val` declaration site (`try (val r = expr)`).
+pub const VAL_TRY_RES: u8 = 3
+
+/// Returns `true` when `kind` is one of `VAL_LOCAL`, `VAL_FOREACH`, or `VAL_TRY_RES`.
+pub fn val_kind_ok(kind: u8) -> bool {
+    kind == VAL_LOCAL || kind == VAL_FOREACH || kind == VAL_TRY_RES
+}
+
+/// Returns `true` when `node_kind` (`J_*`) is a valid AST node for `val_kind`.
+/// For `VAL_TRY_RES`, both the resource's `J_LOCAL` node and the enclosing `J_TRY` node match.
+pub fn val_ast_kind_matches(val_kind: u8, node_kind: u8) -> bool {
+    if val_kind == VAL_LOCAL { return node_kind == J_LOCAL }
+    if val_kind == VAL_FOREACH { return node_kind == J_FOREACH }
+    if val_kind == VAL_TRY_RES { return node_kind == J_LOCAL || node_kind == J_TRY }
+    false
+}
+
+/// Returns `true` when a `val` site of `kind` has at least one initializer (or iterable) attached.
+pub fn val_has_initializer(kind: u8, init_count: u32) -> bool {
+    val_kind_ok(kind) && init_count > 0
+}
+
+/// Validates syntactic constraints on a `lombok.val` declaration site.
+///
+/// - `kind`: must be `VAL_LOCAL`, `VAL_FOREACH`, or `VAL_TRY_RES`
+/// - `declarators`: number of variables declared (`> 1` rejects compound declarations)
+/// - `init_count`: number of initializer (or iterable, for `VAL_FOREACH`) expressions
+/// - `array_dims`: array brackets written on the type or declarator (e.g. `val[] x` or `val x[]`)
+pub fn val_check_decl(kind: u8, declarators: u32, init_count: u32, array_dims: u32) -> Result<(), str> {
+    if !val_kind_ok(kind) { return .Err("invalid val site kind") }
+    if declarators == 0 { return .Err("missing declarator") }
+    if declarators > 1 { return .Err("compound declaration") }
+    if array_dims > 0 { return .Err("array brackets on variable") }
+    if !val_has_initializer(kind, init_count) {
+        return if kind == VAL_FOREACH { .Err("no iterable") } else { .Err("no initializer") }
+    }
+    .Ok(())
+}
+
+/// Validates a `VAL_LOCAL` or `VAL_TRY_RES` initializer expression kind (`J_*`, after unwrapping
+/// parentheses). `null` literals are allowed for `lombok.val` and resolve to `java.lang.Object`.
+pub fn val_check_init_expr(bare_kind: u8, is_null_lit: bool) -> Result<(), str> {
+    if bare_kind == J_LAMBDA { return .Err("lambda initializer") }
+    if bare_kind == J_MREF { return .Err("method reference initializer") }
+    if bare_kind == J_ARRLIT { return .Err("array initializer") }
+    let _ = is_null_lit
+    .Ok(())
+}
+
+/// Pre-validates a `VAL_FOREACH` iterable type before extracting its element type.
+/// Refuses unresolved, intersection (`&`), `null`, `void`, non-value (`TY_TYPE`), mixed wildcard,
+/// and captured-wildcard (`ptr != 0`) iterables.
+pub fn val_check_foreach_iterable(t: Ty) -> Result<(), str> {
+    if t.k == TY_UNKNOWN || !t.known() { return .Err("unresolved iterable") }
+    if t.is_b("&") { return .Err("ambiguous iterable") }
+    if t.is_b("null") { return .Err("null iterable") }
+    if t.is_b("void") { return .Err("void iterable") }
+    if t.k == TY_TYPE { return .Err("non-value iterable") }
+    if t.w == W_MIXED { return .Err("mixed wildcard capture") }
+    if t.w == W_LOWER && (t.k == TY_INST || t.k == TY_TYPE) && t.ptr != 0 {
+        return .Err("captured wildcard")
+    }
+    .Ok(())
+}
+
+/// Refuses a `val` site if type checking encountered missing symbols, doubt, or fuel exhaustion.
+pub fn val_check_site_state(missed_before: u32, missed_after: u32, doubt: bool, tired: bool) -> Result<(), str> {
+    if missed_after != missed_before || doubt { return .Err("incomplete resolution") }
+    if tired { return .Err("incomplete classpath or fuel") }
+    .Ok(())
+}
+
+/// Strips a safe top-level `W_LOWER` marker produced during expression inference (such as ternary
+/// or diamond inference) without touching nested type arguments.
+///
+/// Unsafe forms are preserved unchanged so `Q.java_source_ty` refuses them:
+/// - `W_LOWER` on `TY_INST` / `TY_TYPE` with `ptr != 0` (including `capture of ?`, `ptr == 1`)
+/// - `W_LOWER` on synthetic inference/capture `TY_VAR` (`r.file == NONE`)
+/// - `W_LOWER` on intersection (`"&"`), `"null"`, or `"void"` builtins
+/// - `W_MIXED`, `W_EXTENDS`, `W_SUPER`, or any other non-zero wildcard flag
+/// - unknown or unresolved types
+pub fn strip_top_capture(t: Ty) -> Ty {
+    if t.w != W_LOWER { return t.clone() }
+    if t.k == TY_UNKNOWN || !t.known() { return t.clone() }
+    if (t.k == TY_INST || t.k == TY_TYPE) && t.ptr != 0 { return t.clone() }
+    if t.k == TY_VAR && t.r.file == NONE { return t.clone() }
+    if t.k == TY_BUILTIN && (t.name == "&" || t.name == "null" || t.name == "void") {
+        return t.clone()
+    }
+    if t.k != TY_INST && t.k != TY_TYPE && t.k != TY_VAR && t.k != TY_BUILTIN {
+        return t.clone()
+    }
+    let out = t.clone()
+    out.w = 0
+    out
+}
+
+/// Normalizes a raw initializer type for `lombok.val`, mapping a `null` literal initializer to
+/// `Ty.builtin("null")` (which `Q.java_resolve_val_type` renders as `"java.lang.Object"`).
+pub fn val_effective_ty(raw_ty: Ty, is_null_lit: bool) -> Ty {
+    if is_null_lit { return Ty.builtin("null") }
+    strip_top_capture(raw_ty)
+}
+
+/// Resolves a raw inferred type for a `lombok.val` binding into a strict, import-independent FQN
+/// Java source type string at `at_file`, or returns `.Err(reason)` when the site must fall back.
+///
+/// Composes `strip_top_capture` with `Q.java_source_ty(..., allow_wild = false, depth = 0, allow_null_obj = true)`,
+/// and additionally rejects `void` initializers and non-value `TY_TYPE` expressions.
+pub fn Q.java_resolve_val_type(
+    mut q: Q,
+    raw_ty: Ty,
+    at_file: u32,
+    in_scope: [Ref],
+) -> Result<str, str> {
+    let t = strip_top_capture(raw_ty)
+    if t.w == 0 && t.is_b("void") { return .Err("void initializer") }
+    if t.w == 0 && t.k == TY_TYPE { return .Err("non-value type") }
+    q.java_source_ty(t, at_file, in_scope, false, 0, true)
+}
