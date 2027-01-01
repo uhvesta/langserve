@@ -76,28 +76,81 @@ pub fn binary_key(name: str) -> u64 {
     class_key(hash(std.bytes.of_str(pkg)), hash(b[c..end]))
 }
 
-/// Loads the classes among `wants`, those of the JDK out of `l` with their superclasses and interfaces, and adds to `read` which of its classes were not kept there:
-/// their number and their file. How many were loaded.
+/// Maximum number of additional classes preloaded speculatively via non-JDK member signature references.
+const PRELOAD_REF_LIMIT: u64 = 2048
+
+/// Loads the classes among `wants`, those above them (outer and nested classes plus `@Repeatable`
+/// containers), and signature-referenced classes of non-JDK classes when facts are kept (up to
+/// `PRELOAD_REF_LIMIT`). Adds to `read` which JDK classes were not kept yet: their number and file.
+/// How many were loaded.
 pub fn Workspace.load_classes(mut ws: Workspace, l: JdkLayer, wants: Vec<Want>, mut read: Vec<(u64, u32)>) -> u64 needs { std.sys.Fs } {
     let n: u64 = 0
+    let track = ws.w.track_wants
+    let round: u32 = 0
+    if track {
+        ws.w.want_rounds += 1
+        round = ws.w.want_rounds
+    }
     let todo: Vec<Want> = []
     for i in 0..wants.len() { todo.push(wants[wants.len() - 1 - i].clone()) }
+    let ref_loaded: u64 = 0
+    let ref_seen: Set<u64> = Set.new()
     while (try todo.pop()).ok() is .Some(w) {
         if ws.w.tried.contains(w) { continue }
         ws.w.tried.insert(w.clone())
         if w is .Class(k) {
             let at = ws.w.jar_classes.lookup(k) ?? continue
+            if track && !ref_seen.contains(k) { ws.w.want_log.push((round, k)) }
             n += 1
-            if at >> 32 != JDK_JAR { ws.put_class(read_class(ws.jars, .None, at, .None, ws.w.keep_facts)); continue }
+            if at >> 32 != JDK_JAR {
+                let id = ws.w.x.files.len().to_u32()
+                ws.put_class(read_class(ws.jars, .None, at, .None, ws.w.keep_facts))
+                if ws.w.keep_facts && ws.w.x.files.len() > id.to_u64() {
+                    let refs_above: Vec<str> = []
+                    let refs_sig: Vec<str> = []
+                    if ws.w.class_facts.get_view(id) is .Some(cf) {
+                        refs_above = cf.all_above()
+                        if ref_loaded < PRELOAD_REF_LIMIT { refs_sig = cf.sig_refs() }
+                    }
+                    for x in refs_above {
+                        let bk = binary_key(x)
+                        if ws.w.jar_classes.contains(bk) && !ws.w.tried.contains(.Class(bk)) {
+                            let _ = ref_seen.insert(bk)
+                            todo.push(.Class(bk))
+                        }
+                    }
+                    for x in refs_sig {
+                        if ref_loaded >= PRELOAD_REF_LIMIT { break }
+                        let bk = binary_key(x)
+                        if ws.w.jar_classes.contains(bk) && !ws.w.tried.contains(.Class(bk)) && ref_seen.insert(bk) {
+                            todo.push(.Class(bk))
+                            ref_loaded += 1
+                        }
+                    }
+                }
+                continue
+            }
             let i = at & 0xffffffff
             if l.kept(i) is .Some(c) {
-                for x in c.facts.above() { todo.push(.Class(binary_key(x))) }
+                for x in c.facts.all_above() {
+                    let bk = binary_key(x)
+                    if ws.w.jar_classes.contains(bk) {
+                        let _ = ref_seen.insert(bk)
+                        todo.push(.Class(bk))
+                    }
+                }
                 ws.put_class(Class { path: c.path.clone(), src: c.src.clone(), file: c.file.clone(), facts: if ws.w.keep_facts { .Some(c.facts.clone()) } else { .None } })
                 continue
             }
             let id = ws.w.x.files.len().to_u32()
             let c = l.read(i, true)
-            for x in c.facts.above() { todo.push(.Class(binary_key(x))) }
+            for x in c.facts.all_above() {
+                let bk = binary_key(x)
+                if ws.w.jar_classes.contains(bk) {
+                    let _ = ref_seen.insert(bk)
+                    todo.push(.Class(bk))
+                }
+            }
             ws.put_class(Class { path: c.path, src: c.src, file: c.file, facts: .Some(c.facts) })
             if ws.w.x.files.len() > id.to_u64() { read.push((i, id)) }
         }
@@ -127,7 +180,7 @@ pub fn World.own_java(mut w: World, files: Vec<u32>) {
 }
 
 priv const JAVA_IO: u32 = hash(b"java.io")
-priv const JAVA_CORE_LANG: [u32; 9] = [
+priv const JAVA_CORE_LANG: [u32; 12] = [
     hash(b"Object"),
     hash(b"String"),
     hash(b"Class"),
@@ -135,7 +188,10 @@ priv const JAVA_CORE_LANG: [u32; 9] = [
     hash(b"Enum"),
     hash(b"Record"),
     hash(b"Throwable"),
+    hash(b"Exception"),
     hash(b"RuntimeException"),
+    hash(b"Error"),
+    hash(b"Iterable"),
     hash(b"Cloneable"),
 ]
 priv const JAVA_CORE_SERIAL: u32 = hash(b"Serializable")
@@ -163,7 +219,7 @@ priv fn push_visible_class(w: World, k: u64, mut seen: Set<u64>, mut out: Vec<Wa
 }
 
 /// The classes that the sources `files` name in imports, in their own package, in `java.lang`,
-/// and the unconditionally queried core classes: what a check asks for first.
+/// in full (`java_full_of`), and the unconditionally queried core classes: what a check asks for first.
 pub fn World.java_named(w: World, files: Vec<u32>) -> Vec<Want> {
     if files.len() == 0 { return [] }
     let out: Vec<Want> = []
@@ -193,6 +249,9 @@ pub fn World.java_named(w: World, files: Vec<u32>) -> Vec<Want> {
             if my_pkg != JAVA_LANG { ks.push(class_key(my_pkg, h)) }
             ks.push(class_key(JAVA_LANG, h))
         }
+        if w.java_full_of.get_view(id) is .Some(full) {
+            for i in 0..full.len() { ks.push(full[i]) }
+        }
         for k in ks { push_visible_class(w, k, mut seen, mut out) }
     }
     out
@@ -219,7 +278,7 @@ pub fn Workspace.java_class_name(ws: Workspace, l: JdkLayer, s: JarShelf, k: u64
 priv fn jar_class_at(x: Jar, idx: u64) -> str {
     if x.cd.is_empty() {
         let keys = x.dir.keys_view()
-        return if idx < keys.len() { keys[idx].clone() } else { "<missing>" }
+        return if idx < keys.len { keys[idx].clone() } else { "<missing>" }
     }
     if idx + 46 <= x.cd.len() && le32(x.cd, idx) == 0x02014b50 {
         let n = le16(x.cd, idx + 28)
