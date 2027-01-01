@@ -1,0 +1,283 @@
+namespace langserve
+
+// Focused regression tests for Java overload resolution fixes (#5, #6, #9, #10, #11, #13).
+// Pure/cached: runs with `ws.w.closed = true` and minimal JDK stubs (no host JDK required).
+// Note: `¦` marks the target identifier position in `jofb_hit`.
+
+fn jofb_preload_jdk(mut ws: Workspace) {
+    let _ = ws.put("java/lang/Object.java", "package java.lang; public class Object {}")
+    let _ = ws.put("java/lang/Number.java", "package java.lang; public abstract class Number {}")
+    let _ = ws.put("java/lang/String.java", "package java.lang; public final class String implements Comparable<String> { public int compareTo(String o) { return 0; } }")
+    let _ = ws.put("java/lang/Integer.java", "package java.lang; public final class Integer extends Number {}")
+    let _ = ws.put("java/lang/Comparable.java", "package java.lang; public interface Comparable<T> { int compareTo(T o); }")
+    let _ = ws.put("java/lang/Runnable.java", "package java.lang; public interface Runnable { void run(); }")
+    let _ = ws.put("java/util/List.java", "package java.util; public interface List<E> {}")
+}
+
+fn jofb_ws(files: [(str, str)]) -> Workspace {
+    let ws = Workspace.new()
+    ws.w.closed = true
+    jofb_preload_jdk(mut ws)
+    for f in files {
+        let _ = ws.put(f.0, f.1)
+    }
+    ws
+}
+
+fn jofb_hit(files: [(str, str)]) -> (Workspace, Hit) { provide { Never } {
+    let ws = Workspace.new()
+    ws.w.closed = true
+    jofb_preload_jdk(mut ws)
+    let path = ""
+    let pos: u32 = 0
+    for f in files {
+        if f.1.contains("¦") {
+            path = f.0.clone()
+            pos = (std.text.find_from(f.1, "¦", 0) ?? 0).to_u32()
+        }
+        let _ = ws.put(f.0, f.1.replace("¦", ""))
+    }
+    let h = ws.ask({ q =>
+        let f = q.w.x.find(path) ?? return Hit.none()
+        if q.doc(f) is .Some(d) { q.at(d, d.tok_at(pos)) } else { Hit.none() }
+    })
+    (ws, h)
+} }
+
+fn jofb_params(ws: Workspace, r: Ref) -> str {
+    if r.file == NONE || r.sym == NONE { return "" }
+    let y = ws.w.x.sym(r)
+    ws.w.x.str_of(r.file, y.params)
+}
+
+fn jofb_sym_kind(ws: Workspace, path: str, name: str, kind: u8) -> Ref {
+    let file = ws.w.x.find(path) ?? return Ref { file: NONE, sym: NONE }
+    let h = hash_str(name)
+    for i in 0..ws.w.x.files[file.to_u64()].file.syms.len() {
+        let r = Ref { file, sym: i.to_u32() }
+        let y = ws.w.x.sym(r)
+        if y.h == h && y.kind == kind { return r }
+    }
+    Ref { file: NONE, sym: NONE }
+}
+
+fn jofb_method_with_param(ws: Workspace, path: str, name: str, param_sub: str) -> Ref {
+    let file = ws.w.x.find(path) ?? return Ref { file: NONE, sym: NONE }
+    let h = hash_str(name)
+    for i in 0..ws.w.x.files[file.to_u64()].file.syms.len() {
+        let r = Ref { file, sym: i.to_u32() }
+        let y = ws.w.x.sym(r)
+        if y.kind == K_METHOD && y.h == h && ws.w.x.str_of(file, y.params).contains(param_sub) {
+            return r
+        }
+    }
+    Ref { file: NONE, sym: NONE }
+}
+
+test "java over fix 5: cross-parent abstract-vs-concrete and mutual varargs tie-breaking" { provide { Never } {
+    // (a) Concrete method in Base beats abstract mutually-nearer method in Sub (_j path via jofb_hit).
+    let (ws_a, h_a) = jofb_hit([
+        ("MyVoid.java", "interface MyVoid { void go(); }"),
+        ("Base.java", "abstract class Base { void f(MyVoid r) {} }"),
+        ("Sub.java", "abstract class Sub extends Base { abstract void f(Runnable r); void test() { ¦f(() -> {}); } }")
+    ])
+    assert !h_a.ambig && !h_a.weak
+    assert jofb_params(ws_a, h_a.r).contains("MyVoid")
+
+    // (a) Same check directly on the Ty path (`java_choose`).
+    let m_sub = jofb_method_with_param(ws_a, "Sub.java", "f", "Runnable")
+    let m_base = jofb_method_with_param(ws_a, "Base.java", "f", "MyVoid")
+    assert m_sub.sym != NONE && m_base.sym != NONE
+    let r_a = ws_a.ask({ q =>
+        let lam = JArg { ty: Ty {}, shape: ARG_LAMBDA, n: 0, body: 1, explicit: true }
+        q.java_choose([JCand { r: m_sub, args: [] }, JCand { r: m_base, args: [] }], JArgs { on: true, v: [lam] })
+    })
+    assert r_a.0 == 1 && r_a.1 == PICK_SURE
+
+    // (b) Two concrete mutually-nearer varargs methods across Base/Sub are ambiguous.
+    let (ws_b, h_b) = jofb_hit([
+        ("B2.java", "class B2 { static int f(Object... a) { return 1; } }"),
+        ("S2.java", "class S2 extends B2 { static int f(Object a, Object... b) { return 2; } static void test() { ¦f(\"x\", \"y\"); } }")
+    ])
+    assert h_b.ambig
+
+    let m_b2 = jofb_method_with_param(ws_b, "B2.java", "f", "Object...")
+    let m_s2 = jofb_method_with_param(ws_b, "S2.java", "f", "Object a")
+    let r_str = jofb_sym_kind(ws_b, "java/lang/String.java", "String", K_CLASS)
+    let r_b = ws_b.ask({ q =>
+        let s_ty = Ty { k: TY_INST, r: r_str }
+        q.java_choose([JCand { r: m_s2, args: [] }, JCand { r: m_b2, args: [] }], JArgs { on: true, v: [JArg { ty: s_ty.clone() }, JArg { ty: s_ty }] })
+    })
+    assert r_b.1 == PICK_AMBIG
+} }
+
+test "java over fix 6: static-import ambiguity defers to a strictly more-specific third candidate" { provide { Never } {
+    // Full resolution (_j path): C.f(String) dominates both A.f(Object) and B.f(Object).
+    let (ws_dom, h_dom) = jofb_hit([
+        ("A.java", "public class A { public static void f(Object o) {} }"),
+        ("B.java", "public class B { public static void f(Object o) {} }"),
+        ("C.java", "public class C { public static void f(String s) {} }"),
+        ("Test.java", "import static A.f; import static B.f; import static C.f; class Test { void g() { ¦f(\"hello\"); } }")
+    ])
+    assert !h_dom.ambig && !h_dom.weak
+    assert jofb_params(ws_dom, h_dom.r).contains("String")
+
+    // Ty path (`java_choose`): A.f, B.f, C.f selects C.f with PICK_SURE.
+    let m_a = jofb_method_with_param(ws_dom, "A.java", "f", "Object")
+    let m_b = jofb_method_with_param(ws_dom, "B.java", "f", "Object")
+    let m_c = jofb_method_with_param(ws_dom, "C.java", "f", "String")
+    let r_str = jofb_sym_kind(ws_dom, "java/lang/String.java", "String", K_CLASS)
+    let r_dom = ws_dom.ask({ q =>
+        let a = JArg { ty: Ty { k: TY_INST, r: r_str } }
+        q.java_choose([JCand { r: m_a, args: [] }, JCand { r: m_b, args: [] }, JCand { r: m_c, args: [] }], JArgs { on: true, v: [a] })
+    })
+    assert r_dom.0 == 2 && r_dom.1 == PICK_SURE
+
+    // Without C.f, A.f and B.f remain ambiguous on both paths.
+    let (_, h_amb) = jofb_hit([
+        ("A.java", "public class A { public static void f(Object o) {} }"),
+        ("B.java", "public class B { public static void f(Object o) {} }"),
+        ("Test.java", "import static A.f; import static B.f; class Test { void g() { ¦f(\"hello\"); } }")
+    ])
+    assert h_amb.ambig
+
+    let r_amb = ws_dom.ask({ q =>
+        let a = JArg { ty: Ty { k: TY_INST, r: r_str } }
+        q.java_choose([JCand { r: m_a, args: [] }, JCand { r: m_b, args: [] }], JArgs { on: true, v: [a] })
+    })
+    assert r_amb.1 == PICK_AMBIG
+} }
+
+test "java over fix 9: java_takes_var and java_takes_var_j preserve non-variable bound type args" { provide { Never } {
+    // Full resolution (_j path): List<Integer> must reject <T extends List<String>> and pick f(Object).
+    let (ws_rej, h_rej) = jofb_hit([
+        ("C.java", "import java.util.List; class C { static <T extends List<String>> int f(T x) { return 1; } static int f(Object x) { return 2; } static <T extends Comparable<T>> int cmp(T x) { return 1; } static int cmp(Object x) { return 2; } static void test(List<Integer> xs) { ¦f(xs); } }")
+    ])
+    assert !h_rej.ambig && !h_rej.weak
+    assert jofb_params(ws_rej, h_rej.r).contains("Object")
+
+    // List<String> matches <T extends List<String>> and beats f(Object).
+    let (ws_ok, h_ok) = jofb_hit([
+        ("C.java", "import java.util.List; class C { static <T extends List<String>> int f(T x) { return 1; } static int f(Object x) { return 2; } static void test(List<String> xs) { ¦f(xs); } }")
+    ])
+    assert !h_ok.ambig && !h_ok.weak
+    assert jofb_params(ws_ok, h_ok.r).contains("T")
+
+    // Recursive F-bound <T extends Comparable<T>> still accepts String.
+    let (ws_rec, h_rec) = jofb_hit([
+        ("C.java", "class C { static <T extends Comparable<T>> int cmp(T x) { return 1; } static int cmp(Object x) { return 2; } static void test(String s) { ¦cmp(s); } }")
+    ])
+    assert !h_rec.ambig && !h_rec.weak
+    assert jofb_params(ws_rec, h_rec.r).contains("T")
+
+    // Ty path (`java_choose`) for all three cases.
+    let m_t = jofb_method_with_param(ws_rej, "C.java", "f", "T")
+    let m_obj = jofb_method_with_param(ws_rej, "C.java", "f", "Object")
+    let m_cmp_t = jofb_method_with_param(ws_rej, "C.java", "cmp", "T")
+    let m_cmp_o = jofb_method_with_param(ws_rej, "C.java", "cmp", "Object")
+    let r_list = jofb_sym_kind(ws_rej, "java/util/List.java", "List", K_INTERFACE)
+    let r_str = jofb_sym_kind(ws_rej, "java/lang/String.java", "String", K_CLASS)
+    let r_int = jofb_sym_kind(ws_rej, "java/lang/Integer.java", "Integer", K_CLASS)
+    ws_rej.ask({ q =>
+        let list_int = Ty { k: TY_INST, r: r_list, args: [Ty { k: TY_INST, r: r_int }] }
+        let list_str = Ty { k: TY_INST, r: r_list, args: [Ty { k: TY_INST, r: r_str }] }
+        let s_ty = Ty { k: TY_INST, r: r_str }
+        let r1 = q.java_choose([JCand { r: m_t, args: [] }, JCand { r: m_obj, args: [] }], JArgs { on: true, v: [JArg { ty: list_int }] })
+        assert r1.0 == 1 && r1.1 == PICK_SURE
+        let r2 = q.java_choose([JCand { r: m_t, args: [] }, JCand { r: m_obj, args: [] }], JArgs { on: true, v: [JArg { ty: list_str }] })
+        assert r2.0 == 0 && r2.1 == PICK_SURE
+        let r3 = q.java_choose([JCand { r: m_cmp_t, args: [] }, JCand { r: m_cmp_o, args: [] }], JArgs { on: true, v: [JArg { ty: s_ty }] })
+        assert r3.0 == 0 && r3.1 == PICK_SURE
+    })
+} }
+
+test "java over fix 10: java_exact requires a unique exact sure candidate" { provide { Never } {
+    // Full resolution (_j path): A.f(String,String) and B.f(String,String) are both exact; C.f makes maybe = true.
+    let (ws, h) = jofb_hit([
+        ("A.java", "public class A { public static void f(String s, String t) {} }"),
+        ("B.java", "public class B { public static void f(String s, String t) {} }"),
+        ("C.java", "public class C { public static void f(String s, Unknown t) {} }"),
+        ("Test.java", "import static A.f; import static B.f; import static C.f; class Test { void g() { ¦f(\"a\", \"b\"); } }")
+    ])
+    assert h.guess || h.ambig
+
+    // Ty path (`java_choose`): two exact sure candidates must NOT early-return PICK_SURE.
+    let m_a = jofb_method_with_param(ws, "A.java", "f", "String t")
+    let m_b = jofb_method_with_param(ws, "B.java", "f", "String t")
+    let m_c = jofb_method_with_param(ws, "C.java", "f", "Unknown t")
+    let r_str = jofb_sym_kind(ws, "java/lang/String.java", "String", K_CLASS)
+    ws.ask({ q =>
+        let s_ty = Ty { k: TY_INST, r: r_str }
+        let args1 = JArgs { on: true, v: [JArg { ty: s_ty.clone() }, JArg { ty: s_ty.clone() }] }
+        let r_two = q.java_choose([JCand { r: m_a, args: [] }, JCand { r: m_b, args: [] }, JCand { r: m_c, args: [] }], args1)
+        assert r_two.1 != PICK_SURE
+        // Single exact sure candidate still wins PICK_SURE over an unsure candidate.
+        let args2 = JArgs { on: true, v: [JArg { ty: s_ty.clone() }, JArg { ty: s_ty }] }
+        let r_one = q.java_choose([JCand { r: m_a, args: [] }, JCand { r: m_c, args: [] }], args2)
+        assert r_one.0 == 0 && r_one.1 == PICK_SURE
+    })
+} }
+
+test "java over fix 11: maybe is recomputed after wildcard-conflict filtering" { provide { Never } {
+    let ws = jofb_ws([
+        ("Pool.java", "public class Pool<K, V> {}"),
+        ("A.java", "public class A { public static void f(Object a, Object b, Object c) {} }"),
+        ("B.java", "public class B { public static void f(Object a, Object b, Object c) {} }"),
+        ("C.java", "import java.util.List; public class C { public static <K> void f(Pool<K, K> a, List<K> b, Unknown c) {} }")
+    ])
+    let m_a = jofb_method_with_param(ws, "A.java", "f", "Object c")
+    let m_b = jofb_method_with_param(ws, "B.java", "f", "Object c")
+    let m_c = jofb_method_with_param(ws, "C.java", "f", "Unknown c")
+    let r_pool = jofb_sym_kind(ws, "Pool.java", "Pool", K_CLASS)
+    let r_list = jofb_sym_kind(ws, "java/util/List.java", "List", K_INTERFACE)
+    let r_obj = jofb_sym_kind(ws, "java/lang/Object.java", "Object", K_CLASS)
+    ws.ask({ q =>
+        let obj = Ty { k: TY_INST, r: r_obj }
+        let pool_oo = Ty { k: TY_INST, r: r_pool, args: [obj.clone(), obj.clone()] }
+        let list_wild = Ty { k: TY_INST, r: r_list, args: [Ty { k: TY_INST, r: r_obj, w: W_EXTENDS }] }
+        let args1 = JArgs { on: true, v: [JArg { ty: pool_oo.clone() }, JArg { ty: list_wild.clone() }, JArg { ty: obj.clone() }] }
+
+        // Removing unsure C.f leaves two sure static candidates A.f and B.f => PICK_AMBIG (not PICK_GUESS).
+        let r_amb = q.java_choose([JCand { r: m_a, args: [] }, JCand { r: m_b, args: [] }, JCand { r: m_c, args: [] }], args1)
+        assert r_amb.1 == PICK_AMBIG
+
+        // Removing unsure C.f leaves one sure candidate A.f => PICK_SURE even when q.doubt is true.
+        q.doubt = true
+        let args2 = JArgs { on: true, v: [JArg { ty: pool_oo }, JArg { ty: list_wild }, JArg { ty: obj }] }
+        let r_one = q.java_choose([JCand { r: m_a, args: [] }, JCand { r: m_c, args: [] }], args2)
+        assert r_one.0 == 0 && r_one.1 == PICK_SURE
+    })
+} }
+
+test "java over fix 13: TY_VAR with non-functional interface bounds rejected for lambdas and method refs" { provide { Never } {
+    let ws = jofb_ws([
+        ("NonFn.java", "public interface NonFn { void a(); void b(); }"),
+        ("Tag.java", "public interface Tag {}"),
+        ("C.java", "class C { static <T extends NonFn> int fn(T x) { return 1; } static int fn(Runnable r) { return 2; } static <T extends Tag> int tag(T x) { return 1; } static <T extends Number> int num(T x) { return 1; } static <T extends Runnable> int run(T x) { return 1; } }")
+    ])
+    let m_fn_t = jofb_method_with_param(ws, "C.java", "fn", "T")
+    let m_fn_r = jofb_method_with_param(ws, "C.java", "fn", "Runnable")
+    let m_tag_t = jofb_method_with_param(ws, "C.java", "tag", "T")
+    let m_num_t = jofb_method_with_param(ws, "C.java", "num", "T")
+    let m_run_t = jofb_method_with_param(ws, "C.java", "run", "T")
+    let r_obj = jofb_sym_kind(ws, "java/lang/Object.java", "Object", K_CLASS)
+    ws.ask({ q =>
+        let lam = JArg { ty: Ty {}, shape: ARG_LAMBDA, n: 0, body: 1, explicit: true }
+        let mref = JArg { ty: Ty {}, shape: ARG_METHOD, mref_recv: Ty { k: TY_TYPE, r: r_obj }, mref_h: hash_str("toString") }
+        let p_fn_t = q.java_params_of(m_fn_t)[0]
+        let p_tag_t = q.java_params_of(m_tag_t)[0]
+        let p_num_t = q.java_params_of(m_num_t)[0]
+        let p_run_t = q.java_params_of(m_run_t)[0]
+        assert q.java_takes(p_fn_t, lam, JCand { r: m_fn_t, args: [] }, true) == MISFIT
+        assert q.java_takes(p_fn_t, mref, JCand { r: m_fn_t, args: [] }, true) == MISFIT
+        assert q.java_takes(p_tag_t, lam, JCand { r: m_tag_t, args: [] }, true) == MISFIT
+        assert q.java_takes(p_tag_t, mref, JCand { r: m_tag_t, args: [] }, true) == MISFIT
+        assert q.java_takes(p_num_t, lam, JCand { r: m_num_t, args: [] }, true) == MISFIT
+        assert q.java_takes(p_run_t, lam, JCand { r: m_run_t, args: [] }, true) == UNSURE
+
+        let r_lam = q.java_choose([JCand { r: m_fn_t, args: [] }, JCand { r: m_fn_r, args: [] }], JArgs { on: true, v: [lam] })
+        assert r_lam.0 == 1 && r_lam.1 == PICK_SURE
+        let r_mref = q.java_choose([JCand { r: m_fn_t, args: [] }, JCand { r: m_fn_r, args: [] }], JArgs { on: true, v: [mref] })
+        assert r_mref.0 == 1 && r_mref.1 == PICK_SURE
+    })
+} }
