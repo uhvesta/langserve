@@ -1,0 +1,210 @@
+namespace langserve
+
+priv const JA_LANG_SCALE: str = r#"package java.lang;
+public class Object { public Object() {} public String toString() { return ""; } public int hashCode() { return 0; } }
+public final class String implements Comparable<String> { public int length() { return 0; } }
+public interface Comparable<T> { int compareTo(T o); }
+public abstract class Number { }
+public final class Integer extends Number implements Comparable<Integer> { }
+public final class Long extends Number implements Comparable<Long> { }
+"#
+
+priv const JA_UTIL_SCALE: str = r#"package java.util;
+public interface Collection<E> { }
+public interface List<E> extends Collection<E> { }
+"#
+
+priv fn ja_scale_world() -> World {
+    let w = World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w.proj.jdk_ver = 25
+    ja_put(mut w, "/jdk/src/java/lang/Lang.java", JA_LANG_SCALE)
+    ja_put(mut w, "/jdk/src/java/util/Util.java", JA_UTIL_SCALE)
+    w
+}
+
+test "java/scaling_diamond_depth_chain_lub" {
+    // 22-layer diamond interface DAG (2^22 paths without memoization in Q.ja_depth).
+    let src = ""
+    src.push("interface I0 {}\n")
+    src.push("interface A1 extends I0 {}\ninterface B1 extends I0 {}\n")
+    for k in 2..22u64 {
+        let prev = k - 1
+        src.push("interface A$k extends A$prev, B$prev {}\n")
+        src.push("interface B$k extends A$prev, B$prev {}\n")
+    }
+    src.push("interface Top extends A21, B21 {}\n")
+    src.push("interface Alt extends A21, B21 {}\n")
+    src.push("interface Side extends I0 {}\n")
+    provide { Never } {
+        let w = ja_scale_world()
+        ja_put(mut w, "/w/D.java", src)
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/D.java") ?? { assert false; return }
+        let top = q.java_class("Top", fid)
+        let alt = q.java_class("Alt", fid)
+        let a21 = q.java_class("A21", fid)
+        let b21 = q.java_class("B21", fid)
+        let i0 = q.java_class("I0", fid)
+        assert top.file != NONE && alt.file != NONE && a21.file != NONE && b21.file != NONE && i0.file != NONE
+        // I0 -> Object is 1, each diamond layer adds 1 => A21 depth 22, Top depth 23.
+        let d_top = q.ja_depth(top, 0) ?? 999
+        let d_i0 = q.ja_depth(i0, 0) ?? 999
+        assert d_i0 == 1
+        assert d_top == 23
+        // java_chain counts superinterface peeling rounds (I0..A21/B21 = 22 layers).
+        assert q.java_chain(i0) == 0
+        assert q.java_chain(top) == 22
+        // LUB of Top and Alt must be the minimal shared supertypes A21 & B21.
+        let lub = q.java_lub_obj(Ty { k: TY_INST, r: top }, Ty { k: TY_INST, r: alt })
+        assert lub.is_b("&")
+        assert lub.args.len() == 2
+        assert lub.args[0].k == TY_INST && lub.args[1].k == TY_INST
+        assert (lub.args[0].r == a21 && lub.args[1].r == b21) || (lub.args[0].r == b21 && lub.args[1].r == a21)
+    }
+}
+
+test "java/scaling_chain_cycle_preserved" {
+    let code = r#"
+interface I0 {}
+interface CycA extends CycB, I0 {}
+interface CycB extends CycA {}
+interface PureA extends PureB {}
+interface PureB extends PureA {}
+interface Leaf extends CycA {}
+"#
+    provide { Never } {
+        let w = ja_scale_world()
+        ja_put(mut w, "/w/Cyc.java", code)
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/Cyc.java") ?? { assert false; return }
+        let leaf = q.java_class("Leaf", fid)
+        let pure_a = q.java_class("PureA", fid)
+        assert leaf.file != NONE && pure_a.file != NONE
+        // I0 peels in round 1; CycA and CycB form a cycle and never peel => 1 round.
+        assert q.java_chain(leaf) == 1
+        // PureA <-> PureB has no sink => 0 rounds.
+        assert q.java_chain(pure_a) == 0
+        assert q.ja_depth(pure_a, 0) is .None
+    }
+}
+
+test "java/scaling_deep_conditional_poly_context" {
+    let expr = "empty()"
+    for _i in 0..18u64 { expr = "b ? \"a\" : ($expr)" }
+    let code = "class Cond {\n    static <T> T empty() { return null; }\n    static String test(boolean b) {\n        return $expr;\n    }\n}\n"
+    provide { Never } {
+        let w = ja_scale_world()
+        ja_put(mut w, "/w/Cond.java", code)
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/Cond.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+        let call_id: u32 = NONE
+        for i in 0..a.c.tree.nodes.len() {
+            let n = a.c.tree.nodes[i]
+            if n.k == J_CALL { call_id = i.to_u32() }
+        }
+        assert call_id != NONE
+        let ty = q.jattr_ty(cx, mut a, call_id)
+        assert ty.known()
+        assert ja_d(mut q, ty) == "Ljava/lang/String;"
+    }
+}
+
+test "java/scaling_many_overloads_and_nontransitive_fallback" {
+    let decls = ""
+    let mdefs = ""
+    for k in 0..24u64 {
+        decls.push("static class K$k {}\n")
+        mdefs.push("static int pick(K$k x) { return $k; }\n")
+    }
+    // Reversed chain: most-specific C0 appears last after C15..C1.
+    decls.push("static class C15 {}\n")
+    for k in 0..15u64 {
+        let i = 14 - k
+        let sup = i + 1
+        decls.push("static class C$i extends C$sup {}\n")
+    }
+    for k in 0..16u64 {
+        let i = 15 - k
+        mdefs.push("static C$i pickChain(C$i x) { return x; }\n")
+    }
+    let code = "import java.util.*;\nclass Ov {\n$decls$mdefs"
+    code.push("static String pickNt(List<Integer> a) { return \"\"; }\n")
+    code.push("static Integer pickNt(List<String> a) { return 0; }\n")
+    code.push("static Object pickNt(Collection<String> a) { return null; }\n")
+    code.push("void f(K17 k, C0 c, List<String> ls) {\n")
+    code.push("    pick(k);\n")
+    code.push("    pickChain(c);\n")
+    code.push("    pickNt(ls);\n")
+    code.push("}\n}\n")
+    provide { Never } {
+        let w = ja_scale_world()
+        ja_put(mut w, "/w/Ov.java", code)
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/Ov.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+        let c_pick: u32 = NONE
+        let c_chain: u32 = NONE
+        let c_nt: u32 = NONE
+        for i in 0..a.c.tree.nodes.len() {
+            let n = a.c.tree.nodes[i]
+            if n.k == J_CALL {
+                let name = std.text.from_utf8_lossy(cx.src[cx.toks[n.t.to_u64()].at.to_u64()..cx.toks[n.t.to_u64()].end.to_u64()])
+                if name == "pick" { c_pick = i.to_u32() }
+                else if name == "pickChain" { c_chain = i.to_u32() }
+                else if name == "pickNt" { c_nt = i.to_u32() }
+            }
+        }
+        assert c_pick != NONE && c_chain != NONE && c_nt != NONE
+        let r_pick = q.jattr_call(cx, mut a, c_pick)
+        assert r_pick.k == JM_METHOD
+        let r_chain = q.jattr_call(cx, mut a, c_chain)
+        assert r_chain.k == JM_METHOD
+        assert ja_d(mut q, r_chain.ret) == "LOv$$C0;"
+        let r_nt = q.jattr_call(cx, mut a, c_nt)
+        assert r_nt.k == JM_METHOD
+        assert ja_d(mut q, r_nt.ret) == "Ljava/lang/Integer;"
+    }
+}
+
+test "java/scaling_nested_generic_calls_and_long_chain" {
+    let classes = "class L0 {}\n"
+    for k in 1..25u64 {
+        let prev = k - 1
+        classes.push("class L$k extends L$prev {}\n")
+    }
+    let call = "\"ok\""
+    for _i in 0..8u64 { call = "id($call)" }
+    let code = "$classes\nclass Gen {\n    static <T> T id(T x) { return x; }\n    void f() { id($call); }\n}\n"
+    provide { Never } {
+        let w = ja_scale_world()
+        ja_put(mut w, "/w/Gen.java", code)
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/Gen.java") ?? { assert false; return }
+        let l0 = q.java_class("L0", fid)
+        let l24 = q.java_class("L24", fid)
+        assert l0.file != NONE && l24.file != NONE
+        assert q.java_is_sub(l24, l0)
+        assert !q.java_is_sub(l0, l24)
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+        let outer: u32 = NONE
+        for i in 0..a.c.tree.nodes.len() {
+            let n = a.c.tree.nodes[i]
+            if n.k == J_CALL { outer = i.to_u32(); break }
+        }
+        assert outer != NONE
+        let ty = q.jattr_ty(cx, mut a, outer)
+        assert ty.known()
+        assert ja_d(mut q, ty) == "Ljava/lang/String;"
+    }
+}
