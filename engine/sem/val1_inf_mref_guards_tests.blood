@@ -1,0 +1,349 @@
+namespace langserve
+
+// Clean-room offline unit tests for Validation Round 1 guards:
+// - Q.inf_mref with ps.len() == 0, from > ps.len() (defensive invariant), us.len() == 0,
+//   non-spread arity mismatch, and varargs pmax == 255
+// - Q.ja_spreads with ps.len() == 0 and from > to
+// - Self-bounded generic interface `interface Lite<T extends Lite<T>>` preserving T
+//   instead of widening to Lite<?> in cast contexts (JLS 15.16 / 18.4)
+
+priv fn v1g_test_ws(extra: [(str, str)]) -> Workspace {
+    let ws = Workspace.new()
+    ws.w.closed = true
+    let base: [(str, str); 11] = [
+        ("jar/java/lang/Object.java", "package java.lang; public class Object { public final native Class<?> getClass(); }"),
+        ("jar/java/lang/Class.java", "package java.lang; public final class Class<T> {}"),
+        ("jar/java/lang/String.java", "package java.lang; public final class String implements Comparable<String> { public int length() { return 0; } public int compareTo(String s) { return 0; } }"),
+        ("jar/java/lang/Comparable.java", "package java.lang; public interface Comparable<T> { int compareTo(T o); }"),
+        ("jar/java/lang/Cloneable.java", "package java.lang; public interface Cloneable {}"),
+        ("jar/java/io/Serializable.java", "package java.io; public interface Serializable {}"),
+        ("jar/java/util/function/Function.java", "package java.util.function; public interface Function<T, R> { R apply(T t); }"),
+        ("jar/java/util/function/BiFunction.java", "package java.util.function; public interface BiFunction<T, U, R> { R apply(T t, U u); }"),
+        ("jar/java/util/function/Supplier.java", "package java.util.function; public interface Supplier<T> { T get(); }"),
+        ("jar/java/lang/Number.java", "package java.lang; public class Number {}"),
+        ("jar/java/lang/Integer.java", "package java.lang; public final class Integer extends Number {}")
+    ]
+    for f in base { let _ = ws.put(f.0, f.1) }
+    for f in extra { let _ = ws.put(f.0, f.1) }
+    ws
+}
+
+priv fn v1g_ty(mut q: Q, dotted: str) -> Ty needs { Stop } {
+    let r = q.java_class(dotted, NONE)
+    if r.file == NONE { Ty {} } else { Ty { k: TY_INST, r } }
+}
+
+priv fn v1g_ty_args(mut q: Q, dotted: str, args: Vec<Ty>) -> Ty needs { Stop } {
+    let r = q.java_class(dotted, NONE)
+    if r.file == NONE { Ty {} } else { Ty { k: TY_INST, r, args: args.clone() } }
+}
+
+priv fn v1g_find_kind(a: JAttr, kind: u8, nth: u64 = 0) -> u32 {
+    let seen: u64 = 0
+    for i in 0..a.c.tree.nodes.len() {
+        if a.c.tree.nodes[i].k == kind {
+            if seen == nth { return i.to_u32() }
+            seen += 1
+        }
+    }
+    NONE
+}
+
+priv fn v1g_find_sym_ref(ws: Workspace, path: str, name: str, kind: u8) -> Ref {
+    let fid = ws.w.x.find(path) ?? return NOWHERE
+    let n = ws.w.x.files[fid.to_u64()].file.syms.len()
+    for i in 0..n {
+        let sk = ws.w.x.files[fid.to_u64()].file.syms[i].kind
+        let sn = ws.w.x.files[fid.to_u64()].file.syms[i].name
+        if sk == kind && ws.w.x.str_of(fid, sn) == name {
+            return Ref { file: fid, sym: i.to_u32() }
+        }
+    }
+    NOWHERE
+}
+
+/// Forces symbol `name` of `kind` in `path` to have pmax == 255 and empty parameter metadata.
+priv fn v1g_patch_empty_varargs(mut ws: Workspace, path: str, name: str, kind: u8) -> bool {
+    let r = v1g_find_sym_ref(ws, path, name, kind)
+    if r.file == NONE { return false }
+    let fi = r.file.to_u64()
+    let si = r.sym.to_u64()
+    ws.w.x.files[fi].file.syms[si].pmin = 0
+    ws.w.x.files[fi].file.syms[si].pmax = 255
+    ws.w.x.files[fi].file.syms[si].params = Txt {}
+    true
+}
+
+// ---- Q.inf_mref: ps.len() == 0 and defensive from > ps.len()
+
+test "val1 guards inf_mref handles ps.len() == 0 for unbound, fixed, and varargs refs" { provide { Never } {
+    let src = "import java.util.function.Supplier;\nclass G {\n  String inst(String s) { return s; }\n  static String one(String s) { return s; }\n  static String var0(String... xs) { return \"\"; }\n  static String var1(String first, String... rest) { return first; }\n  void test() {\n    Supplier<String> s0 = G::inst;\n    Supplier<String> s1 = G::one;\n    Supplier<String> s2 = G::var0;\n    Supplier<String> s3 = G::var1;\n  }\n}\n"
+    let ws = v1g_test_ws([("src/G.java", src)])
+    ws.ask({ q =>
+        let f = q.w.x.find("src/G.java") ?? { assert false; return }
+        let doc = q.doc(f) ?? { assert false; return }
+        let a = JAttr.of(doc)
+        let d = std.mem.replace<Doc>(mut a.d, Doc.none())
+        let cx = d.cx()
+
+        // Unbound instance ref with ps.len() == 0: rejected at line 1900 (why == 67)
+        // before `from = 1`, which also keeps line 1926's defensive `from > ps.len()` guard unreached.
+        let m0 = v1g_find_kind(a, J_MREF, 0)
+        assert m0 != NONE
+        let s0 = JInf {}
+        let r0 = JInf.fresh(mut s0)
+        let fn0 = v1g_ty_args(mut q, "java.util.function.Supplier", [r0])
+        q.inf_mref(cx, mut a, mut s0, m0, fn0)
+        assert s0.bad && s0.why == 67
+
+        // Fixed-arity static ref (1 param) with ps.len() == 0 -> why == 75.
+        let m1 = v1g_find_kind(a, J_MREF, 1)
+        assert m1 != NONE
+        let s1 = JInf {}
+        let r1 = JInf.fresh(mut s1)
+        let fn1 = v1g_ty_args(mut q, "java.util.function.Supplier", [r1])
+        q.inf_mref(cx, mut a, mut s1, m1, fn1)
+        assert s1.bad && s1.why == 75
+
+        // Pure varargs static ref (String...) with ps.len() == 0 -> accepted, resolves to String.
+        let m2 = v1g_find_kind(a, J_MREF, 2)
+        assert m2 != NONE
+        let s2 = JInf {}
+        let r2 = JInf.fresh(mut s2)
+        let fn2 = v1g_ty_args(mut q, "java.util.function.Supplier", [r2])
+        q.inf_mref(cx, mut a, mut s2, m2, fn2)
+        assert !s2.bad
+        q.inf_resolve(mut s2, 0)
+        assert !s2.bad && s2.vars[0].is.java_show(q.w.x) == "String"
+
+        // Fixed + varargs static ref (String, String...) with ps.len() == 0 -> why == 75.
+        let m3 = v1g_find_kind(a, J_MREF, 3)
+        assert m3 != NONE
+        let s3 = JInf {}
+        let r3 = JInf.fresh(mut s3)
+        let fn3 = v1g_ty_args(mut q, "java.util.function.Supplier", [r3])
+        q.inf_mref(cx, mut a, mut s3, m3, fn3)
+        assert s3.bad && s3.why == 75
+
+        a.d = d
+    })
+} }
+
+// ---- Q.inf_mref: us.len() == 0 and non-spread arity mismatch
+
+test "val1 guards inf_mref rejects us.len() == 0 varargs and non-spread arity mismatch" { provide { Never } {
+    let src = "import java.util.function.Function;\nimport java.util.function.Supplier;\nclass U {\n  static String emptyVar(String... xs) { return \"\"; }\n  static String two(String a, String b) { return a; }\n  void test() {\n    Supplier<String> f0 = U::emptyVar;\n    Function<String, String> f1 = U::emptyVar;\n    Function<String, String> f2 = U::two;\n    Supplier<U> f3 = U::new;\n    Function<String, U> f4 = U::new;\n  }\n}\n"
+    let ws = v1g_test_ws([("src/U.java", src)])
+    assert v1g_patch_empty_varargs(mut ws, "src/U.java", "emptyVar", K_METHOD)
+    assert v1g_patch_empty_varargs(mut ws, "src/U.java", "U", K_CLASS)
+    ws.ask({ q =>
+        let f = q.w.x.find("src/U.java") ?? { assert false; return }
+        let doc = q.doc(f) ?? { assert false; return }
+        let a = JAttr.of(doc)
+        let d = std.mem.replace<Doc>(mut a.d, Doc.none())
+        let cx = d.cx()
+        let str_t = v1g_ty(mut q, "java.lang.String")
+
+        // Varargs method with us.len() == 0 and ps.len() == 0 -> why == 75.
+        let m0 = v1g_find_kind(a, J_MREF, 0)
+        assert m0 != NONE
+        let s0 = JInf {}
+        let r0 = JInf.fresh(mut s0)
+        let fn0 = v1g_ty_args(mut q, "java.util.function.Supplier", [r0])
+        q.inf_mref(cx, mut a, mut s0, m0, fn0)
+        assert s0.bad && s0.why == 75
+
+        // Varargs method with us.len() == 0 and ps.len() == 1 -> why == 75.
+        let m1 = v1g_find_kind(a, J_MREF, 1)
+        assert m1 != NONE
+        let s1 = JInf {}
+        let r1 = JInf.fresh(mut s1)
+        let fn1 = v1g_ty_args(mut q, "java.util.function.Function", [str_t.clone(), r1])
+        q.inf_mref(cx, mut a, mut s1, m1, fn1)
+        assert s1.bad && s1.why == 75
+
+        // Non-spread fixed-arity mismatch: 1 arg into 2-param method -> why == 75.
+        let m2 = v1g_find_kind(a, J_MREF, 2)
+        assert m2 != NONE
+        let s2 = JInf {}
+        let r2 = JInf.fresh(mut s2)
+        let fn2 = v1g_ty_args(mut q, "java.util.function.Function", [str_t.clone(), r2])
+        q.inf_mref(cx, mut a, mut s2, m2, fn2)
+        assert s2.bad && s2.why == 75
+
+        // Bare class with pmax == 255 and us.len() == 0: exact arity 0 succeeds.
+        let m3 = v1g_find_kind(a, J_MREF, 3)
+        assert m3 != NONE
+        let s3 = JInf {}
+        let r3 = JInf.fresh(mut s3)
+        let fn3 = v1g_ty_args(mut q, "java.util.function.Supplier", [r3])
+        q.inf_mref(cx, mut a, mut s3, m3, fn3)
+        assert !s3.bad
+        q.inf_resolve(mut s3, 0)
+        assert !s3.bad && s3.vars[0].is.java_show(q.w.x) == "U"
+
+        // Bare class with pmax == 255 and us.len() == 0: arity 1 rejected by java_mref (why == 63).
+        let m4 = v1g_find_kind(a, J_MREF, 4)
+        assert m4 != NONE
+        let s4 = JInf {}
+        let r4 = JInf.fresh(mut s4)
+        let fn4 = v1g_ty_args(mut q, "java.util.function.Function", [str_t, r4])
+        q.inf_mref(cx, mut a, mut s4, m4, fn4)
+        assert s4.bad && s4.why == 63
+
+        a.d = d
+    })
+} }
+
+// ---- Q.inf_mref: varargs pmax == 255 spread, array passthrough, unbound, and INF_V guard
+
+test "val1 guards inf_mref varargs pmax == 255 modes" { provide { Never } {
+    let src = "import java.util.function.BiFunction;\nimport java.util.function.Function;\nclass W {\n  static String collect(String... xs) { return \"\"; }\n  public String instCollect(String... xs) { return \"\"; }\n  void test() {\n    BiFunction<String, String, String> f0 = W::collect;\n    Function<String[], String> f1 = W::collect;\n    Function<W, String> f2 = W::instCollect;\n    BiFunction<W, String, String> f3 = W::instCollect;\n  }\n}\n"
+    let ws = v1g_test_ws([("src/W.java", src)])
+    ws.ask({ q =>
+        let f = q.w.x.find("src/W.java") ?? { assert false; return }
+        let doc = q.doc(f) ?? { assert false; return }
+        let a = JAttr.of(doc)
+        let d = std.mem.replace<Doc>(mut a.d, Doc.none())
+        let cx = d.cx()
+        let str_t = v1g_ty(mut q, "java.lang.String")
+        let str_arr = Ty.of("array", [str_t.clone()])
+        let w_t = v1g_ty(mut q, "W")
+
+        // Spread 2 args into (String...).
+        let m0 = v1g_find_kind(a, J_MREF, 0)
+        assert m0 != NONE
+        let s0 = JInf {}
+        let r0 = JInf.fresh(mut s0)
+        let fn0 = v1g_ty_args(mut q, "java.util.function.BiFunction", [str_t.clone(), str_t.clone(), r0])
+        q.inf_mref(cx, mut a, mut s0, m0, fn0)
+        assert !s0.bad
+        q.inf_resolve(mut s0, 0)
+        assert !s0.bad && s0.vars[0].is.java_show(q.w.x) == "String"
+
+        // Array passthrough into (String...).
+        let m1 = v1g_find_kind(a, J_MREF, 1)
+        assert m1 != NONE
+        let s1 = JInf {}
+        let r1 = JInf.fresh(mut s1)
+        let fn1 = v1g_ty_args(mut q, "java.util.function.Function", [str_arr, r1])
+        q.inf_mref(cx, mut a, mut s1, m1, fn1)
+        assert !s1.bad
+        q.inf_resolve(mut s1, 0)
+        assert !s1.bad && s1.vars[0].is.java_show(q.w.x) == "String"
+
+        // Inference variable (INF_V) on varargs ref: ja_exact rejects pmax == 255 so line 1875 returns why == 62.
+        let s_inf = JInf {}
+        let a_inf = JInf.fresh(mut s_inf)
+        let r_inf = JInf.fresh(mut s_inf)
+        let fn_inf = v1g_ty_args(mut q, "java.util.function.Function", [a_inf, r_inf])
+        q.inf_mref(cx, mut a, mut s_inf, m1, fn_inf)
+        assert s_inf.bad && s_inf.why == 62
+
+        // Unbound instance varargs with 0 varargs (from = 1, many = 0).
+        let m2 = v1g_find_kind(a, J_MREF, 2)
+        assert m2 != NONE
+        let s2 = JInf {}
+        let r2 = JInf.fresh(mut s2)
+        let fn2 = v1g_ty_args(mut q, "java.util.function.Function", [w_t.clone(), r2])
+        q.inf_mref(cx, mut a, mut s2, m2, fn2)
+        assert !s2.bad
+        q.inf_resolve(mut s2, 0)
+        assert !s2.bad && s2.vars[0].is.java_show(q.w.x) == "String"
+
+        // Unbound instance varargs with 1 vararg spread (from = 1, many = 1).
+        let m3 = v1g_find_kind(a, J_MREF, 3)
+        assert m3 != NONE
+        let s3 = JInf {}
+        let r3 = JInf.fresh(mut s3)
+        let fn3 = v1g_ty_args(mut q, "java.util.function.BiFunction", [w_t, str_t, r3])
+        q.inf_mref(cx, mut a, mut s3, m3, fn3)
+        assert !s3.bad
+        q.inf_resolve(mut s3, 0)
+        assert !s3.bad && s3.vars[0].is.java_show(q.w.x) == "String"
+
+        a.d = d
+    })
+} }
+
+// ---- Q.ja_spreads: ps.len() == 0 and from > to
+
+test "val1 guards ja_spreads returns None for empty ps or from > to" { provide { Never } {
+    let src = "class S {\n  static void f(String... xs) {}\n  void test() {\n    f();\n  }\n}\n"
+    let ws = v1g_test_ws([("src/S.java", src)])
+    let mref = v1g_find_sym_ref(ws, "src/S.java", "f", K_METHOD)
+    assert mref.file != NONE
+    ws.ask({ q =>
+        let f = q.w.x.find("src/S.java") ?? { assert false; return }
+        let doc = q.doc(f) ?? { assert false; return }
+        let a = JAttr.of(doc)
+        let d = std.mem.replace<Doc>(mut a.d, Doc.none())
+        let cx = d.cx()
+        let call_id = v1g_find_kind(a, J_CALL, 0)
+        assert call_id != NONE
+        let call_node = a.c.tree.node(call_id)
+        let hit = JHit { r: mref, args: [], ok: true }
+        let empty_ps: Vec<Ty> = []
+        assert q.ja_spreads(cx, mut a, call_node, hit, empty_ps) is .None
+
+        // Malformed J_NEW node with n == 0 yields from = 1 > to = 0; guard prevents u64 underflow.
+        let str_arr = Ty.of("array", [v1g_ty(mut q, "java.lang.String")])
+        let bad_node = JNode { k: J_NEW, a: 0, n: 0 }
+        let hit2 = JHit { r: mref, args: [], ok: true }
+        assert q.ja_spreads(cx, mut a, bad_node, hit2, [str_arr]) is .None
+
+        a.d = d
+    })
+} }
+
+// ---- Self-bounded generic interface: interface Lite<T extends Lite<T>> preserves T
+
+test "val1 guards self-bounded Lite<T extends Lite<T>> preserves T in java_binds" { provide { Never } {
+    let src = "interface Lite<T extends Lite<T>> {\n  int id();\n}\nfinal class Item implements Lite<Item> {\n  public int id() { return 1; }\n}\nfinal class Box<T extends Lite<T>> {\n  public static <T extends Lite<T>> Box<T> empty() { return null; }\n}\nclass Use {\n  Box<Item> castEmpty() {\n    return (Box<Item>) Box.empty();\n  }\n}\n"
+    let ws = v1g_test_ws([("src/Use.java", src)])
+    let empty_r = v1g_find_sym_ref(ws, "src/Use.java", "empty", K_METHOD)
+    assert empty_r.file != NONE
+    ws.ask({ q =>
+        let f = q.w.x.find("src/Use.java") ?? { assert false; return }
+        let doc = q.doc(f) ?? { assert false; return }
+        let cx = doc.cx()
+        let empty_h = hash_str("empty")
+        let lp: u64 = 0
+        let found = false
+        for i in 2..cx.toks.len {
+            if is_punct(cx.toks[i - 2], DOT) && cx.toks[i - 1].kind == T_IDENT && cx.toks[i - 1].h == empty_h && is_punct(cx.toks[i], LP) {
+                lp = i
+                found = true
+                break
+            }
+        }
+        assert found
+        let binds = q.java_binds(cx, Ty { k: TY_FUNC, r: empty_r }, lp, true)
+        assert binds.len() == 1
+        assert binds[0].k == TY_VAR && binds[0].r == empty_r && binds[0].ptr == 0
+    })
+} }
+
+test "val1 guards self-bounded Lite<T extends Lite<T>> cast accepted and Lite<?> rejected" {
+    assert java_case([
+        ("Main.java", r#"interface Lite<T extends Lite<T>> {
+    int id();
+}
+final class Item implements Lite<Item> {
+    public int id() { return 1; }
+}
+final class Box<T extends Lite<T>> {
+    public static <T extends Lite<T>> Box<T> empty() { return null; }
+}
+interface Plain<T> {}
+class Use {
+    Box<Item> okCast() {
+        return (Box<Item>) Box.empty();
+    }
+    Plain<Item> badWildcardCast(Plain<Lite<?>> wrong) {
+        return (Plain<Item>) wrong; // ERROR incompatible types
+    }
+}
+"#),
+    ]) == ""
+}
