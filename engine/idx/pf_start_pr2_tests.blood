@@ -1,0 +1,209 @@
+/// Unit tests for PR 2: `ClassTable`, `World.offer`, and single-pass `Workspace.for_shelf`.
+namespace langserve
+
+priv fn pr2_mod(name: str, exports: Vec<str>) -> ModuleFile {
+    ModuleFile { name: name.clone(), version: "", reads: [], exports: exports.clone(), by_default: true }
+}
+
+priv fn pr2_layer(release: u64, names: Vec<(str, str)>, ms: Vec<ModuleFile>) -> JdkLayer {
+    let all: Vec<(str, str, JarEntry)> = []
+    for i in 0..names.len() {
+        all.push((names[i].0.clone(), names[i].1.clone(), JarEntry { off: 100 * i, csize: 40, size: 90, method: 8 }))
+    }
+    let l = JdkLayer { home: "/jdk", release, jdk: 24, sig: true, file: "/jdk/lib/ct.sym" }
+    l.fill(move all, ms, [])
+    l
+}
+
+priv fn pr2_shelf_jar(path: str, names: Vec<str>, no: u64) -> ShelfJar {
+    let tops: Vec<(u64, u32)> = []
+    for i in 0..names.len() {
+        tops.push((binary_key(names[i]), i.to_u32()))
+    }
+    let j = Jar { path: path.clone(), dir: Map.new(), tops, base: 0, cached_sources: Map.new() }
+    ShelfJar { mark: std.bytes.of_str("m"), jar: .Some(move j), no }
+}
+
+priv fn pr2_shelf(entries: Vec<(str, Vec<str>)>) -> JarShelf {
+    let s = JarShelf.new()
+    for i in 0..entries.len() {
+        let p = entries[i].0.clone()
+        let no = (i + 1).to_u64()
+        s.jars.insert(p.clone(), pr2_shelf_jar(p, entries[i].1.clone(), no))
+    }
+    s
+}
+
+test "idx/pr2_class_table_edge_cases" {
+    let empty = ClassTable {}
+    assert empty.len() == 0
+    assert empty.lookup(0) is .None
+    assert !empty.contains(0)
+    assert !empty.remove(0)
+    assert empty.keys().len() == 0
+
+    let t = ClassTable.with_room(0)
+    assert t.len() == 0
+    // Value 0 must round-trip despite internal +1 offset; max valid value is u64::MAX - 1.
+    let max_val: u64 = 0xfffffffffffffffe
+    t.insert(0, 0)
+    t.insert(42, max_val)
+    assert t.len() == 2
+    assert t.lookup(0) == .Some(0)
+    assert t.lookup(42) == .Some(max_val)
+    assert t.contains(0) && t.contains(42) && !t.contains(99)
+
+    // Overwriting an existing key keeps len unchanged.
+    t.insert(0, 7)
+    assert t.len() == 2
+    assert t.lookup(0) == .Some(7)
+
+    // Clone is independent across mutations and clear.
+    let copy = t.clone()
+    assert t.remove(42)
+    assert !t.remove(42)
+    assert t.len() == 1
+    assert copy.len() == 2
+    assert copy.lookup(42) == .Some(max_val)
+    t.clear()
+    assert t.len() == 0 && t.lookup(0) is .None && copy.len() == 2
+}
+
+test "idx/pr2_class_table_wrap_around_remove" {
+    // Force heavy clustering across a power-of-two table boundary and verify backward-shift deletion.
+    let t = ClassTable.with_room(8)
+    let m: Map<u64, u64> = Map.new()
+    for i in 0..48u64 {
+        let k = (i * 0x10001u64) ^ 0x9e3779b9u64
+        t.insert(k, i)
+        m.insert(k, i)
+    }
+    assert t.len() == 48
+    for i in 0..48u64 {
+        if i % 3 == 0 {
+            let k = (i * 0x10001u64) ^ 0x9e3779b9u64
+            assert t.remove(k)
+            let _ = m.remove(k)
+        }
+    }
+    assert t.len() == m.len()
+    for i in 0..48u64 {
+        let k = (i * 0x10001u64) ^ 0x9e3779b9u64
+        assert t.lookup(k) == m.lookup(k)
+    }
+    let ks = t.keys()
+    ks.sort()
+    assert ks.len() == m.len()
+}
+
+test "idx/pr2_jdk_layer_tops_exports_and_classes" {
+    // Release 9+: exports checks open set; classes excludes shut packages and is sorted.
+    let l17 = pr2_layer(
+        17,
+        [("java.base", "java/lang/String"), ("java.base", "java/lang/Object"), ("java.base", "sun/x/Hid")],
+        [pr2_mod("java.base", ["java/lang"])]
+    )
+    assert l17.count() == 3
+    assert l17.find(binary_key("java/lang/Object")) is .Some(_)
+    assert l17.find(binary_key("sun/x/Hid")) is .Some(_)
+    assert l17.find(binary_key("java/lang/Missing")) is .None
+    assert l17.exports("java.lang")
+    assert !l17.exports("sun.x")
+    assert std.text.join(l17.classes(), ",") == "java/lang/Object,java/lang/String"
+
+    // Release 8: exports scans ClassTable.keys().
+    let l8 = pr2_layer(
+        8,
+        [("java.base", "java/lang/Object"), ("java.base", "sun/x/Legacy")],
+        []
+    )
+    assert l8.count() == 2
+    assert l8.exports("java.lang")
+    assert l8.exports("sun.x")
+    assert !l8.exports("com.none")
+    assert std.text.join(l8.classes(), ",") == "java/lang/Object,sun/x/Legacy"
+}
+
+test "idx/pr2_world_offer_and_for_shelf_precedence" {
+    // Release 17: open pkg skips classpath; shut pkg lets first classpath jar replace JDK; later jar loses.
+    let l17 = pr2_layer(
+        17,
+        [("java.xml", "org/w3c/dom/Node"), ("java.xml", "sun/x/Hid")],
+        [pr2_mod("java.xml", ["org/w3c/dom"])]
+    )
+    let shelf = pr2_shelf([
+        ("a.jar", ["org/w3c/dom/Extra", "org/w3c/dom/Node", "sun/x/Hid", "sun/x/Mine", "p/Both"]),
+        ("b.jar", ["sun/x/Hid", "sun/x/Mine", "p/Both"])
+    ])
+    let ws = Workspace.for_shelf(l17, shelf, ["a.jar", "b.jar"])
+    assert ws.w.jars_known
+    // Case 1: open package -> JDK wins; classpath class absent from JDK is skipped.
+    assert (ws.w.jar_classes.lookup(binary_key("org/w3c/dom/Node")) ?? 0) >> 32 == JDK_JAR
+    assert ws.w.jar_classes.lookup(binary_key("org/w3c/dom/Extra")) is .None
+    // Case 2: shut package -> first classpath jar (0) replaces JDK and blocks second jar (1).
+    assert (ws.w.jar_classes.lookup(binary_key("sun/x/Hid")) ?? 99) >> 32 == 0
+    assert (ws.w.jar_classes.lookup(binary_key("sun/x/Mine")) ?? 99) >> 32 == 0
+    // Non-JDK package -> first classpath jar (0) wins over second (1).
+    assert (ws.w.jar_classes.lookup(binary_key("p/Both")) ?? 99) >> 32 == 0
+
+    // Release 8: neither open nor shut -> JDK wins where present, else first classpath jar wins.
+    let l8 = pr2_layer(8, [("java.xml", "org/w3c/dom/Node")], [])
+    let ws8 = Workspace.for_shelf(l8, shelf, ["a.jar", "b.jar"])
+    // Case 3: release 8 class present in JDK -> JDK wins.
+    assert (ws8.w.jar_classes.lookup(binary_key("org/w3c/dom/Node")) ?? 0) >> 32 == JDK_JAR
+    // Case 4: release 8 class absent from JDK -> first classpath jar (0) wins.
+    assert (ws8.w.jar_classes.lookup(binary_key("org/w3c/dom/Extra")) ?? 99) >> 32 == 0
+    assert (ws8.w.jar_classes.lookup(binary_key("sun/x/Hid")) ?? 99) >> 32 == 0
+    assert (ws8.w.jar_classes.lookup(binary_key("p/Both")) ?? 99) >> 32 == 0
+}
+
+test "idx/pr2_for_shelf_matches_offer_jdk" {
+    let l = pr2_layer(
+        17,
+        [("java.base", "java/lang/Object"), ("java.base", "sun/x/Hid")],
+        [pr2_mod("java.base", ["java/lang"])]
+    )
+    let shelf = pr2_shelf([
+        ("first.jar", ["java/lang/Added", "sun/x/Hid", "com/app/Main", "com/app/Shared"]),
+        ("second.jar", ["sun/x/Hid", "com/app/Shared", "com/app/OnlySecond"])
+    ])
+    let ws_shelf = Workspace.for_shelf(l, shelf, ["first.jar", "second.jar"])
+
+    // Reference two-pass path via World.offer_jdk.
+    let w_ref = World.new()
+    let entries: Vec<(str, Vec<str>)> = [
+        ("first.jar", ["java/lang/Added", "sun/x/Hid", "com/app/Main", "com/app/Shared"]),
+        ("second.jar", ["sun/x/Hid", "com/app/Shared", "com/app/OnlySecond"])
+    ]
+    for i in 0..entries.len() {
+        let names = entries[i].1
+        for k in 0..names.len() {
+            let ck = binary_key(names[k])
+            if !w_ref.jar_classes.contains(ck) { w_ref.jar_classes.insert(ck, (i.to_u64() << 32) | k.to_u64()) }
+        }
+    }
+    w_ref.offer_jdk(l)
+
+    let probe: Vec<str> = ["java/lang/Object", "java/lang/Added", "sun/x/Hid", "com/app/Main", "com/app/Shared", "com/app/OnlySecond", "missing/Type"]
+    for name in probe {
+        let ck = binary_key(name)
+        assert ws_shelf.w.jar_classes.lookup(ck) == w_ref.jar_classes.lookup(ck)
+    }
+    assert ws_shelf.w.jar_classes.len() == w_ref.jar_classes.len()
+    assert ws_shelf.w.jdk_shut.contains(hash(std.bytes.of_str("sun.x")))
+}
+
+test "idx/pr2_for_shelf_preserves_jdk_metadata" {
+    let l = pr2_layer(
+        21,
+        [("java.base", "java/lang/Object")],
+        [ModuleFile { name: "java.base", version: "21.0.1", reads: [], exports: ["java/lang"], by_default: true }]
+    )
+    assert JDK_VERSION == 4u32
+    let mvs = l.all_modules()
+    assert mvs.len() == 1 && mvs[0].0 == "java.base" && mvs[0].1 == "21.0.1"
+    let s = JarShelf.new()
+    let ws = Workspace.for_shelf(l, s, [])
+    assert ws.w.jar_classes.len() == 1
+    assert ws.w.jar_classes.contains(binary_key("java/lang/Object"))
+}
