@@ -2923,6 +2923,87 @@ priv fn Q.jc_declared(mut q: Q, cx: Cx, c: JCheck, ty: u32, dims: u32) -> Ty nee
     t
 }
 
+/// Returns whether expression/subtree `id` references a local variable named with hash `h`
+/// (JLS 14.4.1), skipping member/type/label positions and nested shadowing declarations.
+priv fn jc_var_self_ref(cx: Cx, c: JCheck, id: u32, h: u32, depth: u64) -> bool {
+    if depth > 64 || id == NONE { return false }
+    let n = c.tree.node(id)
+    match n.k {
+        J_NAME => n.t != NONE && n.t.to_u64() < cx.toks.len && cx.toks[n.t.to_u64()].h == h
+        J_FIELD => n.n > 0 && jc_var_self_ref(cx, c, c.tree.kid(n, 0), h, depth + 1)
+        J_NEW | J_NEWARR => {
+            // Skip kid(0), which is the constructed/element type.
+            for i in 1..n.n.to_u64() {
+                if jc_var_self_ref(cx, c, c.tree.kid(n, i), h, depth + 1) { return true }
+            }
+            false
+        }
+        J_CAST => {
+            // First `n.x` kids are cast types; operand follows.
+            for i in n.x.to_u64()..n.n.to_u64() {
+                if jc_var_self_ref(cx, c, c.tree.kid(n, i), h, depth + 1) { return true }
+            }
+            false
+        }
+        J_INSTOF => n.n > 0 && jc_var_self_ref(cx, c, c.tree.kid(n, 0), h, depth + 1)
+        J_LAMBDA => {
+            if n.n == 0 { return false }
+            let e = n.n.to_u64() - 1
+            for i in 0..e {
+                let p = c.tree.node(c.tree.kid(n, i))
+                if p.t != NONE && p.t.to_u64() < cx.toks.len && cx.toks[p.t.to_u64()].h == h { return false }
+            }
+            jc_var_self_ref(cx, c, c.tree.kid(n, e), h, depth + 1)
+        }
+        J_MREF => {
+            if n.n == 0 { return false }
+            // Constructor references (`T::new`) take a type name, not a local variable.
+            if n.t != NONE && n.t.to_u64() < cx.toks.len && cx.toks[n.t.to_u64()].h == hash(b"new") { return false }
+            jc_var_self_ref(cx, c, c.tree.kid(n, 0), h, depth + 1)
+        }
+        J_CASE => {
+            // Skip case label expressions `0..n.x`; check optional guard and body statements.
+            let start = if n.x < n.n { n.x.to_u64() } else { n.n.to_u64() }
+            for i in start..n.n.to_u64() {
+                if jc_var_self_ref(cx, c, c.tree.kid(n, i), h, depth + 1) { return true }
+            }
+            false
+        }
+        J_CLASSLIT | J_TYPE | J_PAT | J_RECPAT | J_LIT | J_THIS | J_SUPER | J_BREAK | J_CONTINUE | J_EMPTY | J_BAD => false
+        J_BODY | J_CLASS => {
+            // A field declared on a nested/anonymous class shadows the outer local variable.
+            for i in 0..n.n.to_u64() {
+                let m = c.tree.node(c.tree.kid(n, i))
+                if m.k == J_FIELDS {
+                    for j in 1..m.n.to_u64() {
+                        let v = c.tree.node(c.tree.kid(m, j))
+                        if v.t != NONE && v.t.to_u64() < cx.toks.len && cx.toks[v.t.to_u64()].h == h { return false }
+                    }
+                }
+            }
+            for i in 0..n.n.to_u64() {
+                if jc_var_self_ref(cx, c, c.tree.kid(n, i), h, depth + 1) { return true }
+            }
+            false
+        }
+        J_METHOD => {
+            let has_body = n.f & JF_BODY != 0
+            let e = if has_body && n.n > 0 { n.n.to_u64() - 1 } else { n.n.to_u64() }
+            for i in 0..e {
+                let p = c.tree.node(c.tree.kid(n, i))
+                if p.t != NONE && p.t.to_u64() < cx.toks.len && cx.toks[p.t.to_u64()].h == h { return false }
+            }
+            has_body && n.n > 0 && jc_var_self_ref(cx, c, c.tree.kid(n, e), h, depth + 1)
+        }
+        _ => {
+            for i in 0..n.n.to_u64() {
+                if jc_var_self_ref(cx, c, c.tree.kid(n, i), h, depth + 1) { return true }
+            }
+            false
+        }
+    }
+}
+
 fn Q.jc_vars(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, local: bool) needs { Stop } {
     let tn = c.tree.node(c.tree.kid(n, 0))
     if local {
@@ -2978,9 +3059,14 @@ fn Q.jc_vars(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, local: bool) needs { Sto
         c.init_at = old_init
         if var_ {
             let b = c.tree.node(c.bare(k))
-            let why = if b.k == J_LAMBDA { "a lambda expression needs an explicit target type" } else if b.k == J_MREF { "a method reference needs an explicit target type" } else if b.k == J_ARRLIT { "an array initializer needs an explicit target type" } else if b.k == J_LIT && cx.toks[b.a.to_u64()].h == KW_NULL { "the initializer is null" } else if v.x > 0 { "'var' is not allowed as an element type of an array" } else if n.n > 2 && i > 1 { "'var' is not allowed in a compound declaration" } else { "" }
+            let v_h = if v.t != NONE && v.t.to_u64() < cx.toks.len { cx.toks[v.t.to_u64()].h } else { 0 }
+            let why = if b.k == J_LAMBDA { "a lambda expression needs an explicit target type" } else if b.k == J_MREF { "a method reference needs an explicit target type" } else if b.k == J_ARRLIT { "an array initializer needs an explicit target type" } else if b.k == J_LIT && cx.toks[b.a.to_u64()].h == KW_NULL { "the initializer is null" } else if v.x > 0 { "'var' is not allowed as an element type of an array" } else if n.n > 2 && i > 1 { "'var' is not allowed in a compound declaration" } else if v_h != 0 && jc_var_self_ref(cx, c, k, v_h, 0) { "cannot use 'var' on self-referencing variable" } else { "" }
             if why.len() > 0 { c.say(q, cx, v.t, v.t + 1, NONE, "bad-var", "cannot infer type for local variable: $why") }
-            else if b.k == J_CALL && q.jc_ty_j(cx, mut c, k) == JT_VOID { c.say(q, cx, v.t, v.t + 1, NONE, "bad-var", "cannot infer type for local variable: the initializer is void") }
+            else {
+                let it = q.jc_ty_j(cx, mut c, k)
+                if it == JT_VOID { c.say(q, cx, v.t, v.t + 1, NONE, "bad-var", "cannot infer type for local variable: the initializer is void") }
+                else if it == JT_NULL { c.say(q, cx, v.t, v.t + 1, NONE, "bad-var", "cannot infer type for local variable: the initializer is null") }
+            }
             continue
         }
         let to = q.jc_declared_j(cx, mut c, c.tree.kid(n, 0), v.x)
@@ -3033,9 +3119,13 @@ pub fn Q.jc_s(mut q: Q, cx: Cx, mut c: JCheck, id: u32) needs { Stop } {
                     c.deep -= 1
                     return
                 }
-                if ptn.k == J_TYPE && ptn.b == ptn.a + 1 && cx.toks[ptn.a.to_u64()].h == JV_VAR && q.w.proj.java_ver > 0 && q.w.proj.java_ver < 10 {
+                let fe_var = ptn.k == J_TYPE && ptn.b == ptn.a + 1 && cx.toks[ptn.a.to_u64()].h == JV_VAR
+                let fe_var_arr = ptn.k == J_TYPE && ptn.b > ptn.a + 1 && cx.toks[ptn.a.to_u64()].h == JV_VAR && is_punct(cx.toks[ptn.a.to_u64() + 1], LB)
+                if fe_var && q.w.proj.java_ver > 0 && q.w.proj.java_ver < 10 {
                     let jv = q.w.proj.java_ver
                     c.say(q, cx, ptn.a, ptn.b, ptn.a, "unsupported-feature", "local-variable type inference is not supported in -source $jv")
+                } else if ((fe_var && p.x > 0) || fe_var_arr) && (q.w.proj.java_ver == 0 || q.w.proj.java_ver >= 10) {
+                    c.say(q, cx, ptn.a, ptn.b, ptn.a, "bad-var", "'var' is not allowed as an element type of an array")
                 }
             }
             let k = c.tree.kid(n, 1)
@@ -3566,7 +3656,8 @@ priv fn Q.jc_switch(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, value: b
     let full = q.jc_full(cx, mut c, n, on)
     let fresh = value
     for i in 1..n.n.to_u64() { let k = c.tree.node(c.tree.kid(n, i)); for l in 0..k.x.to_u64() { let e = c.tree.node(c.tree.kid(k, l)); if e.k == J_PAT || e.k == J_RECPAT || e.k == J_LIT && cx.toks[e.a.to_u64()].h == KW_NULL { fresh = true } } }
-    if (r == 99 && (on.is_b("array") || on.k == TY_VAR)) || (on.k == TY_INST && (r == 0 || r > 3 && r < 99 || r == 99 && !q.is_java(on, JV_STRING) && q.w.x.sym(on.r).kind != K_ENUM)) { fresh = true }
+    // An enhanced switch statement (JLS 14.11.1) includes primitive boolean/long/float/double selectors in Java 23+ (JEP 455/488/507).
+    if (r == 99 && (on.is_b("array") || on.k == TY_VAR)) || (prim_pat && on_prim && (r == 0 || r > 3 && r < 99)) || (on.k == TY_INST && (r == 0 || r > 3 && r < 99 || r == 99 && !q.is_java(on, JV_STRING) && q.w.x.sym(on.r).kind != K_ENUM)) { fresh = true }
     // An old switch over an enum may leave constants out.
     c.full.insert(id, if fresh && full == FULL_NO { FULL_WHO } else if !fresh && full == FULL_YES && defaults == 0 { FULL_NO } else { full })
     if fresh && full == FULL_NO && !q.doubt { c.say(q, cx, n.a, n.a + 1, NONE, "not-exhaustive", if value { "the switch expression does not cover all possible input values" } else { "the switch statement does not cover all possible input values" }) }
