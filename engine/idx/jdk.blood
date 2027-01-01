@@ -16,11 +16,71 @@ namespace langserve
 /// The number that `World.jar_classes` gives the JDK's classes instead of a jar's.
 pub const JDK_JAR: u64 = 0x40000000
 const JDK_MAGIC: u32 = 0x4b444a4c
-const JDK_VERSION: u32 = 3
+const JDK_VERSION: u32 = 4
 
-/// Where one class is. They are ordered by name, so that the nested ones follow the class around them.
+/// Where one class is. `key` is that of the top-level class it is or is in; `next` leads through the classes nested in one,
+/// from the outermost on, as the position and 1.
 @derive(Copy)
-struct JdkEnt { name: u32, len: u32, mod: u32, method: u32, off: u64, csize: u32, size: u32, key: u64 }
+struct JdkEnt { name: u32, len: u32, mod: u32, method: u32, off: u64, csize: u32, size: u32, key: u64, top: bool, next: u32 = 0 }
+
+fn JdkEnt.at(e: JarEntry) -> JdkEnt {
+    JdkEnt { name: 0, len: 0, mod: 0, method: e.method.to_u32(), off: e.off, csize: e.csize, size: e.size, key: 0, top: true }
+}
+
+/// Package-hash cache over a backing byte slice. Classes in one package mostly stand together.
+priv struct JdkPkgHash { b: [u8], from: u64 = 0, to: u64 = 0, h: u32 = 0, known: bool = false }
+
+/// Hash of the package whose `/`-terminated path is in `from..to`; empty for the unnamed package.
+priv fn JdkPkgHash.of(mut k: JdkPkgHash, from: u64, to: u64) -> u32 {
+    if k.known && to - from == k.to - k.from && std.bytes.eq(k.b[from..to], k.b[k.from..k.to]) { return k.h }
+    let h: u32 = hash(b"")
+    if to > from { for x in k.b[from..to - 1] { h = hash_more(h, if x == '/' { '.' } else { x }) } }
+    k.from = from
+    k.to = to
+    k.h = h
+    k.known = true
+    h
+}
+
+/// The classes of the JDK as its files list them, before it is known which modules a program sees. `mod` is the position in `mods`.
+struct JdkFound { mods: Vec<str> = [], ents: Vec<JdkEnt> = [], infos: Vec<JdkEnt> = [], last: u64 = 0 }
+
+@inline
+priv fn jdk_same_text(s: str, b: [u8]) -> bool { std.bytes.eq(std.bytes.of_str(s), b) }
+
+/// The number of the module whose name is in `b`. The classes of one mostly stand together.
+fn JdkFound.mod_of(mut f: JdkFound, b: [u8]) -> u32 {
+    if f.last < f.mods.len() && jdk_same_text(f.mods[f.last], b) { return f.last.to_u32() }
+    for i in 0..f.mods.len() { if jdk_same_text(f.mods[i], b) { f.last = i; return i.to_u32() } }
+    f.last = f.mods.len()
+    f.mods.push(std.text.from_utf8_lossy(b))
+    f.last.to_u32()
+}
+
+/// Adds the class whose path is in `from..to` of `k.b`, unless it is one that nobody can name, as `package-info`.
+fn JdkFound.add(mut f: JdkFound, mut k: JdkPkgHash, from: u64, to: u64, e: JdkEnt) {
+    let b = k.b
+    let c = to
+    let (bar, dollar) = (false, to)
+    while c > from {
+        let x = b[c - 1]
+        if x == '/' { break }
+        c -= 1
+        if x == '-' { bar = true } else if x == '$' && c > from && b[c - 1] != '/' { dollar = c }
+    }
+    if dollar == to && (bar || c < to && b[c] == '$') {
+        if to - c == 11 && std.bytes.eq(b[c..to], b"module-info") { f.infos.push(e) }
+        return
+    }
+    let x = e
+    x.name = from.to_u32()
+    x.len = (to - from).to_u32()
+    x.top = dollar == to
+    let pkg = k.of(from, c)
+    let h = hash(b[c..dollar])
+    x.key = class_key(pkg, h)
+    f.ents.push(x)
+}
 
 /// A class with all nested in it, printed and parsed.
 pub struct JdkClass { pub path: str, src: Vec<u8>, file: File, pub facts: ClassFacts }
@@ -39,6 +99,7 @@ pub struct JdkLayer {
     pub mods: Vec<str> = []
     /// All parsed `(name, version)` pairs from `module-info.class`, sorted deterministically by `(name, version)`.
     pub module_versions: Vec<(str, str)> = []
+    /// Backing bytes that `JdkEnt.name` offsets point into (compacted after `gather_sig` and on `encode`).
     names: Vec<u8> = []
     ents: Vec<JdkEnt> = []
     /// Top-level classes by `class_key`: `JDK_JAR` in the high half, the position in `ents` in the low.
@@ -220,80 +281,190 @@ fn jdk_stamp(home: str) -> u64 needs { std.sys.Fs } {
 /// The layer out of the files of the JDK.
 fn JdkLayer.gather(home: str, n: u64, jdk: u64, by_release: bool, more: Vec<str>) -> Result<JdkLayer, str> needs { std.sys.Fs } {
     let l = JdkLayer { home: home.clone(), release: n, jdk, sig: by_release, file: "$home/lib/ct.sym" }
-    let all: Vec<(str, str, JarEntry)> = []
     let listed: Option<Vec<str>> = .None
     if by_release {
-        let cd = zip_directory(l.file) ?? return .Err("${l.file} is no zip")
-        all = sig_entries(cd.view_of(), n)
-        if all.len() == 0 {
-            // The JDK's own classes then, but only of the modules named here, a line for each.
-            let e = own_modules(cd.view_of(), n) ?? return .Err("release $n is not supported by the JDK at $home")
-            listed = .Some(std.text.from_utf8_lossy(l.load("", e)).split("\n"))
-            l.sig = false
+        let fd = std.sys.Fs.open(l.file, .Read) ?? return .Err("${l.file} is no zip")
+        let r = l.gather_sig(fd, more)
+        std.sys.Fs.close_quiet(move fd)
+        match move r { .Err(e) => return .Err(e), .Ok(.None) => return .Ok(l), .Ok(.Some(v)) => { listed = .Some(v) } }
+        l.sig = false
+    }
+    l.file = "$home/lib/modules"
+    if move Image.open(l.file) is .Some(m) {
+        if std.sys.Fs.open(l.file, .Read) is .Some(fd) {
+            l.image = true
+            let f = l.list_image(m, listed.clone())
+            let ok = l.settle(move f, fd, more)
+            let base = if l.find(binary_key("java/lang/Object")) is .Some(i) { l.load_from(fd, [l.ents[i]]) } else { [] }
+            std.sys.Fs.close_quiet(move fd)
+            if ok && base.len() == 1 && base[0].len() > 4 && base[0][0] == 0xCA && base[0][1] == 0xFE { return .Ok(l) }
+            // A runtime without `java.base`, or one whose classes are packed in another way.
+            l = JdkLayer { home: home.clone(), release: n, jdk, sig: false }
         }
     }
-    if !l.sig { l.take_own(listed, mut all) }
+    l.file = ""
+    let all: Vec<(str, str, JarEntry)> = []
+    for e in std.sys.Fs.list("$home/jmods") ?? [] {
+        if !e.name.ends_with(".jmod") { continue }
+        let name = e.name[0..e.name.len() - 5].clone()
+        if is_listed(listed, name) { if Jar.open("$home/jmods/${e.name}") is .Some(j) { take_jar(j, name, mut all) } }
+    }
     if all.len() == 0 { return .Err("the JDK at $home has no classes that can be read") }
     let ms: Vec<ModuleFile> = []
     for e in all { if e.1 == "module-info" { if move ModuleFile.read(l.load(e.0, e.2)) is .Some(m) { ms.push(m) } } }
     // Without them nothing says what a program may use; only 8 has none.
-    if ms.len() == 0 && n > 8 { return .Err("the JDK at $home does not say what modules release $n has") }
+    if ms.len() == 0 && n > 8 { return .Err(l.no_modules()) }
     l.fill(move all, ms, more)
     .Ok(l)
 }
 
-fn is_listed(ms: Option<Vec<str>>, name: str) -> bool { if ms is .Some(v) { v.contains(name) } else { true } }
+fn JdkLayer.no_modules(l: JdkLayer) -> str { "the JDK at ${l.home} does not say what modules release ${l.release} has" }
 
-/// Adds the JDK's own classes to `all`, of the modules `listed` or of each, and notes which file they are in.
-fn JdkLayer.take_own(mut l: JdkLayer, listed: Option<Vec<str>>, mut all: Vec<(str, str, JarEntry)>) needs { std.sys.Fs } {
-    l.file = "${l.home}/lib/modules"
-    if move Image.open(l.file) is .Some(m) {
-        if m.lacks(["java.base"]) == "" {
-            l.image = true
-            for name in m.mods.keys_view() { if is_listed(listed, name) { if m.jar(name) is .Some(j) { l.take_jar(j, name, mut all) } } }
-            return
-        }
+/// The classes of `ct.sym`, open as `fd`. When it has none for the release, the modules are given whose own classes are meant.
+fn JdkLayer.gather_sig(mut l: JdkLayer, fd: std.os.Fd, more: Vec<str>) -> Result<Option<Vec<str>>, str> needs { std.sys.Fs } {
+    let cd = zip_directory(l.file) ?? return .Err("${l.file} is no zip")
+    let f = sig_found(cd.view_of(), l.release)
+    if f.ents.len() == 0 && f.infos.len() == 0 {
+        let e = own_modules(cd.view_of(), l.release) ?? return .Err("release ${l.release} is not supported by the JDK at ${l.home}")
+        let got = l.load_from(fd, [JdkEnt.at(e)])
+        return .Ok(.Some(if got.len() == 1 { std.text.from_utf8_lossy(got[0]).split("\n") } else { [] }))
     }
-    l.file = ""
-    for e in std.sys.Fs.list("${l.home}/jmods") ?? [] {
-        if !e.name.ends_with(".jmod") { continue }
-        let name = e.name[0..e.name.len() - 5].clone()
-        if is_listed(listed, name) { if Jar.open("${l.home}/jmods/${e.name}") is .Some(j) { l.take_jar(j, name, mut all) } }
-    }
+    l.names = cd
+    let ok = l.settle(move f, fd, more)
+    l.compact_names()
+    if ok { .Ok(.None) } else { .Err(l.no_modules()) }
 }
 
-fn JdkLayer.take_jar(l: JdkLayer, j: Jar, name: str, mut all: Vec<(str, str, JarEntry)>) {
-    let ks = j.dir.keys_view()
-    for k in ks { if j.dir.lookup_str(k) is .Some(e) { all.push((name.clone(), k.clone(), e)) } }
+/// What the directory `cd` of `ct.sym` says of the classes of release `n`.
+fn sig_found(cd: [u8], n: u64) -> JdkFound {
+    let f = JdkFound {}
+    let ch = release_char(n)
+    let k = JdkPkgHash { b: cd }
+    let w = SigWalk { cd }
+    while w.next(ch) {
+        let (from, to) = (w.from, w.to)
+        // Directories have entries too.
+        if to < from + 5 || cd[to - 1] != 'g' || cd[to - 2] != 'i' || cd[to - 3] != 's' || cd[to - 4] != '.' { continue }
+        let slash = from
+        while slash < to && cd[slash] != '/' { slash += 1 }
+        if slash == to || slash + 1 >= to - 4 { continue }
+        let e = JdkEnt.at(w.entry())
+        e.mod = f.mod_of(cd[from..slash])
+        f.add(mut k, slash + 1, to - 4, e)
+    }
+    f
 }
 
-/// Puts in what the unnamed module can see of `all`. Without `ms`, before Java 9, that is everything.
-fn JdkLayer.fill(mut l: JdkLayer, move all: Vec<(str, str, JarEntry)>, ms: Vec<ModuleFile>, more: Vec<str>) {
-    let of: Map<str, u32> = Map.new()
+/// Keeps of `f` what the unnamed module can see. False when no module says what it exports, though they do since Java 9.
+fn JdkLayer.settle(mut l: JdkLayer, move f: JdkFound, fd: std.os.Fd, more: Vec<str>) -> bool needs { std.sys.Fs } {
+    let ms: Vec<ModuleFile> = []
+    for e in f.infos {
+        let b = l.load_from(fd, [e])
+        if b.len() == 1 { if move ModuleFile.read(b[0]) is .Some(m) { ms.push(m) } }
+    }
+    if ms.len() == 0 && l.release > 8 { return false }
+    l.see(f.mods, f.ents, ms, more)
+    true
+}
+
+/// Puts in what the unnamed module can see of `ents`. Without `ms`, before Java 9, that is everything.
+fn JdkLayer.see(mut l: JdkLayer, mods: Vec<str>, ents: Vec<JdkEnt>, ms: Vec<ModuleFile>, more: Vec<str>) {
+    let of = Vec.filled<u32>(mods.len(), 0xffffffff)
     l.module_versions = []
     if ms.len() > 0 {
         for m in ms { l.module_versions.push((m.name.clone(), m.version.clone())) }
         l.module_versions.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
         for i in default_modules(ms, l.release, more) {
-            of.insert(ms[i].name.clone(), l.mods.len().to_u32())
+            for k in 0..mods.len() { if mods[k] == ms[i].name { of[k] = l.mods.len().to_u32() } }
             l.mods.push(ms[i].name.clone())
             for p in ms[i].exports { l.open.insert(hash(std.bytes.of_str(p.replace("/", ".")))) }
         }
     } else {
-        for e in all { if !of.contains_str(e.0) { of.insert(e.0.clone(), l.mods.len().to_u32()); l.mods.push(e.0.clone()) } }
+        for k in 0..mods.len() { of[k] = k.to_u32(); l.mods.push(mods[k].clone()) }
     }
-    all.sort_by { a, b => a.1.cmp(b.1) }
-    let last = ""
-    for e in all {
-        if e.1 == "module-info" || e.1 == last { continue }
-        let mod = of.lookup_str(e.0) ?? continue
-        last = e.1.clone()
-        let key = top_class(std.bytes.of_str(e.1)) ?? 0
-        l.ents.push(JdkEnt { name: l.names.len().to_u32(), len: e.1.len().to_u32(), mod, method: e.2.method.to_u32(), off: e.2.off, csize: e.2.csize, size: e.2.size, key })
-        l.names.push_bytes(std.bytes.of_str(e.1))
-        if ms.len() > 0 && key != 0 { let p = (key >> 32).to_u32(); if !l.open.contains(p) { l.shut.insert(p) } }
+    l.ents = Vec.with_capacity(ents.len())
+    for e in ents {
+        let m = of[e.mod.to_u64()]
+        if m == 0xffffffff { continue }
+        let x = e
+        x.mod = m
+        l.ents.push(x)
+    }
+    if ms.len() > 0 {
+        let last: Option<u32> = .None
+        for e in l.ents {
+            let p = (e.key >> 32).to_u32()
+            if !e.top || last == .Some(p) { continue }
+            last = .Some(p)
+            if !l.open.contains(p) { l.shut.insert(p) }
+        }
     }
     l.index()
+}
+
+/// Drops unreferenced bytes (such as the raw `ct.sym` central directory) from `l.names`.
+fn JdkLayer.compact_names(mut l: JdkLayer) {
+    let size: u64 = 0
+    for e in l.ents { size += e.len.to_u64() }
+    if size >= l.names.len() { return }
+    let packed: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..l.ents.len() {
+        let from = l.ents[i].name.to_u64()
+        let len = l.ents[i].len.to_u64()
+        let dst = packed.len().to_u32()
+        packed.push_bytes(l.names.view_of()[from..from + len])
+        l.ents[i].name = dst
+    }
+    l.names = packed
+}
+
+fn is_listed(ms: Option<Vec<str>>, name: str) -> bool { if ms is .Some(v) { v.contains(name) } else { true } }
+
+/// The classes of the image `m`, in the modules `listed` or in all. Their names go into `l.names`.
+fn JdkLayer.list_image(mut l: JdkLayer, m: Image, listed: Option<Vec<str>>) -> JdkFound {
+    let f = JdkFound {}
+    let names: Vec<u8> = Vec.with_capacity(2000000)
+    let raw: Vec<JdkEnt> = []
+    let end = m.strings
+    for mod_name in m.mods.keys_view() {
+        if !is_listed(listed, mod_name) { continue }
+        let at = m.mods.lookup_str(mod_name) ?? continue
+        let mod_no = f.mod_of(std.bytes.of_str(mod_name))
+        for a in at {
+            let o = ImageAt.read(m.b[0..end], a.to_u64())
+            if o.ext == 0 || !std.bytes.eq(m.text(o.ext), b"class") { continue }
+            let from = names.len()
+            if o.dir != 0 { names.push_bytes(m.text(o.dir)); names.push('/') }
+            names.push_bytes(m.text(o.base))
+            if names.len() == from { continue }
+            raw.push(JdkEnt { name: from.to_u32(), len: (names.len() - from).to_u32(), mod: mod_no, method: 0, off: m.data + o.off, csize: o.packed.to_u32(), size: o.size.to_u32(), key: 0, top: true })
+        }
+    }
+    let k = JdkPkgHash { b: names.view_of() }
+    for e in raw { f.add(mut k, e.name.to_u64(), e.name.to_u64() + e.len.to_u64(), e) }
+    l.names = names
+    f
+}
+
+fn take_jar(j: Jar, name: str, mut all: Vec<(str, str, JarEntry)>) {
+    let ks = j.dir.keys_view()
+    for k in ks { if j.dir.lookup_str(k) is .Some(e) { all.push((name.clone(), k.clone(), e)) } }
+}
+
+/// The same as `see`, of classes with their module and path.
+fn JdkLayer.fill(mut l: JdkLayer, move all: Vec<(str, str, JarEntry)>, ms: Vec<ModuleFile>, more: Vec<str>) {
+    let names: Vec<u8> = []
+    let at: Vec<u64> = Vec.with_capacity(all.len())
+    for e in all { at.push(names.len()); names.push_bytes(std.bytes.of_str(e.1)) }
+    let f = JdkFound {}
+    let k = JdkPkgHash { b: names.view_of() }
+    for i in 0..all.len() {
+        let x = JdkEnt.at(all[i].2)
+        x.mod = f.mod_of(std.bytes.of_str(all[i].0))
+        f.add(mut k, at[i], at[i] + all[i].1.len(), x)
+    }
+    l.names = names
+    l.see(f.mods, f.ents, ms, more)
 }
 
 /// All parsed `(name, version)` pairs from `module-info.class`, sorted deterministically.
@@ -301,23 +472,43 @@ pub fn JdkLayer.all_modules(l: JdkLayer) -> Vec<(str, str)> { l.module_versions.
 
 fn JdkLayer.index(mut l: JdkLayer) {
     l.tops = Map.with_capacity(l.ents.len())
-    for i in 0..l.ents.len() { if l.ents[i].key != 0 { l.tops.insert(l.ents[i].key, JDK_JAR << 32 | i) } }
+    for i in 0..l.ents.len() { l.ents[i].next = 0 }
+    // Of a class that two modules have, the first counts.
+    for i in 0..l.ents.len() { let e = l.ents[i]; if e.top && !l.tops.contains(e.key) { l.tops.insert(e.key, JDK_JAR << 32 | i) } }
+    for i in 0..l.ents.len() {
+        let e = l.ents[i]
+        if e.top { continue }
+        let t = (l.tops.lookup(e.key) ?? continue) & 0xffffffff
+        if l.ents[t].mod != e.mod { continue }
+        let prev = l.ents[t].next
+        l.ents[i].next = prev
+        l.ents[t].next = i.to_u32() + 1
+    }
     l.slot = Vec.filled<u32>(l.ents.len(), 0)
 }
 
-fn JdkLayer.name(l: JdkLayer, i: u64) -> [u8] { let e = l.ents[i]; l.names.view_of()[e.name.to_u64()..e.name.to_u64() + e.len.to_u64()] }
+fn JdkLayer.name(l: JdkLayer, i: u64) -> [u8] { l.name_of(l.ents[i]) }
+
+fn JdkLayer.name_of(l: JdkLayer, e: JdkEnt) -> [u8] { l.names.view_of()[e.name.to_u64()..e.name.to_u64() + e.len.to_u64()] }
 
 fn JdkLayer.module_file(l: JdkLayer, mod: str) -> str { if l.file != "" { l.file.clone() } else { "${l.home}/jmods/$mod.jmod" } }
 
 /// The bytes of one entry.
 fn JdkLayer.load(l: JdkLayer, mod: str, e: JarEntry) -> Vec<u8> needs { std.sys.Fs } {
-    let one = JdkEnt { name: 0, len: 0, mod: 0, method: e.method.to_u32(), off: e.off, csize: e.csize, size: e.size, key: 0 }
-    let got = l.load_all(l.module_file(mod), [one])
+    let got = l.load_all(l.module_file(mod), [JdkEnt.at(e)])
     if got.len() == 1 { got.pop() ?? [] } else { [] }
 }
 
-/// The bytes of entries that are all in `file`. Those of one class mostly lie side by side, and then they are read at once.
+/// The bytes of entries that are all in `file`.
 fn JdkLayer.load_all(l: JdkLayer, file: str, es: [JdkEnt]) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(file, .Read) ?? return []
+    let out = l.load_from(fd, es)
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
+
+/// The same of the file that is open as `fd`. Those of one class mostly lie side by side, and then they are read at once.
+fn JdkLayer.load_from(l: JdkLayer, fd: std.os.Fd, es: [JdkEnt]) -> Vec<Vec<u8>> needs { std.sys.Fs } {
     let out: Vec<Vec<u8>> = []
     let head: u64 = if l.image { 0 } else { 30 + 300 }
     let (from, to, sum): (u64, u64, u64) = (0xffffffffffffffff, 0, 0)
@@ -329,7 +520,6 @@ fn JdkLayer.load_all(l: JdkLayer, file: str, es: [JdkEnt]) -> Vec<Vec<u8>> needs
         sum += n
     }
     if es.len == 0 { return out }
-    let fd = std.sys.Fs.open(file, .Read) ?? return out
     let whole = to - from <= 4 * sum + 65536
     let buf = std.bytes.Bytes.new()
     if whole { let _ = std.sys.Fs.read_at(fd, from, to - from, mut buf) ?? 0 }
@@ -347,7 +537,6 @@ fn JdkLayer.load_all(l: JdkLayer, file: str, es: [JdkEnt]) -> Vec<Vec<u8>> needs
             out.push(entry_bytes(buf.view_of(), base, e, l.image))
         }
     }
-    std.sys.Fs.close_quiet(move fd)
     out
 }
 
@@ -403,7 +592,8 @@ pub fn JdkLayer.exports(l: JdkLayer, pkg: str) -> bool {
 /// The binary names of all top-level classes that a program may name.
 pub fn JdkLayer.classes(l: JdkLayer) -> Vec<str> {
     let out: Vec<str> = []
-    for i in 0..l.ents.len() { let k = l.ents[i].key; if k != 0 && !l.shut.contains((k >> 32).to_u32()) { out.push(std.text.from_utf8_lossy(l.name(i))) } }
+    for k in l.tops.keys_view() { if !l.shut.contains((k >> 32).to_u32()) { out.push(std.text.from_utf8_lossy(l.name(l.find(k) ?? continue))) } }
+    out.sort()
     out
 }
 
@@ -412,19 +602,38 @@ pub fn JdkLayer.module(l: JdkLayer, i: u64) -> str { l.mods[l.ents[i].mod.to_u64
 
 /// Reads, prints and parses class `i`, whatever is kept.
 pub fn JdkLayer.read(l: JdkLayer, i: u64, facts: bool = true) -> JdkClass needs { std.sys.Fs } {
-    let name = std.text.from_utf8_lossy(l.name(i))
-    let mod = l.ents[i].mod
-    // The nested classes follow: `$` is before all that names go on with.
-    let e = i + 1
-    while e < l.ents.len() && l.ents[e].mod == mod && l.ents[e].len > l.ents[i].len + 1 {
-        let n = l.name(e)
-        if n[name.len()] != '$' || !std.bytes.eq(n[0..name.len()], std.bytes.of_str(name)) { break }
-        e += 1
+    let es = l.unit_of(i)
+    let got = l.load_all(l.module_file(l.mods[l.ents[i].mod.to_u64()]), es.view_of())
+    l.class_from(es, move got, facts)
+}
+
+/// The same with the file of the JDK's classes open as `fd`; all of them must be in one.
+fn JdkLayer.read_from(l: JdkLayer, fd: std.os.Fd, i: u64) -> JdkClass needs { std.sys.Fs } {
+    let es = l.unit_of(i)
+    let got = l.load_from(fd, es.view_of())
+    l.class_from(es, move got, true)
+}
+
+/// Class `i` and those nested in it.
+fn JdkLayer.unit_of(l: JdkLayer, i: u64) -> Vec<JdkEnt> {
+    let out: Vec<JdkEnt> = [l.ents[i]]
+    let e = l.ents[i].next
+    while e != 0 {
+        let idx = e.to_u64() - 1
+        if idx >= l.ents.len() { break }
+        let x = l.ents[idx]
+        out.push(x)
+        e = x.next
     }
-    let got = l.load_all(l.module_file(l.mods[mod.to_u64()]), l.ents.view_of()[i..e])
+    out
+}
+
+fn JdkLayer.class_from(l: JdkLayer, es: Vec<JdkEnt>, move got: Vec<Vec<u8>>, facts: bool) -> JdkClass {
+    let name = std.text.from_utf8_lossy(l.name_of(es[0]))
+    let mod = es[0].mod
     let unit: Vec<(str, Vec<u8>)> = Vec.with_capacity(got.len())
-    let k = i
-    for b in move got { unit.push((std.text.from_utf8_lossy(l.name(k)), move b)); k += 1 }
+    let k: u64 = 0
+    for b in move got { unit.push((std.text.from_utf8_lossy(l.name_of(es[k])), move b)); k += 1 }
     let at = if l.sig { "${l.mods[mod.to_u64()]}@${l.release}" } else { l.mods[mod.to_u64()].clone() }
     jdk_class(unit, name, "langserve:/jar/$at.jmod/$name.java", facts)
 }
@@ -453,6 +662,7 @@ pub fn JdkLayer.keep(mut l: JdkLayer, i: u64, move c: JdkClass) {
 pub fn JdkLayer.kept_names(l: JdkLayer) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..l.slot.len() { if l.slot[i] != 0 { out.push(std.text.from_utf8_lossy(l.name(i))) } }
+    out.sort()
     out
 }
 
@@ -462,7 +672,9 @@ pub fn JdkLayer.warm(l: JdkLayer) -> u64 { l.made.len() }
 // ---- The directory on disk
 
 fn JdkLayer.encode(l: JdkLayer, stamp: u64) -> Vec<u8> {
-    let b: Vec<u8> = Vec.with_capacity(l.names.len() + 40 * l.ents.len() + 65536)
+    let size: u64 = 0
+    for e in l.ents { size += e.len.to_u64() }
+    let b: Vec<u8> = Vec.with_capacity(size + 44 * l.ents.len() + 65536)
     w32(mut b, JDK_MAGIC)
     w32(mut b, JDK_VERSION)
     w64(mut b, stamp)
@@ -478,10 +690,22 @@ fn JdkLayer.encode(l: JdkLayer, stamp: u64) -> Vec<u8> {
         wstr(mut b, mv.1)
     }
     for s in [l.shut.items_view(), l.open.items_view()] { w32(mut b, s.len.to_u32()); for h in s { w32(mut b, h) } }
-    w32(mut b, l.names.len().to_u32())
-    b.push_bytes(l.names)
+    w32(mut b, size.to_u32())
+    for e in l.ents { b.push_bytes(l.name_of(e)) }
     w32(mut b, l.ents.len().to_u32())
-    for e in l.ents { w32(mut b, e.name); w32(mut b, e.len); w32(mut b, e.mod); w32(mut b, e.method); w64(mut b, e.off); w32(mut b, e.csize); w32(mut b, e.size); w64(mut b, e.key) }
+    let from: u32 = 0
+    for e in l.ents {
+        w32(mut b, from)
+        from += e.len
+        w32(mut b, e.len)
+        w32(mut b, e.mod)
+        w32(mut b, e.method)
+        w64(mut b, e.off)
+        w32(mut b, e.csize)
+        w32(mut b, e.size)
+        w64(mut b, e.key)
+        w32(mut b, if e.top { 1 } else { 0 })
+    }
     let sum = std.hash.wyhash(b, 11)
     w64(mut b, sum)
     b
@@ -513,9 +737,21 @@ fn JdkLayer.decode(b: [u8], stamp: u64) -> Option<JdkLayer> {
     if r.bad || r.i + n > body_end { return .None }
     l.names = b[r.i..r.i + n].to_vec()
     r.i += n
-    let ne = r.count(40)
+    let ne = r.count(44)
     l.ents = Vec.with_capacity(ne)
-    for _i in 0..ne { l.ents.push(JdkEnt { name: r.u32(), len: r.u32(), mod: r.u32(), method: r.u32(), off: r.u64(), csize: r.u32(), size: r.u32(), key: r.u64() }) }
+    for _i in 0..ne {
+        let name = r.u32()
+        let len = r.u32()
+        let mod = r.u32()
+        let method = r.u32()
+        let off = r.u64()
+        let csize = r.u32()
+        let size = r.u32()
+        let key = r.u64()
+        let top_raw = r.u32()
+        if r.bad || top_raw > 1 || name.to_u64() + len.to_u64() > l.names.len() || mod.to_u64() >= l.mods.len() { return .None }
+        l.ents.push(JdkEnt { name, len, mod, method, off, csize, size, key, top: top_raw == 1 })
+    }
     if r.bad || r.i != body_end { return .None }
     l.index()
     .Some(l)
