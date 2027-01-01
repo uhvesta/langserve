@@ -1,0 +1,204 @@
+namespace langserve
+
+// ---- Strict, import-independent Java source type printer
+//
+// Shared by `lombok.val` and `@Delegate` rewriting so emitted Java source types never depend on
+// imports, never collide with shadowed local names, and refuse cleanly whenever a `Ty` is not
+// fully resolved and denotable at `at_file`.
+
+priv fn is_java_source_prim(name: str) -> bool {
+    name == "boolean" || name == "byte" || name == "short" || name == "char"
+        || name == "int" || name == "long" || name == "float" || name == "double"
+        || name == "void"
+}
+
+/// Conservative accessibility check for type symbol `r` referenced from `at_file`.
+/// Refuses types from the unnamed package when referenced from a named package (JLS 7.4.2),
+/// private types from other files, protected types from other packages (no enclosing class
+/// symbol is available here to verify subclass access), and package-private types from other
+/// packages (except implicitly `public static` member types of interfaces, JLS 9.5).
+priv fn Q.java_type_accessible(q: Q, r: Ref, at_file: u32) -> bool {
+    let rf = r.file.to_u64()
+    let f = q.w.x.files[rf].file
+    let y = f.syms[r.sym.to_u64()]
+    let r_pkg_h = q.w.x.files[rf].pkg_h
+    let r_pkg = q.w.x.str_of(r.file, f.pkg)
+    let has_at = at_file != NONE && at_file.to_u64() < q.w.x.files.len()
+    let same_file = has_at && r.file == at_file
+    let same_pkg = false
+    if has_at {
+        let af = at_file.to_u64()
+        let at_f = q.w.x.files[af].file
+        let at_pkg = q.w.x.str_of(at_file, at_f.pkg)
+        if r_pkg.len() == 0 && at_pkg.len() > 0 { return false }
+        same_pkg = r_pkg_h == q.w.x.files[af].pkg_h && r_pkg == at_pkg
+    }
+    if y.flags & S_PRIVATE != 0 { return same_file }
+    let par_iface = y.parent != NONE && y.parent.to_u64() < f.syms.len() && f.syms[y.parent.to_u64()].kind == K_INTERFACE
+    if y.flags & S_PUBLIC != 0 || par_iface { return true }
+    if y.flags & S_PROTECTED != 0 { return same_pkg }
+    same_pkg
+}
+
+priv fn Q.java_source_args(mut q: Q, args: [Ty], at_file: u32, in_scope: [Ref], depth: u32) -> Result<str, str> {
+    let parts: Vec<str> = []
+    for a in args {
+        parts.push(q.java_source_ty(a, at_file, in_scope, true, depth + 1, false)?)
+    }
+    .Ok("<${std.text.join(parts, ", ")}>")
+}
+
+/// Strict source-syntax rendering of `t` for code rewriting.
+/// Returns `Result.Ok(java_type_text)` only if `t` is fully resolved and denotable
+/// in Java source at `at_file` (given in-scope type-parameter owner refs `in_scope`,
+/// ordered outermost to innermost).
+/// Returns `Result.Err(reason)` otherwise (caller falls back to `javac`).
+///
+/// When `allow_null_obj` is `true`, a top-level (`depth == 0`) `null` type renders as
+/// `"java.lang.Object"` (for `lombok.val x = null;`). Nested `null` types are always refused.
+pub fn Q.java_source_ty(
+    mut q: Q,
+    t: Ty,
+    at_file: u32,
+    in_scope: [Ref],
+    allow_wild: bool,
+    depth: u32,
+    allow_null_obj: bool = false,
+) -> Result<str, str> {
+    if depth > 16 { return .Err("type nesting too deep") }
+    if t.k == TY_UNKNOWN || !t.known() { return .Err("unresolved type") }
+
+    if t.w == W_MIXED { return .Err("mixed wildcard capture") }
+    if t.w == W_LOWER { return .Err("captured wildcard") }
+    if t.w == W_EXTENDS || t.w == W_SUPER {
+        if !allow_wild { return .Err("wildcard type") }
+        if t.k == TY_INST && t.ptr == 1 {
+            return if t.w == W_EXTENDS { .Ok("?") } else { .Err("captured wildcard") }
+        }
+        if t.k == TY_BUILTIN && !t.is_b("array") { return .Err("primitive wildcard bound") }
+        let inner = t.clone()
+        inner.w = 0
+        let s = q.java_source_ty(inner, at_file, in_scope, false, depth + 1, false)?
+        return if t.w == W_EXTENDS { .Ok("? extends $s") } else { .Ok("? super $s") }
+    }
+    if t.w != 0 { return .Err("wildcard type") }
+
+    if t.k == TY_BUILTIN {
+        if t.name == "null" {
+            return if allow_null_obj && depth == 0 { .Ok("java.lang.Object") } else { .Err("null type") }
+        }
+        if t.name == "&" { return .Err("intersection type") }
+        if t.name == "array" {
+            if t.args.len() != 1 { return .Err("invalid array type") }
+            let elem = t.args[0]
+            if elem.is_b("void") { return .Err("void array type") }
+            let s = q.java_source_ty(elem, at_file, in_scope, false, depth + 1, false)?
+            return .Ok("${s}[]")
+        }
+        if is_java_source_prim(t.name) {
+            if t.args.len() != 0 { return .Err("invalid primitive type") }
+            return .Ok(t.name.clone())
+        }
+        return .Err("non-denotable builtin type")
+    }
+
+    if t.k == TY_VAR {
+        // Synthetic inference/capture variables (`INF_V` 7777, `INF_C` 7778) and `NOWHERE`.
+        if t.r.file == NONE { return .Err("inference variable") }
+        if t.r.sym == NONE { return .Err("unresolved type variable") }
+        if t.name.len() == 0 { return .Err("unnamed type variable") }
+        if t.args.len() != 0 { return .Err("non-denotable type variable") }
+        let found = in_scope.len
+        for i in 0..in_scope.len {
+            if in_scope[i] == t.r { found = i }
+        }
+        if found == in_scope.len { return .Err("out-of-scope type variable") }
+        let h = hash_str(t.name)
+        for j in (found + 1)..in_scope.len {
+            let jr = in_scope[j]
+            if jr.file == NONE || jr.sym == NONE { continue }
+            let jf = jr.file.to_u64()
+            if jf >= q.w.x.files.len() || jr.sym.to_u64() >= q.w.x.files[jf].file.syms.len() { continue }
+            let rng = q.java_tparams_range(jr)
+            for k in rng.0.to_u64()..(rng.0 + rng.1).to_u64() {
+                if q.jt.tps[k].h == h { return .Err("shadowed type variable") }
+            }
+        }
+        return .Ok(t.name.clone())
+    }
+
+    if t.k != TY_INST && t.k != TY_TYPE { return .Err("non-value type") }
+    if t.ptr != 0 { return .Err("captured wildcard") }
+    if t.r.file == NONE || t.r.sym == NONE { return .Err("unresolved type") }
+    let rf = t.r.file.to_u64()
+    if rf >= q.w.x.files.len() { return .Err("unresolved type") }
+    if !(q.w.x.files[rf].file.lang is .Java) { return .Err("non-java type") }
+    if t.r.sym.to_u64() >= q.w.x.files[rf].file.syms.len() { return .Err("unresolved type") }
+
+    let y = q.w.x.sym(t.r)
+    if !is_type_kind(y.kind) { return .Err("non-type symbol") }
+    if y.name.len == 0 { return .Err("anonymous class") }
+    if y.flags & S_LOCAL != 0 { return .Err("local class") }
+    if !q.java_type_accessible(t.r, at_file) { return .Err("inaccessible type") }
+
+    let r_pkg = q.w.x.str_of(t.r.file, q.w.x.files[rf].file.pkg)
+    let own_n = q.java_arity(t.r)
+    let args = t.args.view_of()
+    let is_param = args.len > 0
+    if is_param && args.len < own_n { return .Err("partial type arguments") }
+
+    let own_seg = q.w.x.name(t.r)
+    if is_param && own_n > 0 {
+        let own_slice: [Ty] = args[0..own_n]
+        let own_args_s = q.java_source_args(own_slice, at_file, in_scope, depth)?
+        own_seg.push(own_args_s)
+    }
+
+    let rest: [Ty] = if args.len > own_n { args[own_n..] } else { args[0..0] }
+    let segs: Vec<str> = [own_seg]
+    let need_outer_args = y.kind == K_CLASS && (y.flags & (S_STATIC | S_RECORD)) == 0
+    let cur_sym = y.parent
+    let guard: u32 = 0
+    while cur_sym != NONE {
+        if guard >= 16 { return .Err("type nesting too deep") }
+        let sym_len = q.w.x.files[rf].file.syms.len()
+        if cur_sym.to_u64() >= sym_len { return .Err("unresolved type") }
+        let cur = Ref { file: t.r.file, sym: cur_sym }
+        let py = q.w.x.sym(cur)
+        if !is_type_kind(py.kind) { return .Err("local class") }
+        if py.name.len == 0 { return .Err("anonymous class") }
+        if py.flags & S_LOCAL != 0 { return .Err("local class") }
+        if !q.java_type_accessible(cur, at_file) { return .Err("inaccessible type") }
+
+        // Member types declared in interfaces are implicitly `public static` (JLS 9.5).
+        if py.kind == K_INTERFACE { need_outer_args = false }
+        if !need_outer_args && rest.len > 0 { return .Err("unexpected type arguments") }
+
+        let p_seg = q.w.x.name(cur)
+        let p_own_n = q.java_arity(cur)
+        if need_outer_args && py.kind == K_CLASS && p_own_n > 0 {
+            if is_param {
+                if rest.len < p_own_n { return .Err("non-denotable inner class type") }
+                let p_slice: [Ty] = rest[0..p_own_n]
+                let p_args_s = q.java_source_args(p_slice, at_file, in_scope, depth)?
+                p_seg.push(p_args_s)
+                rest = if rest.len > p_own_n { rest[p_own_n..] } else { rest[0..0] }
+            }
+        }
+        segs.push(p_seg)
+        need_outer_args = need_outer_args && py.kind == K_CLASS && (py.flags & (S_STATIC | S_RECORD)) == 0
+        if py.parent == cur_sym { break }
+        cur_sym = py.parent
+        guard += 1
+    }
+    if rest.len > 0 { return .Err("unexpected type arguments") }
+
+    let chain = ""
+    let i = segs.len()
+    while i > 0 {
+        i -= 1
+        if chain.len() > 0 { chain.push(".") }
+        chain.push(segs[i])
+    }
+    .Ok(if r_pkg.len() > 0 { "$r_pkg.$chain" } else { chain })
+}
