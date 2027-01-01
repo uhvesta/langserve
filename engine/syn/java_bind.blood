@@ -3,6 +3,7 @@
 namespace langserve
 
 priv struct JBind {
+    src: [u8]
     toks: [Tok]
     tree: JTree
     /// The tokens of the names, in order, and the locals they are.
@@ -36,7 +37,7 @@ fn java_bind(mut p: P) {
     local.clear()
     let spans: Vec<Vec<(u32, u32)>> = []
     for x in by { at.push(x.0); local.push(x.1); spans.push([]) }
-    let b = JBind { toks: p.toks, tree: java_tree(p.toks), at, local, spans }
+    let b = JBind { src: p.src, toks: p.toks, tree: java_tree(p.toks), at, local, spans }
     let root = b.tree.root
     let _ = b.st(root)
     for i in 0..b.at.len() {
@@ -145,7 +146,10 @@ priv fn JBind.seq(mut b: JBind, n: JNode, k: u64, end: u32) {
 }
 
 /// Goes through statement or declaration `id`. What it introduces for the statements behind it.
-priv fn JBind.st(mut b: JBind, id: u32) -> Vec<u32> {
+priv fn JBind.st(mut b: JBind, id: u32) -> Vec<u32> { b.st_l(id, []) }
+
+/// Like `JBind.st`, carrying labels directly attached to `id` (for `L1: L2: while (...)`).
+priv fn JBind.st_l(mut b: JBind, id: u32, labels: Vec<u32>) -> Vec<u32> {
     let n = b.tree.node(id)
     if !b.any(n) { return [] }
     if n.k < J_BLOCK { b.walk(id); return [] }
@@ -171,14 +175,14 @@ priv fn JBind.st(mut b: JBind, id: u32) -> Vec<u32> {
             let body = b.tree.kid(n, 1)
             b.show_in(t, body)
             let _ = b.st(body)
-            if f.len() > 0 && !b.breaks(body, true, []) { f } else { [] }
+            if f.len() > 0 && !b.breaks_loop(body, labels) { f } else { [] }
         }
         J_DO => {
             if n.n < 2 { return [] }
             let body = b.tree.kid(n, 0)
             let _ = b.st(body)
             let (_, f) = b.ex(b.tree.kid(n, 1))
-            if f.len() > 0 && !b.breaks(body, true, []) { f } else { [] }
+            if f.len() > 0 && !b.breaks_loop(body, labels) { f } else { [] }
         }
         J_FOR => {
             if n.n < 4 { return [] }
@@ -189,9 +193,17 @@ priv fn JBind.st(mut b: JBind, id: u32) -> Vec<u32> {
             let body = b.tree.kid(n, 3)
             b.show_in(t, body)
             let _ = b.st(body)
-            if f.len() > 0 && !b.breaks(body, true, []) { f } else { [] }
+            if f.len() > 0 && !b.breaks_loop(body, labels) { f } else { [] }
         }
-        J_LABEL => if n.n > 0 { b.st(b.tree.kid(n, 0)) } else { [] }
+        J_LABEL => {
+            // JLS 6.3.2: labeled statements never introduce pattern variables after `L: S`.
+            if n.n > 0 {
+                let ls = labels.clone()
+                ls.push(b.toks[n.a.to_u64()].h)
+                let _ = b.st_l(b.tree.kid(n, 0), ls)
+            }
+            []
+        }
         J_SWITCH => { b.cases(n); [] }
         _ => { for i in 0..n.n.to_u64() { b.walk(b.tree.kid(n, i)) }; [] }
     }
@@ -199,26 +211,105 @@ priv fn JBind.st(mut b: JBind, id: u32) -> Vec<u32> {
 
 // ---- What can complete normally
 
-priv fn JBind.always(b: JBind, id: u32) -> bool {
+priv fn JBind.const_int(b: JBind, id: u32, deep: u32) -> (bool, i64) {
+    if deep > 64 { return (false, 0) }
     let n = b.tree.node(id)
-    if n.k == J_PAREN && n.n == 1 { return b.always(b.tree.kid(n, 0)) }
-    n.k == J_LIT && b.toks[n.a.to_u64()].h == hash(b"true")
+    if n.k == J_PAREN && n.n == 1 { return b.const_int(b.tree.kid(n, 0), deep + 1) }
+    if n.k == J_UN && n.n == 1 && n.f & JF_BODY == 0 && (n.x == PLUS || n.x == MINUS) {
+        let (ok, v) = b.const_int(b.tree.kid(n, 0), deep + 1)
+        if !ok { return (false, 0) }
+        return (true, if n.x == MINUS { -v } else { v })
+    }
+    if n.k != J_LIT { return (false, 0) }
+    let t = b.toks[n.a.to_u64()]
+    if t.kind != T_NUM { return (false, 0) }
+    let a = t.at.to_u64()
+    let e = t.end.to_u64()
+    if a >= e || e > b.src.len { return (false, 0) }
+    if b.src[e - 1] == 'l' || b.src[e - 1] == 'L' { e -= 1 }
+    if a >= e || (e - a > 1 && b.src[a] == '0') { return (false, 0) }
+    let v: i64 = 0
+    for i in a..e {
+        let ch = b.src[i]
+        if ch == '_' { continue }
+        if ch < '0' || ch > '9' { return (false, 0) }
+        let d = (ch - '0').to_i64()
+        if v > (9223372036854775806i64 - d) / 10 { return (false, 0) }
+        v = v * 10 + d
+    }
+    (true, v)
 }
 
+/// Evaluates syntactic boolean constant expressions: 0 unknown, 1 false, 2 true (JLS 15.29).
+priv fn JBind.const_bool(b: JBind, id: u32, deep: u32) -> u8 {
+    if deep > 64 { return 0 }
+    let n = b.tree.node(id)
+    if n.k == J_PAREN && n.n == 1 { return b.const_bool(b.tree.kid(n, 0), deep + 1) }
+    if n.k == J_LIT {
+        let t = b.toks[n.a.to_u64()]
+        if t.kind == T_IDENT {
+            if t.h == hash(b"true") { return 2 }
+            if t.h == hash(b"false") { return 1 }
+        }
+        return 0
+    }
+    if n.k == J_UN && n.n == 1 && n.x == BANG && n.f & JF_BODY == 0 {
+        let v = b.const_bool(b.tree.kid(n, 0), deep + 1)
+        return if v == 1 { 2 } else if v == 2 { 1 } else { 0 }
+    }
+    if n.k == J_CAST && n.x == 1 && n.n == 2 {
+        let ty = b.tree.node(b.tree.kid(n, 0))
+        if ty.k == J_TYPE && ty.b == ty.a + 1 && b.toks[ty.a.to_u64()].h == hash(b"boolean") {
+            return b.const_bool(b.tree.kid(n, 1), deep + 1)
+        }
+        return 0
+    }
+    if n.k == J_BIN && n.n == 2 && n.t != NONE && b.toks[n.t.to_u64()].kind == T_PUNCT {
+        if n.x == pk("&&") || n.x == pk("||") {
+            let l = b.const_bool(b.tree.kid(n, 0), deep + 1)
+            let r = b.const_bool(b.tree.kid(n, 1), deep + 1)
+            if l == 0 || r == 0 { return 0 }
+            if n.x == pk("&&") { return if l == 2 && r == 2 { 2 } else { 1 } }
+            return if l == 2 || r == 2 { 2 } else { 1 }
+        }
+        if n.x == pk("==") || n.x == pk("!=") {
+            let is_eq = n.x == pk("==")
+            let l = b.const_bool(b.tree.kid(n, 0), deep + 1)
+            let r = b.const_bool(b.tree.kid(n, 1), deep + 1)
+            if l != 0 && r != 0 { return if (l == r) == is_eq { 2 } else { 1 } }
+            let (lok, lv) = b.const_int(b.tree.kid(n, 0), deep + 1)
+            let (rok, rv) = b.const_int(b.tree.kid(n, 1), deep + 1)
+            if lok && rok { return if (lv == rv) == is_eq { 2 } else { 1 } }
+        }
+    }
+    0
+}
+
+priv fn JBind.always(b: JBind, id: u32) -> bool { b.const_bool(id, 0) == 2 }
+
 /// Whether statement `id` can complete normally.
-priv fn JBind.goes_on(b: JBind, id: u32) -> bool {
+priv fn JBind.goes_on(b: JBind, id: u32) -> bool { b.goes_on_l(id, []) }
+
+priv fn JBind.goes_on_l(b: JBind, id: u32, labels: Vec<u32>) -> bool {
     let n = b.tree.node(id)
     match n.k {
         J_RETURN | J_THROW | J_BREAK | J_CONTINUE | J_YIELD => false
         J_BLOCK => { for i in 0..n.n.to_u64() { if !b.goes_on(b.tree.kid(n, i)) { return false } }; true }
         J_SYNC => n.n < 2 || b.goes_on(b.tree.kid(n, 1))
-        J_LABEL => n.n == 0 || b.goes_on(b.tree.kid(n, 0)) || b.breaks(b.tree.kid(n, 0), false, [b.toks[n.a.to_u64()].h])
+        J_LABEL => {
+            if n.n == 0 { return true }
+            let h = b.toks[n.a.to_u64()].h
+            let ls = labels.clone()
+            ls.push(h)
+            let kid = b.tree.kid(n, 0)
+            b.goes_on_l(kid, ls) || b.breaks(kid, false, [h])
+        }
         J_IF => n.n < 3 || b.goes_on(b.tree.kid(n, 1)) || b.goes_on(b.tree.kid(n, 2))
         J_WHILE => n.n < 2 || !b.always(b.tree.kid(n, 0)) || b.breaks(b.tree.kid(n, 1), false, [])
         J_DO => {
             if n.n < 2 { return true }
             let body = b.tree.kid(n, 0)
-            !b.always(b.tree.kid(n, 1)) && (b.goes_on(body) || b.again(body)) || b.breaks(body, false, [])
+            !b.always(b.tree.kid(n, 1)) && (b.goes_on(body) || b.again(body, labels)) || b.breaks(body, false, [])
         }
         J_FOR => {
             if n.n < 4 { return true }
@@ -262,6 +353,11 @@ priv fn JBind.switch_goes_on(b: JBind, n: JNode) -> bool {
     false
 }
 
+/// Whether loop body `id` has an unlabeled `break` or a labeled `break` targeting one of `labels`.
+priv fn JBind.breaks_loop(b: JBind, id: u32, labels: Vec<u32>) -> bool {
+    b.breaks(id, false, []) || (labels.len() > 0 && b.breaks(id, false, labels))
+}
+
 /// Whether statement `id` has a `break` that leaves the one around it. With `far` one that leaves more than that counts too,
 /// and `labels` are those of statements in it; else the one around has the label in `labels`, or none.
 priv fn JBind.breaks(b: JBind, id: u32, far: bool, labels: Vec<u32>) -> bool { b.leaves(id, far, labels, true) }
@@ -279,6 +375,11 @@ priv fn JBind.leaves(b: JBind, id: u32, far: bool, labels: Vec<u32>, near: bool)
     let inner = near && n.k != J_WHILE && n.k != J_DO && n.k != J_FOR && n.k != J_FOREACH && n.k != J_SWITCH
     let more = labels.clone()
     if far && n.k == J_LABEL { more.push(b.toks[n.a.to_u64()].h) }
+    // JLS 14.20.2: a finally block that cannot complete normally discards breaks from try/catch.
+    if n.k == J_TRY && n.f & JF_BODY != 0 && n.n > 0 {
+        let fin = b.tree.kid(n, n.n.to_u64() - 1)
+        if !b.goes_on(fin) { return b.leaves(fin, far, more, inner) }
+    }
     for i in 0..n.n.to_u64() {
         if b.leaves(b.tree.kid(n, i), far, more, inner) { return true }
         // What stands behind cannot be reached.
@@ -287,11 +388,26 @@ priv fn JBind.leaves(b: JBind, id: u32, far: bool, labels: Vec<u32>, near: bool)
     false
 }
 
-/// Whether statement `id` has a `continue` for the loop around it; one with a label is taken for that.
-priv fn JBind.again(b: JBind, id: u32) -> bool {
+/// Whether statement `id` has a reachable `continue` targeting the enclosing `do` loop (unlabeled or in `labels`).
+priv fn JBind.again(b: JBind, id: u32, labels: Vec<u32>) -> bool {
     let n = b.tree.node(id)
-    if n.k == J_CONTINUE { return true }
+    if n.k == J_CONTINUE {
+        if n.x == NONE { return true }
+        let h = b.toks[n.x.to_u64()].h
+        for l in labels { if l == h { return true } }
+        return false
+    }
     if n.k < J_BLOCK || n.k == J_LOCAL || n.k == J_EXPR || n.k >= J_CLASS || n.k == J_WHILE || n.k == J_DO || n.k == J_FOR || n.k == J_FOREACH { return false }
-    for i in 0..n.n.to_u64() { if b.again(b.tree.kid(n, i)) { return true } }
+    // JLS 14.20.2: a finally block that cannot complete normally discards continues from try/catch.
+    if n.k == J_TRY && n.f & JF_BODY != 0 && n.n > 0 {
+        let fin = b.tree.kid(n, n.n.to_u64() - 1)
+        if !b.goes_on(fin) { return b.again(fin, labels) }
+    }
+    for i in 0..n.n.to_u64() {
+        let kid = b.tree.kid(n, i)
+        if b.again(kid, labels) { return true }
+        // What stands behind cannot be reached.
+        if n.k == J_BLOCK && !b.goes_on(kid) { break }
+    }
     false
 }

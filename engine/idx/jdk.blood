@@ -16,7 +16,7 @@ namespace langserve
 /// The number that `World.jar_classes` gives the JDK's classes instead of a jar's.
 pub const JDK_JAR: u64 = 0x40000000
 const JDK_MAGIC: u32 = 0x4b444a4c
-const JDK_VERSION: u32 = 2
+const JDK_VERSION: u32 = 3
 
 /// Where one class is. They are ordered by name, so that the nested ones follow the class around them.
 @derive(Copy)
@@ -37,6 +37,8 @@ pub struct JdkLayer {
     image: bool = false
     /// The modules that the unnamed module reads (`java.base`), in the order their numbers have in `ents`.
     pub mods: Vec<str> = []
+    /// All parsed `(name, version)` pairs from `module-info.class`, sorted deterministically by `(name, version)`.
+    pub module_versions: Vec<(str, str)> = []
     names: Vec<u8> = []
     ents: Vec<JdkEnt> = []
     /// Top-level classes by `class_key`: `JDK_JAR` in the high half, the position in `ents` in the low.
@@ -108,7 +110,7 @@ fn own_modules(cd: [u8], n: u64) -> Option<JarEntry> {
 }
 
 /// What `module-info.class` says that matters to who reads the module.
-pub struct ModuleFile { pub name: str, pub reads: Vec<str> = [], pub exports: Vec<str> = [], pub by_default: bool = true }
+pub struct ModuleFile { pub name: str, pub flags: u16 = 0, pub version: str = "", pub reads: Vec<str> = [], pub exports: Vec<str> = [], pub by_default: bool = true }
 
 /// `exports` are those to everyone, `/`-separated.
 pub fn ModuleFile.read(b: [u8]) -> Option<ModuleFile> {
@@ -130,7 +132,11 @@ pub fn ModuleFile.read(b: [u8]) -> Option<ModuleFile> {
         if nm == "ModuleResolution" { if r.u2() & 1 != 0 { out.by_default = false } }
         if nm == "Module" {
             out.name = cls(b, at, r.u2())
-            let _ = r.u4()
+            // JVMS 4.7.25: module_flags (u2), module_version_index (u2; 0 means absent).
+            out.flags = r.u2().to_u16()
+            let vi = r.u2()
+            if r.bad { return .None }
+            out.version = if vi == 0 { "" } else { utf(b, at, vi) }
             let n = r.u2()
             for _j in 0..n { if r.bad { return .None }; let m = r.u2(); let _ = r.u4(); out.reads.push(cls(b, at, m)) }
             let e = r.u2()
@@ -264,7 +270,10 @@ fn JdkLayer.take_jar(l: JdkLayer, j: Jar, name: str, mut all: Vec<(str, str, Jar
 /// Puts in what the unnamed module can see of `all`. Without `ms`, before Java 9, that is everything.
 fn JdkLayer.fill(mut l: JdkLayer, move all: Vec<(str, str, JarEntry)>, ms: Vec<ModuleFile>, more: Vec<str>) {
     let of: Map<str, u32> = Map.new()
+    l.module_versions = []
     if ms.len() > 0 {
+        for m in ms { l.module_versions.push((m.name.clone(), m.version.clone())) }
+        l.module_versions.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
         for i in default_modules(ms, l.release, more) {
             of.insert(ms[i].name.clone(), l.mods.len().to_u32())
             l.mods.push(ms[i].name.clone())
@@ -286,6 +295,9 @@ fn JdkLayer.fill(mut l: JdkLayer, move all: Vec<(str, str, JarEntry)>, ms: Vec<M
     }
     l.index()
 }
+
+/// All parsed `(name, version)` pairs from `module-info.class`, sorted deterministically.
+pub fn JdkLayer.all_modules(l: JdkLayer) -> Vec<(str, str)> { l.module_versions.clone() }
 
 fn JdkLayer.index(mut l: JdkLayer) {
     l.tops = Map.with_capacity(l.ents.len())
@@ -324,10 +336,39 @@ fn JdkLayer.load_all(l: JdkLayer, file: str, es: [JdkEnt]) -> Vec<Vec<u8>> needs
     for e in es {
         let base = if whole { e.off - from } else { 0 }
         if !whole { buf.clear(); let _ = std.sys.Fs.read_at(fd, e.off, head + (if l.image && e.csize == 0 { e.size } else { e.csize }).to_u64(), mut buf) ?? 0 }
-        out.push(entry_bytes(buf.view_of(), base, e, l.image))
+        if !l.image && zip_entry_truncated(buf.view_of(), base, e.csize.to_u64()) {
+            if zip_payload_offset(buf.view_of(), base, e.off) is .Some(payload_off) {
+                let raw = std.sys.Fs.read_exact_at(fd, payload_off, e.csize.to_u64()) ?? []
+                out.push(if raw.len() == e.csize.to_u64() { inflate_zip_entry(raw.view_of(), e.method, e.size.to_u64()) } else { [] })
+            } else {
+                out.push([])
+            }
+        } else {
+            out.push(entry_bytes(buf.view_of(), base, e, l.image))
+        }
     }
     std.sys.Fs.close_quiet(move fd)
     out
+}
+
+/// Whether a ZIP local header at `at` in `b` requires compressed payload bytes past `b.len`.
+fn zip_entry_truncated(b: [u8], at: u64, csize: u64) -> bool {
+    if at + 30 > b.len { return false }
+    let from = at + 30 + le16(b, at + 26) + le16(b, at + 28)
+    from + csize > b.len
+}
+
+/// Exact payload offset in a ZIP file for a local header at `file_off` (located at `at` in `b`).
+fn zip_payload_offset(b: [u8], at: u64, file_off: u64) -> Option<u64> {
+    if at + 30 > b.len { return .None }
+    .Some(file_off + 30 + le16(b, at + 26) + le16(b, at + 28))
+}
+
+fn inflate_zip_entry(raw: [u8], method: u32, size: u64) -> Vec<u8> {
+    if method == 0 { return raw.to_vec() }
+    if method != 8 { return [] }
+    let r = try std.compress.deflate.inflate_consumed(raw, std.compress.deflate.Options { max_out: size, size_hint: size }, std.compress.deflate.WINDOW)
+    if move r is .Ok(x) { x.bytes } else { [] }
 }
 
 /// The contents of the entry whose data, or whose local header in a zip, begins at `at` of `b`.
@@ -342,9 +383,7 @@ fn entry_bytes(b: [u8], at: u64, e: JdkEnt, image: bool) -> Vec<u8> {
     if at + 30 > b.len { return [] }
     let from = at + 30 + le16(b, at + 26) + le16(b, at + 28)
     if from + csize > b.len { return [] }
-    if e.method == 0 { return b[from..from + csize].to_vec() }
-    let r = try std.compress.deflate.inflate_consumed(b[from..from + csize], std.compress.deflate.Options { max_out: size, size_hint: size }, std.compress.deflate.WINDOW)
-    if move r is .Ok(x) { x.bytes } else { [] }
+    inflate_zip_entry(b[from..from + csize], e.method, size)
 }
 
 /// The class with `class_key` `k`: its number for `read`.
@@ -433,6 +472,11 @@ fn JdkLayer.encode(l: JdkLayer, stamp: u64) -> Vec<u8> {
     wstr(mut b, l.file)
     w32(mut b, l.mods.len().to_u32())
     for m in l.mods { wstr(mut b, m) }
+    w32(mut b, l.module_versions.len().to_u32())
+    for mv in l.module_versions {
+        wstr(mut b, mv.0)
+        wstr(mut b, mv.1)
+    }
     for s in [l.shut.items_view(), l.open.items_view()] { w32(mut b, s.len.to_u32()); for h in s { w32(mut b, h) } }
     w32(mut b, l.names.len().to_u32())
     b.push_bytes(l.names)
@@ -445,24 +489,34 @@ fn JdkLayer.encode(l: JdkLayer, stamp: u64) -> Vec<u8> {
 
 fn JdkLayer.decode(b: [u8], stamp: u64) -> Option<JdkLayer> {
     if b.len < 40 { return .None }
-    let end = SnapRd { b, i: b.len - 8, bad: false }
-    let r = SnapRd { b, i: 0, bad: false }
-    if r.u32() != JDK_MAGIC || r.u32() != JDK_VERSION || r.u64() != stamp || std.hash.wyhash(b[0..b.len - 8], 11) != end.u64() { return .None }
+    let body_end = b.len - 8
+    let end = SnapRd { b, i: body_end, bad: false }
+    let r = SnapRd { b: b[0..body_end], i: 0, bad: false }
+    if r.u32() != JDK_MAGIC || r.u32() != JDK_VERSION || r.u64() != stamp || std.hash.wyhash(b[0..body_end], 11) != end.u64() { return .None }
     let (release, jdk, how) = (r.u32().to_u64(), r.u32().to_u64(), r.u32())
     let l = JdkLayer { home: "", release, jdk, sig: how & 1 != 0, image: how & 2 != 0, file: r.str() }
     let nm = r.count(4)
     for _i in 0..nm { l.mods.push(r.str()) }
+    let nmv = r.count(8)
+    l.module_versions = Vec.with_capacity(nmv)
+    for _i in 0..nmv {
+        let name = r.str()
+        let ver = r.str()
+        if r.bad { return .None }
+        l.module_versions.push((name, ver))
+    }
     let ns = r.count(4)
     for _i in 0..ns { l.shut.insert(r.u32()) }
     let no = r.count(4)
     for _i in 0..no { l.open.insert(r.u32()) }
     let n = r.count(1)
+    if r.bad || r.i + n > body_end { return .None }
     l.names = b[r.i..r.i + n].to_vec()
     r.i += n
     let ne = r.count(40)
     l.ents = Vec.with_capacity(ne)
     for _i in 0..ne { l.ents.push(JdkEnt { name: r.u32(), len: r.u32(), mod: r.u32(), method: r.u32(), off: r.u64(), csize: r.u32(), size: r.u32(), key: r.u64() }) }
-    if r.bad { return .None }
+    if r.bad || r.i != body_end { return .None }
     l.index()
     .Some(l)
 }

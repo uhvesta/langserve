@@ -32,6 +32,67 @@ fn Q.ex_checked(mut q: Q, t: Ty) -> u8 needs { Stop } {
 
 fn Q.ex_under(mut q: Q, t: Ty, u: Ty) -> u8 needs { Stop } { if t.k == TY_VAR && u.k == TY_VAR && t.r == u.r && t.name == u.name { FITS } else { q.java_goes(u, t) } }
 
+/// Whether concrete catch type `t` is assignable to the upper bound of thrown type variable `tv` (JLS 11.2.2 / 11.2.3).
+priv fn Q.ex_var_hits(mut q: Q, tv: Ty, t: Ty, depth: u32) -> u8 needs { Stop } {
+    if depth > 12 || tv.k != TY_VAR || t.k != TY_INST { return MISFIT }
+    let bs = q.java_bounds(tv)
+    if bs.len() == 0 { return MISFIT }
+    let b = bs[0].clone()
+    if b.k == TY_VAR { return q.ex_var_hits(b, t, depth + 1) }
+    q.ex_under(t, b)
+}
+
+/// Whether method reference node `n` is `arr::clone`, which throws no checked exceptions (JLS 10.7).
+priv fn Q.ex_is_array_clone(mut q: Q, cx: Cx, c: JCheck, n: JNode) -> bool needs { Stop } {
+    if cx.toks[n.t.to_u64()].h != JV_CLONE || n.n == 0 { return false }
+    q.jc_fresh()
+    q.jc_ty(cx, c, c.tree.kid(n, 0)).is_b("array")
+}
+
+/// If type variable `u`'s upper bound is not a supertype of `RuntimeException`, returns `(bound, true)` (or `(Ty {}, true)` if uncertain).
+priv fn Q.ex_checked_bound(mut q: Q, u: Ty, depth: u32) -> (Ty, bool) needs { Stop } {
+    if depth > 12 || u.k != TY_VAR { return (Ty {}, false) }
+    let bs = q.java_bounds(u)
+    if bs.len() == 0 { return (Ty {}, false) }
+    let b = bs[0].clone()
+    if b.k == TY_VAR { return q.ex_checked_bound(b, depth + 1) }
+    if b.k != TY_INST { return (Ty {}, false) }
+    let rte = q.java_lang("RuntimeException")
+    if rte.k != TY_INST { return (Ty {}, false) }
+    let go = q.java_goes(b, rte)
+    if go == MISFIT { return (java_plain(b), true) }
+    if go == UNSURE { return (Ty {}, true) }
+    (Ty {}, false)
+}
+
+/// Intersects two `throws` lists, returning the common exceptions and whether certainty held.
+priv fn Q.ex_intersect_throws(mut q: Q, allowed: Vec<Ty>, ts: Vec<Ty>) -> (Vec<Ty>, bool) needs { Stop } {
+    let both: Vec<Ty> = []
+    let ok = true
+    for a in allowed {
+        for b in ts {
+            let ab = q.ex_under(a, b)
+            let ba = q.ex_under(b, a)
+            if ab == UNSURE || ba == UNSURE { ok = false }
+            if ab == FITS {
+                let seen = false
+                for x in both {
+                    if q.ex_under(a, x) == FITS && q.ex_under(x, a) == FITS { seen = true; break }
+                }
+                if !seen { both.push(a.clone()) }
+                break
+            } else if ba == FITS {
+                let seen = false
+                for x in both {
+                    if q.ex_under(b, x) == FITS && q.ex_under(x, b) == FITS { seen = true; break }
+                }
+                if !seen { both.push(b.clone()) }
+            }
+        }
+    }
+    (both, ok)
+}
+
 /// The method node `id` calls.
 fn Q.ex_find(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode) -> JHit needs { Stop } {
     if c.hits.lookup(id) is .Some(h) { return h.clone() }
@@ -89,14 +150,19 @@ priv fn Q.ex_ctor_mref(mut q: Q, cx: Cx, c: JCheck, n: JNode, sam: JHit, id: u32
     if rt.is_b("array") || (rt.k != TY_INST && rt.k != TY_TYPE) { return }
     let cls = rt.r
     let sam_y = q.w.x.sym(sam.r)
-    if sam_y.pmax == 255 { return }
+    let sam_vararg = sam_y.pmax == 255
     let sam_n = sam_y.pmin.to_u32()
+    let sam_parent = sam_y.parent
+    let raw_ps = q.java_params_of(sam.r)
+    let sam_raw_n = raw_ps.len().to_u32()
     let cy0 = q.w.x.files[cls.file.to_u64()].file.syms[cls.sym.to_u64()]
     let cfn = q.w.x.files[cls.file.to_u64()].file.syms.len()
     let is_raw = rt.args.len() == 0 && cy0.tparams.len > 0
     let ctors: Vec<JCand> = []
     let found = NOWHERE
     let count: u32 = 0
+    let vfound = NOWHERE
+    let vcount: u32 = 0
     for j in cls.sym.to_u64() + 1..cfn {
         let cy = q.w.x.files[cls.file.to_u64()].file.syms[j]
         if cy.start >= cy0.end { break }
@@ -104,18 +170,23 @@ priv fn Q.ex_ctor_mref(mut q: Q, cx: Cx, c: JCheck, n: JNode, sam: JHit, id: u32
         if !q.java_open(cx.file, cls, cy, false) { continue }
         let cr = Ref { file: cls.file, sym: j.to_u32() }
         ctors.push(JCand { r: cr, args: rt.args.clone(), raw: is_raw })
-        if cy.pmin.to_u32() == sam_n && cy.pmax.to_u32() == sam_n {
+        if !sam_vararg && cy.pmin.to_u32() == sam_n && cy.pmax.to_u32() == sam_n {
             found = cr
             count += 1
+        } else if sam_vararg && cy.pmax != 255 && cy.pmin.to_u32() == sam_raw_n && cy.pmax.to_u32() == sam_raw_n {
+            found = cr
+            count += 1
+        } else if cy.pmax == 255 && cy.pmin.to_u32() <= sam_n {
+            vfound = cr
+            vcount += 1
         }
     }
     if ctors.len() == 0 { return }
-    if count == 1 && found.file != NONE {
+    if !sam_vararg && count == 1 && found.file != NONE {
         q.ex_of(JHit { r: found, args: rt.args.clone(), ok: true }, id, mut out)
         return
     }
-    let sam_own = Ref { file: sam.r.file, sym: sam_y.parent }
-    let raw_ps = q.java_params_of(sam.r)
+    let sam_own = Ref { file: sam.r.file, sym: sam_parent }
     let v: Vec<JArg> = []
     let all_known = true
     for p0 in raw_ps {
@@ -130,7 +201,13 @@ priv fn Q.ex_ctor_mref(mut q: Q, cx: Cx, c: JCheck, n: JNode, sam: JHit, id: u32
             return
         }
     }
-    if count > 1 { out.push(JEx { t: id, who: true }) }
+    if count == 1 && vcount == 0 && found.file != NONE {
+        q.ex_of(JHit { r: found, args: rt.args.clone(), ok: true }, id, mut out)
+    } else if count == 0 && vcount == 1 && vfound.file != NONE {
+        q.ex_of(JHit { r: vfound, args: rt.args.clone(), ok: true }, id, mut out)
+    } else if count > 1 || vcount > 1 || (count > 0 && vcount > 0) {
+        out.push(JEx { t: id, who: true })
+    }
 }
 
 /// Whether `tv` appears in `t` in a covariant or invariant position that gives a lower/equality bound.
@@ -155,23 +232,46 @@ priv fn Q.ex_of_call(mut q: Q, cx: Cx, mut c: JCheck, h: JHit, id: u32, n: JNode
     let y = q.w.x.sym(h.r)
     if !is_callable(y.kind) { return }
     if y.tparams.len == 0 { q.ex_of(h, id, mut out); return }
+    let y_parent = y.parent
+    let y_pmax = y.pmax
     let (ts, sure) = q.java_throws(h.r)
     if !sure { out.push(JEx { t: id, who: true }) }
     if ts.len() == 0 { return }
-    let lp = n.t.to_u64() + 1
+    let lp = if n.k == J_NEW { n.x.to_u64() } else { n.t.to_u64() + 1 }
     if lp >= cx.toks.len || !is_punct(cx.toks[lp], LP) { q.ex_of(h, id, mut out); return }
-    let binds = q.java_binds(cx, Ty { k: TY_FUNC, r: h.r, args: h.args.clone() }, lp, true)
-    let own = Ref { file: h.r.file, sym: y.parent }
+    let expl_new = n.k == J_NEW && n.t != NONE && n.t.to_u64() + 1 < cx.toks.len && is_punct(cx.toks[n.t.to_u64() + 1], LT)
+    let expl_call = n.k == J_CALL && n.f & JF_RECV != 0 && n.t != 0 && n.t != NONE && is_punct(cx.toks[n.t.to_u64() - 1], GT)
+    let expl = expl_new || expl_call
+    let binds = if expl_new { q.java_args(cx, n.t.to_u64() + 1) } else { q.java_binds(cx, Ty { k: TY_FUNC, r: h.r, args: h.args.clone() }, lp, true) }
+    let own = Ref { file: h.r.file, sym: y_parent }
     let ps = q.java_params_of(h.r)
+    let from: u64 = if n.k == J_NEW { if n.f & JF_RECV != 0 { 2 } else { 1 } } else if n.f & JF_RECV != 0 { 1 } else { 0 }
+    let end: u64 = if n.k == J_NEW && n.f & JF_BODY != 0 { n.n.to_u64() - 1 } else { n.n.to_u64() }
+    let vararg = y_pmax == 255 && ps.len() > 0 && ps[ps.len() - 1].is_b("array") && ps[ps.len() - 1].args.len() > 0
     for x in ts {
         let u0 = java_plain(java_subst(x, own, h.args))
         if u0.k == TY_VAR && u0.r == h.r {
-            let from: u64 = if n.f & JF_RECV != 0 { 1 } else { 0 }
+            let sub = java_plain(java_subst(u0, h.r, binds))
+            let sub_self_open = sub.k == TY_VAR && sub.r == h.r && !q.java_inside(h.r)
+            if expl {
+                if sub.known() && !sub_self_open {
+                    if sub.k == TY_INST || (sub.k == TY_VAR && q.java_inside(sub.r)) { out.push(JEx { ty: sub, t: id }) }
+                    else { out.push(JEx { t: id, who: true }) }
+                } else {
+                    out.push(JEx { t: id, who: true })
+                }
+                continue
+            }
             let from_arg = false
-            for ai in from..n.n.to_u64() {
+            let from_arg_checked = false
+            for ai in from..end {
                 let pi = ai - from
-                if pi >= ps.len() { continue }
-                let pk = java_subst(ps[pi], own, h.args)
+                let pk_raw = if pi < ps.len() {
+                    if vararg && pi == ps.len() - 1 { ps[pi].arg(0) } else { ps[pi].clone() }
+                } else if vararg {
+                    ps[ps.len() - 1].arg(0)
+                } else { continue }
+                let pk = java_subst(pk_raw, own, h.args)
                 if q.java_sam(pk) is .Some(sam) {
                     let (sts, _ssure) = q.java_throws(sam.r)
                     let sam_own = Ref { file: sam.r.file, sym: q.w.x.sym(sam.r).parent }
@@ -188,8 +288,12 @@ priv fn Q.ex_of_call(mut q: Q, cx: Cx, mut c: JCheck, h: JHit, id: u32, n: JNode
                         let lam_ex: Vec<JEx> = []
                         q.ex_in(cx, mut c, c.tree.kid(ab, ab.n.to_u64() - 1), mut lam_ex)
                         for le in lam_ex {
-                            if le.who { out.push(JEx { t: id, who: true }) }
-                            else if q.ex_checked(le.ty) == FITS { out.push(JEx { ty: le.ty.clone(), t: id }) }
+                            if le.who { out.push(JEx { t: id, who: true }); from_arg_checked = true }
+                            else {
+                                let chk = q.ex_checked(le.ty)
+                                if chk == FITS { out.push(JEx { ty: le.ty.clone(), t: id }); from_arg_checked = true }
+                                else if chk == UNSURE { out.push(JEx { t: id, who: true }); from_arg_checked = true }
+                            }
                         }
                     } else if ab.k == J_MREF {
                         from_arg = true
@@ -199,32 +303,55 @@ priv fn Q.ex_of_call(mut q: Q, cx: Cx, mut c: JCheck, h: JHit, id: u32, n: JNode
                         let sam_hit = JHit { r: sam_use.r, args: sam_use.args.clone(), ok: true }
                         if cx.toks[ab.t.to_u64()].h == KW_NEW {
                             q.ex_ctor_mref(cx, c, ab, sam_hit, id, mut mref_ex)
-                        } else {
+                        } else if !q.ex_is_array_clone(cx, c, ab) {
                             q.jc_fresh()
                             let k = q.java_ref(cx, ab.t.to_u64())
                             if k.def == DEF_SYM && !k.weak && !k.vague && k.more.len() == 0 && !q.doubt {
                                 q.ex_of(JHit { r: k.r, args: k.ty.args.clone(), ok: true }, id, mut mref_ex)
+                            } else {
+                                mref_ex.push(JEx { t: id, who: true })
                             }
                         }
                         for me in mref_ex {
-                            if me.who { out.push(JEx { t: id, who: true }) }
-                            else if q.ex_checked(me.ty) == FITS { out.push(JEx { ty: me.ty.clone(), t: id }) }
+                            if me.who { out.push(JEx { t: id, who: true }); from_arg_checked = true }
+                            else {
+                                let chk = q.ex_checked(me.ty)
+                                if chk == FITS { out.push(JEx { ty: me.ty.clone(), t: id }); from_arg_checked = true }
+                                else if chk == UNSURE { out.push(JEx { t: id, who: true }); from_arg_checked = true }
+                            }
                         }
                     }
                 }
             }
-            if from_arg { continue }
-            let sub = java_plain(java_subst(u0, h.r, binds))
             let has_lower = false
             for pi in 0..ps.len() {
-                if from + pi < n.n.to_u64() {
+                if vararg && pi == ps.len() - 1 {
+                    if end <= from + pi { continue }
+                    let elem_sam = q.java_sam(java_subst(ps[pi].arg(0), own, h.args)) is .Some(_)
+                    let non_lam = false
+                    for ai in from + pi..end {
+                        let ak = c.tree.node(c.bare(c.tree.kid(n, ai))).k
+                        if !((ak == J_LAMBDA || ak == J_MREF) && elem_sam) { non_lam = true; break }
+                    }
+                    if !non_lam { continue }
+                } else if from + pi < end {
                     let ak = c.tree.node(c.bare(c.tree.kid(n, from + pi))).k
                     if (ak == J_LAMBDA || ak == J_MREF) && q.java_sam(java_subst(ps[pi], own, h.args)) is .Some(_) { continue }
                 }
                 if ex_param_constrains_lower(ps[pi], u0, false, 0) { has_lower = true; break }
             }
+            if from_arg && !has_lower {
+                if !from_arg_checked {
+                    let (cb, has_cb) = q.ex_checked_bound(u0, 0)
+                    if has_cb {
+                        if cb.k == TY_INST { out.push(JEx { ty: cb, t: id }) }
+                        else { out.push(JEx { t: id, who: true }) }
+                    }
+                }
+                continue
+            }
             if !has_lower {
-                if sub.known() && !(sub.k == TY_VAR && sub.r == h.r) {
+                if sub.known() && !sub_self_open {
                     let rte = q.java_lang("RuntimeException")
                     let plain_sub = if sub.k == TY_INST { Ty { k: TY_INST, r: sub.r } } else { sub.clone() }
                     if rte.k == TY_INST && q.java_goes(plain_sub, rte) == FITS { continue }
@@ -232,7 +359,7 @@ priv fn Q.ex_of_call(mut q: Q, cx: Cx, mut c: JCheck, h: JHit, id: u32, n: JNode
                     continue
                 }
             }
-            if sub.known() && !(sub.k == TY_VAR && sub.r == h.r) {
+            if sub.known() && !sub_self_open {
                 if sub.k == TY_INST || (sub.k == TY_VAR && q.java_inside(sub.r)) { out.push(JEx { ty: sub, t: id }) }
                 else { out.push(JEx { t: id, who: true }) }
             }
@@ -246,21 +373,35 @@ priv fn Q.ex_of_call(mut q: Q, cx: Cx, mut c: JCheck, h: JHit, id: u32, n: JNode
 /// Notes the lambdas among the arguments of the call `id` whose function type throws a type parameter of the method
 /// called: that one becomes what the body throws, and the call throws it (JLS 18.1.3).
 priv fn Q.ex_lax(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode) needs { Stop } {
-    let from: u64 = if n.f & JF_RECV != 0 { 1 } else { 0 }
+    let from: u64 = if n.k == J_NEW { if n.f & JF_RECV != 0 { 2 } else { 1 } } else if n.f & JF_RECV != 0 { 1 } else { 0 }
+    let end: u64 = if n.k == J_NEW && n.f & JF_BODY != 0 { n.n.to_u64() - 1 } else { n.n.to_u64() }
     let any = false
-    for ai in from..n.n.to_u64() { let k = c.tree.node(c.bare(c.tree.kid(n, ai))).k; if k == J_LAMBDA || k == J_MREF { any = true } }
+    for ai in from..end { let k = c.tree.node(c.bare(c.tree.kid(n, ai))).k; if k == J_LAMBDA || k == J_MREF { any = true } }
     if !any || n.t == 0 || n.t == NONE { return }
-    // `a.<R, E>f(..)` says itself what is thrown.
-    if n.f & JF_RECV != 0 && is_punct(cx.toks[n.t.to_u64() - 1], GT) { return }
+    // `a.<R, E>f(..)` and `new <E>C(..)` say themselves what is thrown.
+    if n.k == J_NEW && n.t.to_u64() + 1 < cx.toks.len && is_punct(cx.toks[n.t.to_u64() + 1], LT) { return }
+    if n.k == J_CALL && n.f & JF_RECV != 0 && is_punct(cx.toks[n.t.to_u64() - 1], GT) { return }
     q.jc_fresh()
     let h = q.ex_find(cx, mut c, id, n)
-    if !h.ok || h.r.file == NONE || q.w.x.sym(h.r).tparams.len == 0 { return }
+    if !h.ok || h.r.file == NONE { return }
+    let hy = q.w.x.sym(h.r)
+    if hy.tparams.len == 0 { return }
+    let h_parent = hy.parent
+    let h_pmax = hy.pmax
+    let h_own = Ref { file: h.r.file, sym: h_parent }
     let ps = q.java_params_of(h.r)
-    for ai in from..n.n.to_u64() {
+    let vararg = h_pmax == 255 && ps.len() > 0 && ps[ps.len() - 1].is_b("array") && ps[ps.len() - 1].args.len() > 0
+    for ai in from..end {
         let ak = c.bare(c.tree.kid(n, ai))
         let k = c.tree.node(ak).k
-        if k != J_LAMBDA && k != J_MREF || ai - from >= ps.len() { continue }
-        let sam = q.java_sam(ps[ai - from]) ?? continue
+        if k != J_LAMBDA && k != J_MREF { continue }
+        let pi = ai - from
+        let pk_raw = if pi < ps.len() {
+            if vararg && pi == ps.len() - 1 { ps[pi].arg(0) } else { ps[pi].clone() }
+        } else if vararg {
+            ps[ps.len() - 1].arg(0)
+        } else { continue }
+        let sam = q.java_sam(java_subst(pk_raw, h_own, h.args)) ?? continue
         let (ts, _) = q.java_throws(sam.r)
         let own = Ref { file: sam.r.file, sym: q.w.x.sym(sam.r).parent }
         for t in ts { let u = java_plain(java_subst(t, own, sam.args)); if u.k == TY_VAR && u.r == h.r { c.lax.insert(ak) } }
@@ -277,10 +418,12 @@ fn Q.ex_in(mut q: Q, cx: Cx, mut c: JCheck, id: u32, mut out: Vec<JEx>) needs { 
         J_CALL => { q.ex_lax(cx, mut c, id, n); q.ex_kids(cx, mut c, n, 0, m, mut out); q.jc_fresh(); let h = q.ex_find(cx, mut c, id, n); q.ex_of_call(cx, mut c, h, id, n, mut out) }
         J_NEW => {
             let body = n.f & JF_BODY != 0
-            q.ex_kids(cx, mut c, n, 1, m - (if body { 1 } else { 0 }), mut out)
+            let end = m - (if body { 1 } else { 0 })
+            q.ex_lax(cx, mut c, id, n)
+            q.ex_kids(cx, mut c, n, 1, end, mut out)
             q.jc_fresh()
             let h = q.ex_find(cx, mut c, id, n)
-            q.ex_of(h, id, mut out)
+            q.ex_of_call(cx, mut c, h, id, n, mut out)
             if body {
                 let made = q.ex_class(cx, mut c, c.tree.kid(n, m - 1), true)
                 for e in made { out.push(e.clone()) }
@@ -300,19 +443,12 @@ fn Q.ex_in(mut q: Q, cx: Cx, mut c: JCheck, id: u32, mut out: Vec<JEx>) needs { 
                 if cx.toks[n.t.to_u64()].h == KW_NEW {
                     q.ex_ctor_mref(cx, c, n, s.clone(), id, mut inner)
                     if inner.len() > 0 { q.ex_against(cx, mut c, inner, s) }
-                } else {
-                    let skip_clone = false
-                    if cx.toks[n.t.to_u64()].h == JV_CLONE && n.n > 0 {
-                        q.jc_fresh()
-                        if q.jc_ty(cx, c, c.tree.kid(n, 0)).is_b("array") { skip_clone = true }
-                    }
-                    if !skip_clone {
-                        q.jc_fresh()
-                        let k = q.java_ref(cx, n.t.to_u64())
-                        if k.def == DEF_SYM && !k.weak && !k.vague && k.more.len() == 0 && !q.doubt {
-                            q.ex_of(JHit { r: k.r, args: k.ty.args.clone(), ok: true }, id, mut inner)
-                            q.ex_against(cx, mut c, inner, s)
-                        }
+                } else if !q.ex_is_array_clone(cx, c, n) {
+                    q.jc_fresh()
+                    let k = q.java_ref(cx, n.t.to_u64())
+                    if k.def == DEF_SYM && !k.weak && !k.vague && k.more.len() == 0 && !q.doubt {
+                        q.ex_of(JHit { r: k.r, args: k.ty.args.clone(), ok: true }, id, mut inner)
+                        q.ex_against(cx, mut c, inner, s)
                     }
                 }
             }
@@ -378,6 +514,110 @@ priv fn writes(cx: Cx, c: JCheck, id: u32, h: u32) -> bool {
     false
 }
 
+/// Collects the substituted `throws` list of one `close()` declaration `r` viewed on receiver `t`.
+/// Uses `known_args` when `use_known_args` is true (for `h.r`), otherwise resolves `t` as `r`'s owner via `java_as`.
+priv fn Q.ex_close_decl_throws(mut q: Q, t: Ty, r: Ref, known_args: Vec<Ty>, use_known_args: bool) -> (Vec<Ty>, bool) needs { Stop } {
+    let y = q.w.x.sym(r)
+    if !is_callable(y.kind) { return ([], true) }
+    let y_parent = y.parent
+    let (ts, tok) = q.java_throws(r)
+    if !tok { return ([], false) }
+    let own = Ref { file: r.file, sym: y_parent }
+    let args = if use_known_args { known_args } else if q.java_as(t, own) is .Some(as_ty) { as_ty.args } else { [] }
+    let out: Vec<Ty> = []
+    for x in ts {
+        let u = java_plain(java_subst(x, own, args))
+        if !u.known() || (u.k == TY_VAR && !q.java_inside(u.r)) { return ([], false) }
+        out.push(u)
+    }
+    (out, true)
+}
+
+/// Resolves the effective `throws` clause for a `close()` hit `hit` on receiver `t`,
+/// intersecting across conflicting inherited abstract 0-arg `close()` declarations in `hit.others`
+/// (JLS 9.4.1.3 / 14.20.3.1).
+priv fn Q.ex_close_throws(mut q: Q, t: Ty, hit: JHit, shared: bool) -> (Vec<Ty>, bool) needs { Stop } {
+    let (allowed, ok) = q.ex_close_decl_throws(t, hit.r, hit.args.clone(), true)
+    if !ok { return ([], false) }
+    if !q.java_abstract(hit.r) { return (allowed, true) }
+    let has_other = false
+    for m in hit.others {
+        if m == hit.r { continue }
+        let my = q.w.x.sym(m)
+        if my.kind != K_METHOD || my.pmin != 0 || my.pmax != 0 || my.flags & S_STATIC != 0 { continue }
+        if !q.java_abstract(m) { continue }
+        has_other = true
+        let (mts, mok) = q.ex_close_decl_throws(t, m, [], false)
+        if !mok { return ([], false) }
+        let (both, bok) = q.ex_intersect_throws(allowed, mts)
+        if !bok { return ([], false) }
+        allowed = both
+    }
+    // If `q.shared > 0` without conflicting peers in `hit.others` (e.g. a merge path that dropped them),
+    // treat the abstract `close()` throws clause as uncertain rather than picking one arbitrarily.
+    if shared && !has_other { return ([], false) }
+    (allowed, true)
+}
+
+/// Adds what implicitly closing a try-with-resources variable of type `t` throws (JLS 14.20.3.1).
+priv fn Q.ex_close_of(mut q: Q, t: Ty, k: u32, mut inner: Vec<JEx>, depth: u32) needs { Stop } {
+    if depth > 12 { inner.push(JEx { t: k, who: true }); return }
+    if t.k == TY_VAR {
+        let bs = q.java_bounds(t)
+        if bs.len() == 0 { inner.push(JEx { t: k, who: true }); return }
+        let ac = q.java_lang("AutoCloseable")
+        if ac.k != TY_INST { inner.push(JEx { t: k, who: true }); return }
+        let any_ac = false
+        let has_allowed = false
+        let (allowed, sure): (Vec<Ty>, bool) = ([], true)
+        for b in bs {
+            if b.k == TY_VAR {
+                q.ex_close_of(b, k, mut inner, depth + 1)
+                return
+            }
+            if b.k != TY_INST { inner.push(JEx { t: k, who: true }); return }
+            if !q.java_is_sub(b.r, ac.r) { continue }
+            any_ac = true
+            q.shared = 0
+            let h = q.java_method(b, JX_CLOSE, 0, JArgs { on: true })
+            let shared = q.shared > 0
+            let up = q.java_line(b.r)
+            let known = h.def == DEF_SYM && (q.line(up).sure || q.w.x.sym(b.r).kind == K_INTERFACE || !q.java_abstract(h.r))
+            let hit = JHit { r: h.r, args: h.ty.args.clone(), ok: known && !h.weak && !h.vague, others: h.more.clone() }
+            if !hit.ok { inner.push(JEx { t: k, who: true }); sure = false; continue }
+            if !is_callable(q.w.x.sym(hit.r).kind) { continue }
+            let (bts, b_ok) = q.ex_close_throws(b, hit, shared)
+            if !b_ok { inner.push(JEx { t: k, who: true }); sure = false; continue }
+            if !has_allowed { allowed = bts; has_allowed = true }
+            else {
+                let (both, bok) = q.ex_intersect_throws(allowed, bts)
+                if !bok { inner.push(JEx { t: k, who: true }); sure = false }
+                allowed = both
+            }
+        }
+        if !any_ac { inner.push(JEx { t: k, who: true }); return }
+        if sure && has_allowed {
+            for et in allowed { inner.push(JEx { ty: et, t: k }) }
+        }
+        return
+    }
+    if t.k != TY_INST { inner.push(JEx { t: k, who: true }); return }
+    q.shared = 0
+    let h = q.java_method(t, JX_CLOSE, 0, JArgs { on: true })
+    let shared = q.shared > 0
+    // A superclass that is not at hand may have the one that runs.
+    let up = q.java_line(t.r)
+    let known = h.def == DEF_SYM && (q.line(up).sure || q.w.x.sym(t.r).kind == K_INTERFACE || !q.java_abstract(h.r))
+    let hit = JHit { r: h.r, args: h.ty.args.clone(), ok: known && !h.weak && !h.vague, others: h.more.clone() }
+    if !hit.ok {
+        q.ex_of(hit, k, mut inner)
+        return
+    }
+    let (ts, tok) = q.ex_close_throws(t, hit, shared)
+    if !tok { inner.push(JEx { t: k, who: true }); return }
+    for et in ts { inner.push(JEx { ty: et, t: k }) }
+}
+
 priv fn Q.ex_try(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, mut out: Vec<JEx>) needs { Stop } {
     let rs = (n.x >> 16).to_u64()
     let cs = (n.x & 0xFFFF).to_u64()
@@ -394,12 +634,7 @@ priv fn Q.ex_try(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, mut out: Ve
             let v = c.tree.node(c.tree.kid(r, 1))
             if cx.toks[w.a.to_u64()].h != JV_VAR { t = q.jc_ty(cx, c, c.tree.kid(r, 0)) } else if v.n > 0 { t = q.jc_ty(cx, c, c.tree.kid(v, 0)) }
         } else { t = q.jc_ty(cx, c, k) }
-        if t.k != TY_INST { inner.push(JEx { t: k, who: true }); continue }
-        let h = q.java_method(t, JX_CLOSE, 0, JArgs { on: true })
-        // A superclass that is not at hand may have the one that runs.
-        let up = q.java_line(t.r)
-        let known = h.def == DEF_SYM && (q.line(up).sure || q.w.x.sym(t.r).kind == K_INTERFACE || !q.java_abstract(h.r))
-        q.ex_of(JHit { r: h.r, args: h.ty.args.clone(), ok: known && !h.weak && !h.vague }, k, mut inner)
+        q.ex_close_of(t, k, mut inner, 0)
     }
     q.ex_in(cx, mut c, c.tree.kid(n, rs), mut inner)
     let who = false
@@ -422,7 +657,7 @@ priv fn Q.ex_try(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, mut out: Ve
             if dup { c.at(q, cx, tk, "already-caught", "exception ${q.jshow(t)} has already been caught") }
             else if !who && q.ex_checked(t) == FITS && !q.java_is_sub(rt.r, t.r) {
                 let some = false
-                for e in inner { if q.ex_under(e.ty, t) != MISFIT || q.ex_under(t, e.ty) != MISFIT { some = true; break } }
+                for e in inner { if q.ex_under(e.ty, t) != MISFIT || q.ex_under(t, e.ty) != MISFIT || q.ex_var_hits(e.ty, t, 0) != MISFIT { some = true; break } }
                 if !some { c.at(q, cx, tk, "never-thrown", "exception ${q.jshow(t)} is never thrown in body of corresponding try statement") }
             }
             for e in inner {
@@ -430,7 +665,7 @@ priv fn Q.ex_try(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, mut out: Ve
                 let gone = false
                 for k in 0..before { if q.ex_under(e.ty, caught[k]) == FITS { gone = true } }
                 if gone { continue }
-                if q.ex_under(e.ty, t) == FITS { again.push(e.ty.clone()) } else if q.ex_under(t, e.ty) == FITS { again.push(t.clone()) }
+                if q.ex_under(e.ty, t) == FITS { again.push(e.ty.clone()) } else if q.ex_under(t, e.ty) == FITS || q.ex_var_hits(e.ty, t, 0) == FITS { again.push(t.clone()) }
             }
             caught.push(t)
         }
@@ -485,12 +720,58 @@ priv fn Q.ex_against(mut q: Q, cx: Cx, mut c: JCheck, es: Vec<JEx>, h: JHit) nee
     q.ex_report(cx, mut c, es, us)
 }
 
+/// Resolves the enum constructor implicitly invoked by enum constant node `ec`.
+priv fn Q.ex_econst_ctor(mut q: Q, cx: Cx, c: JCheck, ec: JNode, argc: u64, enum_r: Ref) -> Ref needs { Stop } {
+    let ey = q.w.x.sym(enum_r)
+    let ey_end = ey.end
+    let f = q.w.x.files[enum_r.file.to_u64()].file
+    let cs: Vec<JCand> = []
+    let fixed = NOWHERE
+    let fcount: u32 = 0
+    let vfound = NOWHERE
+    let vcount: u32 = 0
+    for j in enum_r.sym.to_u64() + 1..f.syms.len() {
+        let sy = f.syms[j]
+        if sy.start >= ey_end { break }
+        if sy.parent != enum_r.sym || sy.kind != K_CTOR { continue }
+        let cr = Ref { file: enum_r.file, sym: j.to_u32() }
+        cs.push(JCand { r: cr, args: [], raw: false })
+        if sy.pmax == 255 {
+            if sy.pmin.to_u32().to_u64() <= argc { vfound = cr; vcount += 1 }
+        } else if sy.pmin.to_u32().to_u64() == argc && sy.pmax.to_u32().to_u64() == argc {
+            fixed = cr
+            fcount += 1
+        }
+    }
+    if cs.len() == 0 { return NOWHERE }
+    let v: Vec<JArg> = []
+    let all_known = true
+    for k in 0..argc {
+        let kid = c.tree.kid(ec, k)
+        let kn = c.tree.node(c.bare(kid)).k
+        if kn == J_LAMBDA || kn == J_MREF { all_known = false; break }
+        q.jc_fresh()
+        let at = q.jc_ty(cx, c, kid)
+        if !at.known() { all_known = false; break }
+        v.push(JArg { ty: at })
+    }
+    if all_known {
+        let (at, how) = q.java_choose(cs, JArgs { on: true, v })
+        if how == PICK_SURE && at < cs.len() { return cs[at].r }
+        return NOWHERE
+    }
+    if fcount == 1 && fixed.file != NONE { return fixed }
+    if fcount == 0 && vcount == 1 && vfound.file != NONE { return vfound }
+    NOWHERE
+}
+
 /// The initialisers and constructors of the class node `id`, and its methods when `all`.
 fn Q.ex_class(mut q: Q, cx: Cx, mut c: JCheck, id: u32, all: bool) -> Vec<JEx> needs { Stop } {
     let n = c.tree.node(id)
     let agains = std.mem.take(mut c.agains)
     let (fixed, made): (Vec<JEx>, Vec<JEx>) = ([], [])
     let ctors: Vec<u32> = []
+    let econsts: Vec<u32> = []
     let iface = n.k == J_CLASS && n.x == JV_INTERFACE
     for i in 0..n.n.to_u64() {
         let kid = c.tree.kid(n, i)
@@ -499,7 +780,11 @@ fn Q.ex_class(mut q: Q, cx: Cx, mut c: JCheck, id: u32, all: bool) -> Vec<JEx> n
         else if k.k == J_ECONST {
             let body = k.f & JF_BODY != 0
             q.ex_kids(cx, mut c, k, 0, k.n.to_u64() - (if body { 1 } else { 0 }), mut fixed)
-            if body { let _ = q.ex_class(cx, mut c, c.tree.kid(k, k.n.to_u64() - 1), true) }
+            if body {
+                let made_e = q.ex_class(cx, mut c, c.tree.kid(k, k.n.to_u64() - 1), true)
+                for e in made_e { fixed.push(e) }
+            }
+            econsts.push(kid)
         }
         else if k.k == J_METHOD && k.f & JF_CTOR != 0 { ctors.push(kid) }
         else if k.k == J_METHOD && all { q.ex_method(cx, mut c, k) }
@@ -517,21 +802,8 @@ fn Q.ex_class(mut q: Q, cx: Cx, mut c: JCheck, id: u32, all: bool) -> Vec<JEx> n
         if !ok { sure = false }
         if !some { allowed = ts } else {
             // All of them must declare it.
-            let both: Vec<Ty> = []
-            for a in allowed {
-                for b in ts {
-                    let ab = q.ex_under(a, b)
-                    let ba = q.ex_under(b, a)
-                    if ab == UNSURE || ba == UNSURE { sure = false }
-                    if ab == FITS {
-                        if !both.any({ x => q.ex_under(a, x) == FITS && q.ex_under(x, a) == FITS }) { both.push(a.clone()) }
-                        break
-                    } else if ba == FITS {
-                        if !both.any({ x => q.ex_under(b, x) == FITS && q.ex_under(x, b) == FITS }) { both.push(b.clone()) }
-                        break
-                    }
-                }
-            }
+            let (both, bok) = q.ex_intersect_throws(allowed, ts)
+            if !bok { sure = false }
             allowed = both
         }
         some = true
@@ -541,7 +813,25 @@ fn Q.ex_class(mut q: Q, cx: Cx, mut c: JCheck, id: u32, all: bool) -> Vec<JEx> n
         if c.syms.lookup(cx.toks[n.t.to_u64()].at) is .Some(me) {
             let me_ref = Ref { file: cx.file, sym: me }
             let y = q.w.x.sym(me_ref)
-            if y.kind == K_CLASS && y.flags & S_RECORD == 0 && q.jc_plain_class(me_ref) {
+            let y_kind = y.kind
+            let y_flags = y.flags
+            if y_kind == K_ENUM && econsts.len() > 0 && q.jc_plain_class(me_ref) {
+                for ec_id in econsts {
+                    let ec = c.tree.node(ec_id)
+                    let body = ec.f & JF_BODY != 0
+                    let argc = ec.n.to_u64() - (if body { 1 } else { 0 })
+                    let ctor_r = q.ex_econst_ctor(cx, c, ec, argc, me_ref)
+                    if ctor_r.file == NONE { continue }
+                    q.jc_fresh()
+                    let (cts, cok) = q.java_throws(ctor_r)
+                    if cok && cts.len() > 0 {
+                        let ses: Vec<JEx> = []
+                        for et in cts { ses.push(JEx { ty: et.clone(), t: ec.t }) }
+                        q.ex_report_tok(cx, mut c, ses, [])
+                    }
+                }
+            }
+            if y_kind == K_CLASS && y_flags & S_RECORD == 0 && q.jc_plain_class(me_ref) {
                 let w = q.java_written(me_ref)
                 let sup_r = NOWHERE
                 let sup_args: Vec<Ty> = []
