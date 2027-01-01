@@ -1,0 +1,246 @@
+/// Pure cached unit tests for `Workspace.preload_java_imports` tier-5 `import module`
+/// (JEP 511, JLS SE 25 §7.5.5) and compact-source implicit `java.base` (JEP 512) preloading.
+namespace langserve
+
+priv fn jmipr_world(ver: u64) -> World {
+    let w = World.new()
+    w.root = "/proj"
+    w.closed = false
+    w.jars_known = true
+    w.proj.java_home = "/jdk"
+    w.proj.jdk_ver = 25
+    w.proj.java_ver = ver
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w
+}
+
+priv fn jmipr_put(mut w: World, path: str, text: str, external: bool) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    let parsed = parse_java_only(bytes.view_of(), false)
+    w.x.put(path.clone(), move parsed, external, .Some(move bytes), 0, 0)
+}
+
+priv fn jmipr_put_uncached(mut w: World, path: str, text: str) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    let parsed = parse_java_only(bytes.view_of(), false)
+    w.x.put(path.clone(), move parsed, false, .None, 0, 0)
+}
+
+priv fn jmipr_mod(
+    name: str,
+    reads: Vec<str>,
+    passes: Vec<str>,
+    exports: Vec<str>,
+    exports_to: Vec<(str, Vec<str>)>,
+) -> ModuleFile {
+    let et_out: Vec<(str, Vec<str>)> = []
+    for et in exports_to { et_out.push((et.0.clone(), et.1.clone())) }
+    ModuleFile {
+        name: name.clone(),
+        reads: reads.clone(),
+        passes: passes.clone(),
+        exports: exports.clone(),
+        exports_to: et_out,
+    }
+}
+
+priv fn jmipr_jar(path: str, m: ModuleFile, cls_name: str, src: str) -> Jar {
+    let dir: Map<str, JarEntry> = Map.new()
+    let tops: Vec<(u64, u32)> = []
+    let cached_sources: Map<u32, str> = Map.new()
+    if cls_name != "" {
+        dir.insert(cls_name.clone(), JarEntry { off: 0, csize: 0, size: 0, method: 0 })
+        if top_class(std.bytes.of_str(cls_name)) is .Some(k) {
+            tops.push((k, 0))
+        }
+        if src != "" {
+            cached_sources.insert(0, src.clone())
+        }
+    }
+    Jar { path: path.clone(), dir, tops, base: 0, cached_sources, mod_info: .Some(m.clone()) }
+}
+
+priv fn jmipr_layer(release: u64, names: Vec<(str, str)>, ms: Vec<ModuleFile>) -> JdkLayer {
+    let all: Vec<(str, str, JarEntry)> = []
+    for i in 0..names.len() {
+        all.push((names[i].0.clone(), names[i].1.clone(), JarEntry { off: 100 * i, csize: 40, size: 90, method: 8 }))
+    }
+    let ms_out: Vec<ModuleFile> = []
+    for m in ms { ms_out.push(m.clone()) }
+    let l = JdkLayer { home: "/jdk", release, jdk: 25, sig: true, file: "/jdk/lib/ct.sym" }
+    l.fill(move all, ms_out, [])
+    l
+}
+
+test "java_mod_import_preload/jar_and_jdk_tier5_hits_and_transitive" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let ws = Workspace.over(jmipr_world(25))
+        let l = jmipr_layer(
+            25,
+            [("java.base", "java/util/List"), ("java.sql", "java/sql/Connection")],
+            [
+                jmipr_mod("java.base", [], [], ["java/lang", "java/util"], []),
+                jmipr_mod("java.sql", ["java.base"], [], ["java/sql"], []),
+            ],
+        )
+        ws.w.offer_jdk(l)
+        ws.add_jar(.Some(jmipr_jar(
+            "/lib/mod-a.jar",
+            jmipr_mod("mod.a", ["java.base", "mod.b", "mod.c"], ["mod.b"], ["p/a"], []),
+            "p/a/PubA",
+            "package p.a; public class PubA {}\n",
+        )))
+        ws.add_jar(.Some(jmipr_jar(
+            "/lib/mod-b.jar",
+            jmipr_mod("mod.b", ["java.base"], [], ["p/b"], []),
+            "p/b/PubB",
+            "package p.b; public class PubB {}\n",
+        )))
+        ws.add_jar(.Some(jmipr_jar(
+            "/lib/mod-c.jar",
+            jmipr_mod("mod.c", ["java.base"], [], ["p/c"], []),
+            "p/c/PubC",
+            "package p.c; public class PubC {}\n",
+        )))
+
+        let fid = jmipr_put(
+            mut ws.w,
+            "/proj/Main.java",
+            "import module mod.a;\nimport module java.sql;\nclass Main { PubA a; PubB b; PubC c; Connection conn; }\n",
+            false,
+        )
+        ws.preload_java_imports([Todo { file: fid }], .None)
+
+        let k_a = class_key(hash_str("p.a"), hash_str("PubA"))
+        let k_b = class_key(hash_str("p.b"), hash_str("PubB"))
+        let k_c = class_key(hash_str("p.c"), hash_str("PubC"))
+        let k_sql = class_key(hash_str("java.sql"), hash_str("Connection"))
+        let k_list = class_key(hash_str("java.util"), hash_str("List"))
+
+        assert ws.w.tried.contains(.Class(k_a))
+        assert ws.w.x.find("langserve:/jar/mod-a.jar/p/a/PubA.java") is .Some(_)
+        // Re-exported via `requires transitive mod.b`.
+        assert ws.w.tried.contains(.Class(k_b))
+        assert ws.w.x.find("langserve:/jar/mod-b.jar/p/b/PubB.java") is .Some(_)
+        // Non-transitive `requires mod.c` is not preloaded.
+        assert !ws.w.tried.contains(.Class(k_c))
+        assert ws.w.x.find("langserve:/jar/mod-c.jar/p/c/PubC.java") is .None
+        // JDK module hit.
+        assert ws.w.tried.contains(.Class(k_sql))
+        // Unreferenced JDK type is not preloaded.
+        assert !ws.w.tried.contains(.Class(k_list))
+    }
+}
+
+test "java_mod_import_preload/compact_source_implicit_java_base" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let k_list = class_key(hash_str("java.util"), hash_str("List"))
+        let vers: Vec<u64> = [25, 0]
+        for ver in vers {
+            let ws = Workspace.over(jmipr_world(ver))
+            let l = jmipr_layer(25, [("java.base", "java/util/List")], [jmipr_mod("java.base", [], [], ["java/lang", "java/util"], [])])
+            ws.w.offer_jdk(l)
+            let fid = jmipr_put(mut ws.w, "/proj/Script.java", "void main() { List<String> xs = null; }\n", false)
+            assert ws.w.x.files[fid.to_u64()].bare
+            assert ws.w.x.files[fid.to_u64()].file.pkg.len == 0
+
+            ws.preload_java_imports([Todo { file: fid }], .None)
+            assert ws.w.tried.contains(.Class(k_list))
+        }
+    }
+}
+
+test "java_mod_import_preload/release_below_25_gates_tier5" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let ws = Workspace.over(jmipr_world(24))
+        let l = jmipr_layer(
+            24,
+            [("java.base", "java/util/List"), ("java.sql", "java/sql/Connection")],
+            [
+                jmipr_mod("java.base", [], [], ["java/lang", "java/util"], []),
+                jmipr_mod("java.sql", ["java.base"], [], ["java/sql"], []),
+            ],
+        )
+        ws.w.offer_jdk(l)
+        ws.add_jar(.Some(jmipr_jar(
+            "/lib/mod-a.jar",
+            jmipr_mod("mod.a", ["java.base"], [], ["p/a"], []),
+            "p/a/PubA",
+            "package p.a; public class PubA {}\n",
+        )))
+
+        let f_mod = jmipr_put(
+            mut ws.w,
+            "/proj/Main.java",
+            "import module mod.a;\nimport module java.sql;\nclass Main { PubA a; Connection conn; }\n",
+            false,
+        )
+        let f_bare = jmipr_put(mut ws.w, "/proj/Script.java", "void main() { List<String> xs = null; }\n", false)
+        ws.preload_java_imports([Todo { file: f_mod }, Todo { file: f_bare }], .None)
+
+        let k_a = class_key(hash_str("p.a"), hash_str("PubA"))
+        let k_sql = class_key(hash_str("java.sql"), hash_str("Connection"))
+        let k_list = class_key(hash_str("java.util"), hash_str("List"))
+
+        assert !ws.w.tried.contains(.Class(k_a))
+        assert !ws.w.tried.contains(.Class(k_sql))
+        assert !ws.w.tried.contains(.Class(k_list))
+    }
+}
+
+test "java_mod_import_preload/filters_source_jar_and_java_hidden" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let ws = Workspace.over(jmipr_world(25))
+        let l = jmipr_layer(25, [("java.base", "sun/x/HidJdk")], [jmipr_mod("java.base", [], [], ["java/lang"], [])])
+        ws.w.offer_jdk(l)
+        ws.w.jdk_shut.insert(hash(b"sun.x"))
+        ws.add_jar(.Some(jmipr_jar(
+            "/lib/mod-flt.jar",
+            jmipr_mod("mod.flt", ["java.base"], [], ["p/ok", "p/src", "sun/x"], []),
+            "p/ok/PubOk",
+            "package p.ok; public class PubOk {}\n",
+        )))
+
+        let k_ok = class_key(hash_str("p.ok"), hash_str("PubOk"))
+        let k_src = class_key(hash_str("p.src"), hash_str("FromSrc"))
+        let k_hid = class_key(hash_str("sun.x"), hash_str("HidJdk"))
+        ws.w.jar_classes.insert(k_src, SOURCE_JAR << 32 | 1)
+        assert ws.w.java_hidden(k_hid)
+        assert !ws.w.java_hidden(k_ok)
+
+        let fid = jmipr_put(
+            mut ws.w,
+            "/proj/Flt.java",
+            "import module mod.flt;\nclass Flt { PubOk a; FromSrc b; HidJdk c; }\n",
+            false,
+        )
+        ws.preload_java_imports([Todo { file: fid }], .None)
+
+        assert ws.w.tried.contains(.Class(k_ok))
+        assert ws.w.x.find("langserve:/jar/mod-flt.jar/p/ok/PubOk.java") is .Some(_)
+        assert !ws.w.tried.contains(.Class(k_src))
+        assert !ws.w.tried.contains(.Class(k_hid))
+    }
+}
+
+test "java_mod_import_preload/forwards_want_text_for_uncached_module_info" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/proj/modws")?
+        let mi_src = "module mod.ws { exports ws.api; }\n"
+        std.sys.Fs.write("/proj/modws/module-info.java", std.bytes.of_str(mi_src))?
+
+        let ws = Workspace.over(jmipr_world(25))
+        let mi_fid = jmipr_put_uncached(mut ws.w, "/proj/modws/module-info.java", mi_src)
+        assert ws.w.x.files[mi_fid.to_u64()].text is .None
+        assert ws.w.texts.lookup(mi_fid) is .None
+
+        let fid = jmipr_put(mut ws.w, "/proj/Main.java", "import module mod.ws;\nclass Main {}\n", false)
+        ws.preload_java_imports([Todo { file: fid }], .None)
+
+        if ws.w.texts.lookup(mi_fid) is .Some(loaded) {
+            assert std.text.from_utf8_lossy(loaded.view_of()).contains("mod.ws")
+        } else {
+            assert false
+        }
+    }
+}
