@@ -12,12 +12,32 @@ priv fn is_java_source_prim(name: str) -> bool {
         || name == "void"
 }
 
-/// Conservative accessibility check for type symbol `r` referenced from `at_file`.
+/// Walks `parent` pointers within `file` to the enclosing top-level symbol, or `NONE` on invalid
+/// indices or cycles.
+priv fn Q.java_top_enclosing(q: Q, file: u32, sym: u32) -> u32 {
+    if file == NONE || sym == NONE || file.to_u64() >= q.w.x.files.len() { return NONE }
+    let f = q.w.x.files[file.to_u64()].file
+    let n = f.syms.len()
+    let cur = sym
+    let guard: u32 = 0
+    while cur != NONE {
+        if guard >= 32 || cur.to_u64() >= n { return NONE }
+        let p = f.syms[cur.to_u64()].parent
+        if p == NONE { return cur }
+        if p == cur { return NONE }
+        cur = p
+        guard += 1
+    }
+    NONE
+}
+
+/// Conservative accessibility check for type symbol `r` referenced from `(at_file, at_host)`.
 /// Refuses types from the unnamed package when referenced from a named package (JLS 7.4.2),
-/// private types from other files, protected types from other packages (no enclosing class
-/// symbol is available here to verify subclass access), and package-private types from other
-/// packages (except implicitly `public static` member types of interfaces, JLS 9.5).
-priv fn Q.java_type_accessible(q: Q, r: Ref, at_file: u32) -> bool {
+/// private types unless `at_host` is known and shares the same enclosing top-level type in the
+/// same file (JLS 6.6.1), protected types from other packages (no enclosing class hierarchy check
+/// here), and package-private types from other packages (except implicitly `public static` member
+/// types of interfaces, JLS 9.5).
+priv fn Q.java_type_accessible(q: Q, r: Ref, at_file: u32, at_host: u32) -> bool {
     let rf = r.file.to_u64()
     let f = q.w.x.files[rf].file
     let y = f.syms[r.sym.to_u64()]
@@ -33,29 +53,114 @@ priv fn Q.java_type_accessible(q: Q, r: Ref, at_file: u32) -> bool {
         if r_pkg.len() == 0 && at_pkg.len() > 0 { return false }
         same_pkg = r_pkg_h == q.w.x.files[af].pkg_h && r_pkg == at_pkg
     }
-    if y.flags & S_PRIVATE != 0 { return same_file }
+    if y.flags & S_PRIVATE != 0 {
+        if !same_file || at_host == NONE { return false }
+        let r_top = q.java_top_enclosing(r.file, r.sym)
+        let h_top = q.java_top_enclosing(at_file, at_host)
+        return r_top != NONE && r_top == h_top
+    }
     let par_iface = y.parent != NONE && y.parent.to_u64() < f.syms.len() && f.syms[y.parent.to_u64()].kind == K_INTERFACE
     if y.flags & S_PUBLIC != 0 || par_iface { return true }
     if y.flags & S_PROTECTED != 0 { return same_pkg }
     same_pkg
 }
 
-priv fn Q.java_source_args(mut q: Q, args: [Ty], at_file: u32, in_scope: [Ref], depth: u32) -> Result<str, str> {
+@overflow(wrap)
+priv fn java_root_hash(r_pkg: str, r_top_h: u32) -> u32 {
+    if r_pkg.len() == 0 { return r_top_h }
+    let h: u32 = 2166136261
+    for i in 0..r_pkg.len() {
+        let ch = r_pkg.byte(i)
+        if ch == '.' { break }
+        h = (h ^ ch.to_u32()) * 16777619
+    }
+    h
+}
+
+/// Returns `true` when the root identifier (`root_h`) of an emitted type name may be shadowed at
+/// `(at_file, at_host)` by an in-scope type parameter, single-type import, enclosing/member type,
+/// local type, or another top-level type declared in `at_file`.
+priv fn Q.java_root_shadowed(
+    mut q: Q,
+    root_h: u32,
+    is_unnamed: bool,
+    top_file: u32,
+    top_sym: u32,
+    at_file: u32,
+    at_host: u32,
+    in_scope: [Ref],
+) -> bool {
+    for j in 0..in_scope.len {
+        let jr = in_scope[j]
+        if jr.file == NONE || jr.sym == NONE { continue }
+        let jf = jr.file.to_u64()
+        if jf >= q.w.x.files.len() || jr.sym.to_u64() >= q.w.x.files[jf].file.syms.len() { continue }
+        let rng = q.java_tparams_range(jr)
+        for k in rng.0.to_u64()..(rng.0 + rng.1).to_u64() {
+            if q.jt.tps[k].h == root_h { return true }
+        }
+    }
+    if at_file != NONE && at_file.to_u64() < q.w.x.files.len() {
+        let af = at_file.to_u64()
+        let same_file = top_file != NONE && top_file == at_file
+        let imp_shadow = false
+        if q.w.x.files[af].file.lang is .Java {
+            if q.java_imports(at_file).type_exact.lookup(root_h) is .Some(_) {
+                imp_shadow = true
+            }
+        }
+        if imp_shadow { return true }
+        let syms_len = q.w.x.files[af].file.syms.len()
+        if at_host != NONE && at_host.to_u64() < syms_len {
+            let cur = at_host
+            let guard: u32 = 0
+            while cur != NONE && cur.to_u64() < syms_len && guard < 32 {
+                let cr = Ref { file: at_file, sym: cur }
+                let cy = q.w.x.sym(cr)
+                if cy.h == root_h && !(is_unnamed && same_file && cur == top_sym) {
+                    return true
+                }
+                let kids = q.w.x.kids_of(cr, root_h)
+                for kid in kids {
+                    let ky = q.w.x.sym(kid)
+                    if is_type_kind(ky.kind) && !(is_unnamed && same_file && kid.sym == top_sym) {
+                        return true
+                    }
+                }
+                if cy.parent == NONE || cy.parent == cur { break }
+                cur = cy.parent
+                guard += 1
+            }
+        }
+        for si in 0..syms_len {
+            let sy = q.w.x.sym(Ref { file: at_file, sym: si.to_u32() })
+            if sy.h == root_h && is_type_kind(sy.kind) && ((sy.flags & S_LOCAL) != 0 || sy.parent == NONE) {
+                if !(is_unnamed && same_file && si.to_u32() == top_sym) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn Q.java_source_args(mut q: Q, args: [Ty], at_file: u32, in_scope: [Ref], depth: u32, at_host: u32) -> Result<str, str> {
     let parts: Vec<str> = []
     for a in args {
-        parts.push(q.java_source_ty(a, at_file, in_scope, true, depth + 1, false)?)
+        parts.push(q.java_source_ty(a, at_file, in_scope, true, depth + 1, false, at_host)?)
     }
     .Ok("<${std.text.join(parts, ", ")}>")
 }
 
 /// Strict source-syntax rendering of `t` for code rewriting.
 /// Returns `Result.Ok(java_type_text)` only if `t` is fully resolved and denotable
-/// in Java source at `at_file` (given in-scope type-parameter owner refs `in_scope`,
+/// in Java source at `(at_file, at_host)` (given in-scope type-parameter owner refs `in_scope`,
 /// ordered outermost to innermost).
 /// Returns `Result.Err(reason)` otherwise (caller falls back to `javac`).
 ///
 /// When `allow_null_obj` is `true`, a top-level (`depth == 0`) `null` type renders as
 /// `"java.lang.Object"` (for `lombok.val x = null;`). Nested `null` types are always refused.
+/// When `at_host` is `NONE`, `S_PRIVATE` types fail closed.
 pub fn Q.java_source_ty(
     mut q: Q,
     t: Ty,
@@ -64,6 +169,7 @@ pub fn Q.java_source_ty(
     allow_wild: bool,
     depth: u32,
     allow_null_obj: bool = false,
+    at_host: u32 = NONE,
 ) -> Result<str, str> {
     if depth > 16 { return .Err("type nesting too deep") }
     if t.k == TY_UNKNOWN || !t.known() { return .Err("unresolved type") }
@@ -78,21 +184,25 @@ pub fn Q.java_source_ty(
         if t.k == TY_BUILTIN && !t.is_b("array") { return .Err("primitive wildcard bound") }
         let inner = t.clone()
         inner.w = 0
-        let s = q.java_source_ty(inner, at_file, in_scope, false, depth + 1, false)?
+        let s = q.java_source_ty(inner, at_file, in_scope, false, depth + 1, false, at_host)?
         return if t.w == W_EXTENDS { .Ok("? extends $s") } else { .Ok("? super $s") }
     }
     if t.w != 0 { return .Err("wildcard type") }
 
     if t.k == TY_BUILTIN {
         if t.name == "null" {
-            return if allow_null_obj && depth == 0 { .Ok("java.lang.Object") } else { .Err("null type") }
+            if !allow_null_obj || depth != 0 { return .Err("null type") }
+            if q.java_root_shadowed(hash_str("java"), false, NONE, NONE, at_file, at_host, in_scope) {
+                return .Err("shadowed root type")
+            }
+            return .Ok("java.lang.Object")
         }
         if t.name == "&" { return .Err("intersection type") }
         if t.name == "array" {
             if t.args.len() != 1 { return .Err("invalid array type") }
             let elem = t.args[0]
             if elem.is_b("void") { return .Err("void array type") }
-            let s = q.java_source_ty(elem, at_file, in_scope, false, depth + 1, false)?
+            let s = q.java_source_ty(elem, at_file, in_scope, false, depth + 1, false, at_host)?
             return .Ok("${s}[]")
         }
         if is_java_source_prim(t.name) {
@@ -139,7 +249,7 @@ pub fn Q.java_source_ty(
     if !is_type_kind(y.kind) { return .Err("non-type symbol") }
     if y.name.len == 0 { return .Err("anonymous class") }
     if y.flags & S_LOCAL != 0 { return .Err("local class") }
-    if !q.java_type_accessible(t.r, at_file) { return .Err("inaccessible type") }
+    if !q.java_type_accessible(t.r, at_file, at_host) { return .Err("inaccessible type") }
 
     let r_pkg = q.w.x.str_of(t.r.file, q.w.x.files[rf].file.pkg)
     let own_n = q.java_arity(t.r)
@@ -150,13 +260,15 @@ pub fn Q.java_source_ty(
     let own_seg = q.w.x.name(t.r)
     if is_param && own_n > 0 {
         let own_slice: [Ty] = args[0..own_n]
-        let own_args_s = q.java_source_args(own_slice, at_file, in_scope, depth)?
+        let own_args_s = q.java_source_args(own_slice, at_file, in_scope, depth, at_host)?
         own_seg.push(own_args_s)
     }
 
     let rest: [Ty] = if args.len > own_n { args[own_n..] } else { args[0..0] }
     let segs: Vec<str> = [own_seg]
     let need_outer_args = y.kind == K_CLASS && (y.flags & (S_STATIC | S_RECORD)) == 0
+    let top_sym = t.r.sym
+    let top_h = y.h
     let cur_sym = y.parent
     let guard: u32 = 0
     while cur_sym != NONE {
@@ -168,7 +280,10 @@ pub fn Q.java_source_ty(
         if !is_type_kind(py.kind) { return .Err("local class") }
         if py.name.len == 0 { return .Err("anonymous class") }
         if py.flags & S_LOCAL != 0 { return .Err("local class") }
-        if !q.java_type_accessible(cur, at_file) { return .Err("inaccessible type") }
+        if !q.java_type_accessible(cur, at_file, at_host) { return .Err("inaccessible type") }
+
+        top_sym = cur_sym
+        top_h = py.h
 
         // Member types declared in interfaces are implicitly `public static` (JLS 9.5).
         if py.kind == K_INTERFACE { need_outer_args = false }
@@ -180,7 +295,7 @@ pub fn Q.java_source_ty(
             if is_param {
                 if rest.len < p_own_n { return .Err("non-denotable inner class type") }
                 let p_slice: [Ty] = rest[0..p_own_n]
-                let p_args_s = q.java_source_args(p_slice, at_file, in_scope, depth)?
+                let p_args_s = q.java_source_args(p_slice, at_file, in_scope, depth, at_host)?
                 p_seg.push(p_args_s)
                 rest = if rest.len > p_own_n { rest[p_own_n..] } else { rest[0..0] }
             }
@@ -192,6 +307,12 @@ pub fn Q.java_source_ty(
         guard += 1
     }
     if rest.len > 0 { return .Err("unexpected type arguments") }
+
+    let is_unnamed = r_pkg.len() == 0
+    let root_h = java_root_hash(r_pkg.clone(), top_h)
+    if q.java_root_shadowed(root_h, is_unnamed, t.r.file, top_sym, at_file, at_host, in_scope) {
+        return .Err("shadowed root type")
+    }
 
     let chain = ""
     let i = segs.len()
