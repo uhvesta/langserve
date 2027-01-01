@@ -22,6 +22,10 @@ pub struct Jar {
     man: Option<JarEntry> = .None
     /// Cached rendered Java sources for top-level classes, keyed by position in `dir`.
     cached_sources: Map<u32, str> = Map.new()
+    /// Parsed `module-info.class` descriptor for modular jars / `.jmod` files, if present.
+    pub mod_info: Option<ModuleFile> = .None
+    /// Winning `module-info.class` entry `(entry, full_zip_name_len)` found during `zip_scan`.
+    mod_entry: Option<(JarEntry, u64)> = .None
 }
 
 @derive(Copy)
@@ -68,7 +72,12 @@ pub fn Jar.open_plain(path: str) -> Option<Jar> needs { std.sys.Fs } {
     let st = std.sys.Fs.stat_fd(fd) ?? { std.sys.Fs.close_quiet(move fd); return .None }
     if st.kind is .Dir {
         std.sys.Fs.close_quiet(move fd)
-        return .Some(Jar.of_files(path, class_files(std.sys.Fs.resolve(path) ?? return .None)))
+        let real = std.sys.Fs.resolve(path) ?? return .None
+        let j = Jar.of_files(path, class_files(real))
+        if (try std.sys.Fs.read("$real/module-info.class")).ok() is .Some(b) {
+            j.mod_info = ModuleFile.read(b.view_of())
+        }
+        return .Some(j)
     }
     let j = Jar.of_file(path, fd, st.len)
     std.sys.Fs.close_quiet(move fd)
@@ -79,19 +88,44 @@ pub fn Jar.open_plain(path: str) -> Option<Jar> needs { std.sys.Fs } {
 fn Jar.of_file(path: str, fd: std.os.Fd, size: u64) -> Option<Jar> needs { std.sys.Fs } {
     let base: u64 = if path.ends_with(".jmod") { 4 } else { 0 }
     let cd = zip_directory_of(fd, size, base) ?? return .None
-    .Some(Jar.of_directory(path, move cd, base))
+    let j = Jar.of_directory(path, move cd, base)
+    let mod_entry = j.mod_entry
+    if mod_entry is .Some(me) {
+        let skip = j.skip()
+        let name_len = if me.1 >= skip + 6 { me.1 - skip - 6 } else { 0 }
+        let bytes = j.bytes_of(fd, me.0, name_len)
+        if bytes.len() > 0 { j.mod_info = ModuleFile.read(bytes.view_of()) }
+    }
+    .Some(j)
 }
 
 /// The jar with directory `cd`, which stands at `base` in its file.
 fn Jar.of_directory(path: str, move cd: Vec<u8>, base: u64) -> Jar {
-    let (tops, sources, man) = zip_scan(cd.view_of(), base)
-    Jar { path: path.clone(), cd, dir: Map.new(), tops, base, sources, man }
+    let (tops, sources, man, mod_entry) = zip_scan(cd.view_of(), base)
+    Jar { path: path.clone(), cd, dir: Map.new(), tops, base, sources, man, mod_entry }
 }
 
-/// The top-level classes, Java sources, and manifest entry that the zip directory `cd` has.
-/// Repeated top-level `.class` entries are deduplicated in `tops` (first-entry-wins, matching
-/// `Jar.listed`); `Jar.entry`, `Jar.index`, and `Jar.listed` resolve duplicates last-entry-wins.
-fn zip_scan(cd: [u8], base: u64) -> (Vec<(u64, u32)>, Vec<(u64, str, JarEntry)>, Option<JarEntry>) {
+/// Parses the feature version (`>= 9`) from `META-INF/versions/<v>/module-info.class`.
+fn mr_module_info_ver(name: [u8]) -> Option<u64> {
+    let n = name.len
+    if n < 37 || !std.bytes.eq(name[0..18], b"META-INF/versions/") || !std.bytes.eq(name[n - 18..], b"/module-info.class") {
+        return .None
+    }
+    let digits = name[18..n - 18]
+    if digits.len == 0 || digits.len > 6 || digits[0] == '0' { return .None }
+    let ver: u64 = 0
+    for b in digits {
+        if b < '0' || b > '9' { return .None }
+        ver = ver * 10 + (b - '0').to_u64()
+    }
+    if ver < 9 { .None } else { .Some(ver) }
+}
+
+/// The top-level classes, Java sources, manifest entry, and winning `module-info.class` entry
+/// that the zip directory `cd` has. Repeated top-level `.class` entries are deduplicated in
+/// `tops` (first-entry-wins, matching `Jar.listed`); `Jar.entry`, `Jar.index`, and `Jar.listed`
+/// resolve duplicates last-entry-wins.
+fn zip_scan(cd: [u8], base: u64) -> (Vec<(u64, u32)>, Vec<(u64, str, JarEntry)>, Option<JarEntry>, Option<(JarEntry, u64)>) {
     let jmod = base != 0
     let out: Vec<(u64, u32)> = Vec.with_capacity(cd.len / 128)
     let seen: Vec<u32> = []
@@ -104,6 +138,9 @@ fn zip_scan(cd: [u8], base: u64) -> (Vec<(u64, u32)>, Vec<(u64, str, JarEntry)>,
     let used: u64 = 0
     let sources: Vec<(u64, str, JarEntry)> = []
     let man: Option<JarEntry> = .None
+    let mod_entry: Option<(JarEntry, u64)> = .None
+    let mod_ver: u64 = 0
+    let has_mod: bool = false
     let dir = PkgHash { b: cd }
     let p: u64 = 0
     while p + 46 <= cd.len && le32(cd, p) == 0x02014b50 {
@@ -149,14 +186,28 @@ fn zip_scan(cd: [u8], base: u64) -> (Vec<(u64, u32)>, Vec<(u64, str, JarEntry)>,
                     used += 1
                     out.push((class_key(dir.of(from, c), hash(cd[c..end])), p.to_u32()))
                 }
+            } else if n - skip == 17 && std.bytes.eq(name[skip..], b"module-info.class") {
+                if !has_mod || mod_ver == 0 {
+                    has_mod = true
+                    mod_ver = 0
+                    mod_entry = .Some((JarEntry { off: le32(cd, p + 42) + base, csize: le32(cd, p + 20).to_u32(), size: le32(cd, p + 24).to_u32(), method: le16(cd, p + 10).to_u16() }, n))
+                }
             }
         } else if n > 5 && name[n - 1] == 'a' && std.bytes.eq(name[n - 5..], b".java") {
             if top_class(name[0..n - 5]) is .Some(k) { sources.push((k, std.text.from_utf8_lossy(name[0..n - 5]), JarEntry { off: le32(cd, p + 42) + base, csize: le32(cd, p + 20).to_u32(), size: le32(cd, p + 24).to_u32(), method: le16(cd, p + 10).to_u16() })) }
+        } else if !jmod && n >= 37 && name[n - 1] == 's' {
+            if mr_module_info_ver(name) is .Some(ver) {
+                if !has_mod || ver >= mod_ver {
+                    has_mod = true
+                    mod_ver = ver
+                    mod_entry = .Some((JarEntry { off: le32(cd, p + 42) + base, csize: le32(cd, p + 20).to_u32(), size: le32(cd, p + 24).to_u32(), method: le16(cd, p + 10).to_u16() }, n))
+                }
+            }
         }
         if n == 20 && std.bytes.eq(name, b"META-INF/MANIFEST.MF") { man = .Some(JarEntry { off: le32(cd, p + 42) + base, csize: le32(cd, p + 20).to_u32(), size: le32(cd, p + 24).to_u32(), method: le16(cd, p + 10).to_u16() }) }
         p = next
     }
-    (out, sources, man)
+    (out, sources, man, mod_entry)
 }
 
 /// Whether the name in `from..to` of `b` ends in `.class` and has something before it.
@@ -359,7 +410,8 @@ fn Jar.name(j: Jar, at: u32) -> str { if j.cd.is_empty() { j.dir.keys_view()[at.
 /// The same jar with its classes in `dir`, by position.
 fn Jar.listed(j: Jar) -> Jar {
     if j.cd.is_empty() { return j.clone() }
-    let o = Jar { path: j.path.clone(), dir: Map.new(), tops: [], base: j.base, image: j.image.clone(), folder: j.folder, sources: j.sources.clone(), man: j.man, cached_sources: j.cached_sources.clone() }
+    let mod_info: Option<ModuleFile> = if j.mod_info is .Some(m) { .Some(m.clone()) } else { .None }
+    let o = Jar { path: j.path.clone(), dir: Map.new(), tops: [], base: j.base, image: j.image.clone(), folder: j.folder, sources: j.sources.clone(), man: j.man, cached_sources: j.cached_sources.clone(), mod_info, mod_entry: j.mod_entry }
     let cd: [u8] = j.cd.view_of()
     let jmod = j.base != 0
     let p: u64 = 0

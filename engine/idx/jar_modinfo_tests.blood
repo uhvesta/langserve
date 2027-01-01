@@ -1,0 +1,574 @@
+/// Unit tests for JAR/JMOD `module-info.class` reading (`Jar.mod_info`), `JIDX_VERSION = 2`
+/// jar cache persistence, and clearing `World.modules` / `World.default_mods` at reset sites.
+namespace langserve
+
+priv fn jmi_u16(mut b: Vec<u8>, v: u64) {
+    b.push((v & 255).to_u8())
+    b.push((v >> 8 & 255).to_u8())
+}
+
+priv fn jmi_b2(mut b: Vec<u8>, v: u64) {
+    b.push((v >> 8 & 255).to_u8())
+    b.push((v & 255).to_u8())
+}
+
+priv fn jmi_b4(mut b: Vec<u8>, v: u64) {
+    jmi_b2(mut b, v >> 16)
+    jmi_b2(mut b, v & 0xffff)
+}
+
+priv struct JmiClass { pool: Vec<u8> = [], n: u64 = 1, b: Vec<u8> = [] }
+
+priv fn JmiClass.utf(mut m: JmiClass, s: str) -> u64 {
+    m.pool.push(1)
+    jmi_b2(mut m.pool, s.len())
+    m.pool.push_bytes(std.bytes.of_str(s))
+    m.n += 1
+    m.n - 1
+}
+
+/// Constant pool entry referencing UTF-8: 7 class, 19 module, 20 package.
+priv fn JmiClass.at(mut m: JmiClass, tag: u8, s: str) -> u64 {
+    let u = m.utf(s)
+    m.pool.push(tag)
+    jmi_b2(mut m.pool, u)
+    m.n += 1
+    m.n - 1
+}
+
+priv fn JmiClass.head(mut m: JmiClass, flags: u64, name: str, sup: str) {
+    jmi_b2(mut m.b, flags)
+    let c = m.at(7, name)
+    jmi_b2(mut m.b, c)
+    let s = if sup == "" { 0 } else { m.at(7, sup) }
+    jmi_b2(mut m.b, s)
+    jmi_b2(mut m.b, 0)
+}
+
+priv fn JmiClass.attrs(mut m: JmiClass, attrs: Vec<(str, Vec<u8>)>) {
+    jmi_b2(mut m.b, attrs.len())
+    for a in attrs {
+        let k = m.utf(a.0)
+        jmi_b2(mut m.b, k)
+        jmi_b4(mut m.b, a.1.len())
+        m.b.push_bytes(a.1)
+    }
+}
+
+priv fn JmiClass.done(m: JmiClass) -> Vec<u8> {
+    let o: Vec<u8> = []
+    jmi_b4(mut o, 0xCAFEBABE)
+    jmi_b4(mut o, 53)
+    jmi_b2(mut o, m.n)
+    o.push_bytes(m.pool)
+    o.push_bytes(m.b)
+    o
+}
+
+priv fn jmi_simple_class(name: str) -> Vec<u8> {
+    let m = JmiClass {}
+    m.head(0x0021, name, "java/lang/Object")
+    for _i in 0..3 { jmi_b2(mut m.b, 0) }
+    m.done()
+}
+
+priv fn jmi_bytes2(v: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    jmi_b2(mut o, v)
+    o
+}
+
+/// Builds a JVMS 4.7.25 `module-info.class` byte vector with `requires` flags and qualified `exports_to`.
+priv fn jmi_module_info_bytes(
+    name: str,
+    flags: u64,
+    version: str,
+    reqs: Vec<(str, u64)>,
+    exports: Vec<str>,
+    exports_to: Vec<(str, Vec<str>)>,
+    by_default: bool,
+    marked: bool,
+) -> Vec<u8> {
+    let m = JmiClass {}
+    m.head(0x8000, "module-info", "")
+    for _i in 0..2 { jmi_b2(mut m.b, 0) }
+    let mod_attr: Vec<u8> = []
+    let me = m.at(19, name)
+    jmi_b2(mut mod_attr, me)
+    jmi_b2(mut mod_attr, flags)
+    let ver_idx = if version == "" { 0 } else { m.utf(version) }
+    jmi_b2(mut mod_attr, ver_idx)
+    jmi_b2(mut mod_attr, reqs.len())
+    for rq in reqs {
+        let ri = m.at(19, rq.0)
+        jmi_b2(mut mod_attr, ri)
+        jmi_b2(mut mod_attr, rq.1)
+        jmi_b2(mut mod_attr, 0)
+    }
+    jmi_b2(mut mod_attr, exports.len() + exports_to.len())
+    for ex in exports {
+        let pi = m.at(20, ex)
+        jmi_b2(mut mod_attr, pi)
+        jmi_b2(mut mod_attr, 0)
+        jmi_b2(mut mod_attr, 0)
+    }
+    for et in exports_to {
+        let pi = m.at(20, et.0)
+        jmi_b2(mut mod_attr, pi)
+        jmi_b2(mut mod_attr, 0)
+        jmi_b2(mut mod_attr, et.1.len())
+        for t in et.1 {
+            let ti = m.at(19, t)
+            jmi_b2(mut mod_attr, ti)
+        }
+    }
+    for _i in 0..3 { jmi_b2(mut mod_attr, 0) }
+    let attrs: Vec<(str, Vec<u8>)> = [("Module", mod_attr)]
+    if !by_default { attrs.push(("ModuleResolution", jmi_bytes2(1))) }
+    if marked { attrs.push(("Deprecated", [])) }
+    m.attrs(attrs)
+    m.done()
+}
+
+/// Builds a stored ZIP archive from `(name, payload)` entries; optionally prepends a 4-byte `.jmod` header.
+priv fn jmi_zip(entries: Vec<(str, Vec<u8>)>, jmod: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if jmod { out.push_bytes(b"JM\x01\x00") }
+    let base: u64 = if jmod { 4 } else { 0 }
+    let cd: Vec<u8> = []
+    for i in 0..entries.len() {
+        let nm = entries[i].0
+        let payload = entries[i].1.view_of()
+        let off = (out.len() - base).to_u32()
+        let len32 = payload.len.to_u32()
+        w32(mut out, 0x04034b50)
+        jmi_u16(mut out, 20)
+        jmi_u16(mut out, 0)
+        jmi_u16(mut out, 0)
+        jmi_u16(mut out, 0)
+        jmi_u16(mut out, 0)
+        w32(mut out, 0)
+        w32(mut out, len32)
+        w32(mut out, len32)
+        jmi_u16(mut out, nm.len())
+        jmi_u16(mut out, 0)
+        out.push_bytes(std.bytes.of_str(nm))
+        out.push_bytes(payload)
+
+        w32(mut cd, 0x02014b50)
+        jmi_u16(mut cd, 20)
+        jmi_u16(mut cd, 20)
+        jmi_u16(mut cd, 0)
+        jmi_u16(mut cd, 0)
+        jmi_u16(mut cd, 0)
+        jmi_u16(mut cd, 0)
+        w32(mut cd, 0)
+        w32(mut cd, len32)
+        w32(mut cd, len32)
+        jmi_u16(mut cd, nm.len())
+        jmi_u16(mut cd, 0)
+        jmi_u16(mut cd, 0)
+        jmi_u16(mut cd, 0)
+        jmi_u16(mut cd, 0)
+        w32(mut cd, 0)
+        w32(mut cd, off)
+        cd.push_bytes(std.bytes.of_str(nm))
+    }
+    let cd_off = (out.len() - base).to_u32()
+    let cd_len = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+    w32(mut out, 0x06054b50)
+    jmi_u16(mut out, 0)
+    jmi_u16(mut out, 0)
+    jmi_u16(mut out, entries.len())
+    jmi_u16(mut out, entries.len())
+    w32(mut out, cd_len)
+    w32(mut out, cd_off)
+    jmi_u16(mut out, 0)
+    out
+}
+
+/// Minimal zip central directory with explicit entry names; entry `i` has offset `100 * i`.
+priv fn jmi_dir(names: Vec<str>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..names.len() {
+        w32(mut b, 0x02014b50)
+        for _k in 0..5 { w32(mut b, 0) }
+        w32(mut b, 90)
+        w32(mut b, names[i].len().to_u32())
+        for _k in 0..2 { w32(mut b, 0) }
+        b.push(0)
+        b.push(0)
+        w32(mut b, (100 * i).to_u32())
+        b.push_bytes(std.bytes.of_str(names[i]))
+    }
+    b
+}
+
+priv fn jmi_seal(body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(body.len() + 8)
+    out.push_bytes(body)
+    let sum = std.hash.wyhash(out, 7)
+    w64(mut out, sum)
+    out
+}
+
+priv fn jmi_cache_body(version: u32, size: u64, mtime: i64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    w32(mut b, JIDX_MAGIC)
+    w32(mut b, version)
+    w64(mut b, SNAP_VERSION)
+    w64(mut b, size)
+    w64(mut b, pos(mtime))
+    w64(mut b, 0)
+    // ne = 0, nt = 0, ns = 0
+    for _i in 0..3 { w32(mut b, 0) }
+    b
+}
+
+priv fn jmi_sample_mod() -> ModuleFile {
+    ModuleFile {
+        name: "com.example.core",
+        flags: 0x0020u16,
+        version: "2.1.0",
+        reads: ["java.base", "java.xml", "java.logging"],
+        exports: ["com/example/api", "com/example/model"],
+        by_default: false,
+        passes: ["java.xml"],
+        loose: ["java.logging"],
+        exports_to: [
+            ("com/example/internal", ["com.example.friend", "com.example.tools"]),
+        ],
+        marked: true,
+    }
+}
+
+priv fn jmi_assert_mod_eq(a: ModuleFile, b: ModuleFile) {
+    assert a.name == b.name
+    assert a.flags == b.flags
+    assert a.version == b.version
+    assert a.by_default == b.by_default
+    assert a.marked == b.marked
+    assert a.reads.len() == b.reads.len()
+    for i in 0..a.reads.len() { assert a.reads[i] == b.reads[i] }
+    assert a.exports.len() == b.exports.len()
+    for i in 0..a.exports.len() { assert a.exports[i] == b.exports[i] }
+    assert a.passes.len() == b.passes.len()
+    for i in 0..a.passes.len() { assert a.passes[i] == b.passes[i] }
+    assert a.loose.len() == b.loose.len()
+    for i in 0..a.loose.len() { assert a.loose[i] == b.loose[i] }
+    assert a.exports_to.len() == b.exports_to.len()
+    for i in 0..a.exports_to.len() {
+        assert a.exports_to[i].0 == b.exports_to[i].0
+        assert a.exports_to[i].1.len() == b.exports_to[i].1.len()
+        for j in 0..a.exports_to[i].1.len() {
+            assert a.exports_to[i].1[j] == b.exports_to[i].1[j]
+        }
+    }
+}
+
+priv fn jmi_seed_mods(mut ws: Workspace) {
+    ws.w.jdk_shut.insert(hash(b"jdk.internal.misc"))
+    ws.w.modules.insert("com.example.core", jmi_sample_mod())
+    ws.w.default_mods.insert("java.base")
+}
+
+priv fn jmi_assert_mods_cleared(ws: Workspace) {
+    assert ws.w.jdk_shut.is_empty()
+    assert ws.w.modules.len() == 0
+    assert ws.w.default_mods.len() == 0
+}
+
+test "jar_modinfo/mr_version_parsing_and_of_directory_dedup" {
+    assert mr_module_info_ver(b"META-INF/versions/9/module-info.class") == .Some(9)
+    assert mr_module_info_ver(b"META-INF/versions/21/module-info.class") == .Some(21)
+    assert mr_module_info_ver(b"META-INF/versions/8/module-info.class") is .None
+    assert mr_module_info_ver(b"META-INF/versions/09/module-info.class") is .None
+    assert mr_module_info_ver(b"META-INF/versions//module-info.class") is .None
+    assert mr_module_info_ver(b"META-INF/versions/abc/module-info.class") is .None
+    assert mr_module_info_ver(b"META-INF/versions/11/sub/module-info.class") is .None
+    assert mr_module_info_ver(b"module-info.class") is .None
+
+    // Higher META-INF/versions/$v/module-info.class wins regardless of order, without
+    // polluting tops or breaking first-entry-wins dedup for repeated top-level classes.
+    let d = jmi_dir([
+        "META-INF/versions/11/module-info.class",
+        "com/example/api/Pub.class",
+        "module-info.class",
+        "META-INF/versions/21/module-info.class",
+        "META-INF/versions/17/module-info.class",
+        "com/example/api/Pub.class",
+        "META-INF/versions/21/com/example/Only21.class",
+    ])
+    let j = Jar.of_directory("/mr.jar", d, 0)
+    assert j.tops.len() == 1
+    assert j.name(j.tops[0].1) == "com/example/api/Pub"
+    let me = j.mod_entry ?? { assert false; return }
+    // Entry index 3 is `META-INF/versions/21/module-info.class` (offset 300, length 38).
+    assert me.0.off == 300
+    assert me.1 == 38
+    assert (j.entry("com/example/api/Pub") ?? { assert false; return }).off == 500
+    assert j.entry("META-INF/versions/21/com/example/Only21") is .None
+
+    let l = j.listed()
+    assert l.tops.len() == 1
+    assert l.name(l.tops[0].1) == "com/example/api/Pub"
+    assert (l.entry("com/example/api/Pub") ?? { assert false; return }).off == 500
+    assert l.entry("META-INF/versions/21/module-info") is .None
+    assert l.entry("META-INF/versions/21/com/example/Only21") is .None
+    let lme = l.mod_entry ?? { assert false; return }
+    assert lme.0.off == 300
+    assert lme.1 == 38
+
+    // Duplicate root module-info.class resolves last-entry-wins.
+    let dup = Jar.of_directory("/dup.jar", jmi_dir(["module-info.class", "a/A.class", "module-info.class"]), 0)
+    let dme = dup.mod_entry ?? { assert false; return }
+    assert dme.0.off == 200
+    assert dme.1 == 17
+    assert dup.tops.len() == 1
+}
+
+test "jar_modinfo/cache_v2_roundtrip" {
+    assert JIDX_VERSION == 2u32
+    let mod_info = jmi_sample_mod()
+    let data = JarCacheData {
+        size: 4096,
+        mtime: 1700000001000,
+        base: 0,
+        entries: [
+            JarCacheEntry { name: "com/example/api/Pub", off: 64, csize: 100, size: 100, method: 0 },
+        ],
+        tops: [
+            (class_key(hash(b"com.example.api"), hash(b"Pub")), 0),
+        ],
+        sources: [],
+        mod_info: .Some(mod_info.clone()),
+    }
+    let encoded = encode_jar_cache(data)
+    let decoded = decode_jar_cache_checked(encoded.view_of(), 4096, 1700000001000) ?? { assert false; return }
+    jmi_check_mod(decoded.mod_info, mod_info)
+
+    let j = jar_cache_to_jar("/fake/mod.jar", move decoded)
+    jmi_check_mod(j.mod_info, mod_info)
+    let rt = jar_to_cache_data(j, 4096, 1700000001000, [])
+    let rt_enc = encode_jar_cache(rt)
+    assert rt_enc == encoded
+
+    // Non-modular JarCacheData (.None) also roundtrips cleanly.
+    let plain = JarCacheData {
+        size: 128,
+        mtime: 55,
+        base: 0,
+        entries: [],
+        tops: [],
+        sources: [],
+        mod_info: .None,
+    }
+    let plain_got = decode_jar_cache(encode_jar_cache(plain).view_of()) ?? { assert false; return }
+    assert plain_got.mod_info is .None
+}
+
+test "jar_modinfo/cache_v2_rejects_v1_and_corrupt" {
+    // Stale v1 blob with valid wyhash checksum must be rejected.
+    let v1 = jmi_seal(jmi_cache_body(1u32, 10, 20))
+    assert decode_jar_cache(v1.view_of()) is .None
+
+    // Sanity check: v2 with has_mod = 0 decodes cleanly.
+    let ok = jmi_cache_body(JIDX_VERSION, 10, 20)
+    w32(mut ok, 0)
+    let ok_got = decode_jar_cache(jmi_seal(ok).view_of()) ?? { assert false; return }
+    assert ok_got.mod_info is .None
+
+    // has_mod > 1.
+    let bad_tag = jmi_cache_body(JIDX_VERSION, 10, 20)
+    w32(mut bad_tag, 2)
+    assert decode_jar_cache(jmi_seal(bad_tag).view_of()) is .None
+
+    // flags_raw > 0xffff.
+    let bad_flags = jmi_cache_body(JIDX_VERSION, 10, 20)
+    w32(mut bad_flags, 1)
+    wstr(mut bad_flags, "m")
+    w32(mut bad_flags, 0x10000)
+    wstr(mut bad_flags, "1")
+    w32(mut bad_flags, 0)
+    for _i in 0..5 { w32(mut bad_flags, 0) }
+    assert decode_jar_cache(jmi_seal(bad_flags).view_of()) is .None
+
+    // bits > 3.
+    let bad_bits = jmi_cache_body(JIDX_VERSION, 10, 20)
+    w32(mut bad_bits, 1)
+    wstr(mut bad_bits, "m")
+    w32(mut bad_bits, 0)
+    wstr(mut bad_bits, "1")
+    w32(mut bad_bits, 4)
+    for _i in 0..5 { w32(mut bad_bits, 0) }
+    assert decode_jar_cache(jmi_seal(bad_bits).view_of()) is .None
+
+    // Truncated exports_to count.
+    let bad_et = jmi_cache_body(JIDX_VERSION, 10, 20)
+    w32(mut bad_et, 1)
+    wstr(mut bad_et, "m")
+    w32(mut bad_et, 0)
+    wstr(mut bad_et, "1")
+    w32(mut bad_et, 1)
+    for _i in 0..4 { w32(mut bad_et, 0) }
+    w32(mut bad_et, 99)
+    assert decode_jar_cache(jmi_seal(bad_et).view_of()) is .None
+
+    // Trailing byte after mod_info section.
+    let trailing = jmi_cache_body(JIDX_VERSION, 10, 20)
+    w32(mut trailing, 0)
+    trailing.push(0)
+    assert decode_jar_cache(jmi_seal(trailing).view_of()) is .None
+}
+
+test "jar_modinfo/synthetic_jar_mr_jmod_and_dir_roundtrip" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/langserve-jar-modinfo-test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all("$dir/moddir/p")?
+
+        let mod_v1 = jmi_module_info_bytes(
+            "com.example.core",
+            0x0020,
+            "2.1.0",
+            [("java.base", 0), ("java.xml", 0x0020), ("java.logging", 0x0040)],
+            ["com/example/api", "com/example/model"],
+            [("com/example/internal", ["com.example.friend", "com.example.tools"])],
+            false,
+            true,
+        )
+        let mod_v21 = jmi_module_info_bytes(
+            "com.example.core",
+            0x0020,
+            "21.0.0",
+            [("java.base", 0), ("java.sql", 0x0020)],
+            ["com/example/api21"],
+            [("com/example/internal21", ["com.example.friend"])],
+            true,
+            false,
+        )
+        let pub_cls = jmi_simple_class("com/example/api/Pub")
+
+        // 1. Modular JAR with duplicate top-level class, exports, qualified exports_to, requires transitive.
+        let jar_path = "$dir/mod.jar"
+        let jar_bytes = jmi_zip([
+            ("com/example/api/Pub.class", pub_cls.clone()),
+            ("module-info.class", mod_v1.clone()),
+            ("com/example/api/Pub.class", pub_cls.clone()),
+        ], false)
+        std.sys.Fs.write(jar_path, jar_bytes.view_of())?
+
+        // 2. Multi-release JAR where META-INF/versions/21 wins over root and 11 (and ignores 8/09).
+        let mr_path = "$dir/mr.jar"
+        let mr_bytes = jmi_zip([
+            ("module-info.class", mod_v1.clone()),
+            ("META-INF/versions/8/module-info.class", mod_v21.clone()),
+            ("META-INF/versions/09/module-info.class", mod_v21.clone()),
+            ("META-INF/versions/11/module-info.class", mod_v1.clone()),
+            ("META-INF/versions/21/module-info.class", mod_v21.clone()),
+            ("META-INF/versions/21/com/example/Only21.class", jmi_simple_class("com/example/Only21")),
+            ("com/example/api/Pub.class", pub_cls.clone()),
+        ], false)
+        std.sys.Fs.write(mr_path, mr_bytes.view_of())?
+
+        // 3. Synthetic .jmod with 4-byte prefix and classes/module-info.class.
+        let jmod_path = "$dir/mod.jmod"
+        let jmod_bytes = jmi_zip([
+            ("classes/module-info.class", mod_v1.clone()),
+            ("classes/com/example/api/Pub.class", pub_cls.clone()),
+        ], true)
+        std.sys.Fs.write(jmod_path, jmod_bytes.view_of())?
+
+        // 4. Non-modular JAR.
+        let plain_path = "$dir/plain.jar"
+        let plain_bytes = jmi_zip([("com/example/api/Pub.class", pub_cls.clone())], false)
+        std.sys.Fs.write(plain_path, plain_bytes.view_of())?
+
+        // 5. Exploded directory jar with module-info.class.
+        std.sys.Fs.write("$dir/moddir/module-info.class", mod_v1.view_of())?
+        std.sys.Fs.write("$dir/moddir/p/D.class", jmi_simple_class("p/D").view_of())?
+
+        let j_opt = Jar.open_plain(jar_path)
+        let mr_opt = Jar.open_plain(mr_path)
+        let jmod_opt = Jar.open_plain(jmod_path)
+        let plain_opt = Jar.open_plain(plain_path)
+        let dir_opt = Jar.open_plain("$dir/moddir")
+        std.sys.Fs.remove_tree(dir)?
+
+        let j = j_opt ?? { assert false; return }
+        assert j.tops.len() == 1
+        assert j.name(j.tops[0].1) == "com/example/api/Pub"
+        let want = jmi_sample_mod()
+        jmi_check_mod(j.mod_info, want)
+
+        // listed() preserves mod_info and dedup.
+        let listed = j.listed()
+        assert listed.tops.len() == 1
+        jmi_check_mod(listed.mod_info, want)
+
+        // Cache roundtrip from opened & listed modular Jar.
+        let cdata = jar_to_cache_data(listed, jar_bytes.len(), 12345, [])
+        let cdec = decode_jar_cache_checked(encode_jar_cache(cdata).view_of(), jar_bytes.len(), 12345) ?? { assert false; return }
+        let cached_j = jar_cache_to_jar(jar_path, move cdec)
+        assert cached_j.tops.len() == 1
+        jmi_check_mod(cached_j.mod_info, want)
+
+        // Multi-release JAR selects version 21 module-info.class and skips META-INF/versions/ in tops/dir.
+        let mr = mr_opt ?? { assert false; return }
+        assert mr.tops.len() == 1
+        if mr.mod_info is .Some(mr_mod) {
+            assert mr_mod.version == "21.0.0"
+            assert mr_mod.by_default
+            assert !mr_mod.marked
+            assert std.text.join(mr_mod.passes, " ") == "java.sql"
+            assert std.text.join(mr_mod.exports, " ") == "com/example/api21"
+            assert mr_mod.exports_to.len() == 1 && mr_mod.exports_to[0].0 == "com/example/internal21"
+        } else {
+            assert false
+        }
+        assert mr.listed().entry("META-INF/versions/21/com/example/Only21") is .None
+
+        // .jmod reads classes/module-info.class cleanly.
+        let jm = jmod_opt ?? { assert false; return }
+        assert jm.tops.len() == 1
+        assert jm.name(jm.tops[0].1) == "com/example/api/Pub"
+        jmi_check_mod(jm.mod_info, want)
+
+        // Non-modular JAR leaves mod_info unset.
+        let pl = plain_opt ?? { assert false; return }
+        assert pl.tops.len() == 1
+        assert pl.mod_info is .None
+
+        // Exploded directory reads module-info.class cleanly.
+        let dj = dir_opt ?? { assert false; return }
+        jmi_check_mod(dj.mod_info, want)
+    }
+}
+
+test "jar_modinfo/reset_sites_clear_modules" {
+    let vars = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move vars), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let ws = Workspace.over(World.new())
+        ws.root = "/proj"
+        ws.mode = .Source
+
+        // 1. Workspace.reset_paths()
+        jmi_seed_mods(mut ws)
+        assert !ws.w.jdk_shut.is_empty() && ws.w.modules.len() == 1 && ws.w.default_mods.len() == 1
+        ws.reset_paths()
+        jmi_assert_mods_cleared(ws)
+
+        // 2. Workspace.rescan() -> Workspace.rescan_from()
+        jmi_seed_mods(mut ws)
+        ws.rescan()
+        jmi_assert_mods_cleared(ws)
+
+        // 3. Workspace.turn() -> Workspace.rebuild() (when project model changes)
+        jmi_seed_mods(mut ws)
+        ws.w.proj.java_ver = 21
+        ws.turn(["/proj/pom.xml"])
+        jmi_assert_mods_cleared(ws)
+    }
+}
