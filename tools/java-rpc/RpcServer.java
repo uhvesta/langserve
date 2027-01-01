@@ -25,6 +25,8 @@ public class RpcServer {
     private final Map<String, ProjectConnection> conns = new LinkedHashMap<>();
     private final PrintStream rpcOut;
     private final ScheduledExecutorService timer;
+    private ScheduledFuture<?> idleGcTask;
+    private static final long IDLE_GC_DELAY_MS = 15000L;
 
     RpcServer(PrintStream rpcOut) {
         this.rpcOut = rpcOut;
@@ -33,6 +35,22 @@ public class RpcServer {
             t.setDaemon(true);
             return t;
         });
+    }
+
+    private synchronized void cancelIdleGc() {
+        if (idleGcTask != null) {
+            idleGcTask.cancel(false);
+            idleGcTask = null;
+        }
+    }
+
+    private synchronized void scheduleIdleGc() {
+        cancelIdleGc();
+        idleGcTask = timer.schedule(() -> {
+            try {
+                System.gc();
+            } catch (Throwable ignored) {}
+        }, IDLE_GC_DELAY_MS, TimeUnit.MILLISECONDS);
     }
 
     public static void main(String[] args) throws Exception {
@@ -73,6 +91,7 @@ public class RpcServer {
                     : Collections.emptyMap();
 
                 if ("shutdown".equals(method)) {
+                    cancelIdleGc();
                     closeAll();
                     timer.shutdownNow();
                     Map<String, Object> res = new LinkedHashMap<>();
@@ -80,8 +99,13 @@ public class RpcServer {
                     respondOk(id, res);
                     break;
                 }
-                Map<String, Object> res = dispatch(method, params);
-                respondOk(id, res);
+                cancelIdleGc();
+                try {
+                    Map<String, Object> res = dispatch(method, params);
+                    respondOk(id, res);
+                } finally {
+                    scheduleIdleGc();
+                }
             } catch (Throwable t) {
                 respondError(id, describe(t));
             }
@@ -95,7 +119,7 @@ public class RpcServer {
                 res.put("pong", Boolean.TRUE);
                 res.put("javaVersion", System.getProperty("java.version", ""));
                 res.put("pid", Long.valueOf(ProcessHandle.current().pid()));
-                res.put("capabilities", Arrays.asList("gradle.model", "gradle.compile", "gradle.diagnose-single-pass", "gradle.cancel", "javac.process", "javac.plugins", "jdi.info"));
+                res.put("capabilities", Arrays.asList("gradle.model", "gradle.action", "gradle.compile", "gradle.diagnose-single-pass", "gradle.cancel", "javac.process", "javac.plugins", "jdi.info"));
                 return res;
             }
             case "gradle.model":
@@ -167,6 +191,7 @@ public class RpcServer {
         String gradleHome = asString(params.get("gradleHome"), "");
         File daemonJava = findDaemonJavaHome(asString(params.get("javaHome"), ""));
         String strategy = asString(params.get("strategy"), "init");
+        boolean configureOnDemand = asBool(params.get("configureOnDemand"), false);
         List<String> compileTasks = asStringList(params.get("compileTasks"));
         if (compileTasks.isEmpty()) compileTasks = Collections.singletonList("testClasses");
 
@@ -178,63 +203,67 @@ public class RpcServer {
         boolean timedOut = false;
         String used = strategy;
 
-        if ("init".equals(strategy) && !initPath.isEmpty()) {
-            Path tmpFacts = Files.createTempFile("langserve-gradle-", ".facts");
-            ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
-            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
-            List<String> tasks = new ArrayList<>();
-            tasks.add("langserveModel");
-            if (diagnose) {
-                for (String t : compileTasks) {
-                    if (t != null && !t.isEmpty() && !tasks.contains(t)) tasks.add(t);
-                }
-            }
-            boolean ranClean = false;
-            try {
-                List<String> args = new ArrayList<>();
-                args.add("--console=plain");
-                args.add("--no-configuration-cache");
-                args.add("--no-configure-on-demand");
-                args.add("--continue");
-                args.add("-I");
-                args.add(initPath);
-                args.add("-Dlangserve.out=" + tmpFacts.toAbsolutePath().toString());
-                if (offline) args.add("--offline");
-                String[] taskArr = tasks.toArray(new String[0]);
-                timedOut = withTimeout(timeoutMs, tok -> {
-                    BuildLauncher build = conn.newBuild()
-                        .forTasks(taskArr)
-                        .withArguments(args)
-                        .withCancellationToken(tok)
-                        .setStandardOutput(outBuf)
-                        .setStandardError(errBuf);
-                    if (daemonJava != null) build.setJavaHome(daemonJava);
-                    build.run();
-                });
-                ranClean = !timedOut;
-            } catch (Throwable t) {
-                if (t instanceof BuildCancelledException) timedOut = true;
-                stderr = errBuf.toString(StandardCharsets.UTF_8);
-                if (stderr.isEmpty()) stderr = describe(t);
-            } finally {
-                try {
-                    if (Files.exists(tmpFacts)) {
-                        facts = Files.readString(tmpFacts, StandardCharsets.UTF_8);
+        if ("action".equals(strategy)) {
+            IdeaResult act = queryPhasedBuildAction(conn, offline, configureOnDemand, timeoutMs, daemonJava);
+            boolean hasFacts = act.ok && !act.facts.isEmpty()
+                && (act.facts.contains("root\t") || act.facts.contains("lang_root\t")
+                    || act.facts.contains("jar\t") || act.facts.contains("py_wheel\t"));
+            if (hasFacts) {
+                facts = act.facts;
+                stderr = act.stderr;
+                ok = true;
+                used = "action";
+            } else if (act.timedOut) {
+                stderr = act.stderr;
+                timedOut = true;
+                used = "action";
+            } else if (!initPath.isEmpty()) {
+                InitResult initRes = runInitModel(conn, initPath, offline, diagnose, configureOnDemand, compileTasks, timeoutMs, daemonJava);
+                facts = initRes.facts;
+                stderr = initRes.stderr.isEmpty() ? act.stderr : initRes.stderr;
+                ok = initRes.ok;
+                compileOk = initRes.compileOk;
+                timedOut = initRes.timedOut;
+                used = initRes.ok ? "init-fallback" : "action";
+                if (!ok && !timedOut) {
+                    if (act.ok && !act.facts.isEmpty()) {
+                        facts = act.facts;
+                        ok = true;
+                        used = "action";
+                    } else {
+                        IdeaResult idea = queryIdeaModel(conn, offline, configureOnDemand, timeoutMs, daemonJava);
+                        if (idea.ok && !idea.facts.isEmpty()) {
+                            facts = idea.facts;
+                            ok = true;
+                            used = "idea-fallback";
+                        } else {
+                            if (idea.timedOut) timedOut = true;
+                            if (stderr.isEmpty()) stderr = idea.stderr;
+                        }
                     }
-                } catch (Throwable ignored) {}
-                try { Files.deleteIfExists(tmpFacts); } catch (Throwable ignored) {}
+                }
+            } else if (act.ok && !act.facts.isEmpty()) {
+                facts = act.facts;
+                stderr = act.stderr;
+                ok = true;
+                used = "action";
+            } else {
+                IdeaResult idea = queryIdeaModel(conn, offline, configureOnDemand, timeoutMs, daemonJava);
+                facts = idea.facts;
+                stderr = idea.stderr.isEmpty() ? act.stderr : idea.stderr;
+                ok = idea.ok;
+                timedOut = idea.timedOut;
+                used = idea.ok ? "idea-fallback" : "action";
             }
-            if (stderr.isEmpty()) stderr = errBuf.toString(StandardCharsets.UTF_8);
-            if (ranClean) {
-                ok = true;
-                compileOk = true;
-            } else if (!facts.isEmpty()) {
-                // Init script already ran and emitted facts (either done\n with javac compile errors,
-                // or problem\t lines for a broken script). Do not double-run IdeaProject.
-                ok = true;
-                compileOk = false;
-            } else if (!timedOut) {
-                IdeaResult idea = queryIdeaModel(conn, offline, timeoutMs, daemonJava);
+        } else if ("init".equals(strategy) && !initPath.isEmpty()) {
+            InitResult initRes = runInitModel(conn, initPath, offline, diagnose, configureOnDemand, compileTasks, timeoutMs, daemonJava);
+            facts = initRes.facts;
+            stderr = initRes.stderr;
+            ok = initRes.ok;
+            compileOk = initRes.compileOk;
+            timedOut = initRes.timedOut;
+            if (!ok && !timedOut) {
+                IdeaResult idea = queryIdeaModel(conn, offline, configureOnDemand, timeoutMs, daemonJava);
                 if (idea.ok && !idea.facts.isEmpty()) {
                     facts = idea.facts;
                     ok = true;
@@ -245,7 +274,7 @@ public class RpcServer {
                 }
             }
         } else {
-            IdeaResult idea = queryIdeaModel(conn, offline, timeoutMs, daemonJava);
+            IdeaResult idea = queryIdeaModel(conn, offline, configureOnDemand, timeoutMs, daemonJava);
             facts = idea.facts;
             stderr = idea.stderr;
             ok = idea.ok;
@@ -261,6 +290,189 @@ public class RpcServer {
         res.put("timedOut", Boolean.valueOf(timedOut));
         res.put("strategyUsed", used);
         return res;
+    }
+
+    private static final class InitResult {
+        final String facts;
+        final String stderr;
+        final boolean ok;
+        final boolean compileOk;
+        final boolean timedOut;
+        InitResult(String facts, String stderr, boolean ok, boolean compileOk, boolean timedOut) {
+            this.facts = facts;
+            this.stderr = stderr;
+            this.ok = ok;
+            this.compileOk = compileOk;
+            this.timedOut = timedOut;
+        }
+    }
+
+    private InitResult runInitModel(ProjectConnection conn, String initPath, boolean offline, boolean diagnose, boolean configureOnDemand, List<String> compileTasks, long timeoutMs, File daemonJava) throws IOException {
+        Path tmpFacts = Files.createTempFile("langserve-gradle-", ".facts");
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+        List<String> tasks = new ArrayList<>();
+        tasks.add("langserveModel");
+        if (diagnose) {
+            for (String t : compileTasks) {
+                if (t != null && !t.isEmpty() && !tasks.contains(t)) tasks.add(t);
+            }
+        }
+        String facts = "";
+        String stderr = "";
+        boolean timedOut = false;
+        boolean ranClean = false;
+        try {
+            List<String> args = new ArrayList<>();
+            args.add("--console=plain");
+            args.add("--no-configuration-cache");
+            args.add(configureOnDemand ? "--configure-on-demand" : "--no-configure-on-demand");
+            args.add("--continue");
+            args.add("-I");
+            args.add(initPath);
+            args.add("-Dlangserve.out=" + tmpFacts.toAbsolutePath().toString());
+            if (offline) args.add("--offline");
+            String[] taskArr = tasks.toArray(new String[0]);
+            timedOut = withTimeout(timeoutMs, tok -> {
+                BuildLauncher build = conn.newBuild()
+                    .forTasks(taskArr)
+                    .withArguments(args)
+                    .withCancellationToken(tok)
+                    .setStandardOutput(outBuf)
+                    .setStandardError(errBuf);
+                if (daemonJava != null) build.setJavaHome(daemonJava);
+                build.run();
+            });
+            ranClean = !timedOut;
+        } catch (Throwable t) {
+            if (t instanceof BuildCancelledException) timedOut = true;
+            stderr = errBuf.toString(StandardCharsets.UTF_8);
+            if (stderr.isEmpty()) stderr = describe(t);
+        } finally {
+            try {
+                if (Files.exists(tmpFacts)) {
+                    facts = Files.readString(tmpFacts, StandardCharsets.UTF_8);
+                }
+            } catch (Throwable ignored) {}
+            try { Files.deleteIfExists(tmpFacts); } catch (Throwable ignored) {}
+        }
+        if (stderr.isEmpty()) stderr = errBuf.toString(StandardCharsets.UTF_8);
+        if (ranClean) {
+            return new InitResult(facts, stderr, true, true, false);
+        }
+        if (!facts.isEmpty()) {
+            // Init script already ran and emitted facts (either done\n with javac compile errors,
+            // or problem\t lines for a broken script). Do not double-run IdeaProject.
+            return new InitResult(facts, stderr, true, false, timedOut);
+        }
+        return new InitResult(facts, stderr, false, !diagnose, timedOut);
+    }
+
+    private static final class IdeaModelAction implements BuildAction<IdeaProject>, Serializable {
+        private static final long serialVersionUID = 1L;
+        @Override
+        public IdeaProject execute(BuildController controller) {
+            return controller.getModel(IdeaProject.class);
+        }
+    }
+
+    private static void extractIdeaFacts(IdeaProject idea, StringBuilder sb) {
+        Set<String> jars = new LinkedHashSet<>();
+        Set<String> pyWheels = new LinkedHashSet<>();
+        Set<String> pySeen = new LinkedHashSet<>();
+        for (IdeaModule m : idea.getModules()) {
+            String path = m.getGradleProject() != null ? m.getGradleProject().getPath() : ":";
+            String name = ":".equals(path) ? m.getName() : path;
+            File projDir = m.getGradleProject() != null ? m.getGradleProject().getProjectDirectory() : null;
+            for (IdeaContentRoot cr : m.getContentRoots()) {
+                for (IdeaSourceDirectory sd : cr.getSourceDirectories()) {
+                    File d = sd.getDirectory();
+                    if (d != null && d.isDirectory()) {
+                        appendFact(sb, "root", name, d.getPath(), sd.isGenerated() ? "generated" : "main");
+                    }
+                }
+                for (IdeaSourceDirectory td : cr.getTestDirectories()) {
+                    File d = td.getDirectory();
+                    if (d != null && d.isDirectory()) {
+                        appendFact(sb, "root", name, d.getPath(), td.isGenerated() ? "generated" : "test");
+                    }
+                }
+            }
+            if (projDir != null && projDir.isDirectory()) {
+                String[][] pyDirs = { { "src/main/python", "main" }, { "src/test/python", "test" } };
+                for (String[] pair : pyDirs) {
+                    File d = new File(projDir, pair[0]);
+                    if (d.isDirectory() && pySeen.add("root:" + d.getPath())) {
+                        appendFact(sb, "lang_root", "python", d.getPath());
+                    }
+                }
+                File[] venvDirs = {
+                    new File(projDir, "build/venv"),
+                    new File(projDir, "build/.venv"),
+                    new File(projDir, "build/python/venv"),
+                    new File(projDir, ".gradle/python")
+                };
+                for (File vd : venvDirs) {
+                    if (vd.isDirectory() && pySeen.add("venv:" + vd.getPath())) {
+                        appendFact(sb, "py_venv", vd.getPath());
+                    }
+                }
+            }
+            for (IdeaDependency dep : m.getDependencies()) {
+                if (dep instanceof IdeaSingleEntryLibraryDependency) {
+                    File f = ((IdeaSingleEntryLibraryDependency) dep).getFile();
+                    if (f != null && f.isFile()) {
+                        String fn = f.getName();
+                        if (fn.endsWith(".whl") || fn.endsWith(".tar.gz")) {
+                            pyWheels.add(f.getPath());
+                        } else {
+                            jars.add(f.getPath());
+                        }
+                    }
+                }
+            }
+            appendFact(sb, "module", name, projDir != null ? projDir.getPath() : "", "", "true");
+        }
+        for (String j : jars) appendFact(sb, "jar", j);
+        for (String w : pyWheels) appendFact(sb, "py_wheel", w);
+        appendFact(sb, "done");
+    }
+
+    private IdeaResult queryPhasedBuildAction(ProjectConnection conn, boolean offline, boolean configureOnDemand, long timeoutMs, File daemonJava) {
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+        StringBuilder sb = new StringBuilder();
+        boolean timedOut = false;
+        try {
+            List<String> args = new ArrayList<>();
+            args.add("--console=plain");
+            if (configureOnDemand) args.add("--configure-on-demand");
+            if (offline) args.add("--offline");
+            final IdeaProject[] holder = new IdeaProject[1];
+            timedOut = withTimeout(timeoutMs, tok -> {
+                BuildActionExecuter<Void> exec = conn.action()
+                    .projectsLoaded(new IdeaModelAction(), model -> holder[0] = model)
+                    .build()
+                    .withArguments(args)
+                    .withCancellationToken(tok)
+                    .setStandardOutput(outBuf)
+                    .setStandardError(errBuf);
+                if (daemonJava != null) exec.setJavaHome(daemonJava);
+                exec.run();
+            });
+            IdeaProject idea = holder[0];
+            if (idea == null) {
+                String err = errBuf.toString(StandardCharsets.UTF_8);
+                return new IdeaResult(sb.toString(), err.isEmpty() ? "phased build action returned no model" : err, false, timedOut);
+            }
+            extractIdeaFacts(idea, sb);
+            return new IdeaResult(sb.toString(), errBuf.toString(StandardCharsets.UTF_8), true, false);
+        } catch (Throwable t) {
+            if (t instanceof BuildCancelledException) timedOut = true;
+            String err = errBuf.toString(StandardCharsets.UTF_8);
+            if (err.isEmpty()) err = describe(t);
+            return new IdeaResult(sb.toString(), err, false, timedOut);
+        }
     }
 
     private static File findDaemonJavaHome(String requested) {
@@ -306,7 +518,7 @@ public class RpcServer {
         }
     }
 
-    private IdeaResult queryIdeaModel(ProjectConnection conn, boolean offline, long timeoutMs, File daemonJava) {
+    private IdeaResult queryIdeaModel(ProjectConnection conn, boolean offline, boolean configureOnDemand, long timeoutMs, File daemonJava) {
         ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
         StringBuilder sb = new StringBuilder();
@@ -314,6 +526,7 @@ public class RpcServer {
         try {
             List<String> args = new ArrayList<>();
             args.add("--console=plain");
+            if (configureOnDemand) args.add("--configure-on-demand");
             if (offline) args.add("--offline");
             final IdeaProject[] holder = new IdeaProject[1];
             timedOut = withTimeout(timeoutMs, tok -> {
@@ -329,35 +542,7 @@ public class RpcServer {
             if (idea == null) {
                 return new IdeaResult(sb.toString(), "timed out", false, timedOut);
             }
-            Set<String> jars = new LinkedHashSet<>();
-            for (IdeaModule m : idea.getModules()) {
-                String path = m.getGradleProject() != null ? m.getGradleProject().getPath() : ":";
-                String name = ":".equals(path) ? m.getName() : path;
-                File projDir = m.getGradleProject() != null ? m.getGradleProject().getProjectDirectory() : null;
-                for (IdeaContentRoot cr : m.getContentRoots()) {
-                    for (IdeaSourceDirectory sd : cr.getSourceDirectories()) {
-                        File d = sd.getDirectory();
-                        if (d != null && d.isDirectory()) {
-                            appendFact(sb, "root", name, d.getPath(), sd.isGenerated() ? "generated" : "main");
-                        }
-                    }
-                    for (IdeaSourceDirectory td : cr.getTestDirectories()) {
-                        File d = td.getDirectory();
-                        if (d != null && d.isDirectory()) {
-                            appendFact(sb, "root", name, d.getPath(), td.isGenerated() ? "generated" : "test");
-                        }
-                    }
-                }
-                for (IdeaDependency dep : m.getDependencies()) {
-                    if (dep instanceof IdeaSingleEntryLibraryDependency) {
-                        File f = ((IdeaSingleEntryLibraryDependency) dep).getFile();
-                        if (f != null && f.isFile()) jars.add(f.getPath());
-                    }
-                }
-                appendFact(sb, "module", name, projDir != null ? projDir.getPath() : "", "", "true");
-            }
-            for (String j : jars) appendFact(sb, "jar", j);
-            appendFact(sb, "done");
+            extractIdeaFacts(idea, sb);
             return new IdeaResult(sb.toString(), errBuf.toString(StandardCharsets.UTF_8), true, false);
         } catch (Throwable t) {
             if (t instanceof BuildCancelledException) timedOut = true;
