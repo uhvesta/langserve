@@ -773,3 +773,140 @@ class Use {
         }
     }
 }
+
+priv fn j3ae_find_new(cx: Cx, name: str, nth: u64) -> u64 {
+    let h = hash_str(name)
+    let seen: u64 = 0
+    for i in 1..cx.toks.len {
+        if cx.toks[i].kind == T_IDENT && cx.toks[i].h == h && cx.toks[i - 1].kind == T_IDENT && cx.toks[i - 1].h == KW_NEW {
+            if seen == nth { return i }
+            seen += 1
+        }
+    }
+    cx.toks.len
+}
+
+priv fn j3ae_new_ty(mut q: Q, cx: Cx, name: str, nth: u64) -> Ty needs { Stop } {
+    let idx = j3ae_find_new(cx, name, nth)
+    assert idx < cx.toks.len
+    // Mirror java_param_of (java.blood:4527): keep `idx` busy so the arg's call yields
+    // an unknown type arg instead of re-entering java_new_expr_ty and resolving via target.
+    q.busy.push(idx)
+    let nt = q.java_new_expr_ty(cx, idx)
+    let _ = try q.busy.pop()
+    nt
+}
+
+test "java/3a_edge_wlower_unknown_fallback_soundness" {
+    let code = r#"package p;
+import java.util.List;
+class Pair<A extends B, B> { }
+class Box<T> { Box(T x) {} }
+class SubBox<T> extends Box<T> { SubBox(T x) { super(x); } }
+class Use {
+    static <A extends B, B> Pair<A, B> mk() { return null; }
+    static <U> Pair<?, U> mkWild() { return null; }
+    static <U> Pair<String, U> mkStr() { return null; }
+    static <U> Pair<List<U>, String> mkNested() { return null; }
+    static <U> Pair<Pair<?, U>, String> mkNestedWild() { return null; }
+    void f() {
+        // 0: Gap 2a exact reproducer (both A and B unknown under busy `new Box<>`)
+        Box<Pair<? extends Integer, Number>> b0 = new Box<>(mk());
+        // 1: Gap 2b (`Pair<?, U>` vs `Pair<? extends Integer, Number>`): `?` does not fit `? extends Integer`
+        Box<Pair<? extends Integer, Number>> b1 = new Box<>(mkWild());
+        // 2: Positive known-slot fit (`Pair<String, _unk>` vs `Pair<String, Number>`)
+        Box<Pair<String, Number>> b2 = new Box<>(mkStr());
+        // 3: Positive nested unknown-slot fit (`Pair<List<_unk>, String>` vs `Pair<List<Integer>, String>`)
+        Box<Pair<List<Integer>, String>> b3 = new Box<>(mkNested());
+        // 4: Negative nested wildcard fit (`Pair<Pair<?, _unk>, String>` vs `Pair<Pair<? extends Integer, Number>, String>`)
+        Box<Pair<Pair<? extends Integer, Number>, String>> b4 = new Box<>(mkNestedWild());
+        // 5: Second fallback site (`java_as(target, ty.r)` branch) with Gap 2b
+        SubBox<Pair<? extends Integer, Number>> b5 = new Box<>(mkWild());
+    }
+}
+"#
+    provide { Never } {
+        let w = j3ae_world([("/w/p/Use.java", code.clone())])
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/p/Use.java") ?? { assert false; return }
+        let pair_r = q.java_find(hash(b"p"), hash(b"Pair"), NONE)
+        assert pair_r.file != NONE
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let cx = d.cx()
+
+        // b0: all unknown slots fit the target.
+        let t0 = j3ae_new_ty(mut q, cx, "Box", 0)
+        assert t0.k == TY_INST && t0.args.len() == 1
+        assert t0.args[0].r == pair_r && t0.args[0].w == 0
+
+        // b1: Gap 2b — `?` in slot 0 returns UNSURE against `? extends Integer`, so target must NOT be adopted.
+        let t1 = j3ae_new_ty(mut q, cx, "Box", 1)
+        assert t1.k == TY_INST && t1.args.len() == 1
+        assert t1.args[0].r == pair_r && t1.args[0].w == W_LOWER
+
+        // b2: known slot `String` strictly satisfies `java_contains(String, String) == FITS`; unknown slot 1 is open.
+        let t2 = j3ae_new_ty(mut q, cx, "Box", 2)
+        assert t2.k == TY_INST && t2.args.len() == 1
+        assert t2.args[0].r == pair_r && t2.args[0].w == 0
+
+        // b3: nested same-head invariant `List<_unk>` fits `List<Integer>`, and `String` fits `String`.
+        let t3 = j3ae_new_ty(mut q, cx, "Box", 3)
+        assert t3.k == TY_INST && t3.args.len() == 1
+        assert t3.args[0].r == pair_r && t3.args[0].w == 0
+
+        // b4: nested `Pair<?, _unk>` fails against `Pair<? extends Integer, Number>` because inner `?` is UNSURE.
+        let t4 = j3ae_new_ty(mut q, cx, "Box", 4)
+        assert t4.k == TY_INST && t4.args.len() == 1
+        assert t4.args[0].r == pair_r && t4.args[0].w == W_LOWER
+
+        // b5: second fallback site (`java_as(target, ty.r)` branch) also refuses Gap 2b.
+        let t5 = j3ae_new_ty(mut q, cx, "Box", 5)
+        assert t5.k == TY_INST && t5.args.len() == 1
+        assert t5.args[0].r == pair_r && t5.args[0].w == W_LOWER
+    }
+}
+
+test "java/3a_edge_wlower_raw_no_unchecked" {
+    let code = r#"package p;
+import java.util.List;
+class Pair<A, B> { }
+class Box<T> { Box(T x) {} }
+class SubBox<T> extends Box<T> { SubBox(T x) { super(x); } }
+class Use {
+    static <U> Pair<List, U> mkRawPair() { return null; }
+    void f(List raw) {
+        // 0: direct target.r == ty.r branch — raw List must not upgrade to List<String>.
+        Box<List<String>> b0 = new Box<>(raw);
+        // 1: java_as(target, ty.r) sibling branch — raw List must not upgrade to List<String>.
+        SubBox<List<String>> b1 = new Box<>(raw);
+        // 2: nested raw List inside Pair<List, U> must not upgrade to Pair<List<String>, Number>.
+        Box<Pair<List<String>, Number>> b2 = new Box<>(mkRawPair());
+    }
+}
+"#
+    provide { Never } {
+        let w = j3ae_world([("/w/p/Use.java", code.clone())])
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/p/Use.java") ?? { assert false; return }
+        let list_r = j3ae_util(mut q, "List")
+        let pair_r = q.java_find(hash(b"p"), hash(b"Pair"), NONE)
+        assert list_r.file != NONE && pair_r.file != NONE
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let cx = d.cx()
+
+        let t0 = j3ae_new_ty(mut q, cx, "Box", 0)
+        assert !q.no_unchecked
+        assert t0.k == TY_INST && t0.args.len() == 1
+        assert t0.args[0].r == list_r && t0.args[0].args.len() == 0 && t0.args[0].w == W_LOWER
+
+        let t1 = j3ae_new_ty(mut q, cx, "Box", 1)
+        assert !q.no_unchecked
+        assert t1.k == TY_INST && t1.args.len() == 1
+        assert t1.args[0].r == list_r && t1.args[0].args.len() == 0 && t1.args[0].w == W_LOWER
+
+        let t2 = j3ae_new_ty(mut q, cx, "Box", 2)
+        assert !q.no_unchecked
+        assert t2.k == TY_INST && t2.args.len() == 1
+        assert t2.args[0].r == pair_r && t2.args[0].w == W_LOWER
+    }
+}
