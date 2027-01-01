@@ -1,0 +1,354 @@
+/// Pure offline unit tests for `JPool.class_memo`, `Q.jattr_jdesc`/`JPool.desc_memo`, and `ClassTable`/`World.offer_jdk`.
+namespace langserve
+
+priv const PRT_LANG: str = r#"package java.lang;
+public class Object { public Object() {} }
+public final class String { public int length() { return 0; } }
+public abstract class Number { }
+public final class Integer extends Number { }
+"#
+
+priv const PRT_TYPES: str = r#"package p;
+public class Outer {
+    public static class Inner { }
+}
+public class Box<T extends Number, U> {
+    public T get() { return null; }
+    public U raw() { return null; }
+}
+public interface Ia { }
+public interface Ib { }
+"#
+
+priv fn prt_put(mut w: World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let parsed = parse_java_only(bytes.view_of(), false)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn prt_world(closed: bool, jars_known: bool) -> World {
+    let w = World.new()
+    w.root = "/w"
+    w.closed = closed
+    w.jars_known = jars_known
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w.proj.jdk_ver = 25
+    prt_put(mut w, "/jdk/src/java/lang/Lang.java", PRT_LANG)
+    prt_put(mut w, "/w/p/Types.java", PRT_TYPES)
+    w
+}
+
+priv fn prt_sym(w: World, fid: u32, name: str, kind: u8) -> Ref {
+    let n = w.x.files[fid.to_u64()].file.syms.len()
+    for i in 0..n {
+        let r = Ref { file: fid, sym: i.to_u32() }
+        if w.x.sym(r).kind == kind && w.x.name(r) == name { return r }
+    }
+    NOWHERE
+}
+
+priv fn prt_list2(mut p: JPool, a: u32, b: u32) -> u32 {
+    let two: [u32; 2] = [a, b]
+    p.list(two[0..2])
+}
+
+priv fn prt_ck(dotted: str, near: u32) -> ClassKey {
+    ClassKey { dotted: dotted.clone(), near }
+}
+
+test "java/class_memo_caches_top_level_and_skips_nested_and_misses" {
+    provide { Never } {
+        let w = prt_world(true, true)
+        let fid = w.x.find("/w/p/Types.java") ?? { assert false; return }
+        let q = Q.new(w)
+
+        // Top-level lookup populates `class_memo`.
+        let str_r = q.java_class("java.lang.String", fid)
+        assert str_r.file != NONE
+        assert q.jt.class_memo.get_view(prt_ck("java.lang.String", fid)) is .Some(cached) && cached == str_r
+
+        // Repeat lookup serves from `class_memo` (verified via poisoned entry).
+        let fake = Ref { file: fid, sym: 0 }
+        q.jt.class_memo.insert(prt_ck("java.lang.String", fid), fake)
+        assert q.java_class("java.lang.String", fid) == fake
+        // Different `near` uses a distinct cache key.
+        let other = q.java_class("java.lang.String", NONE)
+        assert other == str_r
+        assert q.jt.class_memo.get_view(prt_ck("java.lang.String", NONE)) is .Some(c2) && c2 == str_r
+        let _ = q.jt.class_memo.remove(prt_ck("java.lang.String", fid))
+
+        // Unresolved names are not cached.
+        assert q.java_class("p.NoSuchClass", fid).file == NONE
+        assert q.jt.class_memo.get_view(prt_ck("p.NoSuchClass", fid)) is .None
+
+        // Nested classes cache the outer top-level class, never the nested dotted key.
+        let inner_r = q.java_class("p.Outer.Inner", fid)
+        assert inner_r.file != NONE
+        assert q.jt.class_memo.get_view(prt_ck("p.Outer", fid)) is .Some(_)
+        assert q.jt.class_memo.get_view(prt_ck("p.Outer.Inner", fid)) is .None
+    }
+}
+
+test "java/class_memo_soundness_guards_and_lifecycle" {
+    provide { Never } {
+        // Unclosed world with unknown jars must not cache top-level results.
+        let w_open = prt_world(false, false)
+        let fid_open = w_open.x.find("/w/p/Types.java") ?? { assert false; return }
+        let q_open = Q.new(w_open)
+        assert q_open.java_class("p.Outer", fid_open).file != NONE
+        assert q_open.jt.class_memo.len() == 0
+
+        let w = prt_world(true, true)
+        let fid = w.x.find("/w/p/Types.java") ?? { assert false; return }
+        let q = Q.new(w)
+
+        // `q.doubt` blocks inserting into `class_memo` while still allowing clean reads.
+        q.doubt = true
+        let outer_r = q.java_class("p.Outer", fid)
+        assert outer_r.file != NONE
+        assert q.jt.class_memo.get_view(prt_ck("p.Outer", fid)) is .None
+        q.doubt = false
+        assert q.java_class("p.Outer", fid) == outer_r
+        assert q.jt.class_memo.get_view(prt_ck("p.Outer", fid)) is .Some(_)
+        q.doubt = true
+        assert q.java_class("p.Outer", fid) == outer_r
+        q.doubt = false
+
+        // `q.tired` and `q.jt.tired` bypass lookup and block insert.
+        let box_r = q.java_class("p.Box", fid)
+        assert box_r.file != NONE
+        let fake = Ref { file: fid, sym: 0 }
+        q.jt.class_memo.insert(prt_ck("p.Outer", fid), fake)
+        q.tired = true
+        assert q.java_class("p.Outer", fid) == outer_r
+        assert q.java_class("java.lang.Object", fid).file != NONE
+        assert q.jt.class_memo.get_view(prt_ck("java.lang.Object", fid)) is .None
+        q.tired = false
+        q.jt.tired = true
+        assert q.java_class("p.Outer", fid) == outer_r
+        assert q.jt.class_memo.get_view(prt_ck("java.lang.Object", fid)) is .None
+        q.jt.tired = false
+        let _ = q.jt.class_memo.remove(prt_ck("p.Outer", fid))
+
+        // `JPool.trim(0)` clears `class_memo`.
+        assert q.jt.class_memo.len() > 0
+        q.jt.trim(0)
+        assert q.jt.class_memo.len() == 0
+
+        // Clean `java_reset` preserves `class_memo`; tired reset drops it.
+        assert q.java_class("p.Outer", fid).file != NONE
+        assert q.jt.class_memo.len() > 0
+        q.java_reset("/w/p/Types.java")
+        assert q.jt.class_memo.get_view(prt_ck("p.Outer", fid)) is .Some(_)
+        q.tired = true
+        q.java_reset("/w/p/Types.java")
+        assert q.jt.class_memo.len() == 0
+
+        // `Q.inherit` preserves clean `class_memo` and isolates tired/missed predecessors.
+        assert q.java_class("p.Outer", fid).file != NONE
+        let q_clean = Q.new(prt_world(true, true))
+        q_clean.inherit(mut q)
+        assert q_clean.jt.class_memo.get_view(prt_ck("p.Outer", fid)) is .Some(_)
+
+        q_clean.tired = true
+        let q_dirty = Q.new(prt_world(true, true))
+        q_dirty.inherit(mut q_clean)
+        assert q_dirty.jt.class_memo.len() == 0
+    }
+}
+
+test "java/jattr_jdesc_primitives_refs_arrays_wildcards_and_bounds" {
+    provide { Never } {
+        let w = prt_world(true, true)
+        let fid = w.x.find("/w/p/Types.java") ?? { assert false; return }
+        let lang_fid = w.x.find("/jdk/src/java/lang/Lang.java") ?? { assert false; return }
+        let str_r = prt_sym(w, lang_fid, "String", K_CLASS)
+        let outer_r = prt_sym(w, fid, "Outer", K_CLASS)
+        let inner_r = prt_sym(w, fid, "Inner", K_CLASS)
+        let box_r = prt_sym(w, fid, "Box", K_CLASS)
+        let ia_r = prt_sym(w, fid, "Ia", K_INTERFACE)
+        let ib_r = prt_sym(w, fid, "Ib", K_INTERFACE)
+        let q = Q.new(w)
+
+        // Seeded primitives, void, unknown, null, and out-of-range id.
+        assert q.jattr_jdesc(JT_UNK) == ""
+        assert q.jattr_jdesc(JT_INT) == "I"
+        assert q.jattr_jdesc(JT_LONG) == "J"
+        assert q.jattr_jdesc(JT_BOOL) == "Z"
+        assert q.jattr_jdesc(JT_BYTE) == "B"
+        assert q.jattr_jdesc(JT_CHAR) == "C"
+        assert q.jattr_jdesc(JT_SHORT) == "S"
+        assert q.jattr_jdesc(JT_FLOAT) == "F"
+        assert q.jattr_jdesc(JT_DOUBLE) == "D"
+        assert q.jattr_jdesc(JT_VOID) == "V"
+        assert q.jattr_jdesc(JT_NULL) == ""
+        assert q.jattr_jdesc(999999) == ""
+        // Primitives and void return directly without entering `desc_memo`.
+        assert q.jt.desc_memo.len() == 0
+
+        // Top-level, nested, and TY_TYPE references.
+        let str_j = q.jt.inst(str_r, 0, 0)
+        let outer_j = q.jt.inst(outer_r, 0, 0)
+        let inner_j = q.jt.inst(inner_r, 0, 0)
+        let ty_j = q.jt.ty_of(outer_r)
+        assert q.jattr_jdesc(str_j) == "Ljava/lang/String;"
+        assert q.jattr_jdesc(outer_j) == "Lp/Outer;"
+        assert q.jattr_jdesc(inner_j) == "Lp/Outer$$Inner;"
+        assert q.jattr_jdesc(ty_j) == "Lp/Outer;"
+        assert q.jt.desc_memo.get_view(str_j) is .Some(_)
+
+        // Wildcards: `W_SUPER` and `W_MIXED` erase to Object; `W_EXTENDS` erases to the bound class.
+        let str_sup = q.jt.inst(str_r, 0, W_SUPER)
+        let str_mix = q.jt.inst(str_r, 0, W_MIXED)
+        let str_ext = q.jt.inst(str_r, 0, W_EXTENDS)
+        assert q.jattr_jdesc(str_sup) == "Ljava/lang/Object;"
+        assert q.jattr_jdesc(str_mix) == "Ljava/lang/Object;"
+        assert q.jattr_jdesc(str_ext) == "Ljava/lang/String;"
+
+        // 1D/2D primitive and reference arrays.
+        let int_arr = q.jt.array(JT_INT, 0)
+        let int_arr2 = q.jt.array(int_arr, 0)
+        let str_arr = q.jt.array(str_j, 0)
+        assert q.jattr_jdesc(int_arr) == "[I"
+        assert q.jattr_jdesc(int_arr2) == "[[I"
+        assert q.jattr_jdesc(str_arr) == "[Ljava/lang/String;"
+
+        // Intersection erases to its first member; empty intersection returns empty.
+        let ia_j = q.jt.inst(ia_r, 0, 0)
+        let ib_j = q.jt.inst(ib_r, 0, 0)
+        let inter_ab = q.jt.inter(prt_list2(mut q.jt, ia_j, ib_j), 0)
+        let inter_empty = q.jt.inter(0, 0)
+        assert q.jattr_jdesc(inter_ab) == "Lp/Ia;"
+        assert q.jattr_jdesc(inter_empty) == ""
+
+        // Type variables erase to first bound (or Object when unbounded).
+        let t_var = q.jt.var(box_r, 0, 0)
+        let u_var = q.jt.var(box_r, 1, 0)
+        assert q.jattr_jdesc(t_var) == "Ljava/lang/Number;"
+        assert q.jattr_jdesc(u_var) == "Ljava/lang/Object;"
+
+        // Matches `Q.jattr_desc` on the same types.
+        assert q.jattr_desc(q.jty_to(str_sup)) == .Some("Ljava/lang/Object;")
+        assert q.jattr_desc(q.jty_to(str_mix)) == .Some("Ljava/lang/Object;")
+        assert q.jattr_desc(q.jty_to(str_arr)) == .Some("[Ljava/lang/String;")
+        assert q.jattr_desc(q.jty_to(inter_ab)) == .Some("Lp/Ia;")
+        assert q.jattr_desc(q.jty_to(t_var)) == .Some("Ljava/lang/Number;")
+    }
+}
+
+test "java/desc_memo_soundness_guards_and_trim" {
+    provide { Never } {
+        let w = prt_world(true, true)
+        let fid = w.x.find("/w/p/Types.java") ?? { assert false; return }
+        let outer_r = prt_sym(w, fid, "Outer", K_CLASS)
+        let box_r = prt_sym(w, fid, "Box", K_CLASS)
+        let ia_r = prt_sym(w, fid, "Ia", K_INTERFACE)
+        let q = Q.new(w)
+        let outer_j = q.jt.inst(outer_r, 0, 0)
+        let box_j = q.jt.inst(box_r, 0, 0)
+        let ia_j = q.jt.inst(ia_r, 0, 0)
+
+        // Clean call populates `desc_memo` and repeat hits cache.
+        assert q.jattr_jdesc(outer_j) == "Lp/Outer;"
+        assert q.jt.desc_memo.get_view(outer_j) is .Some(_)
+        q.jt.desc_memo.insert(outer_j, "Lpoison/X;")
+        assert q.jattr_jdesc(outer_j) == "Lpoison/X;"
+
+        // `q.tired` and `q.jt.tired` bypass lookup and block insert.
+        q.tired = true
+        assert q.jattr_jdesc(outer_j) == "Lp/Outer;"
+        assert q.jattr_jdesc(box_j) == "Lp/Box;"
+        assert q.jt.desc_memo.get_view(box_j) is .None
+        q.tired = false
+
+        q.jt.tired = true
+        assert q.jattr_jdesc(outer_j) == "Lp/Outer;"
+        assert q.jattr_jdesc(ia_j) == "Lp/Ia;"
+        assert q.jt.desc_memo.get_view(ia_j) is .None
+        q.jt.tired = false
+
+        // `q.doubt` and exhausted `q.fuel` block insert.
+        q.doubt = true
+        assert q.jattr_jdesc(box_j) == "Lp/Box;"
+        assert q.jt.desc_memo.get_view(box_j) is .None
+        q.doubt = false
+
+        let saved_fuel = q.fuel
+        q.fuel = 0
+        assert q.jattr_jdesc(box_j) == "Lp/Box;"
+        assert q.jt.desc_memo.get_view(box_j) is .None
+        q.fuel = saved_fuel
+
+        // `JPool.trim(0)` clears `desc_memo`.
+        q.jt.trim(0)
+        assert q.jt.desc_memo.len() == 0
+    }
+}
+
+test "java/class_table_parity_and_offer_jdk" {
+    let (t, m): (ClassTable, Map<u64, u64>) = (ClassTable {}, Map.new())
+    // Edge case: key 0 and value 0.
+    t.insert(0, 0)
+    m.insert(0, 0)
+    assert t.contains(0) && t.lookup(0) == .Some(0)
+
+    let r: u64 = 88172645463325252
+    for i in 0..4000u64 {
+        r = r ^ ((r & 0x7ffffffffff) << 13)
+        r = r ^ (r >> 7)
+        r = r ^ ((r & 0x7fffffffffff) << 17)
+        let k = if r & 1 == 0 { (r >> 20) % 256 } else { ((r >> 20) % 256) << 32 }
+        if r % 5 < 2 {
+            assert t.remove(k) == m.contains(k)
+            let _ = m.remove(k)
+        } else {
+            t.insert(k, i)
+            m.insert(k, i)
+        }
+        assert t.lookup(k) == m.lookup(k)
+    }
+    assert t.len() == m.len()
+    for k in m.keys_view() { assert t.lookup(k) == m.lookup(k) }
+    let copy = t.clone()
+    t.clear()
+    assert t.len() == 0 && t.lookup(0) is .None && !t.remove(1) && t.keys().len() == 0
+    assert copy.keys().len() == m.len()
+
+    // `World.offer_jdk` / `Offer`: exported package hides classpath, shut package lets classpath win,
+    // and release 8 (neither open nor shut) prefers JDK class-by-class.
+    let w = World.new()
+    let k_open = binary_key("java/lang/Extra")
+    let k_open_jdk = binary_key("java/lang/Object")
+    let k_shut = binary_key("sun/x/Mine")
+    let k_shut_jdk = binary_key("sun/x/Hid")
+    let k_cp = binary_key("app/Only")
+    w.jar_classes.insert(k_open, 1)
+    w.jar_classes.insert(k_shut, 2)
+    w.jar_classes.insert(k_shut_jdk, 3)
+    w.jar_classes.insert(k_cp, 4)
+
+    let l = JdkLayer { home: "/jdk", release: 17, jdk: 17 }
+    l.tops = ClassTable.with_room(2)
+    l.tops.insert(k_open_jdk, JDK_JAR << 32 | 0)
+    l.tops.insert(k_shut_jdk, JDK_JAR << 32 | 1)
+    l.open.insert(hash(b"java.lang"))
+    l.shut.insert(hash(b"sun.x"))
+    w.offer_jdk(l)
+    assert !w.jar_classes.contains(k_open)
+    assert w.jar_classes.lookup(k_open_jdk) == .Some(JDK_JAR << 32 | 0)
+    assert w.jar_classes.lookup(k_shut) == .Some(2)
+    assert w.jar_classes.lookup(k_shut_jdk) == .Some(3)
+    assert w.jar_classes.lookup(k_cp) == .Some(4)
+    let w8 = World.new()
+    let k_r8_both = binary_key("java/xml/Shared")
+    let k_r8_cp = binary_key("java/xml/Extra")
+    w8.jar_classes.insert(k_r8_both, 9)
+    w8.jar_classes.insert(k_r8_cp, 10)
+    let l8 = JdkLayer { home: "/jdk", release: 8, jdk: 8 }
+    l8.tops = ClassTable.with_room(1)
+    l8.tops.insert(k_r8_both, JDK_JAR << 32 | 2)
+    w8.offer_jdk(l8)
+    assert w8.jar_classes.lookup(k_r8_both) == .Some(JDK_JAR << 32 | 2)
+    assert w8.jar_classes.lookup(k_r8_cp) == .Some(10)
+}
