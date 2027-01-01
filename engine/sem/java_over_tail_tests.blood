@@ -1,0 +1,346 @@
+namespace langserve
+
+// Pure/cached unit tests for remaining java_over.blood and java_solve.blood tail fixes:
+// - Q.java_merge_j secondary loops handling T[] overriding T... (JLS 8.4.8.1)
+// - Q.java_mref_cand_fits rejecting narrowing primitive return conversions (JLS 15.13.2, 15.29)
+// - Q.ja_gives resolving unqualified getClass() inside instance methods (JLS 4.3.2, B11)
+// - Q.ja_place ignoring unrelated wildcard class type arguments (JLS 4.5.2, B8)
+// - Q.ja_resolve_whole computing LUB for distinct lower bounds (JLS 18.4, B3)
+// - Q.ja_from_target distinguishing boolean from numeric unboxing
+
+priv const JOT_LANG: str = r#"package java.lang;
+public class Object { public Object() {} public String toString() { return ""; } public int hashCode() { return 0; } }
+public final class String implements java.io.Serializable, Comparable<String>, CharSequence { public int length() { return 0; } }
+public interface CharSequence { int length(); }
+public interface Comparable<T> { int compareTo(T o); }
+public interface Cloneable { }
+public abstract class Number implements java.io.Serializable { }
+public final class Integer extends Number implements Comparable<Integer> { }
+public final class Double extends Number implements Comparable<Double> { }
+public final class Boolean { }
+public class Throwable { }
+public class Exception extends Throwable { }
+public class RuntimeException extends Exception { }
+public class Class<T> { }
+"#
+
+priv const JOT_IO: str = "package java.io; public interface Serializable { }"
+
+priv const JOT_UTIL: str = r#"package java.util;
+public interface Collection<E> { }
+public interface List<E> extends Collection<E> { }
+public abstract class AbstractList<E> implements List<E> { }
+public class ArrayList<E> extends AbstractList<E> { }
+public class LinkedList<E> extends AbstractList<E> { }
+public interface Map<K, V> { V put(K k, V v); }
+"#
+
+priv fn jot_put(mut w: World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let parsed = parse_java_only(bytes.view_of(), false)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn jot_world(code: str) -> World {
+    let w = World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w.proj.jdk_ver = 25
+    jot_put(mut w, "/jdk/src/java/lang/Lang.java", JOT_LANG)
+    jot_put(mut w, "/jdk/src/java/io/Io.java", JOT_IO)
+    jot_put(mut w, "/jdk/src/java/util/Util.java", JOT_UTIL)
+    jot_put(mut w, "/w/T.java", code)
+    w
+}
+
+priv fn jot_ws(files: [(str, str)]) -> Workspace {
+    let ws = Workspace.new()
+    ws.w.closed = true
+    ws.w.proj.java_home = "/none"
+    let _ = ws.put("java/lang/Object.java", "package java.lang; public class Object {}")
+    let _ = ws.put("java/lang/String.java", "package java.lang; public final class String {}")
+    let _ = ws.put("java/lang/Integer.java", "package java.lang; public final class Integer {}")
+    for f in files {
+        let _ = ws.put(f.0, f.1)
+    }
+    ws
+}
+
+priv fn jot_hit(files: [(str, str)]) -> (Workspace, Hit) { provide { Never } {
+    let ws = Workspace.new()
+    ws.w.closed = true
+    ws.w.proj.java_home = "/none"
+    let _ = ws.put("java/lang/Object.java", "package java.lang; public class Object {}")
+    let _ = ws.put("java/lang/String.java", "package java.lang; public final class String {}")
+    let _ = ws.put("java/lang/Integer.java", "package java.lang; public final class Integer {}")
+    let path = ""
+    let pos: u32 = 0
+    for f in files {
+        if f.1.contains("¦") {
+            path = f.0.clone()
+            pos = (std.text.find_from(f.1, "¦", 0) ?? 0).to_u32()
+        }
+        let _ = ws.put(f.0, f.1.replace("¦", ""))
+    }
+    let h = ws.ask({ q =>
+        let f = q.w.x.find(path) ?? return Hit.none()
+        if q.doc(f) is .Some(d) { q.at(d, d.tok_at(pos)) } else { Hit.none() }
+    })
+    (ws, h)
+} }
+
+priv fn jot_lookup(files: [(str, str)], target_path: str, cls_name: str, method_name: str, want: u32) -> (Workspace, Hit) { provide { Never } {
+    let ws = jot_ws(files)
+    let hit = ws.ask({ q =>
+        if q.w.x.find(target_path) is .Some(f) {
+            let cls = q.java_class(cls_name, f)
+            if cls.file != NONE {
+                q.java_method(Ty { k: TY_INST, r: cls }, hash_str(method_name), want, JArgs { on: false })
+            } else {
+                Hit.none()
+            }
+        } else {
+            Hit.none()
+        }
+    })
+    (ws, hit)
+} }
+
+priv fn jot_owner(ws: Workspace, r: Ref) -> str {
+    if r.file == NONE || r.sym == NONE { return "" }
+    let p = ws.w.x.sym(r).parent
+    if p == NONE { return "" }
+    ws.w.x.name(Ref { file: r.file, sym: p })
+}
+
+priv fn jot_owners(ws: Workspace, h: Hit) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(jot_owner(ws, h.r))
+    for m in h.more {
+        out.push(jot_owner(ws, m))
+    }
+    out
+}
+
+priv fn jot_params(ws: Workspace, r: Ref) -> str {
+    if r.file == NONE || r.sym == NONE { return "" }
+    let y = ws.w.x.sym(r)
+    ws.w.x.str_of(r.file, y.params)
+}
+
+priv fn jot_find(cx: Cx, a: JAttr, kind: u8, text: str) -> u32 {
+    let i = a.c.tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        let n = a.c.tree.nodes[i]
+        if n.k == kind && n.b > n.a && std.text.from_utf8_lossy(cx.src[cx.toks[n.a.to_u64()].at.to_u64()..cx.toks[n.b.to_u64() - 1].end.to_u64()]) == text {
+            return i.to_u32()
+        }
+    }
+    NONE
+}
+
+priv fn jot_desc(mut q: Q, t: Ty) -> str needs { Stop } {
+    q.jattr_desc(t) ?? "?"
+}
+
+test "java_over_tail: java_merge_j merges T[] overriding T... in secondary loops" {
+    // Secondary replace loop (unrelated A1 first, A3 extends A2 overrides A2.f(String...) with f(String[])).
+    let (ws1, h1) = jot_lookup([
+        ("A1.java", "public interface A1 { void f(String... s); }\n"),
+        ("A2.java", "public interface A2 { void f(String... s); }\n"),
+        ("A3.java", "public interface A3 extends A2 { void f(String[] s); }\n"),
+        ("Sub.java", "public interface Sub extends A1, A2, A3 {}\n"),
+    ], "Sub.java", "Sub", "f", 1)
+    assert h1.def == DEF_SYM
+    let owners1 = jot_owners(ws1, h1)
+    assert owners1.len() == 2
+    assert owners1.contains("A1")
+    assert owners1.contains("A3")
+    assert !owners1.contains("A2")
+
+    // Secondary removal loop (A3 extends both A1 and A2, overrides both varargs methods with String[]).
+    let (ws2, h2) = jot_lookup([
+        ("A1.java", "public interface A1 { void f(String... s); }\n"),
+        ("A2.java", "public interface A2 { void f(String... s); }\n"),
+        ("A3.java", "public interface A3 extends A1, A2 { void f(String[] s); }\n"),
+        ("Sub.java", "public interface Sub extends A1, A2, A3 {}\n"),
+    ], "Sub.java", "Sub", "f", 1)
+    assert h2.def == DEF_SYM
+    let owners2 = jot_owners(ws2, h2)
+    assert owners2.len() == 1
+    assert owners2.contains("A3")
+}
+
+test "java_over_tail: method references reject narrowing primitive return conversions" { provide { Never } {
+    let (ws_byte, h_byte) = jot_hit([
+        ("ByteSupplier.java", "interface ByteSupplier { byte getAsByte(); }"),
+        ("IntSupplier.java", "interface IntSupplier { int getAsInt(); }"),
+        ("C.java", "class C { static int getInt() { return 42; } static int f(ByteSupplier b) { return 1; } static int f(IntSupplier i) { return 2; } void test() { ¦f(C::getInt); } }"),
+    ])
+    assert !h_byte.ambig && !h_byte.weak
+    assert jot_params(ws_byte, h_byte.r).contains("IntSupplier")
+
+    let (ws_short, h_short) = jot_hit([
+        ("ShortSupplier.java", "interface ShortSupplier { short getAsShort(); }"),
+        ("IntSupplier.java", "interface IntSupplier { int getAsInt(); }"),
+        ("C.java", "class C { static int getInt() { return 42; } static int f(ShortSupplier s) { return 1; } static int f(IntSupplier i) { return 2; } void test() { ¦f(C::getInt); } }"),
+    ])
+    assert !h_short.ambig && !h_short.weak
+    assert jot_params(ws_short, h_short.r).contains("IntSupplier")
+
+    let (ws_char, h_char) = jot_hit([
+        ("CharSupplier.java", "interface CharSupplier { char getAsChar(); }"),
+        ("IntSupplier.java", "interface IntSupplier { int getAsInt(); }"),
+        ("C.java", "class C { static int getInt() { return 42; } static int f(CharSupplier c) { return 1; } static int f(IntSupplier i) { return 2; } void test() { ¦f(C::getInt); } }"),
+    ])
+    assert !h_char.ambig && !h_char.weak
+    assert jot_params(ws_char, h_char.r).contains("IntSupplier")
+
+    // Neither ByteSupplier nor CharSupplier matches non-constant method reference returning int.
+    let (_, h_none) = jot_hit([
+        ("ByteSupplier.java", "interface ByteSupplier { byte getAsByte(); }"),
+        ("CharSupplier.java", "interface CharSupplier { char getAsChar(); }"),
+        ("C.java", "class C { static int getInt() { return 42; } static int f(ByteSupplier b) { return 1; } static int f(CharSupplier c) { return 2; } void test() { ¦f(C::getInt); } }"),
+    ])
+    assert h_none.weak && !h_none.ambig
+} }
+
+test "java_over_tail: ja_gives resolves unqualified getClass() inside instance method" {
+    let code = r#"class Sub {
+    void f() {
+        var c = getClass();
+    }
+}
+class Box<T> {
+    void g() {
+        var c = getClass();
+    }
+}
+class Stat {
+    static void h() {
+        var c = getClass();
+    }
+}
+"#
+    provide { Never } {
+        let w = jot_world(code)
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+        // Collect all `getClass()` call nodes in source order (Sub.f, Box.g, Stat.h).
+        let calls: Vec<u32> = []
+        for i in 0..a.c.tree.nodes.len() {
+            let n = a.c.tree.nodes[i]
+            if n.k == J_CALL && n.b > n.a && std.text.from_utf8_lossy(cx.src[cx.toks[n.a.to_u64()].at.to_u64()..cx.toks[n.b.to_u64() - 1].end.to_u64()]) == "getClass()" {
+                calls.push(i.to_u32())
+            }
+        }
+        assert calls.len() == 3
+        let t_sub = q.ja_gives_ty(cx, mut a, calls[0])
+        assert t_sub.known() && jot_desc(mut q, t_sub) == "Ljava/lang/Class;"
+        assert t_sub.args.len() == 1 && t_sub.args[0].w == W_EXTENDS && jot_desc(mut q, java_plain(t_sub.args[0])) == "LSub;"
+        let t_box = q.ja_gives_ty(cx, mut a, calls[1])
+        assert t_box.known() && jot_desc(mut q, t_box) == "Ljava/lang/Class;"
+        assert t_box.args.len() == 1 && t_box.args[0].w == W_EXTENDS && jot_desc(mut q, java_plain(t_box.args[0])) == "LBox;"
+        assert t_box.args[0].args.len() == 0
+        let t_stat = q.ja_gives_ty(cx, mut a, calls[2])
+        assert !t_stat.known()
+    }
+}
+
+test "java_over_tail: ja_place ignores unrelated wildcard class type args" {
+    let code = r#"import java.util.*;
+class T {
+    static <X> X id1() { return null; }
+    static <X> X id2() { return null; }
+    void f(Map<String, ? extends Number> m) {
+        m.put(id1(), id2());
+    }
+}
+"#
+    provide { Never } {
+        let w = jot_world(code)
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+        let c1 = jot_find(cx, a, J_CALL, "id1()")
+        let c2 = jot_find(cx, a, J_CALL, "id2()")
+        assert c1 != NONE && c2 != NONE
+        let (ctx1, want1) = q.ja_place(cx, mut a, c1)
+        assert ctx1 && want1.known() && jot_desc(mut q, want1) == "Ljava/lang/String;"
+        let (ctx2, want2) = q.ja_place(cx, mut a, c2)
+        assert ctx2 && !want2.known()
+    }
+}
+
+test "java_over_tail: ja_resolve_whole computes LUB for distinct lower bounds" {
+    let code = r#"import java.util.*;
+class Base {}
+class Sub extends Base {}
+class T {
+    static <A> List<A> pair(A a, A b) { return null; }
+    void f(Sub s, Base b, ArrayList<String> al, LinkedList<String> ll, List raw, List<String> ls) {
+        var r1 = pair(s, b);
+        var r2 = pair(al, ll);
+        var r3 = pair(ls, raw);
+    }
+}
+"#
+    provide { Never } {
+        let w = jot_world(code)
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+        let c1 = jot_find(cx, a, J_CALL, "pair(s, b)")
+        let c2 = jot_find(cx, a, J_CALL, "pair(al, ll)")
+        let c3 = jot_find(cx, a, J_CALL, "pair(ls, raw)")
+        assert c1 != NONE && c2 != NONE && c3 != NONE
+        let t1 = q.ja_gives_ty(cx, mut a, c1)
+        assert t1.known() && jot_desc(mut q, t1) == "Ljava/util/List;" && t1.args.len() == 1
+        assert jot_desc(mut q, t1.args[0]) == "LBase;"
+        let t2 = q.ja_gives_ty(cx, mut a, c2)
+        assert t2.known() && jot_desc(mut q, t2) == "Ljava/util/List;" && t2.args.len() == 1
+        assert jot_desc(mut q, t2.args[0]) == "Ljava/util/AbstractList;"
+        assert t2.args[0].args.len() == 1 && jot_desc(mut q, t2.args[0].args[0]) == "Ljava/lang/String;"
+        let t3 = q.ja_gives_ty(cx, mut a, c3)
+        assert t3.known() && jot_desc(mut q, t3) == "Ljava/util/List;" && t3.args.len() == 1
+        assert jot_desc(mut q, t3.args[0]) == "Ljava/util/List;" && t3.args[0].args.len() == 0
+    }
+}
+
+test "java_over_tail: ja_from_target distinguishes boolean from numeric unboxing" {
+    let code = r#"class T {
+    static <A> A id(A a) { return a; }
+    void f() {
+        boolean b = id(1);
+        int i = id(true);
+    }
+}
+"#
+    provide { Never } {
+        let w = jot_world(code)
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/T.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+        let c1 = jot_find(cx, a, J_CALL, "id(1)")
+        let c2 = jot_find(cx, a, J_CALL, "id(true)")
+        assert c1 != NONE && c2 != NONE
+        // With bs.low=[Integer] and target boolean, ja_from_target adds Boolean instead of keeping Integer.
+        let t1 = q.ja_gives_ty(cx, mut a, c1)
+        assert t1.known() && jot_desc(mut q, t1) == "Ljava/lang/Boolean;"
+        // With bs.low=[Boolean] and target int, ja_from_target adds Integer instead of keeping Boolean.
+        let t2 = q.ja_gives_ty(cx, mut a, c2)
+        assert t2.known() && jot_desc(mut q, t2) == "Ljava/lang/Integer;"
+    }
+}
