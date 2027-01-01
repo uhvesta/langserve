@@ -171,10 +171,9 @@ priv fn JCheck.val_set_tp(mut c: JCheck, move tp: Vec<Ref>) {
     }
 }
 
-/// Returns `true` when `t` is either unresolved (no `lombok.jar` on classpath) or resolves to
-/// top-level `lombok.val`. Any other type in scope means `val` is shadowed.
-priv fn Q.is_lombok_val_ty(q: Q, t: Ty) -> bool {
-    if !t.known() { return true }
+/// Returns `true` when `t` resolves directly to top-level `lombok.val`.
+/// Unlike `is_lombok_val_ty`, returns `false` for unknown `Ty {}`.
+priv fn Q.is_lombok_val_sym(q: Q, t: Ty) -> bool {
     if t.k != TY_INST && t.k != TY_TYPE { return false }
     if t.r.file == NONE || t.r.sym == NONE { return false }
     let rf = t.r.file.to_u64()
@@ -186,6 +185,23 @@ priv fn Q.is_lombok_val_ty(q: Q, t: Ty) -> bool {
     let pkg = q.w.x.str_of(t.r.file, f.pkg)
     let nm = q.w.x.name(t.r)
     pkg == "lombok" && nm == "val"
+}
+
+/// Returns `true` when `t` is either unresolved (no `lombok.jar` on classpath) or resolves to
+/// top-level `lombok.val`. Any other type in scope means `val` is shadowed.
+fn Q.is_lombok_val_ty(q: Q, t: Ty) -> bool {
+    if !t.known() { return true }
+    q.is_lombok_val_sym(t)
+}
+
+/// Returns `true` when `t` or any nested type argument / array element is top-level `lombok.val`.
+fn Q.has_lombok_val_ty(q: Q, t: Ty, depth: u32) -> bool {
+    if depth > 16 || !t.known() { return false }
+    if q.is_lombok_val_sym(t.clone()) { return true }
+    for i in 0..t.args.len() {
+        if q.has_lombok_val_ty(t.args[i].clone(), depth + 1) { return true }
+    }
+    false
 }
 
 /// Checks whether `val` at token range `[a, b)` is shadowed by a non-`lombok.val` type in scope,
@@ -202,6 +218,22 @@ priv fn Q.val_check_shadowed(mut q: Q, cx: Cx, a: u64, b: u64) -> Result<(), str
     .Ok(())
 }
 
+/// Poisons all declarators of a refused `val` declaration with unknown `Ty {}` in `q.val_tys`
+/// when `val` (stripping any trailing `[`) is not shadowed by a non-`lombok.val` type in scope.
+priv fn Q.val_poison_decls(mut q: Q, cx: Cx, c: JCheck, n: JNode, ti: u64, tb: u64) needs { Stop } {
+    let end = ti
+    while end < tb && !is_punct(cx.toks[end], LB) { end += 1 }
+    if end <= ti { return }
+    if q.val_check_shadowed(cx, ti, end) is .Ok(_) {
+        for di in 1..n.n.to_u64() {
+            let vd = c.tree.node(c.tree.kid(n, di))
+            if vd.t.to_u64() < cx.toks.len {
+                q.val_tys.insert(cx.toks[vd.t.to_u64()].at, Ty {})
+            }
+        }
+    }
+}
+
 /// Builds the in-scope enclosing class type-parameter owner chain for `class_sym`,
 /// ordered outermost to innermost. Stops at static/interface/enum/record boundaries.
 priv fn Q.val_scope_chain(q: Q, file: u32, class_sym: u32, is_static: bool) -> Vec<Ref> {
@@ -215,7 +247,9 @@ priv fn Q.val_scope_chain(q: Q, file: u32, class_sym: u32, is_static: bool) -> V
             let cy = q.w.x.sym(cr)
             rev.push(cr)
             if cy.kind != K_CLASS || (cy.flags & (S_STATIC | S_RECORD)) != 0 { break }
-            if cy.parent == cur { break }
+            if cy.parent == NONE || cy.parent == cur || cy.parent.to_u64() >= syms_len { break }
+            // Member types declared in interfaces are implicitly `public static` (JLS 9.5).
+            if q.w.x.sym(Ref { file, sym: cy.parent }).kind == K_INTERFACE { break }
             cur = cy.parent
             guard += 1
         }
@@ -257,14 +291,17 @@ fn Q.jc_val_local(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, tn: JNode, site_idx
         return
     }
     if in_try_res && site.kind != VAL_TRY_RES {
+        q.val_poison_decls(cx, c, n, ti, tb)
         c.val_record(site_idx, val_make_err(site, "val site kind mismatch"))
         return
     }
     if !in_try_res && site.kind == VAL_TRY_RES {
+        q.val_poison_decls(cx, c, n, ti, tb)
         c.val_record(site_idx, val_make_err(site, "val site kind mismatch"))
         return
     }
     if has_type_brackets {
+        q.val_poison_decls(cx, c, n, ti, tb)
         c.val_record(site_idx, val_make_err(site, "array brackets on variable"))
         return
     }
@@ -280,7 +317,11 @@ fn Q.jc_val_local(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, tn: JNode, site_idx
     let v = c.tree.node(c.tree.kid(n, 1))
     match val_check_decl(site.kind, decls, v.n, v.x) {
         .Ok(_) => {}
-        .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
+        .Err(why) => {
+            q.val_poison_decls(cx, c, n, ti, tb)
+            c.val_record(site_idx, val_make_err(site, why))
+            return
+        }
     }
     if v.t.to_u64() >= cx.toks.len {
         c.val_record(site_idx, val_make_err(site, "invalid declarator"))
@@ -296,6 +337,10 @@ fn Q.jc_val_local(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, tn: JNode, site_idx
         .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
     }
 
+    // Bind `Ty {}` before checking the initializer so self-references (`val x = x;`) and any
+    // refused site never fall through to `local_ty_at` and leak `lombok.val`.
+    q.val_tys.insert(v_at, Ty {})
+
     q.jc_fresh()
     q.jc_declare(cx, mut c, v.t)
     let k = c.tree.kid(v, 0)
@@ -308,7 +353,7 @@ fn Q.jc_val_local(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, tn: JNode, site_idx
         .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
     }
     let raw_ty = if is_null_lit { Ty.builtin("null") } else { q.jc_ty(cx, c, k) }
-    match val_check_site_state(missed0.to_u32(), q.missed.to_u32(), q.doubt, q.tired) {
+    match val_check_site_state(missed0, q.missed, q.doubt, q.tired || q.jt.tired || q.fuel == 0) {
         .Ok(_) => {}
         .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
     }
@@ -324,7 +369,7 @@ fn Q.jc_val_local(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, tn: JNode, site_idx
         }
     }
     let tp = c.val_copy_tp()
-    match q.java_resolve_val_type(eff_ty.clone(), doc_file, tp.view_of()) {
+    match q.java_resolve_val_type(eff_ty.clone(), doc_file, tp.view_of(), c.class) {
         .Ok(fqn) => {
             let bind_ty = if is_null_lit { q.java_lang("Object") } else { eff_ty }
             if bind_ty.known() { q.val_tys.insert(v_at, bind_ty) }
@@ -356,6 +401,13 @@ fn Q.jc_val_foreach(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, p: JNode, ptn: JN
         return
     }
     if has_type_brackets || p.x > 0 {
+        if p.t.to_u64() < cx.toks.len {
+            let end = ti
+            while end < tb && !is_punct(cx.toks[end], LB) { end += 1 }
+            if end > ti && q.val_check_shadowed(cx, ti, end) is .Ok(_) {
+                q.val_tys.insert(cx.toks[p.t.to_u64()].at, Ty {})
+            }
+        }
         c.val_record(site_idx, val_make_err(site, "array brackets on variable"))
         q.jc_x(cx, mut c, k)
         return
@@ -381,10 +433,14 @@ fn Q.jc_val_foreach(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, p: JNode, ptn: JN
         .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); q.jc_x(cx, mut c, k); return }
     }
 
+    // Bind `Ty {}` before checking the iterable/body so self-references and refused sites
+    // never fall through to `local_ty_at` and leak `lombok.val`.
+    q.val_tys.insert(p_at, Ty {})
+
     let missed0 = q.missed
     q.jc_x(cx, mut c, k)
     let t = q.jc_ty(cx, c, k)
-    match val_check_site_state(missed0.to_u32(), q.missed.to_u32(), q.doubt, q.tired) {
+    match val_check_site_state(missed0, q.missed, q.doubt, q.tired || q.jt.tired || q.fuel == 0) {
         .Ok(_) => {}
         .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
     }
@@ -393,9 +449,20 @@ fn Q.jc_val_foreach(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, p: JNode, ptn: JN
         .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
     }
     let is_arr = t.is_b("array")
-    if !is_arr && (t.k == TY_BUILTIN || q.jc_opened(cx, t.clone(), "Iterable") == MISFIT) {
-        c.val_record(site_idx, val_make_err(site, "non-iterable"))
-        return
+    if !is_arr {
+        if t.k == TY_BUILTIN {
+            c.val_record(site_idx, val_make_err(site, "non-iterable"))
+            return
+        }
+        let it_fit = q.jc_opened(cx, t.clone(), "Iterable")
+        if it_fit == MISFIT {
+            c.val_record(site_idx, val_make_err(site, "non-iterable"))
+            return
+        }
+        if it_fit != FITS {
+            c.val_record(site_idx, val_make_err(site, "unresolved iterable"))
+            return
+        }
     }
     let e = Ty {}
     if is_arr {
@@ -414,7 +481,7 @@ fn Q.jc_val_foreach(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, p: JNode, ptn: JN
                             c.val_record(site_idx, val_make_err(site, "mixed wildcard capture"))
                             return
                         }
-                        if a0.w == W_LOWER && (a0.k == TY_INST || a0.k == TY_TYPE) && a0.ptr != 0 {
+                        if a0.w == W_LOWER {
                             c.val_record(site_idx, val_make_err(site, "captured wildcard"))
                             return
                         }
@@ -425,13 +492,13 @@ fn Q.jc_val_foreach(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, p: JNode, ptn: JN
         }
         e = if got.known() { got } else { q.java_value(q.element(cx, t)) }
     }
-    match val_check_site_state(missed0.to_u32(), q.missed.to_u32(), q.doubt, q.tired) {
+    match val_check_site_state(missed0, q.missed, q.doubt, q.tired || q.jt.tired || q.fuel == 0) {
         .Ok(_) => {}
         .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
     }
     let eff_ty = val_effective_ty(e, false)
     let tp = c.val_copy_tp()
-    match q.java_resolve_val_type(eff_ty.clone(), doc_file, tp.view_of()) {
+    match q.java_resolve_val_type(eff_ty.clone(), doc_file, tp.view_of(), c.class) {
         .Ok(fqn) => {
             if eff_ty.known() { q.val_tys.insert(p_at, eff_ty) }
             c.val_record(site_idx, val_make_ok(site, fqn))
@@ -487,6 +554,12 @@ pub fn Q.java_val_types(mut q: Q, d: Doc, sites: [ValSite]) -> Vec<ValTypeResult
     let saved_lt_file = q.jt.local_ty_file
     let saved_lt_slot = std.mem.replace<Vec<u32>>(mut q.jt.local_ty_slot, [])
     let saved_lt_vals = std.mem.replace<Vec<(Ty, bool, u32, u64)>>(mut q.jt.local_ty_vals, [])
+    let saved_jb_idx = std.mem.replace<Vec<u32>>(mut q.jt.jbinds_idx, [])
+    let saved_jb_keys = std.mem.replace<Vec<u32>>(mut q.jt.jbinds_keys, [])
+    let saved_jb_vals = std.mem.replace<Vec<(Ty, Vec<Ty>, u32, u32)>>(mut q.jt.jbinds_vals, [])
+    let saved_jt_tired = q.jt.tired
+    let saved_batch_missed = q.batch_missed
+    let saved_asked = std.mem.replace<Set<Want>>(mut q.asked, Set.new())
     let saved_at_file = q.at_file
     let saved_at_sym = q.at_sym
     let saved_missed = q.missed
@@ -543,6 +616,12 @@ pub fn Q.java_val_types(mut q: Q, d: Doc, sites: [ValSite]) -> Vec<ValTypeResult
     q.jt.local_ty_file = saved_lt_file
     q.jt.local_ty_slot = saved_lt_slot
     q.jt.local_ty_vals = saved_lt_vals
+    q.jt.jbinds_idx = saved_jb_idx
+    q.jt.jbinds_keys = saved_jb_keys
+    q.jt.jbinds_vals = saved_jb_vals
+    q.jt.tired = saved_jt_tired
+    q.batch_missed = saved_batch_missed
+    q.asked = saved_asked
     q.at_file = saved_at_file
     q.at_sym = saved_at_sym
     q.missed = saved_missed
