@@ -608,13 +608,21 @@ pub fn Q.java_is_synth_record_acc(q: Q, r: Ref) -> bool {
     prev.kind == K_FIELD && prev.parent == y.parent && prev.at == y.at && prev.h == y.h
 }
 
+/// Whether two methods can have the same erased arity for overriding, including `T[]` vs `T...` (JLS §8.4.8.1).
+@inline priv fn java_same_arity_for_override(a_min: u8, a_max: u8, b_min: u8, b_max: u8) -> bool {
+    if a_max == b_max { return true }
+    if a_max == 255 && b_max != 255 { return a_min.to_u32() + 1 == b_max.to_u32() }
+    if b_max == 255 && a_max != 255 { return b_min.to_u32() + 1 == a_max.to_u32() }
+    false
+}
+
 /// Adds `c` unless one of `out` overrides it, or in place of one it stands for.
 priv fn Q.java_merge(mut q: Q, mut out: Vec<JCand>, move c: JCand) needs { Stop } {
     let y = q.w.x.sym(c.r)
     let me = Ref { file: c.r.file, sym: y.parent }
     for i in 0..out.len() {
         let z = q.w.x.sym(out[i].r)
-        if z.pmax != y.pmax { continue }
+        if !java_same_arity_for_override(z.pmin, z.pmax, y.pmin, y.pmax) { continue }
         let it = Ref { file: out[i].r.file, sym: z.parent }
         if it == me {
             if z.pmax == 0 && q.w.x.sym(me).flags & S_RECORD != 0 {
@@ -1212,7 +1220,8 @@ pub fn Q.java_takes(mut q: Q, p: Ty, a: JArg, c: JCand, strict: bool) -> u8 need
             let g = java_subst(r, own, m.args)
             let ret = q.java_loose(g, c)
             if ret.known() && !ret.is_b("void") {
-                let narrow_ok = java_rank_of(a.gives) >= 1 && java_rank_of(a.gives) <= 3 && java_rank_of(q.java_unboxed(ret)) <= 2
+                let rr = java_rank_of(q.java_unboxed(ret))
+                let narrow_ok = java_rank_of(a.gives) >= 1 && java_rank_of(a.gives) <= 3 && rr >= 1 && rr <= 2
                 if !narrow_ok && q.java_goes(java_plain(ret), a.gives) == MISFIT { return MISFIT }
             }
         }
@@ -1350,37 +1359,66 @@ fn java_has_lower(t: Ty) -> bool {
     false
 }
 
+/// Whether unrelated functional interface `s` is at least as specific as `t` for a lambda or method reference (JLS §15.12.2.5).
+priv fn Q.java_sam_nearer(mut q: Q, s: Ty, t: Ty, shape: u8, explicit: bool, gives_known: bool, gives_prim: bool, d: JCand) -> bool needs { Stop } {
+    if (shape == ARG_LAMBDA && !explicit) || (shape == ARG_METHOD && !gives_known) { return false }
+    if q.java_is_sub(t.r, s.r) { return false }
+    let x = q.java_sam(s) ?? return false
+    let y = q.java_sam(t) ?? return false
+    let x_own = Ref { file: x.r.file, sym: q.w.x.sym(x.r).parent }
+    let y_own = Ref { file: y.r.file, sym: q.w.x.sym(y.r).parent }
+    let xp = q.java_params_of(x.r)
+    let yp = q.java_params_of(y.r)
+    if xp.len() != yp.len() { return false }
+    for pi in 0..xp.len() {
+        let ux = java_subst(xp[pi], x_own, x.args)
+        let vy = java_subst(yp[pi], y_own, y.args)
+        if q.java_same(ux, vy) != FITS { return false }
+    }
+    let u = java_subst(q.java_sig(x.r), x_own, x.args)
+    let v = java_subst(q.java_sig(y.r), y_own, y.args)
+    if v.is_b("void") { return true }
+    if u.is_b("void") || !u.known() || !v.known() { return false }
+    let ur = java_rank_of(u)
+    let vr = java_rank_of(v)
+    if (ur < 99) != (vr < 99) {
+        // The one that needs no boxing of what the body yields.
+        if !gives_known { return false }
+        return gives_prim == (ur < 99)
+    }
+    let prev_nu = q.no_unchecked
+    q.no_unchecked = true
+    let ok = if v.k == TY_VAR && q.java_free(v, d) {
+        q.java_takes_var(v, java_plain(u)) == FITS
+    } else {
+        q.java_goes(java_plain(v), java_plain(u)) == FITS
+    }
+    q.no_unchecked = prev_nu
+    ok
+}
+
 /// Whether the first method is at least as specific as the second for these arguments.
 priv fn Q.java_nearer(mut q: Q, c: JCand, p_all: [Ty], p_off: u64, p_len: u64, d: JCand, d_off: u64, d_len: u64, a: JArgs, spread: bool) -> bool needs { Stop } {
     let n = a.v.len()
-    let m = if spread && p_len > n { p_len } else { n }
+    let m = n
+    if spread {
+        if p_len > m { m = p_len }
+        if d_len > m { m = d_len }
+    }
     for k in 0..m {
         let s = nth_param_flat(p_all, p_off, p_len, k, spread)
         let t = nth_param_flat(p_all, d_off, d_len, k, spread)
         if !s.known() || !t.known() { return false }
-        if s.k == t.k && s.r == t.r && s.name == t.name && !s.is_b("array") { continue }
+        if s.k == t.k && s.r == t.r && s.name == t.name && !s.is_b("array") && s.args.len() == 0 && t.args.len() == 0 && s.w == t.w { continue }
         if k < n && a.v[k].shape != ARG_VALUE && s.k == TY_INST && t.k == TY_INST && !q.java_is_sub(s.r, t.r) {
-            if a.v[k].shape == ARG_LAMBDA && !a.v[k].explicit { return false }
-            if q.java_is_sub(t.r, s.r) { return false }
-            let x = q.java_sam(s) ?? return false
-            let y = q.java_sam(t) ?? return false
-            let u = q.java_sig(x.r)
-            let v = q.java_sig(y.r)
-            if v.is_b("void") { continue }
-            if u.is_b("void") || !u.known() || !v.known() { return false }
-            let ur = java_rank_of(u)
-            let vr = java_rank_of(v)
-            if (ur < 99) != (vr < 99) {
-                // The one that needs no boxing of what the body yields.
-                if !a.v[k].gives.known() { return false }
-                if (java_rank_of(a.v[k].gives) < 99) != (ur < 99) { return false }
-                continue
-            }
-            if v.k == TY_VAR || u.k != TY_VAR && q.java_goes(java_plain(v), java_plain(u)) == FITS { continue }
-            return false
+            if !q.java_sam_nearer(s, t, a.v[k].shape, a.v[k].explicit, a.v[k].gives.known(), java_rank_of(a.v[k].gives) < 99, d) { return false }
+            continue
         }
         if q.java_seen_as(s, t) { continue }
+        let prev_nu = q.no_unchecked
+        q.no_unchecked = true
         let tk = q.java_takes(t, JArg { ty: s.clone() }, d, true)
+        q.no_unchecked = prev_nu
         if tk != FITS && !(tk == UNSURE && q.java_sub_mixed(s, t)) { return false }
     }
     true
@@ -1594,7 +1632,7 @@ priv fn Q.java_merge_j(mut q: Q, mut out: Vec<JCandJ>, c: JCandJ) needs { Stop }
     let me = Ref { file: c.r.file, sym: y.parent }
     for i in 0..out.len() {
         let z = q.w.x.sym(out[i].r)
-        if z.pmax != y.pmax { continue }
+        if !java_same_arity_for_override(z.pmin, z.pmax, y.pmin, y.pmax) { continue }
         let it = Ref { file: out[i].r.file, sym: z.parent }
         if it == me {
             if z.pmax == 0 && q.w.x.sym(me).flags & S_RECORD != 0 {
@@ -1863,35 +1901,27 @@ priv fn Q.java_exact_j(mut q: Q, p_all: [u32], p_off: [u32], p_len: [u32], i: u6
 
 priv fn Q.java_nearer_j(mut q: Q, c: JCandJ, p_all: [u32], p_off: u64, p_len: u64, d: JCandJ, d_off: u64, d_len: u64, aj: [JArgJ], a: JArgs, spread: bool) -> bool needs { Stop } {
     let n = aj.len
-    let m = if spread && p_len > n { p_len } else { n }
+    let m = n
+    if spread {
+        if p_len > m { m = p_len }
+        if d_len > m { m = d_len }
+    }
     for k in 0..m {
         let s = nth_param_j(p_all, p_off, p_len, k, spread, q.jt)
         let t = nth_param_j(p_all, d_off, d_len, k, spread, q.jt)
         if s == JT_UNK || t == JT_UNK || !q.jt.known(s) || !q.jt.known(t) { return false }
         let sn = q.jt.g(s)
         let tn = q.jt.g(t)
-        if sn.k == tn.k && sn.k != JK_ARRAY && (s == t || sn.k == JK_INST && sn.file == tn.file && sn.sym == tn.sym) { continue }
+        if s == t && sn.k != JK_ARRAY { continue }
         if k < n && aj[k].shape != ARG_VALUE && sn.k == JK_INST && tn.k == JK_INST && !q.java_is_sub(Ref { file: sn.file, sym: sn.sym }, Ref { file: tn.file, sym: tn.sym }) {
-            if aj[k].shape == ARG_LAMBDA && !aj[k].explicit { return false }
-            if q.java_is_sub(Ref { file: tn.file, sym: tn.sym }, Ref { file: sn.file, sym: sn.sym }) { return false }
-            let x = q.java_sam(q.jty_to(s)) ?? return false
-            let y = q.java_sam(q.jty_to(t)) ?? return false
-            let u = q.java_sig(x.r)
-            let v = q.java_sig(y.r)
-            if v.is_b("void") { continue }
-            if u.is_b("void") || !u.known() || !v.known() { return false }
-            let ur = java_rank_of(u)
-            let vr = java_rank_of(v)
-            if (ur < 99) != (vr < 99) {
-                if aj[k].gives == JT_UNK { return false }
-                if (jty_rank_of(aj[k].gives) < 99) != (ur < 99) { return false }
-                continue
-            }
-            if v.k == TY_VAR || u.k != TY_VAR && q.java_goes(java_plain(v), java_plain(u)) == FITS { continue }
-            return false
+            if !q.java_sam_nearer(q.jty_to(s), q.jty_to(t), aj[k].shape, aj[k].explicit, aj[k].gives != JT_UNK, jty_rank_of(aj[k].gives) < 99, q.jcand_from_j(d)) { return false }
+            continue
         }
         if q.java_seen_as(q.jty_to(s), q.jty_to(t)) { continue }
+        let prev_nu = q.no_unchecked
+        q.no_unchecked = true
         let tk = q.java_takes_j(t, JArgJ { ty: s }, JArg { ty: Ty {} }, d, true)
+        q.no_unchecked = prev_nu
         if tk != FITS && !(tk == UNSURE && sn.k == JK_INST && tn.k == JK_INST && q.java_sub_mixed(q.jty_to(s), q.jty_to(t))) { return false }
     }
     true
@@ -2537,7 +2567,8 @@ priv fn Q.java_mref_cand_fits(mut q: Q, mc: JCand, ps: [Ty], sam_ret: Ty, c: JCa
     if has_unknown(sam_ret) || has_var(sam_ret, c.r) { return true }
     let loose_ret = q.java_loose(sam_ret, c)
     if loose_ret.known() && !loose_ret.is_b("void") {
-        let narrow_ok = java_rank_of(mc_ret) >= 1 && java_rank_of(mc_ret) <= 3 && java_rank_of(q.java_unboxed(loose_ret)) <= 2
+        let rr = java_rank_of(q.java_unboxed(loose_ret))
+        let narrow_ok = java_rank_of(mc_ret) >= 1 && java_rank_of(mc_ret) <= 3 && rr >= 1 && rr <= 2
         if !narrow_ok && q.java_goes(java_plain(loose_ret), java_plain(mc_ret)) == MISFIT { return false }
     }
     true
@@ -2562,7 +2593,10 @@ priv fn Q.java_mref_fits(mut q: Q, m: Ty, a: JArg, c: JCand) -> u8 needs { Stop 
     let cs: Vec<JCand> = []
     if recv.k == TY_INST {
         q.java_cands(recv, a.mref_h, sam_ps.len().to_u32(), mut cs)
-        for mc in cs { if q.java_mref_cand_fits(mc, sam_ps.view_of(), sam_ret, c, exact) { return FITS } }
+        for mc in cs {
+            if q.w.x.sym(mc.r).flags & S_STATIC != 0 { continue }
+            if q.java_mref_cand_fits(mc, sam_ps.view_of(), sam_ret, c, exact) { return FITS }
+        }
         // What is not known of its supertypes may add overloads, though none for no arguments: that would be overridden.
         return if gap && (sam_ps.len() > 0 || cs.len() == 0) { UNSURE } else { MISFIT }
     }
@@ -2662,7 +2696,13 @@ pub fn Q.java_mref(mut q: Q, cx: Cx, a: u64, dot: u64, h: u32, given: Option<Vec
         for p in ps { v.push(JArg { ty: p.clone() }) }
         let cs: Vec<JCand> = []
         q.java_cands(t, h, ps.len().to_u32(), mut cs)
-        if t.k == TY_TYPE { let k: u64 = 0; while k < cs.len() { if q.w.x.sym(cs[k].r).flags & S_STATIC == 0 { { let _ = try cs.remove(k) } } else { k += 1 } } }
+        if t.k == TY_TYPE {
+            let k: u64 = 0
+            while k < cs.len() { if q.w.x.sym(cs[k].r).flags & S_STATIC == 0 { { let _ = try cs.remove(k) } } else { k += 1 } }
+        } else {
+            let k: u64 = 0
+            while k < cs.len() { if q.w.x.sym(cs[k].r).flags & S_STATIC != 0 { { let _ = try cs.remove(k) } } else { k += 1 } }
+        }
         if cs.len() > 0 {
             let m = q.java_pick(cs, JArgs { on: true, v: v.clone() })
             if !m.weak { return m }
