@@ -1,0 +1,372 @@
+/// Unit tests for PR 1 (lazy ZIP directory, jar_class_start wiring, non-deflate rejection,
+/// stat_mark identity tracking, single-fd Jar/JDK reads, and B6/B8 guard preservation).
+namespace langserve
+
+priv fn pfp1_u16(mut b: Vec<u8>, v: u64) {
+    b.push((v & 255).to_u8())
+    b.push((v >> 8 & 255).to_u8())
+}
+
+priv fn pfp1_b2(mut b: Vec<u8>, v: u64) {
+    b.push((v >> 8 & 255).to_u8())
+    b.push((v & 255).to_u8())
+}
+
+priv fn pfp1_b4(mut b: Vec<u8>, v: u64) {
+    pfp1_b2(mut b, v >> 16)
+    pfp1_b2(mut b, v & 0xffff)
+}
+
+/// A zip central directory with these names; entry `i` has local offset `100 * i`.
+priv fn pfp1_dir(names: Vec<str>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..names.len() {
+        w32(mut b, 0x02014b50)
+        for _k in 0..5 { w32(mut b, 0) }
+        w32(mut b, 90)
+        w32(mut b, names[i].len().to_u32())
+        for _k in 0..2 { w32(mut b, 0) }
+        b.push(0)
+        b.push(0)
+        w32(mut b, (100 * i).to_u32())
+        b.push_bytes(std.bytes.of_str(names[i]))
+    }
+    b
+}
+
+/// A minimal zip central directory with explicit `(name, method, csize, size, off)` records.
+priv fn pfp1_dir_entries(entries: Vec<(str, u16, u32, u32, u32)>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..entries.len() {
+        let nm = entries[i].0
+        let method = entries[i].1
+        let csize = entries[i].2
+        let size = entries[i].3
+        let off = entries[i].4
+        w32(mut b, 0x02014b50)
+        pfp1_u16(mut b, 20)
+        pfp1_u16(mut b, 20)
+        pfp1_u16(mut b, 0)
+        pfp1_u16(mut b, method.to_u64())
+        pfp1_u16(mut b, 0)
+        pfp1_u16(mut b, 0)
+        w32(mut b, 0)
+        w32(mut b, csize)
+        w32(mut b, size)
+        pfp1_u16(mut b, nm.len())
+        pfp1_u16(mut b, 0)
+        pfp1_u16(mut b, 0)
+        pfp1_u16(mut b, 0)
+        pfp1_u16(mut b, 0)
+        w32(mut b, 0)
+        w32(mut b, off)
+        b.push_bytes(std.bytes.of_str(nm))
+    }
+    b
+}
+
+/// Builds a complete zip file containing `(name, method, extra_len, payload)` entries.
+priv fn pfp1_zip(entries: Vec<(str, u16, u64, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cd: Vec<u8> = []
+    for i in 0..entries.len() {
+        let nm = entries[i].0
+        let method = entries[i].1
+        let extra_len = entries[i].2
+        let payload = entries[i].3.view_of()
+        let off = out.len().to_u32()
+        let len32 = payload.len.to_u32()
+        // Local file header
+        w32(mut out, 0x04034b50)
+        pfp1_u16(mut out, 20)
+        pfp1_u16(mut out, 0)
+        pfp1_u16(mut out, method.to_u64())
+        pfp1_u16(mut out, 0)
+        pfp1_u16(mut out, 0)
+        w32(mut out, 0)
+        w32(mut out, len32)
+        w32(mut out, len32)
+        pfp1_u16(mut out, nm.len())
+        pfp1_u16(mut out, extra_len)
+        out.push_bytes(std.bytes.of_str(nm))
+        for _e in 0..extra_len { out.push(0) }
+        out.push_bytes(payload)
+        // Central directory header
+        w32(mut cd, 0x02014b50)
+        pfp1_u16(mut cd, 20)
+        pfp1_u16(mut cd, 20)
+        pfp1_u16(mut cd, 0)
+        pfp1_u16(mut cd, method.to_u64())
+        pfp1_u16(mut cd, 0)
+        pfp1_u16(mut cd, 0)
+        w32(mut cd, 0)
+        w32(mut cd, len32)
+        w32(mut cd, len32)
+        pfp1_u16(mut cd, nm.len())
+        pfp1_u16(mut cd, 0)
+        pfp1_u16(mut cd, 0)
+        pfp1_u16(mut cd, 0)
+        pfp1_u16(mut cd, 0)
+        w32(mut cd, 0)
+        w32(mut cd, off)
+        cd.push_bytes(std.bytes.of_str(nm))
+    }
+    let cd_off = out.len().to_u32()
+    let cd_len = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+    // End of central directory record
+    w32(mut out, 0x06054b50)
+    pfp1_u16(mut out, 0)
+    pfp1_u16(mut out, 0)
+    pfp1_u16(mut out, entries.len())
+    pfp1_u16(mut out, entries.len())
+    w32(mut out, cd_len)
+    w32(mut out, cd_off)
+    pfp1_u16(mut out, 0)
+    out
+}
+
+priv struct Pfp1Class { pool: Vec<u8> = [], n: u64 = 1, b: Vec<u8> = [] }
+
+priv fn Pfp1Class.utf(mut m: Pfp1Class, s: str) -> u64 {
+    m.pool.push(1)
+    pfp1_b2(mut m.pool, s.len())
+    m.pool.push_bytes(std.bytes.of_str(s))
+    m.n += 1
+    m.n - 1
+}
+
+priv fn Pfp1Class.cls(mut m: Pfp1Class, s: str) -> u64 {
+    let u = m.utf(s)
+    m.pool.push(7)
+    pfp1_b2(mut m.pool, u)
+    m.n += 1
+    m.n - 1
+}
+
+priv fn pfp1_outer_with_inner() -> Vec<u8> {
+    let m = Pfp1Class {}
+    pfp1_b2(mut m.b, 0x0021)
+    let me = m.cls("p/Outer")
+    let sup = m.cls("java/lang/Object")
+    pfp1_b2(mut m.b, me)
+    pfp1_b2(mut m.b, sup)
+    // 0 interfaces, 0 fields, 0 methods
+    pfp1_b2(mut m.b, 0)
+    pfp1_b2(mut m.b, 0)
+    pfp1_b2(mut m.b, 0)
+    // 1 class attribute: InnerClasses with one public nested class p/Outer$Inner
+    pfp1_b2(mut m.b, 1)
+    let attr_nm = m.utf("InnerClasses")
+    let ic = m.cls("p/Outer$$Inner")
+    let oc = m.cls("p/Outer")
+    let in_nm = m.utf("Inner")
+    pfp1_b2(mut m.b, attr_nm)
+    pfp1_b4(mut m.b, 10)
+    pfp1_b2(mut m.b, 1)
+    pfp1_b2(mut m.b, ic)
+    pfp1_b2(mut m.b, oc)
+    pfp1_b2(mut m.b, in_nm)
+    // ACC_PUBLIC so ClassFile.read puts it in c.inner
+    pfp1_b2(mut m.b, 0x0001)
+
+    let out: Vec<u8> = []
+    pfp1_b4(mut out, 0xCAFEBABE)
+    pfp1_b4(mut out, 52)
+    pfp1_b2(mut out, m.n)
+    out.push_bytes(m.pool.view_of())
+    out.push_bytes(m.b.view_of())
+    out
+}
+
+test "pf_start_pr1/directory_of_a_jar" {
+    let d = pfp1_dir(["META-INF/", "a/b/C.class", "a/b/C$$D.class", "a/b/x.txt", "a/b/package-info.class", "Main.class", ".class", "a/bb/C.class", "a/b/C.class", "a/b/E.class"])
+    let j = Jar.of_directory("/x.jar", d.clone(), 0)
+    let names: Vec<str> = []
+    for t in j.tops { names.push(j.name(t.1)) }
+    assert std.text.join(names, " ") == "a/b/C Main a/bb/C a/b/C a/b/E"
+    assert j.tops[0].0 == class_key(hash(b"a.b"), hash(b"C"))
+    assert j.tops[1].0 == class_key(hash(b""), hash(b"Main"))
+    assert j.tops[2].0 == class_key(hash(b"a.bb"), hash(b"C"))
+    // The last of two entries counts, with the table and without.
+    for _i in 0..2 {
+        assert (j.entry("a/b/C") ?? { assert false; return }).off == 800
+        assert (j.entry("a/b/C$$D") ?? { assert false; return }).off == 200
+        assert (j.entry("a/b/package-info") ?? { assert false; return }).off == 400
+        assert j.entry("a/b/x") is .None && j.entry("a/b") is .None && j.entry("") is .None
+        j.index()
+    }
+    let l = j.listed()
+    assert l.tops.len() == 4 && l.name(l.tops[0].1) == "a/b/C" && (l.entry("a/b/C") ?? { assert false; return }).off == 800
+    // One that is cut off ends where the last whole record does.
+    for n in 0..d.len() {
+        let c = Jar.of_directory("/x.jar", d.view_of()[0..n].to_vec(), 0)
+        c.index()
+        assert c.tops.len() <= 5 && c.entry("a/b/none") is .None
+    }
+}
+
+test "pf_start_pr1/meta_inf_versions_skipped_everywhere" {
+    let d = pfp1_dir([
+        "a/b/C.class",
+        "META-INF/versions/11/a/b/C.class",
+        "META-INF/versions/17/a/b/Only17.class",
+        "META-INF/X.class",
+        "a/b/D.class",
+    ])
+    let j = Jar.of_directory("/mr.jar", d, 0)
+    let names: Vec<str> = []
+    for t in j.tops { names.push(j.name(t.1)) }
+    assert std.text.join(names, " ") == "a/b/C a/b/D"
+    for _i in 0..2 {
+        // META-INF/versions/11/a/b/C.class must not override a/b/C.class
+        assert (j.entry("a/b/C") ?? { assert false; return }).off == 0
+        assert (j.entry("a/b/D") ?? { assert false; return }).off == 400
+        assert j.entry("META-INF/versions/11/a/b/C") is .None
+        assert j.entry("META-INF/versions/17/a/b/Only17") is .None
+        assert j.entry("a/b/Only17") is .None
+        assert j.entry("META-INF/X") is .None
+        j.index()
+    }
+    let l = j.listed()
+    assert l.tops.len() == 2
+    assert (l.entry("a/b/C") ?? { assert false; return }).off == 0
+    assert l.entry("META-INF/versions/11/a/b/C") is .None
+    assert l.entry("META-INF/versions/17/a/b/Only17") is .None
+    assert l.entry("META-INF/X") is .None
+
+    // A jar containing only META-INF/versions/ entries stays empty after indexing.
+    let only_mr = Jar.of_directory("/only-mr.jar", pfp1_dir(["META-INF/versions/11/a/b/C.class"]), 0)
+    assert only_mr.tops.len() == 0
+    only_mr.index()
+    assert only_mr.entry("META-INF/versions/11/a/b/C") is .None
+    assert only_mr.entry("a/b/C") is .None
+    assert only_mr.listed().tops.len() == 0
+}
+
+test "pf_start_pr1/jmod_requires_classes_prefix" {
+    let d = pfp1_dir([
+        "classes/java/lang/Object.class",
+        "legal/foo/bar.class",
+        "conf/a/B.class",
+        "META-INF/versions/11/a/B.class",
+        "classes/a/b/C$$D.class",
+        "classes/java/lang/String.class",
+        "classes/java/lang/Object.class",
+    ])
+    let j = Jar.of_directory("/java.base.jmod", d, 4)
+    let names: Vec<str> = []
+    for t in j.tops { names.push(j.name(t.1)) }
+    assert std.text.join(names, " ") == "java/lang/Object java/lang/String java/lang/Object"
+    assert j.tops[0].0 == class_key(hash(b"java.lang"), hash(b"Object"))
+    assert j.tops[1].0 == class_key(hash(b"java.lang"), hash(b"String"))
+    for _i in 0..2 {
+        // Last entry wins, with base offset 4 added.
+        assert (j.entry("java/lang/Object") ?? { assert false; return }).off == 604
+        assert (j.entry("java/lang/String") ?? { assert false; return }).off == 504
+        assert (j.entry("a/b/C$$D") ?? { assert false; return }).off == 404
+        assert j.entry("legal/foo/bar") is .None
+        assert j.entry("conf/a/B") is .None
+        assert j.entry("META-INF/versions/11/a/B") is .None
+        assert j.entry("classes/java/lang/Object") is .None
+        j.index()
+    }
+    let l = j.listed()
+    assert l.tops.len() == 2
+    assert (l.entry("java/lang/Object") ?? { assert false; return }).off == 604
+    assert l.entry("legal/foo/bar") is .None
+    assert l.entry("conf/a/B") is .None
+    assert l.entry("META-INF/versions/11/a/B") is .None
+    assert l.entry("classes/java/lang/Object") is .None
+}
+
+test "pf_start_pr1/listed_preserves_entry_fields_and_metadata" {
+    let d = pfp1_dir_entries([
+        ("p/Stored.class", 0u16, 12u32, 12u32, 10u32),
+        ("p/Deflated.class", 8u16, 50u32, 120u32, 40u32),
+        ("p/Unknown.class", 99u16, 8u32, 8u32, 100u32),
+    ])
+    let j = Jar.of_directory("/meta.jar", d, 0)
+    j.cached_sources.insert(0, "class Stored {}")
+    let l = j.listed()
+    assert l.cd.is_empty()
+    assert l.cached_sources.lookup(0) == .Some("class Stored {}")
+    let es = l.entry("p/Stored") ?? { assert false; return }
+    assert es.method == 0 && es.csize == 12 && es.size == 12 && es.off == 10
+    let ed = l.entry("p/Deflated") ?? { assert false; return }
+    assert ed.method == 8 && ed.csize == 50 && ed.size == 120 && ed.off == 40
+    let eu = l.entry("p/Unknown") ?? { assert false; return }
+    assert eu.method == 99 && eu.csize == 8 && eu.size == 8 && eu.off == 100
+    // Calling listed() again on an empty-cd jar preserves entries.
+    let l2 = l.listed()
+    assert l2.tops.len() == 3
+    assert (l2.entry("p/Deflated") ?? { assert false; return }).method == 8
+}
+
+test "pf_start_pr1/stat_mark_tracks_identity_size_and_mtime" {
+    let s0 = std.sys.Stat { kind: .File, dev: 1, inode: 100, inode_hi: 0, len: 50, modified: std.time.Timestamp { ns: 1000 } }
+    let s_same = std.sys.Stat { kind: .File, dev: 1, inode: 100, inode_hi: 0, len: 50, modified: std.time.Timestamp { ns: 1000 } }
+    let s_dev = std.sys.Stat { kind: .File, dev: 2, inode: 100, inode_hi: 0, len: 50, modified: std.time.Timestamp { ns: 1000 } }
+    let s_ino = std.sys.Stat { kind: .File, dev: 1, inode: 101, inode_hi: 0, len: 50, modified: std.time.Timestamp { ns: 1000 } }
+    let s_hi = std.sys.Stat { kind: .File, dev: 1, inode: 100, inode_hi: 1, len: 50, modified: std.time.Timestamp { ns: 1000 } }
+    let s_len = std.sys.Stat { kind: .File, dev: 1, inode: 100, inode_hi: 0, len: 51, modified: std.time.Timestamp { ns: 1000 } }
+    let s_mtime = std.sys.Stat { kind: .File, dev: 1, inode: 100, inode_hi: 0, len: 50, modified: std.time.Timestamp { ns: 1001 } }
+    let m0 = stat_mark(s0)
+    assert m0.len() > 0
+    assert m0 == stat_mark(s_same)
+    assert m0 != stat_mark(s_dev)
+    assert m0 != stat_mark(s_ino)
+    assert m0 != stat_mark(s_hi)
+    assert m0 != stat_mark(s_len)
+    assert m0 != stat_mark(s_mtime)
+}
+
+test "pf_start_pr1/class_unit_skips_empty_nested_entries" {
+    let outer_bytes = pfp1_outer_with_inner()
+    let unit = class_unit("p/Outer", { n => if n == "p/Outer" { outer_bytes.clone() } else { [] } })
+    assert unit.len() == 1
+    assert has_class(unit, "p/Outer")
+    assert !has_class(unit, "p/Outer$$Inner")
+}
+
+test "pf_start_pr1/bytes_of_and_load_from_guards" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/langserve-pf-start-pr1-test"
+        let path = "$dir/t.jar"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let zip = pfp1_zip([
+            ("a/Stored.class", 0u16, 0u64, std.bytes.of_str("STORED_OK")),
+            ("a/BadMethod.class", 99u16, 0u64, std.bytes.of_str("UNSUPPORTED")),
+            ("a/LongHdr.class", 0u16, 400u64, std.bytes.of_str("LONG_HDR_OK")),
+        ])
+        std.sys.Fs.write(path, zip.view_of())?
+        let j = Jar.open_plain(path) ?? { let _ = try std.sys.Fs.remove_tree(dir); assert false; return }
+        for _i in 0..2 {
+            assert std.text.from_utf8_lossy(j.bytes("a/Stored").view_of()) == "STORED_OK"
+            // Non-deflate, non-store compression method must be rejected.
+            assert j.bytes("a/BadMethod").len() == 0
+            // Local header larger than 30 + name + 64 triggers re-read fallback.
+            assert std.text.from_utf8_lossy(j.bytes("a/LongHdr").view_of()) == "LONG_HDR_OK"
+            j.index()
+        }
+        // Single-fd JdkLayer.load_from retains B6 truncated-header recovery and method guard.
+        let es_stored = j.entry("a/Stored") ?? { let _ = try std.sys.Fs.remove_tree(dir); assert false; return }
+        let es_bad = j.entry("a/BadMethod") ?? { let _ = try std.sys.Fs.remove_tree(dir); assert false; return }
+        let es_long = j.entry("a/LongHdr") ?? { let _ = try std.sys.Fs.remove_tree(dir); assert false; return }
+        let ents: Vec<JdkEnt> = [
+            JdkEnt { name: 0, len: 0, mod: 0, method: es_stored.method.to_u32(), off: es_stored.off, csize: es_stored.csize, size: es_stored.size, key: 0 },
+            JdkEnt { name: 0, len: 0, mod: 0, method: es_bad.method.to_u32(), off: es_bad.off, csize: es_bad.csize, size: es_bad.size, key: 0 },
+            JdkEnt { name: 0, len: 0, mod: 0, method: es_long.method.to_u32(), off: es_long.off, csize: es_long.csize, size: es_long.size, key: 0 },
+        ]
+        let l = JdkLayer { home: "", release: 21, jdk: 21, file: path.clone() }
+        let fd = std.sys.Fs.open(path, .Read) ?? { let _ = try std.sys.Fs.remove_tree(dir); assert false; return }
+        let got = l.load_from(fd, ents.view_of())
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove_tree(dir)?
+        assert got.len() == 3
+        assert std.text.from_utf8_lossy(got[0].view_of()) == "STORED_OK"
+        assert got[1].len() == 0
+        assert std.text.from_utf8_lossy(got[2].view_of()) == "LONG_HDR_OK"
+    }
+}

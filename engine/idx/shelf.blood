@@ -27,9 +27,9 @@ pub fn JarShelf.new() -> JarShelf { JarShelf {} }
 /// What tells the contents of a file without reading it, and those of a directory of classes: the names, sizes and times of all
 /// below it. Empty for a directory too large for that, which is looked at each time.
 priv fn file_mark(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return std.bytes.of_str("none")
+    if !(st.kind is .Dir) { return stat_mark(st) }
     let real = std.sys.Fs.resolve(path) ?? return std.bytes.of_str("none")
-    let st = std.sys.Fs.stat(real) ?? return std.bytes.of_str("none")
-    if !(st.kind is .Dir) { return std.bytes.of_str("$real ${st.len} ${st.modified.ns}") }
     let left: Vec<str> = [real.clone()]
     let n: u64 = 0
     let h: u64 = 0
@@ -46,6 +46,29 @@ priv fn file_mark(path: str) -> Vec<u8> needs { std.sys.Fs } {
     std.bytes.of_str("$real $n $h")
 }
 
+/// A link that leads elsewhere now, or a file put in the place of another, has another number.
+fn stat_mark(st: std.sys.Stat) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(40)
+    w64(mut b, st.dev)
+    w64(mut b, st.inode)
+    w64(mut b, st.inode_hi)
+    w64(mut b, st.len)
+    for x in std.bytes.of_str("${st.modified.ns}") { b.push(x) }
+    b
+}
+
+/// The jar at `path`, and what `file_mark` says of just the file that was opened.
+priv fn open_marked(path: str) -> (Option<Jar>, Vec<u8>) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return (.None, file_mark(path))
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    let (dir, mark, j): (bool, Vec<u8>, Option<Jar>) = (false, [], .None)
+    if st is .Some(x) { if x.kind is .Dir { dir = true } else { mark = stat_mark(x); j = Jar.of_file(path, fd, x.len) } }
+    std.sys.Fs.close_quiet(move fd)
+    if !dir { return (move j, move mark) }
+    mark = file_mark(path)
+    (Jar.open_plain(path), move mark)
+}
+
 /// So many files of a directory are looked at.
 const DIR_MOST: u64 = 4096
 
@@ -53,18 +76,29 @@ const DIR_MOST: u64 = 4096
 /// tell that the class path is the same; one that is empty never is.
 pub fn JarShelf.hold(mut s: JarShelf, at: Vec<JarAt>) -> Vec<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } {
     s.now += 1
-    let marks = std.tasks.par_map_dynamic(at.view_of(), 16, { a => if a.digest.len() > 0 { a.digest.clone() } else { file_mark(a.path) } })
+    // A file without a digest that was never opened gets its mark from what is opened.
+    let ask: Vec<u64> = []
+    let marks: Vec<Vec<u8>> = Vec.with_capacity(at.len())
+    for i in 0..at.len() {
+        marks.push(at[i].digest.clone())
+        if at[i].digest.len() == 0 && s.jars.contains_str(at[i].name) { ask.push(i) }
+    }
+    let got = std.tasks.par_map_dynamic(ask.view_of(), 16, { i => file_mark(at[i].path) })
+    let g: u64 = 0
+    for m in move got { marks[ask[g]] = m; g += 1 }
     let todo: Vec<u64> = []
     for i in 0..at.len() {
         if marks[i].len() > 0 && s.jars.get_view_str(at[i].name) is .Some(j) { if j.mark == marks[i] { continue } }
         todo.push(i)
     }
-    let opened = std.tasks.par_map_dynamic(todo.view_of(), 1, { i => Jar.open(at[i].path) })
+    let opened = std.tasks.par_map_dynamic(todo.view_of(), 4, { i => open_marked(at[i].path) })
     s.opened += todo.len()
     let k: u64 = 0
-    for j in move opened {
+    for o in move opened {
+        let (j, mark) = move o
         let i = todo[k]
         k += 1
+        if at[i].digest.len() == 0 { marks[i] = mark }
         s.drop(at[i].name)
         s.last += 1
         s.jars.insert(at[i].name.clone(), ShelfJar { mark: marks[i].clone(), jar: move j, no: s.last })
@@ -179,8 +213,21 @@ pub fn Workspace.load_kept(mut ws: Workspace, mut l: JdkLayer, mut s: JarShelf, 
             if a >> 32 == JDK_JAR { if l.slot[a & 0xffffffff] == 0 { new.push(a) } }
             else if s.jars.get_view_str(ws.on_shelf[a >> 32]) is .Some(j) { if !s.made.contains(j.no << 32 | a & 0xffffffff) { new.push(a) } }
         }
+        let indexed: Vec<u64> = []
+        for a in new {
+            let jar_i = a >> 32
+            if jar_i != JDK_JAR && !indexed.contains(jar_i) {
+                indexed.push(jar_i)
+                let _ = s.jars.modify(ws.on_shelf[jar_i], { mut j => let held = std.mem.replace(mut j.jar, .None); if move held is .Some(x) { x.index(); j.jar = .Some(move x) } })
+            }
+        }
         let names = ws.on_shelf.view_of()
-        let got = std.tasks.par_map_dynamic(new.view_of(), 2, { a => read_shelf(l, s, names, a) })
+        let of_jdk = false
+        for a in new { if a >> 32 == JDK_JAR { of_jdk = true; break } }
+        let jdk: Option<std.os.Fd> = if of_jdk && l.file != "" { try std.sys.Fs.open(l.file, .Read) } else { .None }
+        let got = if jdk is .Some(fd) { std.tasks.par_map_dynamic(new.view_of(), 2, { a => if a >> 32 == JDK_JAR { l.read_from(fd, a & 0xffffffff) } else { read_shelf(l, s, names, a) } }) }
+            else { std.tasks.par_map_dynamic(new.view_of(), 2, { a => read_shelf(l, s, names, a) }) }
+        if move jdk is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
         let i: u64 = 0
         for c in move got {
             let a = new[i]
