@@ -28,6 +28,8 @@ pub struct JAttr {
     lams: Map<u32, Vec<(u32, Ty)>> = Map.new()
     /// Memoized `Q.jattr_ty` results per AST node when no contextual inference or dirty state is active.
     tys: Map<u32, Ty> = Map.new()
+    /// What `Q.ja_sort` said for certain of conditionals outside of lambdas and contextual solving, keyed by `(id << 1) | below`.
+    sorts: Map<u64, u8> = Map.new()
     /// What calls are inferred to be.
     pub inf: JInferred = JInferred {}
 }
@@ -35,8 +37,29 @@ pub struct JAttr {
 pub fn JAttr.open(file: u32, move src: Vec<u8>) -> JAttr { JAttr.of(Doc.open(file, .Java, src)) }
 
 /// The same for a document that is open.
-pub fn JAttr.of(move d: Doc) -> JAttr {
-    let c = JCheck.new(d)
+pub fn JAttr.of(move d: Doc) -> JAttr { let c = JCheck.new(d); jattr_with(move d, move c) }
+
+/// The same after `q.check` of the whole document with `q.jt.hold`, whose tree it goes on with.
+pub fn JAttr.of_checked(mut q: Q, move d: Doc) -> JAttr {
+    let held_gen = q.jt.held_gen
+    match std.mem.replace(mut q.jt.held, .None) {
+        .Some(h) => {
+            let (file, c) = move h
+            if file != d.file || held_gen != d.gen {
+                jc_return_scratch(mut q, move c)
+                return JAttr.of(move d)
+            }
+            c.rest()
+            jattr_with(move d, move c)
+        }
+        .None => JAttr.of(move d)
+    }
+}
+
+/// Gives back what `JAttr.of_checked` took, for the next file to use its room.
+pub fn JAttr.done(move a: JAttr, mut q: Q) { let JAttr { c, .. } = move a; jc_return_scratch(mut q, move c) }
+
+priv fn jattr_with(move d: Doc, move c: JCheck) -> JAttr {
     let up: Vec<u32> = Vec.filled(c.tree.nodes.len(), NONE)
     for i in 0..c.tree.nodes.len() {
         let n = c.tree.nodes[i]
@@ -120,6 +143,78 @@ priv fn ja_ty_can_cache(q: Q, cx: Cx, a: JAttr) -> bool {
         && a.asked.len() == 0 && a.solving.len() == 0 && a.inf.busy.len() == 0 && a.inf.var_busy.len() == 0
 }
 
+/// Interned `JTy`-id version of `jattr_ty`: keeps literals, parens, and `jc_ty_j` in `u32` IDs without `jty_to` round-trips.
+pub fn Q.jattr_ty_j(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> u32 needs { Stop } {
+    if ja_ty_can_cache(q, cx, a) {
+        if a.tys.get_view(id) is .Some(t) {
+            let cached = t.to_owned()
+            let out = q.jty_from(cached)
+            q.ja_enter(cx)
+            return out
+        }
+    }
+    q.ja_enter(cx)
+    let n = a.c.tree.node(id)
+    let tok = cx.toks[n.t.to_u64()]
+    match n.k {
+        J_CALL => {
+            if tok.kind == T_IDENT && (tok.h == KW_THIS || tok.h == KW_SUPER) { return JT_VOID }
+            let t = q.jattr_ty(cx, mut a, id)
+            return q.jty_from(t)
+        }
+        J_PAREN => return q.jattr_ty_j(cx, mut a, a.c.tree.kid(n, 0))
+        J_LIT => {
+            match q.jattr_const(cx, mut a, id) {
+                .Int(_) => return JT_INT
+                .Long(_) => return JT_LONG
+                .Float(_) => return JT_FLOAT
+                .Double(_) => return JT_DOUBLE
+                .Char(_) => return JT_CHAR
+                .Bool(_) => return JT_BOOL
+                .Str(_) => return q.java_lang_j("String")
+                _ => {}
+            }
+        }
+        J_COND | J_SWITCH | J_ARRLIT | J_CLASSLIT | J_NEW => {
+            let t = q.jattr_ty(cx, mut a, id)
+            return q.jty_from(t)
+        }
+        J_TYPE if ja_diamond(cx, n) && ja_has_body(a, id) => {
+            let t = q.jattr_ty(cx, mut a, id)
+            return q.jty_from(t)
+        }
+        J_NAME | J_FIELD if ja_makes(cx, a, id) => {
+            let t = q.jattr_ty(cx, mut a, id)
+            return q.jty_from(t)
+        }
+        J_NAME => {
+            if q.ja_label(cx, mut a, id) is .Some(h) { return if h.def == DEF_SYM { q.jty_from(h.ty) } else { JT_UNK } }
+            ja_decls(cx, mut a)
+            let l = find_local(cx, cx.toks[n.t.to_u64()].h, cx.toks[n.t.to_u64()].at)
+            if l != NONE && a.inf.decls.lookup(cx.locals[l.to_u64()].at) is .Some(d) {
+                let (inferred, t) = q.ja_var_local(cx, mut a, d)
+                q.ja_enter(cx)
+                if inferred { return q.jty_from(t) }
+            }
+        }
+        _ => {}
+    }
+    let mark = q.lam_given.len()
+    let given = q.ja_give(cx, mut a, id)
+    q.ja_enter(cx)
+    let j = q.jc_ty_j(cx, mut a.c, id)
+    let sure = !q.doubt && q.jt.known(j)
+    if !sure && given {
+        q.ja_enter(cx)
+        let t = q.expr(cx, n.a.to_u64(), n.b.to_u64())
+        sure = !q.doubt && q.shared == 0 && t.known() && !has_unknown(t)
+        if sure { j = q.jty_from(t) }
+    }
+    q.lam_given.truncate(mark)
+    q.ja_enter(cx)
+    if sure { j } else { JT_UNK }
+}
+
 /// The static type of expression or type node `id`; unknown when it cannot be told for certain.
 pub fn Q.jattr_ty(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> Ty needs { Stop } {
     let can_cache = ja_ty_can_cache(q, cx, a)
@@ -162,6 +257,11 @@ priv fn Q.ja_ty_uncached(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> (Ty, bool) 
         }
         J_COND | J_SWITCH => {
             return (q.ja_poly(cx, mut a, id, n), true)
+        }
+        // What is added to a string literal is a string: a long sum is not read again for each `+` in it.
+        J_BIN if n.x == PLUS && ja_adds_str(cx, a, n) => {
+            let s = q.java_lang("String")
+            return (s, s.known() && !q.doubt)
         }
         J_ARRLIT => return (q.ja_arrlit(cx, mut a, id), true)
         J_CLASSLIT => {
@@ -342,6 +442,22 @@ priv fn Q.ja_arrlit(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> Ty needs { Stop 
     }
 }
 
+/// Whether a string literal is among what `n`, a sum, adds up from the left.
+fn ja_adds_str(cx: Cx, a: JAttr, n: JNode) -> bool {
+    let m = n
+    loop {
+        if m.n < 2 { return false }
+        for i in 0..2u64 {
+            let k = a.c.tree.node(a.c.tree.kid(m, 1 - i))
+            if k.k == J_LIT && k.t.to_u64() < cx.toks.len && cx.toks[k.t.to_u64()].kind == T_STR { return true }
+            if i == 1 {
+                if k.k != J_BIN || k.x != PLUS { return false }
+                m = k
+            }
+        }
+    }
+}
+
 /// The declared type of variable node `id`; unknown for `var`.
 priv fn Q.ja_var_ty(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> Ty needs { Stop } {
     let n = a.c.tree.node(id)
@@ -381,21 +497,26 @@ fn Q.ja_sort(mut q: Q, cx: Cx, mut a: JAttr, id: u32, below: bool = false) -> u8
         J_PAREN => return q.ja_sort(cx, mut a, a.c.tree.kid(n, 0), below)
         J_LAMBDA | J_MREF | J_SWITCH => return JS_OTHER
         J_COND => {
+            let keep = cx.doc && cx.file == a.d.file && cx.env.hs.len() == 0 && q.lam_given.len() == 0 && a.solving.len() == 0 && a.asked.len() == 0
+            let key = (id.to_u64() << 1) | (if below { 1u64 } else { 0u64 })
+            if keep && a.sorts.lookup(key) is .Some(s) { return s }
+            let missed = q.missed
             let arms: Vec<u32> = []
             ja_arms(a, id, mut arms)
-            let (doubt, nulls, nums, bools) = (false, 0u64, 0u64, 0u64)
+            let (doubt, nulls, nums, bools, other) = (false, 0u64, 0u64, 0u64, false)
             for k in arms {
                 let s = q.ja_sort(cx, mut a, k, below)
-                if s == JS_OTHER { return JS_OTHER }
+                if s == JS_OTHER { other = true; break }
                 if s == JS_DOUBT { doubt = true }
                 else if s == JS_NULL { nulls += 1 }
                 else if s == JS_NUM { nums += 1 }
                 else if s == JS_BOOL { bools += 1 }
             }
-            if doubt || arms.len() == 0 { return JS_DOUBT }
-            if nulls == arms.len() { return JS_NULL }
-            if nulls > 0 || (nums > 0 && bools > 0) { return JS_OTHER }
-            return if bools == arms.len() { JS_BOOL } else { JS_NUM }
+            let s = if other { JS_OTHER } else if doubt || arms.len() == 0 { JS_DOUBT } else if nulls == arms.len() { JS_NULL } else if nulls > 0 || (nums > 0 && bools > 0) { JS_OTHER } else if bools == arms.len() { JS_BOOL } else { JS_NUM }
+            if keep && s != JS_DOUBT && q.missed == missed && !q.tired && !q.jt.tired && q.fuel > 0 && cx.env.hs.len() == 0 && q.lam_given.len() == 0 && a.solving.len() == 0 && a.asked.len() == 0 {
+                a.sorts.insert(key, s)
+            }
+            return s
         }
         _ => {}
     }
@@ -1924,6 +2045,23 @@ pub fn Q.jattr_field_const(mut q: Q, r: Ref) -> JConst needs { Stop } {
     v
 }
 
+/// The same as code in `a` sees it: that of one of its own fields comes from the tree at hand.
+pub fn Q.jattr_const_of(mut q: Q, cx: Cx, mut a: JAttr, r: Ref) -> JConst needs { Stop } {
+    if r.file != cx.file { return q.jattr_field_const(r) }
+    if q.jt.fconst.lookup(r) is .Some(v) { return v }
+    if !q.ja_may_hold(r) { return .None }
+    let missed = q.missed
+    q.jt.fconst.insert(r, .Unknown)
+    let was = (q.argc, q.at_file, q.at_sym, q.doubt)
+    let saved_lam: Vec<(u32, Ty)> = []
+    std.mem.swap(mut q.lam_given, mut saved_lam)
+    let v = q.ja_field(cx, mut a, r)
+    std.mem.swap(mut q.lam_given, mut saved_lam)
+    q.argc = was.0; q.at_file = was.1; q.at_sym = was.2; q.doubt = was.3
+    if q.missed == missed && !q.tired && !q.jt.tired { q.jt.fconst.insert(r, v.clone()) } else { let _ = q.jt.fconst.remove(r) }
+    v
+}
+
 /// The tree of another file, taken out of the pool.
 fn Q.ja_other(mut q: Q, file: u32) -> Option<JAttr> needs { Stop } {
     if q.jt.others.remove(file) is .Some(b) { return .Some(b) }
@@ -1987,10 +2125,143 @@ fn ja_from_mutf8(b: [u8]) -> Option<str> {
     .Some(std.text.from_utf8_lossy(o.view_of()))
 }
 
+const JA_PRIM_DESCS: [str; 8] = ["I", "J", "Z", "B", "C", "S", "F", "D"]
+
+/// Appends `L<binary_name>;` of class `r` directly into `o` without cloning on `q.jt.bins` hits.
+fn Q.ja_class_desc_into(mut q: Q, r: Ref, mut o: str) -> bool needs { Stop } {
+    if r.file == NONE || r.sym == NONE { return false }
+    if q.jt.bins.get_view(r) is .Some(s) {
+        if s.len() == 0 { return false }
+        o.push("L")
+        o.push(s)
+        o.push(";")
+        return true
+    }
+    let s = q.jattr_binary(r)
+    if s.len() == 0 { return false }
+    o.push("L")
+    o.push(s)
+    o.push(";")
+    true
+}
+
+/// Appends the erased descriptor of interned `JTy` `id` into `o`.
+pub fn Q.ja_desc_j(mut q: Q, id: u32, mut o: str, depth: u32) -> bool needs { Stop } {
+    if depth > 300 || id == JT_UNK { return false }
+    if id <= JT_VOID {
+        if id == JT_VOID { o.push("V"); return true }
+        o.push(JA_PRIM_DESCS[(id - JT_INT).to_u64()])
+        return true
+    }
+    if id == JT_NULL { return false }
+    let n = q.jt.g(id)
+    match n.k {
+        JK_INST | JK_TYPE => {
+            if n.k == JK_INST && (n.w == W_SUPER || n.w == W_MIXED) {
+                o.push("Ljava/lang/Object;")
+                return true
+            }
+            q.ja_class_desc_into(Ref { file: n.file, sym: n.sym }, mut o)
+        }
+        JK_ARRAY => { o.push("["); q.ja_desc_j(n.list, mut o, depth + 1) }
+        JK_INTER => if q.jt.len_of(n.list) > 0 { let a0 = q.jt.at(n.list, 0); q.ja_desc_j(a0, mut o, depth + 1) } else { false }
+        JK_VAR => {
+            let tv = q.jty_to(id)
+            let b = q.java_bounds(tv)
+            if b.len() > 0 { return q.ja_desc(b[0], mut o, depth + 1) }
+            o.push("Ljava/lang/Object;")
+            true
+        }
+        _ => false
+    }
+}
+
+/// The erased descriptor of an interned `JTy` id; none when it is not known.
+pub fn Q.jattr_desc_j(mut q: Q, id: u32) -> Option<str> needs { Stop } {
+    if id == JT_UNK || id == JT_NULL { return .None }
+    if id <= JT_VOID {
+        return .Some(if id == JT_VOID { "V" } else { JA_PRIM_DESCS[(id - JT_INT).to_u64()].clone() })
+    }
+    let can_cache = !q.tired && !q.jt.tired
+    if can_cache {
+        if q.jt.desc_j_memo.get_view(id) is .Some(d) { return .Some(d.to_owned()) }
+    }
+    let missed = q.missed
+    let doubt = q.doubt
+    let o = ""
+    if !q.ja_desc_j(id, mut o, 0) { return .None }
+    if can_cache && q.missed == missed && !q.doubt && !doubt && !q.tired && !q.jt.tired && q.fuel > 0 && !q.rung() && o.len() > 0 {
+        q.jt.desc_j_memo.insert(id, o.clone())
+    }
+    .Some(o)
+}
+
+/// The JVM class constant name of an interned `JTy` id: binary name for a class, descriptor for an array.
+pub fn Q.jattr_class_name_j(mut q: Q, id: u32) -> str needs { Stop } {
+    if id == JT_UNK { return "" }
+    let n = q.jt.g(id)
+    if n.k == JK_INST || n.k == JK_TYPE {
+        if n.k == JK_INST && (n.w == W_SUPER || n.w == W_MIXED) {
+            return "java/lang/Object"
+        }
+        return q.jattr_binary(Ref { file: n.file, sym: n.sym })
+    }
+    let d = q.jattr_desc_j(id) ?? ""
+    if d.len() > 2 && d.byte(0) == 76u8 && d.byte(d.len() - 1) == 59u8 { d[1..d.len() - 1].clone() } else { d }
+}
+
 /// The erased descriptor of a type; none when it is not known.
 pub fn Q.jattr_desc(mut q: Q, t: Ty) -> Option<str> needs { Stop } {
     let o = ""
     if q.ja_desc(t, mut o, 0) { .Some(o) } else { .None }
+}
+
+/// The erased descriptor of an interned `JPool` type id; empty when not known.
+pub fn Q.jattr_jdesc(mut q: Q, t: u32) -> str needs { Stop } {
+    if t <= JT_VOID {
+        return match t {
+            JT_INT => "I", JT_LONG => "J", JT_BOOL => "Z", JT_BYTE => "B",
+            JT_CHAR => "C", JT_SHORT => "S", JT_FLOAT => "F", JT_DOUBLE => "D",
+            JT_VOID => "V", _ => ""
+        }
+    }
+    let can_cache = !q.tired && !q.jt.tired
+    if can_cache {
+        if q.jt.desc_memo.get_view(t) is .Some(s) { return s.to_owned() }
+    }
+    let missed = q.missed
+    let doubt = q.doubt
+    let o = ""
+    if !q.ja_jdesc(t, mut o, 0) { return "" }
+    if can_cache && q.missed == missed && !doubt && !q.doubt && !q.tired && !q.jt.tired && q.fuel > 0 && !q.rung() && o.len() > 0 {
+        q.jt.desc_memo.insert(t, o.clone())
+    }
+    o
+}
+
+priv fn Q.ja_jdesc(mut q: Q, t: u32, mut o: str, depth: u32) -> bool needs { Stop } {
+    if depth > 300 || t.to_u64() >= q.jt.nodes.len() { return false }
+    let n = q.jt.nodes[t.to_u64()]
+    if n.k == JK_PRIM {
+        let c = match n.aux { 0u8 => "I", 1u8 => "J", 2u8 => "Z", 3u8 => "B", 4u8 => "C", 5u8 => "S", 6u8 => "F", 7u8 => "D", _ => return false }
+        o.push(c)
+        return true
+    }
+    if n.k == JK_VOID { o.push("V"); return true }
+    if n.k == JK_ARRAY { o.push("["); return q.ja_jdesc(n.list, mut o, depth + 1) }
+    if n.k == JK_INTER { return if q.jt.len_of(n.list) > 0 { let a0 = q.jt.at(n.list, 0); q.ja_jdesc(a0, mut o, depth + 1) } else { false } }
+    if n.k == JK_VAR { let tv = q.jty_to(t); return q.ja_desc(tv, mut o, depth + 1) }
+    if n.k != JK_INST && n.k != JK_TYPE { return false }
+    if n.k == JK_INST && (n.w == W_SUPER || n.w == W_MIXED) {
+        o.push("Ljava/lang/Object;")
+        return true
+    }
+    let nm = q.jattr_binary(Ref { file: n.file, sym: n.sym })
+    if nm == "" { return false }
+    o.push("L")
+    o.push(nm)
+    o.push(";")
+    true
 }
 
 priv fn Q.ja_desc(mut q: Q, t: Ty, mut o: str, depth: u32) -> bool needs { Stop } {
@@ -2013,12 +2284,7 @@ priv fn Q.ja_desc(mut q: Q, t: Ty, mut o: str, depth: u32) -> bool needs { Stop 
         o.push("Ljava/lang/Object;")
         return true
     }
-    let n = q.jattr_binary(t.r)
-    if n == "" { return false }
-    o.push("L")
-    o.push(n)
-    o.push(";")
-    true
+    q.ja_class_desc_into(t.r, mut o)
 }
 
 /// The erased descriptor of a method, constructor or field: what the class file says, of one that comes from there. Of a
@@ -2038,7 +2304,9 @@ pub fn Q.jattr_method_desc(mut q: Q, r: Ref) -> Option<str> needs { Stop } {
     if is_callable(y.kind) {
         o.push("(")
         if is_type_kind(y.kind) { return .None }
-        for p in q.java_params_of(r) { if !q.ja_desc(p, mut o, 0) { return .None } }
+        let lid = q.java_params_j(r)
+        let n = q.jt.len_of(lid)
+        for i in 0..n { let pi = q.jt.at(lid, i); if !q.ja_desc_j(pi, mut o, 0) { return .None } }
         o.push(")")
         if y.kind == K_CTOR {
             o.push("V")
@@ -2048,7 +2316,8 @@ pub fn Q.jattr_method_desc(mut q: Q, r: Ref) -> Option<str> needs { Stop } {
             return .Some(o)
         }
     }
-    if !q.ja_desc(q.java_sig(r), mut o, 0) { return .None }
+    let sig = q.java_sig_j(r)
+    if !q.ja_desc_j(sig, mut o, 0) { return .None }
     if can_cache && q.missed == missed && !doubt && !q.doubt && !q.tired && !q.jt.tired && q.fuel > 0 && !q.rung() && o.len() > 0 {
         q.jt.mdesc_memo.insert(r, o.clone())
     }
