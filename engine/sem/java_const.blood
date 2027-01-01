@@ -12,7 +12,17 @@ fn JConst.rank(c: JConst) -> u8 { match c { .Int(_) | .Char(_) | .Byte(_) | .Sho
 
 fn JConst.told(c: JConst) -> bool { !(c is .None) && !(c is .Unknown) }
 
-fn JConst.int(c: JConst) -> i64 { match c { .Int(x) => x.to_i64(), .Char(x) => x.to_i64(), .Byte(x) => x.to_i64(), .Short(x) => x.to_i64(), .Long(x) => x, .Float(b) => f32.from_bits(b).to_f64().to_i64(), .Double(b) => f64.from_bits(b).to_i64(), _ => 0 } }
+/// Narrow `f64` to `i64` per JLS 5.1.3: NaN yields 0; out-of-range values saturate to Long bounds.
+priv fn jk_f64_to_i64(x: f64) -> i64 {
+    if x != x { 0 } else if x >= 9223372036854775808.0f64 { 9223372036854775807 } else if x <= -9223372036854775808.0f64 { -9223372036854775807i64 - 1 } else { x.to_i64() }
+}
+
+/// Narrow `f64` to `i32` per JLS 5.1.3: NaN yields 0; out-of-range values saturate to Integer bounds.
+priv fn jk_f64_to_i32(x: f64) -> i32 {
+    if x != x { 0 } else if x >= 2147483647.0f64 { 2147483647 } else if x <= -2147483648.0f64 { -2147483647i32 - 1 } else { x.to_i64().to_i32() }
+}
+
+fn JConst.int(c: JConst) -> i64 { match c { .Int(x) => x.to_i64(), .Char(x) => x.to_i64(), .Byte(x) => x.to_i64(), .Short(x) => x.to_i64(), .Long(x) => x, .Float(b) => jk_f64_to_i64(f32.from_bits(b).to_f64()), .Double(b) => jk_f64_to_i64(f64.from_bits(b)), _ => 0 } }
 
 fn JConst.wide(c: JConst) -> f64 { match c { .Double(b) => f64.from_bits(b), .Float(b) => f32.from_bits(b).to_f64(), _ => c.int().to_f64() } }
 
@@ -37,8 +47,7 @@ fn jk_as(c: JConst, to: str) -> JConst {
         "long" => .Long(c.int())
         "int" | "short" | "char" | "byte" => {
             // A floating value goes to `int` first, and stops at its ends.
-            let v = c.int()
-            if c.rank() > 2 { if v > 2147483647 { v = 2147483647 } else if v < -2147483648 { v = -2147483648 } }
+            let v = if c.rank() > 2 { jk_f64_to_i32(c.wide()).to_i64() } else { c.int() }
             match to { "int" => .Int(v.to_i32()), "short" => .Short(v.to_i16()), "char" => .Char(v.to_u16()), _ => .Byte(v.to_i8()) }
         }
         _ => .None
@@ -59,11 +68,12 @@ fn jk_text(c: JConst) -> Option<str> {
     }
 }
 
-/// The smallest numbers, `k` times `unit` * 10^-e: where one digit says which it is, Java writes the nearest of two (`Double.toString`).
+/// The smallest numbers, `k` times `unit` * 10^-e: pre-JDK-19 `Double.toString` / `Float.toString` writes two digits where
+/// one digit identifies the value (JDK 19+ switched to the shortest ties-to-even representation; not gated by JDK version here).
 fn jk_tiny(k: u32, neg: bool, unit: f64, e: i64, short: str) -> str {
     if k == 0 || k > 20 { return jk_float_text(short) }
     let digits: u64 = 0
-    for b in std.bytes.of_str(short) { if b == 'e' { break }; if b >= '1' && b <= '9' { digits += 1 } }
+    for b in std.bytes.of_str(short) { if b == 'e' || b == 'E' { break }; if b >= '1' && b <= '9' { digits += 1 } }
     if digits > 1 { return jk_float_text(short) }
     let v = k.to_f64() * unit
     let x = e
@@ -247,8 +257,14 @@ fn jk_holds(c: JConst, t: str) -> bool { let v = c.int(); match t { "byte" => v 
 // ---- Literals
 
 /// A number as written: `0x1F`, `1_000L`, `0b101`, `017`, `1e10f`, `0x1.8p3`.
+/// Allows the exact decimal boundary values `2147483648` / `9223372036854775808L` so callers that evaluate unary `-`
+/// separately (`java_attr.blood:1420,1424`) keep `Integer.MIN_VALUE` / `Long.MIN_VALUE` working; use `jk_number_signed`
+/// with `neg = false` to reject standalone `2^31` / `2^63`L once `java_attr.blood` passes unary-minus context.
+fn jk_number(s0: [u8]) -> JConst { jk_number_signed(s0, true) }
+
+/// Like `jk_number`, enforcing exact JLS 3.10.1 integer bounds for decimal `2147483648` / `9223372036854775808L` based on `neg`.
 @overflow(wrap)
-fn jk_number(s0: [u8]) -> JConst {
+fn jk_number_signed(s0: [u8], neg: bool) -> JConst {
     let s: Vec<u8> = Vec.with_capacity(s0.len)
     for c in s0 { if c != '_' { s.push(c) } }
     let n = s.len()
@@ -271,13 +287,27 @@ fn jk_number(s0: [u8]) -> JConst {
     let long = last == 'l'
     if long { n -= 1 }
     let (i, radix): (u64, u64) = if hex { (2, 16) } else if bin { (2, 2) } else if n > 1 && s[0] == '0' { (1, 8) } else { (0, 10) }
+    if i >= n { return .Unknown }
     let v: u64 = 0
+    let max_u64: u64 = 18446744073709551615
     while i < n {
         let c = s[i]
         let d = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c | 32 >= 'a' && c | 32 <= 'f' { ((c | 32) - 'a').to_u64() + 10 } else { return .Unknown }
         if d >= radix { return .Unknown }
+        if v > (max_u64 - d) / radix { return .Unknown }
         v = v * radix + d
         i += 1
+    }
+    if radix == 10 {
+        if long {
+            let lim: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+            if v > lim { return .Unknown }
+        } else {
+            let lim: u64 = if neg { 2147483648 } else { 2147483647 }
+            if v > lim { return .Unknown }
+        }
+    } else if !long && v > 4294967295 {
+        return .Unknown
     }
     if long { .Long(v.to_i64()) } else { .Int(v.to_i64().to_i32()) }
 }
@@ -289,20 +319,28 @@ priv fn jk_hex_real(s: [u8], float: bool) -> JConst {
     let rest = false
     let e: i64 = 0
     let point = false
+    let seen_sig = false
     let i: u64 = 0
     while i < s.len && s[i] | 32 != 'p' {
         let c = s[i]
         i += 1
-        if c == '.' { point = true; continue }
+        if c == '.' { if point { return .Unknown }; point = true; continue }
         let d = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c | 32 >= 'a' && c | 32 <= 'f' { ((c | 32) - 'a').to_u64() + 10 } else { return .Unknown }
+        seen_sig = true
         if m >> 59 == 0 { m = m * 16 + d; if point { e -= 4 } } else { if d != 0 { rest = true }; if !point { e += 4 } }
     }
-    if i >= s.len { return .Unknown }
+    if !seen_sig || i >= s.len { return .Unknown }
     i += 1
     let neg = false
     if i < s.len && (s[i] == '-' || s[i] == '+') { neg = s[i] == '-'; i += 1 }
+    if i >= s.len { return .Unknown }
     let x: i64 = 0
-    while i < s.len { if x < 100000000 { x = x * 10 + (s[i] - '0').to_i64() }; i += 1 }
+    while i < s.len {
+        let c = s[i]
+        if c < '0' || c > '9' { return .Unknown }
+        if x < 100000000 { x = x * 10 + (c - '0').to_i64() }
+        i += 1
+    }
     e += if neg { 0 - x } else { x }
     if m == 0 { return if float { .Float(0) } else { .Double(0) } }
     while m >> 63 == 0 { m = m << 1; e -= 1 }
