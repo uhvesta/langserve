@@ -35,11 +35,11 @@ In JDK 25, JEP 512 finalized *Compact Source Files and Instance Main Methods* an
 | `java.lang.Record` | JDK 16 | Unconditionally listed in `JAVA_CORE_LANG` (pre-fetch list), but `push_visible_class` guards on `w.jar_classes.contains(k)`, so it is only loaded when present in the active `JdkLayer`. The `extend-record` check resolves `q.java_lang("Record")` and only fires if `record_ref.k == TY_INST`. Record **syntax** (`record` keyword / decl) is explicitly gated on `java_ver == 0 \|\| java_ver >= 16`. | `engine/java_session.blood:201-214, 234-237, 245`; `engine/sem/java_decl.blood:446, 455-457, 587, 755-756, 4648` |
 | `java.lang.StringTemplate` | Preview (withdrawn before JDK 23) | **Not present** anywhere in `engine/` or `docs/`. No special-casing or gating exists. | — |
 | `java.lang.IO` | JDK 25 (JEP 512 final) | **Not present** anywhere in `engine/` or `docs/`. Not in `JAVA_CORE_LANG` (and does not need to be: `f.uses` already preloads referenced `java.lang.*` classes when present in `w.jar_classes`). | `engine/api.blood:2115-2121`; `engine/java_session.blood:266-269` |
-| Compact source implicit `import module java.base;` | JDK 25 (JEP 512 final) | Already gated on `java_ver == 0 \|\| java_ver >= 25` and `Entry.bare && f.pkg.len == 0` (`java_bare` checks top-level `K_METHOD`/`K_FIELD`/`K_FUNC`). | `engine/idx/index.blood:44-45, 283, 346, 352-355`; `engine/api.blood:2062-2064, 2110-2113`; `engine/sem/java_ty.blood:1099-1100, 1127-1132`; `engine/sem/java.blood:2016` |
-| Explicit `import module M;` | JDK 25 (JEP 511) | Emits `unsupported-feature` (`"module import declarations are not supported in -source $jv_mod"`) when `java_ver > 0 && java_ver < 25`. | `engine/sem/java_check.blood:3752-3759` |
+| Compact source implicit `import module java.base;` | JDK 25 (JEP 512 final) | Already gated on `java_ver == 0 \|\| java_ver >= 25` and `Entry.bare && f.pkg.len == 0` (`java_bare` checks top-level `K_METHOD`/`K_FIELD`/`K_FUNC`). | `engine/idx/index.blood:44-45, 283, 346, 352-355`; `engine/api.blood:2062-2064, 2110-2113`; `engine/sem/java_ty.blood:1099-1100, 1127-1132`; `engine/sem/java.blood:2026` |
+| Explicit `import module M;` | JDK 25 (JEP 511) | Emits `unsupported-feature` (`"module import declarations are not supported in -source $jv_mod"`) when `java_ver > 0 && java_ver < 25`. | `engine/sem/java_check.blood:3757-3763` |
 | Flexible constructor bodies | JDK 25 (JEP 513) | Statements before `this(...)`/`super(...)` gated on `q.w.proj.java_ver >= 25`. | `engine/sem/java_decl.blood:2580` |
 
-Note: `Entry.bare` compact-source declarations are also rejected with `unsupported-feature` (`"compact source files are not supported in -source $jv_mod"`) when `0 < java_ver < 25` (`engine/sem/java_check.blood:3760-3763`); otherwise `jd_check_implicit_stem` validates the filename stem (`engine/sem/java_check.blood:3764-3766`).
+Note: `Entry.bare` compact-source declarations are also rejected with `unsupported-feature` (`"compact source files are not supported in -source $jv_mod"`) when `0 < java_ver < 25` (`engine/sem/java_check.blood:3764-3767`); otherwise `jd_check_implicit_stem` validates the filename stem (`engine/sem/java_check.blood:3768-3770`).
 
 ---
 
@@ -64,7 +64,7 @@ Note: `Entry.bare` compact-source declarations are also rejected with `unsupport
 
 ### 3.2 Name resolution path under JDK 25
 
-In `engine/sem/java.blood:2020-2038`:
+In `engine/sem/java.blood:2030-2048`:
 
 1. `IO` is looked up in `my_pkg`, then `JAVA_LANG` (`q.java_find(JAVA_LANG, h, NONE)`).
 2. Because `java.lang.IO` is `public final` in `java.lang`, it resolves via the implicit `java.lang.*` on-demand import (same precedence as explicit star imports, JLS 7.5.2) in **both** ordinary classes and compact source files — independently of `import module java.base;`.
@@ -76,13 +76,13 @@ In `engine/sem/java.blood:2020-2038`:
 
 - `JdkLayer.class_from` (`engine/idx/jdk.blood:690-691`) formats virtual paths as `"langserve:/jar/${mod}@${release}.jmod/$name.java"` for `ct.sym` entries as well as `"langserve:/jar/${mod}.jmod/$name.java"` for `lib/modules`/`jmods/`.
 - Under a real JDK 25 `--release 24`, `ct.sym` prevents `java.lang.IO` from being in `l.tops` at all, so `java_newer` never fires for it.
-- In a synthetic world where `java.lang.IO` **is** loaded from a `.jmod/` path while `java_ver = 24 < jdk_ver = 25`, `engine/sem/java.blood:2025` sets `lang_newer = true` (deferring `java.lang.IO` behind explicit star imports and module imports), and `java_check.blood:2214` / `java_decl.blood:1064,1357,1490,5765` skip ambiguity/override checks on it. Tests for `--release 24` rejection must therefore omit `java/lang/IO` from the release-24 world (matching `ct.sym`) rather than relying on `java_newer`.
+- In a synthetic world where `java.lang.IO` **is** loaded from a `.jmod/` path while `java_ver = 24 < jdk_ver = 25`, `engine/sem/java.blood:2035` sets `lang_newer = true` (deferring `java.lang.IO` behind explicit star imports and module imports), and `java_check.blood:2214` / `java_decl.blood:1064,1357,1490,5765` skip ambiguity/override checks on it. Tests for `--release 24` rejection must therefore omit `java/lang/IO` from the release-24 world (matching `ct.sym`) rather than relying on `java_newer`.
 
 ### 3.4 Diagnostics under `--release 24` (and gap for bare calls)
 
 - `import java.lang.IO;` when `IO` is absent → `unresolved-import` (`"cannot find class 'java.lang.IO'"`, `engine/sem/check.blood:491-493`).
 - `IO` in a declaration type position (field, parameter, return type, `extends`) when `IO` is absent → `undefined` (`"cannot find symbol: class IO"`, `engine/sem/java_decl.blood:3397, 3424, 3436, 3446`).
-- **Known diagnostic gap:** `jc_call` (`engine/sem/java_check.blood:2230`) returns silently on `if h.def != DEF_SYM || h.weak { return }` when `from == 0` (bare call with no receiver). Consequently, an unresolved bare `println("hi")` or `IO.println("hi")` where `IO` is unresolved does **not** currently guarantee an error diagnostic from `check(...)`; pure tests must assert on resolution (`q.java_name` / `q.java_ref` returning `DEF_ABSENT` rather than `DEF_SYM`).
+- **Known diagnostic gap:** `jc_call` (`engine/sem/java_check.blood:2231`) returns silently on `if h.def != DEF_SYM || h.weak { return }` when `from == 0` (bare call with no receiver). Consequently, an unresolved bare `println("hi")` or `IO.println("hi")` where `IO` is unresolved does **not** currently guarantee an error diagnostic from `check(...)`; pure tests must assert on resolution (`q.java_name` / `q.java_ref` returning `DEF_ABSENT` rather than `DEF_SYM`).
 
 ---
 
@@ -94,7 +94,7 @@ Per JEP 512 final:
 - Even in a compact source file (`Entry.bare == true`, `f.pkg.len == 0`), `langserve` must **not** synthesize an implicit `import static java.lang.IO.*;`.
 - Verified in current code:
   - `engine/sem/java_ty.blood:1127-1132` adds only `mod_names.push("java.base")` for compact source files — nothing is added to `static_exact` or `static_stars`.
-  - `engine/sem/java_over.blood:3114-3160` checks top-level `K_METHOD` declarations in the compact source file (`tops`), then `java.lang.Object`, then only explicit `static_exact` and `static_stars` imports.
+  - `engine/sem/java_over.blood:3123-3178` checks top-level `K_METHOD` declarations in the compact source file (`tops`), then `java.lang.Object`, then only explicit `static_exact` and `static_stars` imports.
   - Neither `engine/sem/java.blood` nor `engine/api.blood` injects any implicit static import for `IO`.
 - Expected outcomes under JDK 25:
   - `void main() { IO.println("hi"); }` → **resolves** (`DEF_SYM` to `java.lang.IO.println(Object)`).
@@ -120,7 +120,7 @@ Per JEP 512 final:
    - Exact 5 static methods and erased descriptors: `print(Ljava/lang/Object;)V`, `println()V`, `println(Ljava/lang/Object;)V`, `readln()Ljava/lang/String;`, `readln(Ljava/lang/String;)Ljava/lang/String;`.
    - No `java.io.IO` entry in release `24` or `25`.
 3. Consider adding `25` to the default `-r` list in `tests/jdkapi/compare.py` (only after verifying on a JDK 25 host, since older JDKs would fail on release 25).
-4. Separately verify whether `javac 25` emits `cannot find symbol: method println(String)` on bare `println(...)` and decide whether `jc_call` (`engine/sem/java_check.blood:2230`) should emit a diagnostic for unresolved bare calls.
+4. Separately verify whether `javac 25` emits `cannot find symbol: method println(String)` on bare `println(...)` and decide whether `jc_call` (`engine/sem/java_check.blood:2231`) should emit a diagnostic for unresolved bare calls.
 
 ### 5.2 Exact pure cached test cases to add
 
