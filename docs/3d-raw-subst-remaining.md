@@ -1,4 +1,26 @@
-# Raw-Owner `java_subst(` Reconciliation (`stage/ls-wave4-raw5` + `sam3`)
+# Raw-Owner `java_subst(` Reconciliation (`stage/ls-wave4-plus5` Final)
+
+> **Final status (`stage/ls-wave4-plus5`, pure-authoring / UNCOMPILED & UNRUN):**
+> **89 `java_subst(` + 4 `ja_subst_val(` = 93 fixed · 137 safe/def/test · 0 / 226 STILL-OPEN.**
+>
+> All 43 previously remaining sites from the `605d150b` + `e0810abb` snapshot below are resolved on `stage/ls-wave4-plus5`:
+> - **33 additional `java_subst(` fixed** (56 → **89**; +4 `ja_subst_val(` from `2d3c2852` = **93** total fixed):
+>   - `e0810abb` (merged via `87d421bc`, already in the 56 baseline below): 3 P3 SAM sites in `engine/sem/java.blood` (`Q.java_open_in`, `Q.java_mark_ext_cap`).
+>   - `ffdd4194` (merged via `0b5272a3`): 2 P3 sites in `engine/sem/java_infer.blood` (`Q.ja_open_result`: `:2404`, `:2407`).
+>   - `106ddede` (merged via `6a97bf78`): 2 P2 sites in `engine/sem/java_lint_begin.blood` (`Q.jb_class`: `:72`, `Q.jb_return`: `:160`).
+>   - `7806cfbc` (merged via `c479ebb9`): 6 P3 SAM sites in `engine/sem/java.blood` (`Q.java_binds_in`: `:3121`, `:3145`, `:3175`, `:3193`, `:3195`, `:3301`).
+>   - `c8ec7ae0` (merged via `b6b4e186`): 2 P2 sites in `engine/sem/java_throw.blood` (`Q.ex_ctor_mref`: `:207`, `Q.ex_lax`: `:412` early return guarding `:425`).
+>   - `d3904b8a` (merged via `459dbee8`): 11 P3 `own`/`f.args` sites in `engine/sem/java.blood` (`:2800`, `:3010`, `:3114`, `:3141`, `:3168`, `:3294`, `:3342`, `:3545`, `:3568`, `:3583`, `:3611`).
+>   - `f4b21692` (merged via `bcc5e74b`): 10 additional unique P3 `own`/`f.args`/`own_args` sites in `engine/sem/java.blood` (`:3654`, `:3734`, `:3824`, `:3889`, `:3938`, `:4584`, `:4799`, `:6568`, `:6814`, `:6883`; `:3611` was already covered by `d3904b8a`).
+>   - *(Also merged on `stage/ls-wave4-plus5`: `a166506a` via `c3da757a` for `java_val_types`, and `bcc21749` for JEP 512 field-only compact files — neither adds unguarded raw-owner `java_subst(` sites.)*
+> - **10 remaining sites resolved safe / unreachable on raw owners** (127 → **137** safe/def/test/helper-def):
+>   - `engine/sem/java_throw.blood` (5): `:290`, `:346`, `:355` (`Q.ex_of_call`, unreachable when `hraw` because `u0` is erased at `:268`), `:296` (`st2.r == u0.r` cannot match `Ty {}`), `:428` (`Q.ex_lax`, guarded by `:412` early return and `u.r == h.r` cannot match `Ty {}`).
+>   - `engine/sem/java.blood` (5): `:3150` (`java_mentions(..., f.r, j)` cannot match `Ty {}`), `:3245` (`has_p0` requires `has_var(q0, f.r)` after `java_subst_raw` at `:3195`), `:3256` (`!has_r` continues at `:3253` after `java_subst_raw` at `:3193`), `:3506` and `:3838` (`st2.r == f.r` cannot match `Ty {}`).
+> - **Total check:** `89 + 137 = 226`, **0 / 226 STILL-OPEN** (Blood code and tests remain UNCOMPILED/UNRUN).
+
+---
+
+*Historical snapshot below (reconciled against `stage/ls-wave4-raw5` + `sam3` prior to the merges above):*
 
 - **Baseline sweep:** `docs/3d-raw-owner-subst-sweep.md` @ `7c4eb818` (measured against `17286b19`: **221** `java_subst(` lines, **95** real).
 - **Reconciled target:** Combined Wave 4 state:
