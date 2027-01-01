@@ -36,10 +36,10 @@ In JDK 25, JEP 512 finalized *Compact Source Files and Instance Main Methods* an
 | `java.lang.StringTemplate` | Preview (withdrawn before JDK 23) | **Not present** anywhere in `engine/` or `docs/`. No special-casing or gating exists. | — |
 | `java.lang.IO` | JDK 25 (JEP 512 final) | **Not present** anywhere in `engine/` or `docs/`. Not in `JAVA_CORE_LANG` (and does not need to be: `f.uses` already preloads referenced `java.lang.*` classes when present in `w.jar_classes`). | `engine/api.blood:2115-2121`; `engine/java_session.blood:266-269` |
 | Compact source implicit `import module java.base;` | JDK 25 (JEP 512 final) | Already gated on `java_ver == 0 \|\| java_ver >= 25` and `Entry.bare && f.pkg.len == 0` (`java_bare` checks top-level `K_METHOD`/`K_FIELD`/`K_FUNC`). | `engine/idx/index.blood:44-45, 283, 346, 352-355`; `engine/api.blood:2062-2064, 2110-2113`; `engine/sem/java_ty.blood:1099-1100, 1127-1132`; `engine/sem/java.blood:2016` |
-| Explicit `import module M;` | JDK 25 (JEP 511) | Emits `unsupported-feature` (`"module import declarations are not supported in -source $jv_mod"`) when `java_ver > 0 && java_ver < 25`. | `engine/sem/java_check.blood:3749-3756` |
+| Explicit `import module M;` | JDK 25 (JEP 511) | Emits `unsupported-feature` (`"module import declarations are not supported in -source $jv_mod"`) when `java_ver > 0 && java_ver < 25`. | `engine/sem/java_check.blood:3752-3759` |
 | Flexible constructor bodies | JDK 25 (JEP 513) | Statements before `this(...)`/`super(...)` gated on `q.w.proj.java_ver >= 25`. | `engine/sem/java_decl.blood:2580` |
 
-Note: `Entry.bare` compact-source declarations themselves are **not** currently rejected with `unsupported-feature` under `java_ver < 25`; only their implicit `import module java.base;` is gated.
+Note: `Entry.bare` compact-source declarations are also rejected with `unsupported-feature` (`"compact source files are not supported in -source $jv_mod"`) when `0 < java_ver < 25` (`engine/sem/java_check.blood:3760-3763`); otherwise `jd_check_implicit_stem` validates the filename stem (`engine/sem/java_check.blood:3764-3766`).
 
 ---
 
