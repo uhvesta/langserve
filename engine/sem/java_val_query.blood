@@ -204,17 +204,154 @@ fn Q.has_lombok_val_ty(q: Q, t: Ty, depth: u32) -> bool {
     false
 }
 
-/// Checks whether `val` at token range `[a, b)` is shadowed by a non-`lombok.val` type in scope,
-/// without leaking missing-symbol side effects into the caller's resolution state.
-priv fn Q.val_check_shadowed(mut q: Q, cx: Cx, a: u64, b: u64) -> Result<(), str> needs { Stop } {
+/// Warms cached `Line`s and `class_memo` entries for `class_sym`, its enclosing types, and any
+/// `import static Foo.*;` / non-package `import Foo.*;` owners in `file` so pure checks in
+/// `Q.java_root_shadowed` can inspect inherited member types without needing `Stop`.
+/// Restores `q.missed`, `q.doubt`, and `q.want` because incomplete lines fail closed.
+priv fn Q.val_warm_shadow_context(mut q: Q, file: u32, class_sym: u32) needs { Stop } {
+    if file == NONE || file.to_u64() >= q.w.x.files.len() { return }
     let missed0 = q.missed
     let doubt0 = q.doubt
     let want0 = q.want.len()
-    let t = q.java_type_at(cx, a, b)
+    let syms_len = q.w.x.files[file.to_u64()].file.syms.len()
+    if class_sym != NONE && class_sym.to_u64() < syms_len {
+        let cur = class_sym
+        let guard: u32 = 0
+        while cur != NONE && cur.to_u64() < syms_len && guard < 32 {
+            let cr = Ref { file, sym: cur }
+            let cy = q.w.x.sym(cr)
+            if is_type_kind(cy.kind) {
+                let _ = q.java_line(cr)
+            }
+            if cy.parent == NONE || cy.parent == cur { break }
+            cur = cy.parent
+            guard += 1
+        }
+    }
+    if q.w.x.files[file.to_u64()].file.lang is .Java {
+        let paths: Vec<str> = []
+        let tstar_n = q.java_imports(file).type_stars.len()
+        for si in 0..tstar_n {
+            let st_not_pkg = q.java_imports(file).type_stars[si].not_pkg
+            let st_path = q.java_imports(file).type_stars[si].path.clone()
+            let li = st_path.len()
+            if !st_not_pkg {
+                while li > 0 && st_path.byte(li - 1) != '.' { li -= 1 }
+            }
+            if st_not_pkg || (li < st_path.len() && st_path.byte(li) >= 'A' && st_path.byte(li) <= 'Z') {
+                paths.push(st_path)
+            }
+        }
+        let sstar_n = q.java_imports(file).static_stars.len()
+        for si in 0..sstar_n {
+            paths.push(q.java_imports(file).static_stars[si].clone())
+        }
+        for path in paths {
+            let sr = q.java_class(path, file)
+            if sr.file != NONE && sr.sym != NONE {
+                let _ = q.java_line(sr)
+            }
+        }
+    }
     q.missed = missed0
     q.doubt = doubt0
     q.want.truncate(want0)
-    if !q.is_lombok_val_ty(t) { return .Err("val shadowed by type in scope") }
+}
+
+/// Checks whether `val` (or `lombok.val`) at token range `[a, b)` is shadowed by a non-`lombok.val`
+/// type, static import, duplicate single-type import, or ambiguous star import in scope, without
+/// leaking missing-symbol side effects into the caller's resolution state.
+priv fn Q.val_check_shadowed(
+    mut q: Q,
+    cx: Cx,
+    a: u64,
+    b: u64,
+    at_host: u32,
+    in_scope: [Ref],
+) -> Result<(), str> needs { Stop } {
+    let missed0 = q.missed
+    let doubt0 = q.doubt
+    let want0 = q.want.len()
+    let err = ""
+    if a < b && a < cx.toks.len && cx.file != NONE && cx.file.to_u64() < q.w.x.files.len() {
+        let first_h = cx.toks[a].h
+        let is_val_tok = b - a == 1 && first_h == hash_str("val")
+        let is_lombok_tok = b - a >= 3 && first_h == hash_str("lombok")
+        if is_lombok_tok {
+            if q.java_root_shadowed(first_h, false, NONE, NONE, cx.file, at_host, in_scope) {
+                err = "val shadowed by type in scope"
+            }
+        } else if is_val_tok && q.w.x.files[cx.file.to_u64()].file.lang is .Java {
+            let has_static_exact = q.java_imports(cx.file).static_exact.contains(first_h)
+            let has_type_dup = q.java_imports(cx.file).type_exact_dup.contains(first_h)
+            let has_type_exact = q.java_imports(cx.file).type_exact.contains(first_h)
+            if has_static_exact {
+                err = "val shadowed by static import"
+            } else if has_type_dup {
+                err = "val shadowed by duplicate import"
+            } else {
+                let sstar_n = q.java_imports(cx.file).static_stars.len()
+                let spaths: Vec<str> = []
+                for si in 0..sstar_n { spaths.push(q.java_imports(cx.file).static_stars[si].clone()) }
+                for path in spaths {
+                    let sr = q.java_class(path, cx.file)
+                    if sr.file == NONE {
+                        err = "val shadowed by unresolved static import"
+                        break
+                    }
+                    let _ = q.java_line(sr)
+                    if q.java_type_owner_shadowed(sr, first_h, false, NONE, NONE, true) {
+                        err = "val shadowed by static import"
+                        break
+                    }
+                }
+                if err == "" && !has_type_exact {
+                    let tstar_n = q.java_imports(cx.file).type_stars.len()
+                    for si in 0..tstar_n {
+                        let st_pkg_h = q.java_imports(cx.file).type_stars[si].pkg_h
+                        let st_not_pkg = q.java_imports(cx.file).type_stars[si].not_pkg
+                        let st_path = q.java_imports(cx.file).type_stars[si].path.clone()
+                        for tr in q.w.x.java_tops(st_pkg_h, first_h) {
+                            if is_type_kind(q.w.x.sym(tr).kind) && !q.is_lombok_val_sym(Ty { k: TY_INST, r: tr }) {
+                                err = "val shadowed by star import"
+                                break
+                            }
+                        }
+                        if err != "" { break }
+                        let li = st_path.len()
+                        if !st_not_pkg {
+                            while li > 0 && st_path.byte(li - 1) != '.' { li -= 1 }
+                        }
+                        if st_not_pkg || (li < st_path.len() && st_path.byte(li) >= 'A' && st_path.byte(li) <= 'Z') {
+                            let sr = q.java_class(st_path, cx.file)
+                            if sr.file == NONE {
+                                if st_not_pkg {
+                                    err = "val shadowed by unresolved star import"
+                                    break
+                                }
+                            } else {
+                                let _ = q.java_line(sr)
+                                if q.java_type_owner_shadowed(sr, first_h, false, NONE, NONE, false) {
+                                    err = "val shadowed by star import"
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if err == "" {
+        let t = q.java_type_at(cx, a, b)
+        if !q.is_lombok_val_ty(t) {
+            err = "val shadowed by type in scope"
+        }
+    }
+    q.missed = missed0
+    q.doubt = doubt0
+    q.want.truncate(want0)
+    if err != "" { return .Err(err) }
     .Ok(())
 }
 
@@ -224,7 +361,9 @@ priv fn Q.val_poison_decls(mut q: Q, cx: Cx, c: JCheck, n: JNode, ti: u64, tb: u
     let end = ti
     while end < tb && !is_punct(cx.toks[end], LB) { end += 1 }
     if end <= ti { return }
-    if q.val_check_shadowed(cx, ti, end) is .Ok(_) {
+    let tp = c.val_copy_tp()
+    q.val_warm_shadow_context(cx.file, c.class)
+    if q.val_check_shadowed(cx, ti, end, c.class, tp.view_of()) is .Ok(_) {
         for di in 1..n.n.to_u64() {
             let vd = c.tree.node(c.tree.kid(n, di))
             if vd.t.to_u64() < cx.toks.len {
@@ -234,22 +373,34 @@ priv fn Q.val_poison_decls(mut q: Q, cx: Cx, c: JCheck, n: JNode, ti: u64, tb: u
     }
 }
 
-/// Builds the in-scope enclosing class type-parameter owner chain for `class_sym`,
-/// ordered outermost to innermost. Stops at static/interface/enum/record boundaries.
-priv fn Q.val_scope_chain(q: Q, file: u32, class_sym: u32, is_static: bool) -> Vec<Ref> {
+/// Builds the in-scope enclosing type-parameter owner chain for `class_sym` (class, interface,
+/// enum, record, local/anonymous class, method, or constructor), ordered outermost to innermost.
+/// Walks through enclosing generic methods (`K_METHOD`), constructors (`K_CTOR`), and non-static
+/// field initializers (`K_FIELD`) so local/anonymous classes inside them keep enclosing type
+/// parameters in scope. Stops at static/interface/enum/record boundaries (and member types or
+/// fields of interfaces, which are implicitly `static`).
+fn Q.val_scope_chain(q: Q, file: u32, class_sym: u32, is_static: bool) -> Vec<Ref> {
     let rev: Vec<Ref> = []
     if !is_static && file != NONE && file.to_u64() < q.w.x.files.len() {
         let syms_len = q.w.x.files[file.to_u64()].file.syms.len()
         let cur = class_sym
         let guard: u32 = 0
-        while cur != NONE && cur.to_u64() < syms_len && guard < 16 {
+        while cur != NONE && cur.to_u64() < syms_len && guard < 32 {
             let cr = Ref { file, sym: cur }
             let cy = q.w.x.sym(cr)
-            rev.push(cr)
-            if cy.kind != K_CLASS || (cy.flags & (S_STATIC | S_RECORD)) != 0 { break }
+            if cy.kind == K_METHOD || cy.kind == K_CTOR {
+                rev.push(cr)
+                if (cy.flags & S_STATIC) != 0 { break }
+            } else if cy.kind == K_FIELD {
+                if (cy.flags & S_STATIC) != 0 { break }
+            } else {
+                rev.push(cr)
+                if cy.kind != K_CLASS || (cy.flags & (S_STATIC | S_RECORD)) != 0 { break }
+            }
             if cy.parent == NONE || cy.parent == cur || cy.parent.to_u64() >= syms_len { break }
-            // Member types declared in interfaces are implicitly `public static` (JLS 9.5).
-            if q.w.x.sym(Ref { file, sym: cy.parent }).kind == K_INTERFACE { break }
+            let pk = q.w.x.sym(Ref { file, sym: cy.parent }).kind
+            // Member types and fields declared in interfaces are implicitly `static` (JLS 9.3, 9.5).
+            if (is_type_kind(cy.kind) || cy.kind == K_FIELD) && pk == K_INTERFACE { break }
             cur = cy.parent
             guard += 1
         }
@@ -332,7 +483,9 @@ fn Q.jc_val_local(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, tn: JNode, site_idx
         c.val_record(site_idx, val_make_err(site, "name offset mismatch"))
         return
     }
-    match q.val_check_shadowed(cx, ti, tb) {
+    let tp_chk = c.val_copy_tp()
+    q.val_warm_shadow_context(doc_file, c.class)
+    match q.val_check_shadowed(cx, ti, tb, c.class, tp_chk.view_of()) {
         .Ok(_) => {}
         .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
     }
@@ -404,8 +557,12 @@ fn Q.jc_val_foreach(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, p: JNode, ptn: JN
         if p.t.to_u64() < cx.toks.len {
             let end = ti
             while end < tb && !is_punct(cx.toks[end], LB) { end += 1 }
-            if end > ti && q.val_check_shadowed(cx, ti, end) is .Ok(_) {
-                q.val_tys.insert(cx.toks[p.t.to_u64()].at, Ty {})
+            if end > ti {
+                let tp_chk = c.val_copy_tp()
+                q.val_warm_shadow_context(doc_file, c.class)
+                if q.val_check_shadowed(cx, ti, end, c.class, tp_chk.view_of()) is .Ok(_) {
+                    q.val_tys.insert(cx.toks[p.t.to_u64()].at, Ty {})
+                }
             }
         }
         c.val_record(site_idx, val_make_err(site, "array brackets on variable"))
@@ -428,7 +585,9 @@ fn Q.jc_val_foreach(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, p: JNode, ptn: JN
         q.jc_x(cx, mut c, k)
         return
     }
-    match q.val_check_shadowed(cx, ti, tb) {
+    let tp_chk = c.val_copy_tp()
+    q.val_warm_shadow_context(doc_file, c.class)
+    match q.val_check_shadowed(cx, ti, tb, c.class, tp_chk.view_of()) {
         .Ok(_) => {}
         .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); q.jc_x(cx, mut c, k); return }
     }
