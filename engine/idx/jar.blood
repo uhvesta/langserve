@@ -83,7 +83,7 @@ fn Jar.of_files(path: str, names: Vec<str>) -> Jar {
     for n in names {
         let at = j.dir.len()
         j.dir.insert(n.clone(), JarEntry { off: 0, csize: 0, size: 0, method: 0 })
-        if top_class(std.bytes.of_str(n)) is .Some(k) { j.tops.push((k, at.to_u32())) }
+        if j.dir.len() > at && top_class(std.bytes.of_str(n)) is .Some(k) { j.tops.push((k, at.to_u32())) }
     }
     j
 }
@@ -105,6 +105,22 @@ priv fn class_files(root: str) -> Vec<str> needs { std.sys.Fs } {
 /// The directory of the zip at `path`.
 fn zip_directory(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } { zip_directory_at(path, (std.sys.Fs.stat(path) ?? return .None).len, 0) }
 
+/// Finds the next EOCD candidate at or before `start` in `tail` whose directory range fits in `size`.
+/// Returns `(tail_index, file_offset, dir_len)`.
+fn find_eocd(tail: [u8], size: u64, base: u64, start: u64) -> Option<(u64, u64, u64)> {
+    if tail.len < 22 { return .None }
+    let i = if start < tail.len - 22 { start } else { tail.len - 22 }
+    loop {
+        if le32(tail, i) == 0x06054b50 {
+            let len = le32(tail, i + 12)
+            let off = le32(tail, i + 16) + base
+            if off <= size && len <= size - off { return .Some((i, off, len)) }
+        }
+        if i == 0 { return .None }
+        i -= 1
+    }
+}
+
 /// The same of a file of `size` bytes whose zip begins at `base`.
 fn zip_directory_at(path: str, size: u64, base: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if size < 22 { return .None }
@@ -114,15 +130,18 @@ fn zip_directory_at(path: str, size: u64, base: u64) -> Option<Vec<u8>> needs { 
         let tail_len: u64 = if size < most { size } else { most }
         let tail = std.sys.Fs.read_exact_at(fd, size - tail_len, tail_len) ?? []
         if tail.len() < 22 { break }
-        let i = tail.len() - 22
-        while i > 0 && le32(tail, i) != 0x06054b50 { i -= 1 }
-        if le32(tail, i) != 0x06054b50 { continue }
-        let len = le32(tail, i + 12)
-        let off = le32(tail, i + 16) + base
-        if off + len > size { break }
-        let cd = std.sys.Fs.read_exact_at(fd, off, len) ?? []
-        std.sys.Fs.close_quiet(move fd)
-        return .Some(cd)
+        let start = tail.len() - 22
+        loop {
+            let (i, off, len) = find_eocd(tail.view_of(), size, base, start) ?? break
+            let cd = std.sys.Fs.read_exact_at(fd, off, len) ?? []
+            if cd.len() == len && (len == 0 || (cd.len() >= 4 && le32(cd, 0) == 0x02014b50)) {
+                std.sys.Fs.close_quiet(move fd)
+                return .Some(cd)
+            }
+            if i == 0 { break }
+            start = i - 1
+        }
+        if tail_len == size { break }
     }
     std.sys.Fs.close_quiet(move fd)
     .None
@@ -234,7 +253,8 @@ fn top_class(path: [u8]) -> Option<u64> {
     let c = path.len
     while c > 0 && path[c - 1] != '/' {
         c -= 1
-        if path[c] == '$' || path[c] == '-' { return .None }
+        // A leading `$` is legal in a top-level class name (JLS 3.8); match `binary_key`.
+        if (path[c] == '$' && c > 0 && path[c - 1] != '/') || path[c] == '-' { return .None }
     }
     let h: u32 = hash(b"")
     if c > 0 { for b in path[0..c - 1] { h = hash_more(h, if b == '/' { '.' } else { b }) } }
@@ -399,7 +419,13 @@ fn ClassFile.read(b: [u8]) -> Option<ClassFile> {
                 let (x, y) = (r.u2(), r.u2())
                 c.parts.push((utf(b, at, x), utf(b, at, y)))
                 let ka = r.u2()
-                for _k in 0..ka { if r.bad { return .None }; let _ = r.u2(); let l = r.u4(); r.i += l }
+                for _k in 0..ka {
+                    if r.bad { return .None }
+                    let _ = r.u2()
+                    let l = r.u4()
+                    if r.bad || l > end || r.i > end - l || r.i + l > b.len { return .None }
+                    r.i += l
+                }
             }
         }
         if nm == "PermittedSubclasses" { let m = r.u2(); for _j in 0..m { let x = r.u2(); c.permits.push(cls(b, at, x)); if r.bad { return .None } } }
@@ -407,13 +433,16 @@ fn ClassFile.read(b: [u8]) -> Option<ClassFile> {
             let m = r.u2()
             for _j in 0..m {
                 let ic = r.u2()
-                let _ = r.u2()
-                let _ = r.u2()
+                let oc = r.u2()
+                let inm = r.u2()
                 let fl = r.u2()
                 let nm2 = cls(b, at, ic)
                 // Only here a nested class says how it was declared.
                 if nm2 == me { c.own = .Some(fl) }
-                if fl & 0x1002 == 0 { c.inner.push(nm2) } else if fl & 0x1000 == 0 { c.hid.push(nm2) }
+                // JVMS 4.7.6: direct member classes have outer_class == me and non-zero inner_name_index.
+                if oc != 0 && inm != 0 && cls(b, at, oc) == me {
+                    if fl & 0x1002 == 0 { c.inner.push(nm2) } else if fl & 0x1000 == 0 { c.hid.push(nm2) }
+                }
                 if r.bad { return .None }
             }
         }
@@ -476,18 +505,28 @@ fn members(mut r: Rd, at: Vec<u64>) -> Vec<Mem> {
 
 /// The constant at `i` of the pool as the value of field `m`.
 fn Mem.set_const(mut m: Mem, b: [u8], at: Vec<u64>, i: u64) {
-    if i >= at.len() || at[i] < 1 || at[i] + 4 > b.len || m.desc.len() == 0 { return }
+    if m.flags & 8 == 0 || i >= at.len() || at[i] < 1 || at[i] + 4 > b.len || m.desc.len() == 0 { return }
     let a = at[i]
     let tag = b[a - 1]
+    // JVMS 4.7.2 Table 4.7.2-A: constant-pool tag must match the field descriptor.
+    let ok = match tag {
+        3 => m.desc == "B" || m.desc == "C" || m.desc == "I" || m.desc == "S" || m.desc == "Z"
+        4 => m.desc == "F"
+        5 => m.desc == "J"
+        6 => m.desc == "D"
+        8 => m.desc == "Ljava/lang/String;"
+        _ => false
+    }
+    if !ok { return }
     let r = Rd { b, i: a, bad: false }
     if tag == 3 || tag == 4 { m.bits = r.u4() } else if tag == 5 || tag == 6 { let hi = r.u4(); m.bits = hi << 32 | r.u4() }
-    else if tag == 8 {
+    else {
         let s = r.u2()
         if s >= at.len() || at[s] == 0 || at[s] + 2 > b.len { return }
         let n = (b[at[s]].to_u64() << 8) | b[at[s] + 1].to_u64()
         if at[s] + 2 + n > b.len { return }
         m.text = b[at[s] + 2..at[s] + 2 + n].to_vec()
-    } else { return }
+    }
     if r.bad { return }
     m.konst = if tag == 8 { 's' } else { m.desc.byte(0) }
 }
@@ -679,7 +718,7 @@ fn java_can_name(s: str) -> bool {
 
 fn ClassFile.print(c: ClassFile, name: str, depth: u64, mut o: str, mut t: ClassFacts) {
     let k = name.len()
-    while k > 0 && name.byte(k - 1) != '/' && name.byte(k - 1) != '$' { k -= 1 }
+    while k > 0 && name.byte(k - 1) != '/' && (depth == 0 || name.byte(k - 1) != '$') { k -= 1 }
     let simple = name[k..].clone()
     pad(mut o, depth)
     let ann = c.flags & 0x2000 != 0
