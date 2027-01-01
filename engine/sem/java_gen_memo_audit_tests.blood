@@ -1,0 +1,448 @@
+namespace langserve
+
+// Pure offline unit tests covering subtle invariants from docs/java-gen-memo-audit.md:
+// - Q.jty_binary consistency with Q.jty_desc and Q.jattr_class_name_j (W_SUPER, W_MIXED, JK_VAR, JK_INTER, arrays)
+// - Q.java_params_erased / Q.java_sig_erased on generics, wildcards, varargs, inner classes, and type variable bounds
+// - Q.java_open_methods filtering vs Q.java_same_override, order, isolation, and JGenMemo.trim behavior
+// - ClassFacts.has_hidden exact byte matching, concatenation boundaries, and class ownership
+// - Soundness guards (doubt/tired/jt.tired/fuel) and invalidation across JPool.trim, Q.java_reset, and Q.inherit
+
+priv const JGMA_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() {}
+    public String toString() { return ""; }
+    public int hashCode() { return 0; }
+}
+public final class String implements CharSequence { public int length() { return 0; } }
+public interface CharSequence { int length(); }
+public interface Runnable { void run(); }
+public final class Integer { }
+public final class Boolean { }
+public final class Void { }
+"#
+
+priv const JGMA_UTIL: str = r#"package java.util;
+public interface List<E> {
+    int size();
+}
+"#
+
+priv fn jgma_put(mut w: World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let parsed = parse_java_only(bytes.view_of(), false)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn jgma_world(files: [(str, str)], jars_known: bool, closed: bool) -> World {
+    let w = World.new()
+    w.root = "/w"
+    w.jars_known = jars_known
+    w.closed = closed
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w.proj.jdk_ver = 25
+    jgma_put(mut w, "/jdk/src/java/lang/Lang.java", JGMA_LANG)
+    jgma_put(mut w, "/jdk/src/java/util/Util.java", JGMA_UTIL)
+    for f in files { jgma_put(mut w, f.0, f.1) }
+    w
+}
+
+priv fn jgma_sym(w: World, fid: u32, name: str) -> Ref {
+    let f = w.x.files[fid.to_u64()].file
+    for i in 0..f.syms.len() {
+        if f.str_of(f.syms[i].name) == name { return Ref { file: fid, sym: i.to_u32() } }
+    }
+    NOWHERE
+}
+
+priv fn jgma_method(w: World, fid: u32, parent: u32, name: str) -> Ref {
+    let f = w.x.files[fid.to_u64()].file
+    for i in 0..f.syms.len() {
+        if f.syms[i].parent == parent && f.str_of(f.syms[i].name) == name { return Ref { file: fid, sym: i.to_u32() } }
+    }
+    NOWHERE
+}
+
+priv fn jgma_sym_name(w: World, fid: u32, sym: u32) -> str {
+    let f = w.x.files[fid.to_u64()].file
+    f.str_of(f.syms[sym.to_u64()].name)
+}
+
+priv fn jgma_list2(mut p: JPool, a: u32, b: u32) -> u32 {
+    let two: [u32; 2] = [a, b]
+    p.list(two[0..2])
+}
+
+priv fn jgma_ck(dotted: str, near: u32) -> ClassKey {
+    ClassKey { dotted, near }
+}
+
+test "java_gen_audit/jty_binary_wildcards_vars_inter_and_arrays" { provide { Never } {
+    let code = r#"package p;
+class Box<T extends CharSequence, U> {
+    static class Nested { }
+}
+"#
+    let w = jgma_world([("/w/p/Box.java", code)], true, true)
+    let fid = w.x.find("/w/p/Box.java") ?? NONE
+    assert fid != NONE
+    let lang_fid = w.x.find("/jdk/src/java/lang/Lang.java") ?? NONE
+    assert lang_fid != NONE
+
+    let box_r = jgma_sym(w, fid, "Box")
+    let nested_r = jgma_sym(w, fid, "Nested")
+    let cs_r = jgma_sym(w, lang_fid, "CharSequence")
+    let str_r = jgma_sym(w, lang_fid, "String")
+    let obj_r = jgma_sym(w, lang_fid, "Object")
+    assert box_r.file != NONE && nested_r.file != NONE && cs_r.file != NONE && str_r.file != NONE && obj_r.file != NONE
+
+    let q = Q.new(w)
+    assert q.jty_binary(JT_UNK) == ""
+    assert q.jty_binary(JT_NULL) == ""
+    assert q.jty_binary(JT_INT) == "I"
+
+    let box_plain = q.jt.inst(box_r, 0, 0)
+    let box_ext = q.jt.inst(box_r, 0, W_EXTENDS)
+    let box_sup = q.jt.inst(box_r, 0, W_SUPER)
+    let box_mix = q.jt.inst(box_r, 0, W_MIXED)
+    let nested_j = q.jt.inst(nested_r, 0, 0)
+    assert q.jty_binary(box_plain) == "p/Box"
+    assert q.jty_binary(box_ext) == "p/Box"
+    assert q.jty_binary(box_sup) == "java/lang/Object"
+    assert q.jty_binary(box_mix) == "java/lang/Object"
+    assert q.jty_binary(nested_j) == "p/Box$$Nested"
+    assert q.jty_desc(box_sup) == "Ljava/lang/Object;"
+    assert q.jty_desc(box_mix) == "Ljava/lang/Object;"
+    assert q.jty_binary(box_sup) == q.jattr_class_name_j(box_sup)
+    assert q.jty_binary(box_mix) == q.jattr_class_name_j(box_mix)
+
+    // Bounded and unbounded type variables must return binary names, not field descriptors.
+    let var_t = q.jt.var(box_r, 0, 0)
+    let var_u = q.jt.var(box_r, 1, 0)
+    assert q.jty_binary(var_t) == "java/lang/CharSequence"
+    assert q.jty_binary(var_u) == "java/lang/Object"
+    assert q.jty_binary(var_t) == q.jattr_class_name_j(var_t)
+    assert q.jty_binary(var_u) == q.jattr_class_name_j(var_u)
+
+    // Intersection types erase to their first member's binary name.
+    let cs_j = q.jt.inst(cs_r, 0, 0)
+    let obj_j = q.jt.inst(obj_r, 0, 0)
+    let inter_id = q.jt.inter(jgma_list2(mut q.jt, cs_j, obj_j), 0)
+    assert q.jty_binary(inter_id) == "java/lang/CharSequence"
+    assert q.jty_binary(inter_id) == q.jattr_class_name_j(inter_id)
+
+    // Arrays keep descriptor notation.
+    let str_j = q.jt.inst(str_r, 0, 0)
+    assert q.jty_binary(q.jt.array(JT_INT, 0)) == "[I"
+    assert q.jty_binary(q.jt.array(str_j, 0)) == "[Ljava/lang/String;"
+    assert q.jty_binary(q.jt.array(var_t, 0)) == "[Ljava/lang/CharSequence;"
+} }
+
+test "java_gen_audit/params_and_sig_erased_generics_varargs_wildcards_inner" { provide { Never } {
+    let code = r#"package p;
+import java.util.List;
+class Outer<T extends CharSequence> {
+    class Inner {
+        T get() { return null; }
+        void take(T x, Outer<String>.Inner other) { }
+    }
+    List<String> plainList() { return null; }
+    void wilds(List<? extends CharSequence> a, List<?> b, List<? super String> c) { }
+    void varargsPlain(String... xs) { }
+    void varargsPrimArr(int[]... xs) { }
+    void varargsVar(T... xs) { }
+    void varargsGen(List<T>... xs) { }
+    <U extends T> U chained(U x) { return x; }
+    <V extends CharSequence & Runnable> V inter(V x) { return x; }
+    <W extends W> W cyclic(W x) { return x; }
+    void ann(final @Deprecated String s) { }
+    void recv(Outer<T> this, String x) { }
+}
+"#
+    let w = jgma_world([("/w/p/Outer.java", code)], true, true)
+    let fid = w.x.find("/w/p/Outer.java") ?? NONE
+    assert fid != NONE
+    let outer = jgma_sym(w, fid, "Outer")
+    let inner = jgma_sym(w, fid, "Inner")
+    assert outer.file != NONE && inner.file != NONE
+
+    let get_m = jgma_method(w, fid, inner.sym, "get")
+    let take_m = jgma_method(w, fid, inner.sym, "take")
+    let plain_list_m = jgma_method(w, fid, outer.sym, "plainList")
+    let wilds_m = jgma_method(w, fid, outer.sym, "wilds")
+    let va_plain_m = jgma_method(w, fid, outer.sym, "varargsPlain")
+    let va_prim_m = jgma_method(w, fid, outer.sym, "varargsPrimArr")
+    let va_var_m = jgma_method(w, fid, outer.sym, "varargsVar")
+    let va_gen_m = jgma_method(w, fid, outer.sym, "varargsGen")
+    let chained_m = jgma_method(w, fid, outer.sym, "chained")
+    let inter_m = jgma_method(w, fid, outer.sym, "inter")
+    let cyclic_m = jgma_method(w, fid, outer.sym, "cyclic")
+    let ann_m = jgma_method(w, fid, outer.sym, "ann")
+    let recv_m = jgma_method(w, fid, outer.sym, "recv")
+
+    let q = Q.new(w)
+
+    // Non-static inner class inherits enclosing type variable T.
+    let get_ret = q.java_sig_erased(get_m)
+    assert q.jty_desc(get_ret) == "Ljava/lang/CharSequence;"
+    let (take_p, take_plain) = q.java_params_erased(take_m)
+    assert !take_plain
+    assert q.jt.len_of(take_p) == 2
+    assert q.jty_desc(q.jt.at(take_p, 0)) == "Ljava/lang/CharSequence;"
+    assert q.jty_desc(q.jt.at(take_p, 1)) == "Lp/Outer$$Inner;"
+
+    assert q.jty_desc(q.java_sig_erased(plain_list_m)) == "Ljava/util/List;"
+
+    // Wildcards: ? extends and ? keep plain=true; ? super conservatively sets plain=false.
+    let (wild_p, wild_plain) = q.java_params_erased(wilds_m)
+    assert !wild_plain
+    assert q.jt.len_of(wild_p) == 3
+    for i in 0..3u32 { assert q.jty_desc(q.jt.at(wild_p, i)) == "Ljava/util/List;" }
+
+    // Varargs: erased as array types with plain reflecting whether type vars appear.
+    let (vp, vp_plain) = q.java_params_erased(va_plain_m)
+    assert vp_plain && q.jt.len_of(vp) == 1 && q.jty_desc(q.jt.at(vp, 0)) == "[Ljava/lang/String;"
+
+    let (va, va_plain) = q.java_params_erased(va_prim_m)
+    assert va_plain && q.jt.len_of(va) == 1 && q.jty_desc(q.jt.at(va, 0)) == "[[I"
+
+    let (vv, vv_plain) = q.java_params_erased(va_var_m)
+    assert !vv_plain && q.jt.len_of(vv) == 1 && q.jty_desc(q.jt.at(vv, 0)) == "[Ljava/lang/CharSequence;"
+
+    let (vg, vg_plain) = q.java_params_erased(va_gen_m)
+    assert !vg_plain && q.jt.len_of(vg) == 1 && q.jty_desc(q.jt.at(vg, 0)) == "[Ljava/util/List;"
+
+    // Chained, intersection, and cyclic type-variable bounds.
+    assert q.jty_desc(q.java_sig_erased(chained_m)) == "Ljava/lang/CharSequence;"
+    assert q.jty_desc(q.java_sig_erased(inter_m)) == "Ljava/lang/CharSequence;"
+    assert q.java_sig_erased(cyclic_m) == JT_UNK
+    assert q.jt.gen.rets.lookup(cyclic_m) is .None
+
+    // Annotated final parameter and receiver parameter.
+    let (ap, ap_plain) = q.java_params_erased(ann_m)
+    assert ap_plain && q.jt.len_of(ap) == 1 && q.jty_desc(q.jt.at(ap, 0)) == "Ljava/lang/String;"
+    let (rp, rp_plain) = q.java_params_erased(recv_m)
+    assert rp_plain && q.jt.len_of(rp) == 1 && q.jty_desc(q.jt.at(rp, 0)) == "Ljava/lang/String;"
+} }
+
+test "java_gen_audit/java_open_methods_filters_and_invariants" { provide { Never } {
+    let code = r#"package p;
+interface I {
+    int C = 1;
+    void abs();
+    default void def() {}
+    static void st() {}
+    private void pr() {}
+}
+class Base {
+    int field;
+    Base() {}
+    static void sm() {}
+    private void pm() {}
+    void pkg() {}
+    protected void prot() {}
+    public final void fin() {}
+    static class Sub {
+        void subOnly() {}
+    }
+}
+class Empty {
+    static void onlyStatic() {}
+    private void onlyPriv() {}
+}
+"#
+    let w = jgma_world([("/w/p/Open.java", code)], true, true)
+    let fid = w.x.find("/w/p/Open.java") ?? NONE
+    assert fid != NONE
+    let iface_r = jgma_sym(w, fid, "I")
+    let base_r = jgma_sym(w, fid, "Base")
+    let sub_r = jgma_sym(w, fid, "Sub")
+    let empty_r = jgma_sym(w, fid, "Empty")
+
+    let q = Q.new(w)
+
+    // Out-of-range sym in a valid file returns empty without panicking.
+    let (oob0, oob1) = q.java_open_methods(Ref { file: fid, sym: 99999 })
+    assert oob0 == 0 && oob1 == 0
+
+    let (i0, i1) = q.java_open_methods(iface_r)
+    assert i1 - i0 == 2
+    assert jgma_sym_name(q.w, fid, q.jt.gen.meths[i0].sym) == "abs"
+    assert jgma_sym_name(q.w, fid, q.jt.gen.meths[i0 + 1].sym) == "def"
+
+    let (b0, b1) = q.java_open_methods(base_r)
+    assert b1 - b0 == 3
+    assert jgma_sym_name(q.w, fid, q.jt.gen.meths[b0].sym) == "pkg"
+    assert jgma_sym_name(q.w, fid, q.jt.gen.meths[b0 + 1].sym) == "prot"
+    assert jgma_sym_name(q.w, fid, q.jt.gen.meths[b0 + 2].sym) == "fin"
+
+    let (s0, s1) = q.java_open_methods(sub_r)
+    assert s1 - s0 == 1
+    assert jgma_sym_name(q.w, fid, q.jt.gen.meths[s0].sym) == "subOnly"
+
+    // Finding 14: open entries with 0 meths stay cached until meths.len() > limit * 8.
+    let (e0, e1) = q.java_open_methods(empty_r)
+    assert e0 == e1
+    q.jt.gen.trim(1)
+    assert q.jt.gen.open.lookup(empty_r) is .Some(_)
+
+    // trim(0) clears open and meths together so offsets cannot dangle.
+    q.jt.gen.trim(0)
+    assert q.jt.gen.open.len() == 0 && q.jt.gen.meths.len() == 0
+} }
+
+test "java_gen_audit/class_facts_has_hidden_collision_and_ownership" {
+    let cf = ClassFacts.new()
+    let n_ab = cf.put(b"ab")
+    let d_c = cf.put(b"c")
+    let n_foo = cf.put(b"foo")
+    let d_v = cf.put(b"()V")
+    let d_i = cf.put(b"()I")
+    let n_empty = cf.put(b"")
+    let d_empty = cf.put(b"")
+
+    cf.facts.push(ClassFact { at: 0, flags: 0 })
+    cf.facts.push(ClassFact { at: 20, flags: 0 })
+    cf.hidden.push((0, ClassFact { at: 0, flags: 0, name: n_ab, desc: d_c }))
+    cf.hidden.push((0, ClassFact { at: 0, flags: 0, name: n_foo, desc: d_v }))
+    cf.hidden.push((1, ClassFact { at: 0, flags: 0, name: n_foo, desc: d_i }))
+    cf.hidden.push((1, ClassFact { at: 0, flags: 0, name: n_empty, desc: d_empty }))
+    cf.of = [1, 2, 0]
+
+    // Concatenation boundary, prefix/suffix, and case sensitivity.
+    assert cf.has_hidden(0, "ab", "c")
+    assert !cf.has_hidden(0, "a", "bc")
+    assert cf.has_hidden(0, "foo", "()V")
+    assert !cf.has_hidden(0, "foo2", "()V")
+    assert !cf.has_hidden(0, "Foo", "()V")
+    assert !cf.has_hidden(0, "foo", "()I")
+
+    // Ownership isolation and empty-string exact match.
+    assert cf.has_hidden(1, "foo", "()I")
+    assert !cf.has_hidden(1, "foo", "()V")
+    assert cf.has_hidden(1, "", "")
+    assert !cf.has_hidden(0, "", "")
+    assert !cf.has_hidden(2, "foo", "()V")
+    assert !cf.has_hidden(NONE, "foo", "()V")
+}
+
+test "java_gen_audit/memo_guards_and_invalidation_lifecycle" { provide { Never } {
+    let code = r#"package p;
+class Box<T extends CharSequence> {
+    String ret() { return ""; }
+    void take(int a, String b) { }
+}
+"#
+    let w_open = jgma_world([("/w/p/Box.java", code.clone())], false, false)
+    let open_fid = w_open.x.find("/w/p/Box.java") ?? NONE
+    assert open_fid != NONE
+    let q_open = Q.new(w_open)
+    let _ = q_open.java_class("p.Box", open_fid)
+    assert q_open.jt.class_memo.len() == 0
+
+    let w = jgma_world([("/w/p/Box.java", code.clone())], true, true)
+    let fid = w.x.find("/w/p/Box.java") ?? NONE
+    assert fid != NONE
+    let lang_fid = w.x.find("/jdk/src/java/lang/Lang.java") ?? NONE
+    assert lang_fid != NONE
+    let box_r = jgma_sym(w, fid, "Box")
+    let str_r = jgma_sym(w, lang_fid, "String")
+    let ret_m = jgma_method(w, fid, box_r.sym, "ret")
+    let take_m = jgma_method(w, fid, box_r.sym, "take")
+
+    let q = Q.new(w)
+    let str_j = q.jt.inst(str_r, 0, 0)
+    let var_t = q.jt.var(box_r, 0, 0)
+
+    // doubt and exhausted fuel block inserts into JGenMemo.{descs,rets,params}.
+    q.doubt = true
+    assert q.jty_desc(str_j) == "Ljava/lang/String;"
+    assert q.jty_desc(q.java_sig_erased(ret_m)) == "Ljava/lang/String;"
+    let _ = q.java_params_erased(take_m)
+    assert q.jt.gen.descs.len() == 0 && q.jt.gen.rets.len() == 0 && q.jt.gen.params.len() == 0
+    q.doubt = false
+
+    let saved_fuel = q.fuel
+    q.fuel = 0
+    assert q.jty_desc(str_j) == "Ljava/lang/String;"
+    assert q.jty_desc(q.java_sig_erased(ret_m)) == "Ljava/lang/String;"
+    let _ = q.java_params_erased(take_m)
+    assert q.jt.gen.descs.len() == 0 && q.jt.gen.rets.len() == 0 && q.jt.gen.params.len() == 0
+    q.fuel = saved_fuel
+
+    // Populate all memo tables cleanly.
+    assert q.jty_desc(str_j) == "Ljava/lang/String;"
+    assert q.java_sig_erased(ret_m) != JT_UNK
+    let _ = q.java_params_erased(take_m)
+    let _ = q.java_open_methods(box_r)
+    assert (q.jattr_desc_j(str_j) ?? "") == "Ljava/lang/String;"
+    assert q.jattr_jdesc(str_j) == "Ljava/lang/String;"
+    assert q.java_erased_j(var_t) != JT_UNK
+    assert q.java_class("p.Box", fid).file != NONE
+    assert q.java_class("p.Missing", fid).file == NONE
+    assert q.jt.class_memo.get_view(jgma_ck("p.Missing", fid)) is .None
+
+    // doubt still permits reading pre-existing clean entries.
+    q.doubt = true
+    assert q.jty_desc(str_j) == "Ljava/lang/String;"
+    assert q.jt.gen.rets.lookup(ret_m) is .Some(_)
+    assert q.jt.gen.params.lookup(take_m) is .Some(_)
+    q.doubt = false
+
+    // Clean java_reset keeps all memo tables.
+    q.java_reset("/w/p/Box.java")
+    assert q.jt.gen.descs.len() > 0
+    assert q.jt.gen.rets.len() > 0
+    assert q.jt.gen.params.len() > 0
+    assert q.jt.gen.open.len() > 0
+    assert q.jt.desc_j_memo.len() > 0
+    assert q.jt.erased_j_memo.len() > 0
+    assert q.jt.desc_memo.len() > 0
+    assert q.jt.class_memo.len() > 0
+
+    // JPool.trim(0) clears all five memo tables and JGenMemo.
+    q.jt.trim(0)
+    assert q.jt.gen.descs.len() == 0
+    assert q.jt.gen.rets.len() == 0
+    assert q.jt.gen.params.len() == 0
+    assert q.jt.gen.open.len() == 0
+    assert q.jt.gen.meths.len() == 0
+    assert q.jt.desc_j_memo.len() == 0
+    assert q.jt.erased_j_memo.len() == 0
+    assert q.jt.desc_memo.len() == 0
+    assert q.jt.class_memo.len() == 0
+
+    // Re-populate and verify q.jt.tired = true drops JPool in java_reset.
+    assert q.jty_desc(str_j) == "Ljava/lang/String;"
+    assert (q.jattr_desc_j(str_j) ?? "") == "Ljava/lang/String;"
+    assert q.jattr_jdesc(str_j) == "Ljava/lang/String;"
+    assert q.java_erased_j(var_t) != JT_UNK
+    assert q.java_class("p.Box", fid).file != NONE
+    q.jt.tired = true
+    q.java_reset("/w/p/Box.java")
+    assert q.jt.gen.descs.len() == 0
+    assert q.jt.desc_j_memo.len() == 0
+    assert q.jt.erased_j_memo.len() == 0
+    assert q.jt.desc_memo.len() == 0
+    assert q.jt.class_memo.len() == 0
+
+    // Q.inherit preserves clean JPool and isolates want/batch_missed predecessors.
+    let str_j2 = q.jt.inst(str_r, 0, 0)
+    assert q.jty_desc(str_j2) == "Ljava/lang/String;"
+    assert q.java_class("p.Box", fid).file != NONE
+    let q_clean = Q.new(jgma_world([("/w/p/Box.java", code.clone())], true, true))
+    q_clean.inherit(mut q)
+    assert q_clean.jt.gen.descs.len() > 0 && q_clean.jt.class_memo.len() > 0
+
+    q_clean.want.push(.Jars)
+    let q_want = Q.new(jgma_world([("/w/p/Box.java", code.clone())], true, true))
+    q_want.inherit(mut q_clean)
+    assert q_want.jt.gen.descs.len() == 0 && q_want.jt.class_memo.len() == 0
+
+    let str_j3 = q_want.jt.inst(str_r, 0, 0)
+    assert q_want.jty_desc(str_j3) == "Ljava/lang/String;"
+    q_want.batch_missed = true
+    let q_miss = Q.new(jgma_world([("/w/p/Box.java", code)], true, true))
+    q_miss.inherit(mut q_want)
+    assert q_miss.jt.gen.descs.len() == 0 && q_miss.jt.class_memo.len() == 0
+} }
