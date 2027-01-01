@@ -1,0 +1,549 @@
+/// Pure offline unit tests for PR 4: direct binary `.class` reader, lazy JVM descriptors,
+/// `scan_class_refs`, `ClassFacts.has_hidden_bytes`, and `Index.java_only_ext`.
+namespace langserve
+
+priv struct Pr4Class { pool: Vec<u8> = [], n: u64 = 1, b: Vec<u8> = [] }
+
+priv fn pr4_p2(mut b: Vec<u8>, v: u64) { b.push(((v >> 8) & 255).to_u8()); b.push((v & 255).to_u8()) }
+priv fn pr4_p4(mut b: Vec<u8>, v: u64) { pr4_p2(mut b, v >> 16); pr4_p2(mut b, v & 0xffff) }
+
+priv fn Pr4Class.utf(mut m: Pr4Class, s: str) -> u64 {
+    m.pool.push(1)
+    pr4_p2(mut m.pool, s.len())
+    m.pool.push_bytes(std.bytes.of_str(s))
+    m.n += 1
+    m.n - 1
+}
+
+priv fn Pr4Class.at(mut m: Pr4Class, tag: u8, s: str) -> u64 {
+    let u = m.utf(s)
+    m.pool.push(tag)
+    pr4_p2(mut m.pool, u)
+    m.n += 1
+    m.n - 1
+}
+
+priv fn Pr4Class.cint(mut m: Pr4Class, v: u64) -> u64 {
+    m.pool.push(3)
+    pr4_p4(mut m.pool, v)
+    m.n += 1
+    m.n - 1
+}
+
+priv fn Pr4Class.clong(mut m: Pr4Class, hi: u64, lo: u64) -> u64 {
+    m.pool.push(5)
+    pr4_p4(mut m.pool, hi)
+    pr4_p4(mut m.pool, lo)
+    m.n += 2
+    m.n - 2
+}
+
+priv fn Pr4Class.head(mut m: Pr4Class, flags: u64, name: str, sup: str, ifs: Vec<str>) {
+    pr4_p2(mut m.b, flags)
+    let c = m.at(7, name)
+    pr4_p2(mut m.b, c)
+    let s = if sup == "" { 0 } else { m.at(7, sup) }
+    pr4_p2(mut m.b, s)
+    pr4_p2(mut m.b, ifs.len())
+    for x in ifs { let k = m.at(7, x); pr4_p2(mut m.b, k) }
+}
+
+priv fn Pr4Class.member(mut m: Pr4Class, flags: u64, name: str, desc: str, attrs: Vec<(str, Vec<u8>)>) {
+    pr4_p2(mut m.b, flags)
+    let (a, d) = (m.utf(name), m.utf(desc))
+    pr4_p2(mut m.b, a)
+    pr4_p2(mut m.b, d)
+    m.attrs(attrs)
+}
+
+priv fn Pr4Class.attrs(mut m: Pr4Class, attrs: Vec<(str, Vec<u8>)>) {
+    pr4_p2(mut m.b, attrs.len())
+    for a in attrs {
+        let k = m.utf(a.0)
+        pr4_p2(mut m.b, k)
+        pr4_p4(mut m.b, a.1.len())
+        m.b.push_bytes(a.1)
+    }
+}
+
+priv fn Pr4Class.done(m: Pr4Class) -> Vec<u8> {
+    let o: Vec<u8> = []
+    pr4_p4(mut o, 0xCAFEBABE)
+    pr4_p4(mut o, 52)
+    pr4_p2(mut o, m.n)
+    o.push_bytes(m.pool)
+    o.push_bytes(m.b)
+    o
+}
+
+priv fn pr4_u2_bytes(v: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    pr4_p2(mut o, v)
+    o
+}
+
+priv fn pr4_exc_attr(cls_idxs: Vec<u64>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    pr4_p2(mut o, cls_idxs.len())
+    for idx in cls_idxs { pr4_p2(mut o, idx) }
+    o
+}
+
+priv fn pr4_record_attr(mut m: Pr4Class, comps: Vec<(str, str)>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    pr4_p2(mut o, comps.len())
+    for c in comps {
+        let ni = m.utf(c.0)
+        let di = m.utf(c.1)
+        pr4_p2(mut o, ni)
+        pr4_p2(mut o, di)
+        pr4_p2(mut o, 0)
+    }
+    o
+}
+
+priv fn pr4_inner_attr(mut m: Pr4Class, rows: Vec<(str, str, str, u64)>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    pr4_p2(mut o, rows.len())
+    for row in rows {
+        let ic = m.at(7, row.0)
+        let oc = if row.1 == "" { 0 } else { m.at(7, row.1) }
+        let nm = if row.2 == "" { 0 } else { m.utf(row.2) }
+        pr4_p2(mut o, ic)
+        pr4_p2(mut o, oc)
+        pr4_p2(mut o, nm)
+        pr4_p2(mut o, row.3)
+    }
+    o
+}
+
+priv fn pr4_deep_anno(ty: u64, el: u64, txt: u64, levels: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    pr4_p2(mut o, 1)
+    pr4_p2(mut o, ty)
+    for _i in 0..levels {
+        pr4_p2(mut o, 1)
+        pr4_p2(mut o, el)
+        o.push('@')
+        pr4_p2(mut o, ty)
+    }
+    pr4_p2(mut o, 1)
+    pr4_p2(mut o, el)
+    o.push('s')
+    pr4_p2(mut o, txt)
+    o
+}
+
+priv fn pr4_parse_src(unit: Vec<(str, Vec<u8>)>, name: str) -> (File, ClassFacts) {
+    let (text, facts) = class_source(unit, name, true)
+    let src = std.bytes.of_str(text)
+    let sc = Scratch.new()
+    let file = parse(.Java, src, false, mut sc)
+    facts.join(file)
+    (move file, move facts)
+}
+
+priv fn pr4_sym(f: File, name: str) -> Option<u32> {
+    for i in 0..f.syms.len() {
+        if f.str_of(f.syms[i].name) == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn pr4_sym_k(f: File, name: str, kind: u8) -> Option<u32> {
+    for i in 0..f.syms.len() {
+        if f.syms[i].kind == kind && f.str_of(f.syms[i].name) == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn pr4_fmt_sig(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    sig_type_into(b, mut i, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- scan_class_refs and can_name_bytes ----
+
+test "pf_start_pr4/scan_class_refs_and_bounds" {
+    let m = Pr4Class {}
+    m.head(0x21, "p/Outer", "p/Base", ["p/I1", "p/I2"])
+    pr4_p2(mut m.b, 1)
+    m.member(1, "x", "I", [])
+    pr4_p2(mut m.b, 1)
+    m.member(1, "f", "()V", [("Code", [0, 0, 0, 1])])
+    let ic = pr4_inner_attr(mut m, [
+        ("p/Outer$$Pub", "p/Outer", "Pub", 0x0009),
+        ("p/Outer$$Priv", "p/Outer", "Priv", 0x0002),
+        ("p/Outer$$Syn", "p/Outer", "Syn", 0x1001),
+    ])
+    m.attrs([("InnerClasses", ic)])
+    let bytes = m.done()
+    let (sup, ifs, inner) = scan_class_refs(bytes.view_of()) ?? { assert false; return }
+    assert sup == "p/Base"
+    assert ifs.len() == 2 && ifs[0] == "p/I1" && ifs[1] == "p/I2"
+    assert inner.len() == 1 && inner[0] == "p/Outer$$Pub"
+
+    assert scan_class_refs(b"") is .None
+    assert scan_class_refs(bytes.view_of()[0..bytes.len() - 3]) is .None
+}
+
+test "pf_start_pr4/can_name_bytes_exact_keywords" {
+    assert can_name_bytes(b"foo")
+    assert can_name_bytes(b"$a_1")
+    assert can_name_bytes(b"_x")
+    assert can_name_bytes(b"classes")
+    assert can_name_bytes(b"int0")
+    assert can_name_bytes(b"Abstract")
+    assert !can_name_bytes(b"")
+    assert !can_name_bytes(b"1a")
+    assert !can_name_bytes(b"a-b")
+    assert !can_name_bytes(b"_")
+    assert !can_name_bytes(b"do")
+    assert !can_name_bytes(b"if")
+    assert !can_name_bytes(b"for")
+    assert !can_name_bytes(b"class")
+    assert !can_name_bytes(b"true")
+    assert !can_name_bytes(b"false")
+    assert !can_name_bytes(b"null")
+    assert !can_name_bytes(b"synchronized")
+    assert !can_name_bytes(b"instanceof")
+    assert !can_name_bytes(b"interface")
+    assert !can_name_bytes(b"volatile")
+}
+
+// ---- sig formatting and scan_jvm_params ----
+
+test "pf_start_pr4/sig_helpers_and_varargs_array_check" {
+    assert pr4_fmt_sig(b"I") == "int"
+    assert pr4_fmt_sig(b"[[Ljava/lang/String;") == "java.lang.String[][]"
+    assert pr4_fmt_sig(b"Ljava/util/Map<+Ljava/lang/Number;-Ljava/lang/Integer;*>;") == "java.util.Map<? extends java.lang.Number, ? super java.lang.Integer, ?>"
+    assert pr4_fmt_sig(b"Ljava/util/List<+>;") == "java.util.List<? extends >"
+    assert pr4_fmt_sig(b"TT;") == "T"
+
+    let tp: Vec<u8> = []
+    let i: u64 = 0
+    sig_params_inner_into(b"<T:Ljava/lang/Object;U::Ljava/lang/Comparable<TU;>;>", mut i, mut tp)
+    assert std.text.from_utf8_lossy(tp.view_of()) == "T, U extends java.lang.Comparable<U>"
+
+    let (n1, _f1, _r1, arr1) = scan_jvm_params(b"(I[Ljava/lang/String;)V", 0, false)
+    assert n1 == 2 && arr1
+    let (n2, _f2, _r2, arr2) = scan_jvm_params(b"(ILjava/lang/String;)V", 0, false)
+    assert n2 == 2 && !arr2
+    let (n3, p3, _r3, arr3) = scan_jvm_params(b"(Lp/Outer;I)V", 0, true)
+    assert n3 == 1 && p3 == 10 && !arr3
+}
+
+// ---- Equivalence: class_file_direct vs class_source + parse(.Java) ----
+
+test "pf_start_pr4/direct_equiv_enum_record_sealed_poly_constants" {
+    // B5: abstract enum must NOT set S_ABSTRACT on the enum symbol, only on the abstract method.
+    let em = Pr4Class {}
+    em.head(0x4421, "p/Op", "java/lang/Enum", [])
+    pr4_p2(mut em.b, 1)
+    em.member(0x4019, "ADD", "Lp/Op;", [])
+    pr4_p2(mut em.b, 1)
+    em.member(0x0400, "apply", "()I", [])
+    em.attrs([])
+    let ebytes = em.done()
+    let (df_e, _) = class_file_direct([("p/Op", ebytes.clone())], "p/Op", true)
+    let (sf_e, _) = pr4_parse_src([("p/Op", ebytes)], "p/Op")
+    let di_e = pr4_sym(df_e, "Op") ?? { assert false; return }
+    let si_e = pr4_sym(sf_e, "Op") ?? { assert false; return }
+    assert df_e.syms[di_e.to_u64()].kind == K_ENUM && sf_e.syms[si_e.to_u64()].kind == K_ENUM
+    assert df_e.syms[di_e.to_u64()].flags & S_ABSTRACT == 0
+    assert df_e.syms[di_e.to_u64()].flags == sf_e.syms[si_e.to_u64()].flags
+    let di_a = pr4_sym(df_e, "apply") ?? { assert false; return }
+    let si_a = pr4_sym(sf_e, "apply") ?? { assert false; return }
+    assert df_e.syms[di_a.to_u64()].flags & S_ABSTRACT != 0
+    assert df_e.syms[di_a.to_u64()].flags == sf_e.syms[si_a.to_u64()].flags
+
+    // Record + JF_RECORD + components.
+    let rm = Pr4Class {}
+    rm.head(0x31, "p/Pt", "java/lang/Record", [])
+    pr4_p2(mut rm.b, 0)
+    pr4_p2(mut rm.b, 0)
+    let rec = pr4_record_attr(mut rm, [("x", "I"), ("s", "Ljava/lang/String;")])
+    rm.attrs([("Record", rec)])
+    let rbytes = rm.done()
+    let (df_r, dc_r) = class_file_direct([("p/Pt", rbytes.clone())], "p/Pt", true)
+    let (sf_r, sc_r) = pr4_parse_src([("p/Pt", rbytes)], "p/Pt")
+    let dr_i = pr4_sym(df_r, "Pt") ?? { assert false; return }
+    let sr_i = pr4_sym(sf_r, "Pt") ?? { assert false; return }
+    let df_rf = dc_r.get(dr_i) ?? { assert false; return }
+    let sf_rf = sc_r.get(sr_i) ?? { assert false; return }
+    assert df_rf.flags == sf_rf.flags && df_rf.flags.to_u64() & JF_RECORD != 0
+    assert dc_r.components(df_rf).len() == 2 && dc_r.components(df_rf)[0].0 == "x"
+
+    // Sealed permits.
+    let sm = Pr4Class {}
+    sm.head(0x21, "p/Shape", "java/lang/Object", [])
+    pr4_p2(mut sm.b, 0)
+    pr4_p2(mut sm.b, 0)
+    let sub1 = sm.at(7, "p/Circle")
+    let sub2 = sm.at(7, "p/Square")
+    let perm: Vec<u8> = []
+    pr4_p2(mut perm, 2)
+    pr4_p2(mut perm, sub1)
+    pr4_p2(mut perm, sub2)
+    sm.attrs([("PermittedSubclasses", perm)])
+    let sbytes = sm.done()
+    let (df_s, _) = class_file_direct([("p/Shape", sbytes.clone())], "p/Shape", true)
+    let (sf_s, _) = pr4_parse_src([("p/Shape", sbytes)], "p/Shape")
+    let ds_i = pr4_sym(df_s, "Shape") ?? { assert false; return }
+    let ss_i = pr4_sym(sf_s, "Shape") ?? { assert false; return }
+    assert df_s.syms[ds_i.to_u64()].flags & S_SEALED != 0
+    assert df_s.str_of(df_s.syms[ds_i.to_u64()].params) == sf_s.str_of(sf_s.syms[ss_i.to_u64()].params)
+
+    // Signature-polymorphic MethodHandle.invoke + JF_POLY.
+    let pm = Pr4Class {}
+    pm.head(0x421, "java/lang/invoke/MethodHandle", "java/lang/Object", [])
+    pr4_p2(mut pm.b, 0)
+    pr4_p2(mut pm.b, 1)
+    pm.member(0x191, "invoke", "([Ljava/lang/Object;)Ljava/lang/Object;", [])
+    pm.attrs([])
+    let (df_p, dc_p) = class_file_direct([("java/lang/invoke/MethodHandle", pm.done())], "java/lang/invoke/MethodHandle", true)
+    let dp_i = pr4_sym(df_p, "invoke") ?? { assert false; return }
+    let dp_f = dc_p.get(dp_i) ?? { assert false; return }
+    assert dp_f.flags.to_u64() & JF_POLY != 0
+
+    // ConstantValue (int, long, String) + synthetic bridge (has_hidden_bytes) + ACC_VARARGS check.
+    let cm = Pr4Class {}
+    cm.head(0x21, "p/Const", "java/lang/Object", [])
+    pr4_p2(mut cm.b, 3)
+    let ci = cm.cint(42)
+    let cl = cm.clong(1, 2)
+    let cs = cm.at(8, "hi")
+    cm.member(0x19, "N", "I", [("ConstantValue", pr4_u2_bytes(ci))])
+    cm.member(0x19, "L", "J", [("ConstantValue", pr4_u2_bytes(cl))])
+    cm.member(0x19, "S", "Ljava/lang/String;", [("ConstantValue", pr4_u2_bytes(cs))])
+    pr4_p2(mut cm.b, 3)
+    cm.member(0x1041, "bridge", "(Ljava/lang/Object;)Ljava/lang/Object;", [])
+    cm.member(0x81, "goodVarargs", "(I[Ljava/lang/String;)V", [])
+    cm.member(0x81, "badVarargs", "(ILjava/lang/String;)V", [])
+    cm.attrs([])
+    let (df_c, dc_c) = class_file_direct([("p/Const", cm.done())], "p/Const", true)
+    let cls_i = pr4_sym(df_c, "Const") ?? { assert false; return }
+    assert dc_c.has_hidden_bytes(cls_i, b"bridge", b"(Ljava/lang/Object;)Ljava/lang/Object;")
+    assert !dc_c.has_hidden_bytes(cls_i, b"bridge", b"()V")
+    assert !dc_c.has_hidden_bytes(cls_i, b"missing", b"(Ljava/lang/Object;)Ljava/lang/Object;")
+
+    let fn_i = pr4_sym(df_c, "N") ?? { assert false; return }
+    let fn_f = dc_c.get(fn_i) ?? { assert false; return }
+    assert fn_f.konst == 'I' && fn_f.number() == 42
+    let fl_i = pr4_sym(df_c, "L") ?? { assert false; return }
+    let fl_f = dc_c.get(fl_i) ?? { assert false; return }
+    assert fl_f.konst == 'J' && fl_f.number() == (1u64 << 32 | 2u64)
+    let fs_i = pr4_sym(df_c, "S") ?? { assert false; return }
+    let fs_f = dc_c.get(fs_i) ?? { assert false; return }
+    assert fs_f.konst == 's' && std.text.from_utf8_lossy(dc_c.text_of(fs_f)) == "hi"
+
+    let gv_i = pr4_sym(df_c, "goodVarargs") ?? { assert false; return }
+    assert df_c.syms[gv_i.to_u64()].pmin == 1 && df_c.syms[gv_i.to_u64()].pmax == 255
+    let bv_i = pr4_sym(df_c, "badVarargs") ?? { assert false; return }
+    assert df_c.syms[bv_i.to_u64()].pmin == 2 && df_c.syms[bv_i.to_u64()].pmax == 2
+}
+
+test "pf_start_pr4/direct_annotation_interface_inner_and_b8" {
+    // Annotation interface with @Retention(RUNTIME), @Target({TYPE, METHOD}), @Repeatable.
+    let am = Pr4Class {}
+    am.head(0x2601, "p/Tag", "java/lang/Object", ["java/lang/annotation/Annotation"])
+    pr4_p2(mut am.b, 0)
+    pr4_p2(mut am.b, 0)
+    let ret_ty = am.utf("Ljava/lang/annotation/Retention;")
+    let ret_el = am.utf("value")
+    let ret_enum = am.utf("Ljava/lang/annotation/RetentionPolicy;")
+    let ret_val = am.utf("RUNTIME")
+    let tgt_ty = am.utf("Ljava/lang/annotation/Target;")
+    let tgt_enum = am.utf("Ljava/lang/annotation/ElementType;")
+    let tgt_type = am.utf("TYPE")
+    let tgt_meth = am.utf("METHOD")
+    let rep_ty = am.utf("Ljava/lang/annotation/Repeatable;")
+    let rep_box = am.utf("Lp/Tags;")
+    let rva: Vec<u8> = []
+    pr4_p2(mut rva, 3)
+    // @Retention(RUNTIME)
+    pr4_p2(mut rva, ret_ty)
+    pr4_p2(mut rva, 1)
+    pr4_p2(mut rva, ret_el)
+    rva.push('e')
+    pr4_p2(mut rva, ret_enum)
+    pr4_p2(mut rva, ret_val)
+    // @Target({TYPE, METHOD})
+    pr4_p2(mut rva, tgt_ty)
+    pr4_p2(mut rva, 1)
+    pr4_p2(mut rva, ret_el)
+    rva.push('[')
+    pr4_p2(mut rva, 2)
+    rva.push('e')
+    pr4_p2(mut rva, tgt_enum)
+    pr4_p2(mut rva, tgt_type)
+    rva.push('e')
+    pr4_p2(mut rva, tgt_enum)
+    pr4_p2(mut rva, tgt_meth)
+    // @Repeatable(Tags.class)
+    pr4_p2(mut rva, rep_ty)
+    pr4_p2(mut rva, 1)
+    pr4_p2(mut rva, ret_el)
+    rva.push('c')
+    pr4_p2(mut rva, rep_box)
+    am.attrs([("RuntimeVisibleAnnotations", rva)])
+    let (df_a, dc_a) = class_file_direct([("p/Tag", am.done())], "p/Tag", true)
+    let da_i = pr4_sym(df_a, "Tag") ?? { assert false; return }
+    assert df_a.str_of(df_a.syms[da_i.to_u64()].ty) == "java.lang.annotation.Annotation"
+    let (keep, targets, box_) = dc_a.anno_of(da_i) ?? { assert false; return }
+    assert keep == JK_RUNTIME
+    assert targets == (AT_TYPE | AT_METHOD)
+    assert box_ == "p/Tags"
+
+    // B8: empty unit entry emits private static shadow stub; inner class ctor skips outer param.
+    let om = Pr4Class {}
+    om.head(0x21, "p/Outer", "java/lang/Object", [])
+    pr4_p2(mut om.b, 0)
+    pr4_p2(mut om.b, 0)
+    let ic = pr4_inner_attr(mut om, [
+        ("p/Outer$$Secret", "p/Outer", "Secret", 0x0002),
+        ("p/Outer$$In", "p/Outer", "In", 0x0001),
+    ])
+    om.attrs([("InnerClasses", ic)])
+
+    let im = Pr4Class {}
+    im.head(0x21, "p/Outer$$In", "java/lang/Object", [])
+    pr4_p2(mut im.b, 0)
+    pr4_p2(mut im.b, 1)
+    im.member(1, "<init>", "(Lp/Outer;I)V", [])
+    let iic = pr4_inner_attr(mut im, [("p/Outer$$In", "p/Outer", "In", 0x0001)])
+    im.attrs([("InnerClasses", iic)])
+
+    let unit: Vec<(str, Vec<u8>)> = [("p/Outer", om.done()), ("p/Outer$$Secret", []), ("p/Outer$$In", im.done())]
+    let (df_o, _) = class_file_direct(unit, "p/Outer", true)
+    let sec_i = pr4_sym(df_o, "Secret") ?? { assert false; return }
+    assert df_o.syms[sec_i.to_u64()].flags == (S_PRIVATE | S_STATIC)
+    let ctor_i = pr4_sym_k(df_o, "In", K_CTOR) ?? { assert false; return }
+    assert df_o.syms[ctor_i.to_u64()].pmin == 1 && df_o.syms[ctor_i.to_u64()].pmax == 1
+}
+
+// ---- B3: deep annotations (> 20) and truncated attributes ----
+
+test "pf_start_pr4/b3_deep_annotations_and_truncated_attrs" {
+    let m = Pr4Class {}
+    m.head(0x2601, "p/DeepAnno", "java/lang/Object", ["java/lang/annotation/Annotation"])
+    let ty = m.utf("Lp/Deep;")
+    let el = m.utf("v")
+    let txt = m.utf("x")
+    let deep = pr4_deep_anno(ty, el, txt, 22)
+    pr4_p2(mut m.b, 2)
+    m.member(1, "first", "I", [("RuntimeVisibleAnnotations", deep.clone()), ("Signature", [])])
+    m.member(1, "second", "I", [("ConstantValue", [])])
+    pr4_p2(mut m.b, 1)
+    m.member(1, "afterMethod", "()V", [("Exceptions", [])])
+    let sub = m.at(7, "p/Sub")
+    let perm: Vec<u8> = []
+    pr4_p2(mut perm, 1)
+    pr4_p2(mut perm, sub)
+    m.attrs([("RuntimeVisibleAnnotations", deep), ("PermittedSubclasses", perm)])
+    let (df, _) = class_file_direct([("p/DeepAnno", m.done())], "p/DeepAnno", true)
+    let cls_i = pr4_sym(df, "DeepAnno") ?? { assert false; return }
+    assert pr4_sym(df, "first") is .Some(_)
+    assert pr4_sym(df, "second") is .Some(_)
+    assert pr4_sym(df, "afterMethod") is .Some(_)
+    assert df.str_of(df.syms[cls_i.to_u64()].params) == "p.Sub"
+}
+
+// ---- Index.java_only_ext in both add_rows and put_all_external ----
+
+test "pf_start_pr4/java_only_ext_add_rows_and_put_all_external" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let x = Index.new()
+        x.java_only_ext = true
+        let f_java = File.new(.Java)
+        f_java.pkg = f_java.put_str("p")
+        let nm = f_java.put_str("ExtCls")
+        f_java.syms.push(Sym { name: nm, h: hash_str("ExtCls"), at: 1, start: 1, head: 1, end: 2, kind: K_CLASS })
+        let _ = x.put("/ext/ExtCls.java", move f_java, true, .None, 0, 0)
+        assert x.java_tops(hash_str("p"), hash_str("ExtCls")).len() == 1
+        assert x.named(hash_str("ExtCls")).len() == 0
+        assert x.symbol_count() == 0
+
+        let f_batch = File.new(.Java)
+        f_batch.pkg = f_batch.put_str("p")
+        let nm2 = f_batch.put_str("BatchCls")
+        f_batch.syms.push(Sym { name: nm2, h: hash_str("BatchCls"), at: 1, start: 1, head: 1, end: 2, kind: K_CLASS })
+        let f_go = File.new(.Go)
+        f_go.pkg = f_go.put_str("g")
+        let nmg = f_go.put_str("GoFn")
+        f_go.syms.push(Sym { name: nmg, h: hash_str("GoFn"), at: 1, start: 1, head: 1, end: 2, kind: K_FUNC })
+        x.put_all_external([
+            Parsed { path: "/ext/BatchCls.java", file: move f_batch, key: 1 },
+            Parsed { path: "/ext/g.go", file: move f_go, key: 2 },
+        ])
+        assert x.java_tops(hash_str("p"), hash_str("BatchCls")).len() == 1
+        assert x.named(hash_str("BatchCls")).len() == 0
+        assert x.named(hash_str("GoFn")).len() == 1
+    }
+}
+
+// ---- Lazy 0x01-prefixed Q.java_sig / Q.java_params_of / Q.java_throws parity ----
+
+test "pf_start_pr4/lazy_jvm_sig_params_throws_parity" {
+    let exc = Pr4Class {}
+    exc.head(0x21, "p/Boom", "java/lang/Exception", [])
+    pr4_p2(mut exc.b, 0)
+    pr4_p2(mut exc.b, 0)
+    exc.attrs([])
+
+    let am = Pr4Class {}
+    am.head(0x21, "p/Api", "java/lang/Object", [])
+    pr4_p2(mut am.b, 3)
+    am.member(1, "count", "I", [])
+    am.member(1, "self", "Lp/Api;", [])
+    let lsig = am.utf("Ljava/util/List<Ljava/lang/String;>;")
+    am.member(1, "names", "Ljava/util/List;", [("Signature", pr4_u2_bytes(lsig))])
+    pr4_p2(mut am.b, 2)
+    let boom_c = am.at(7, "p/Boom")
+    am.member(1, "run", "(I[Lp/Api;Lp/Missing;)I", [("Exceptions", pr4_exc_attr([boom_c]))])
+    let gsig = am.utf("<T:Ljava/lang/Object;>(TT;)TT;")
+    am.member(1, "id", "(Ljava/lang/Object;)Ljava/lang/Object;", [("Signature", pr4_u2_bytes(gsig))])
+    am.attrs([])
+
+    let abytes = am.done()
+    let ebytes = exc.done()
+    let (df_a, dc_a) = class_file_direct([("p/Api", abytes)], "p/Api", true)
+    let (df_e, dc_e) = class_file_direct([("p/Boom", ebytes)], "p/Boom", true)
+    let w = World.new()
+    w.jars_known = true
+    w.closed = true
+    let ws = Workspace.over(move w)
+    ws.put_class(Class { path: "langserve:/jar/t.jar/p/Api.java", src: [], file: move df_a, facts: .Some(dc_a) })
+    ws.put_class(Class { path: "langserve:/jar/t.jar/p/Boom.java", src: [], file: move df_e, facts: .Some(dc_e) })
+    let af = ws.w.x.find("langserve:/jar/t.jar/p/Api.java") ?? { assert false; return }
+    let r_count = Ref { file: af, sym: pr4_sym(ws.w.x.files[af.to_u64()].file, "count") ?? { assert false; return } }
+    let r_self = Ref { file: af, sym: pr4_sym(ws.w.x.files[af.to_u64()].file, "self") ?? { assert false; return } }
+    let r_names = Ref { file: af, sym: pr4_sym(ws.w.x.files[af.to_u64()].file, "names") ?? { assert false; return } }
+    let r_run = Ref { file: af, sym: pr4_sym(ws.w.x.files[af.to_u64()].file, "run") ?? { assert false; return } }
+    let r_id = Ref { file: af, sym: pr4_sym(ws.w.x.files[af.to_u64()].file, "id") ?? { assert false; return } }
+    let q = Q.new(ws.w)
+    provide { Never } {
+        // Primitive, simple class, and unresolved generic fallback.
+        assert q.java_sig(r_count).is_b("int")
+        let st = q.java_sig(r_self)
+        assert st.k == TY_INST && st.r.file == af
+        assert !q.java_sig(r_names).known()
+
+        // Params: primitive, array of class, unresolved class.
+        let ps = q.java_params_of(r_run)
+        assert ps.len() == 3
+        assert ps[0].is_b("int")
+        assert ps[1].is_b("array") && ps[1].arg(0).k == TY_INST
+        assert !ps[2].known()
+
+        // Throws: resolved class from 0x01-prefixed descriptor via skip_jvm_type.
+        let (ts, sure) = q.java_throws(r_run)
+        assert sure && ts.len() == 1 && ts[0].k == TY_INST
+
+        // Type variable parameter decoded via java_jvm_ty_slow.
+        let id_ps = q.java_params_of(r_id)
+        assert id_ps.len() == 1 && id_ps[0].known()
+    }
+}

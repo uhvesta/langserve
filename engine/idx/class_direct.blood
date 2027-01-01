@@ -1,0 +1,1010 @@
+/// Direct binary JVM `.class` -> `(File, ClassFacts)` reader.
+///
+/// Builds `langserve.File` and `ClassFacts` in a single pass directly from `.class` bytes:
+/// - No synthetic Java source printing (`ClassFile.print`)
+/// - No lexing or Java parsing (`parse(.Java, ...)`)
+/// - No `ClassFacts.join` binary search
+/// - Zero-copy constant pool slices (`BinSpan` into `b`), skipping `Code` and unknown attributes with zero allocation
+/// - Skips `private` and `synthetic` members before reading their attributes (retaining enum fields and synthetic non-private methods for `ClassFacts`)
+/// - Stores raw JVM member descriptors/signatures (`0x01`-prefixed) for lazy on-demand parsing in `engine/sem`
+namespace langserve
+
+@derive(Copy)
+struct BinSpan { at: u32 = 0, len: u32 = 0 }
+
+@inline fn bin_be16(b: [u8], i: u64) -> u64 { (b[i].to_u64() << 8) | b[i + 1].to_u64() }
+@inline fn bin_be32(b: [u8], i: u64) -> u64 { (bin_be16(b, i) << 16) | bin_be16(b, i + 2) }
+@inline fn bin_bytes(b: [u8], s: BinSpan) -> [u8] { b[s.at.to_u64()..s.at.to_u64() + s.len.to_u64()] }
+
+@inline fn bin_utf(b: [u8], at: [u32], i: u64) -> BinSpan {
+    if i >= at.len || at[i] == 0 { return BinSpan {} }
+    let p = at[i].to_u64()
+    if p + 2 > b.len { return BinSpan {} }
+    let n = bin_be16(b, p)
+    if n > b.len - (p + 2) { return BinSpan {} }
+    BinSpan { at: (p + 2).to_u32(), len: n.to_u32() }
+}
+
+@inline fn bin_cls(b: [u8], at: [u32], i: u64) -> BinSpan {
+    if i == 0 || i >= at.len || at[i] == 0 { return BinSpan {} }
+    let p = at[i].to_u64()
+    if p + 2 > b.len { return BinSpan {} }
+    bin_utf(b, at, bin_be16(b, p))
+}
+
+/// Reads the constant pool (JVMS 4.4) into a compact `Vec<u32>` of offsets behind each tag.
+/// Returns `None` if `b` exceeds 4 GiB, is truncated, or contains an unknown constant tag.
+fn bin_pool(b: [u8], mut i: u64) -> Option<(Vec<u32>, u64)> {
+    if b.len > 0xffffffff || i + 2 > b.len { return .None }
+    let n = bin_be16(b, i)
+    i += 2
+    let at: Vec<u32> = Vec.filled<u32>(n + 1, 0)
+    let k: u64 = 1
+    while k < n {
+        if i >= b.len { return .None }
+        let t = b[i]
+        i += 1
+        at[k] = i.to_u32()
+        if t == 1 {
+            if i + 2 > b.len { return .None }
+            let len = bin_be16(b, i)
+            i += 2
+            if len > b.len - i { return .None }
+            i += len
+            k += 1
+        } else if t == 5 || t == 6 {
+            if 8 > b.len - i { return .None }
+            i += 8
+            k += 2
+        } else {
+            let len: u64 = match t {
+                3 => 4, 4 => 4, 7 => 2, 8 => 2, 9 => 4, 10 => 4, 11 => 4, 12 => 4,
+                15 => 3, 16 => 2, 17 => 4, 18 => 4, 19 => 2, 20 => 2,
+                _ => return .None
+            }
+            if len > b.len - i { return .None }
+            i += len
+            k += 1
+        }
+    }
+    .Some((at, i))
+}
+
+/// Fast-skips a `fields` or `methods` table (JVMS 4.5, 4.6) without parsing attributes.
+fn bin_skip_members(b: [u8], mut i: u64) -> Option<u64> {
+    if i + 2 > b.len { return .None }
+    let n = bin_be16(b, i)
+    i += 2
+    for _m in 0..n {
+        if 8 > b.len - i { return .None }
+        let na = bin_be16(b, i + 6)
+        i += 8
+        for _a in 0..na {
+            if 6 > b.len - i { return .None }
+            let len = bin_be32(b, i + 2)
+            i += 6
+            if len > b.len - i { return .None }
+            i += len
+        }
+    }
+    .Some(i)
+}
+
+/// Single-pass scan of a `.class` file for `Jar.unit`: reads only `super_class`, `interfaces`,
+/// and non-private, non-synthetic `InnerClasses` entries while skipping fields and methods.
+pub fn scan_class_refs(b: [u8]) -> Option<(str, Vec<str>, Vec<str>)> {
+    if b.len < 10 || bin_be32(b, 0) != 0xCAFEBABE { return .None }
+    let (at_v, i) = bin_pool(b, 8)?
+    let at = at_v.view_of()
+    if 8 > b.len - i { return .None }
+    let me_b = bin_bytes(b, bin_cls(b, at, bin_be16(b, i + 2)))
+    let sup = std.text.from_utf8_lossy(bin_bytes(b, bin_cls(b, at, bin_be16(b, i + 4))))
+    let ni = bin_be16(b, i + 6)
+    i += 8
+    if ni * 2 > b.len - i { return .None }
+    let ifs: Vec<str> = Vec.with_capacity(ni)
+    for _k in 0..ni {
+        ifs.push(std.text.from_utf8_lossy(bin_bytes(b, bin_cls(b, at, bin_be16(b, i)))))
+        i += 2
+    }
+    i = bin_skip_members(b, i)?
+    i = bin_skip_members(b, i)?
+    if 2 > b.len - i { return .None }
+    let na = bin_be16(b, i)
+    i += 2
+    let inner: Vec<str> = []
+    for _a in 0..na {
+        if 6 > b.len - i { return .None }
+        let an_s = bin_utf(b, at, bin_be16(b, i))
+        let len = bin_be32(b, i + 2)
+        i += 6
+        if len > b.len - i { return .None }
+        let end = i + len
+        if an_s.len == 12 && std.bytes.eq(bin_bytes(b, an_s), b"InnerClasses") {
+            if 2 > end - i { return .None }
+            let m = bin_be16(b, i)
+            i += 2
+            if m * 8 > end - i { return .None }
+            for _j in 0..m {
+                let ic = bin_be16(b, i)
+                let oc = bin_be16(b, i + 2)
+                let inm = bin_be16(b, i + 4)
+                let fl = bin_be16(b, i + 6)
+                i += 8
+                // JVMS 4.7.6: direct member classes have outer_class == me and non-zero inner_name_index.
+                if fl & 0x1002 == 0 && oc != 0 && inm != 0 {
+                    let ob = bin_bytes(b, bin_cls(b, at, oc))
+                    if ob.len == me_b.len && std.bytes.eq(ob, me_b) {
+                        inner.push(std.text.from_utf8_lossy(bin_bytes(b, bin_cls(b, at, ic))))
+                    }
+                }
+            }
+        }
+        i = end
+    }
+    .Some((sup, ifs, inner))
+}
+
+/// Exact byte-equality check for the 54 JLS 3.9 reserved keywords, boolean/null literals, and `_`.
+priv fn bin_is_reserved_keyword(s: [u8]) -> bool {
+    match s.len {
+        1 => s[0] == '_'
+        2 => std.bytes.eq(s, b"do") || std.bytes.eq(s, b"if")
+        3 => std.bytes.eq(s, b"for") || std.bytes.eq(s, b"int") || std.bytes.eq(s, b"new") || std.bytes.eq(s, b"try")
+        4 => std.bytes.eq(s, b"byte") || std.bytes.eq(s, b"case") || std.bytes.eq(s, b"char")
+            || std.bytes.eq(s, b"else") || std.bytes.eq(s, b"enum") || std.bytes.eq(s, b"goto")
+            || std.bytes.eq(s, b"long") || std.bytes.eq(s, b"null") || std.bytes.eq(s, b"this")
+            || std.bytes.eq(s, b"true") || std.bytes.eq(s, b"void")
+        5 => std.bytes.eq(s, b"break") || std.bytes.eq(s, b"catch") || std.bytes.eq(s, b"class")
+            || std.bytes.eq(s, b"const") || std.bytes.eq(s, b"false") || std.bytes.eq(s, b"final")
+            || std.bytes.eq(s, b"float") || std.bytes.eq(s, b"short") || std.bytes.eq(s, b"super")
+            || std.bytes.eq(s, b"throw") || std.bytes.eq(s, b"while")
+        6 => std.bytes.eq(s, b"assert") || std.bytes.eq(s, b"double") || std.bytes.eq(s, b"import")
+            || std.bytes.eq(s, b"native") || std.bytes.eq(s, b"public") || std.bytes.eq(s, b"return")
+            || std.bytes.eq(s, b"static") || std.bytes.eq(s, b"switch") || std.bytes.eq(s, b"throws")
+        7 => std.bytes.eq(s, b"boolean") || std.bytes.eq(s, b"default") || std.bytes.eq(s, b"extends")
+            || std.bytes.eq(s, b"finally") || std.bytes.eq(s, b"package") || std.bytes.eq(s, b"private")
+        8 => std.bytes.eq(s, b"abstract") || std.bytes.eq(s, b"continue") || std.bytes.eq(s, b"strictfp")
+            || std.bytes.eq(s, b"volatile")
+        9 => std.bytes.eq(s, b"interface") || std.bytes.eq(s, b"protected") || std.bytes.eq(s, b"transient")
+        10 => std.bytes.eq(s, b"implements") || std.bytes.eq(s, b"instanceof")
+        12 => std.bytes.eq(s, b"synchronized")
+        _ => false
+    }
+}
+
+/// Zero-allocation check for whether `s` is a valid Java identifier and not a reserved keyword (JLS 3.8, 3.9).
+fn can_name_bytes(s: [u8]) -> bool {
+    if s.len == 0 || (s[0] >= '0' && s[0] <= '9') { return false }
+    for b in s {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 128) {
+            return false
+        }
+    }
+    if s.len > 12 || ((s[0] < 'a' || s[0] > 'z') && s[0] != '_') { return true }
+    !bin_is_reserved_keyword(s)
+}
+
+@inline fn bin_is_runtime_annotations(an: [u8]) -> bool {
+    an.len >= 18 && std.bytes.eq(an[0..7], b"Runtime") && std.bytes.eq(an[an.len - 11..], b"Annotations")
+}
+
+@inline fn bin_mark_of(ty: [u8]) -> (u64, [u8], u64) {
+    if ty.len < 22 || ty[0] != 'L' || ty[ty.len - 1] != ';' { return (0, ty[0..0], 0) }
+    match ty.len {
+        22 => if std.bytes.eq(ty, b"Ljava/lang/Deprecated;") { (JF_DEPRECATED, b"forRemoval", JF_REMOVAL) } else { (0, ty[0..0], 0) }
+        23 => if std.bytes.eq(ty, b"Ljava/lang/SafeVarargs;") { (JF_SAFE, ty[0..0], 0) } else { (0, ty[0..0], 0) }
+        35 => if std.bytes.eq(ty, b"Ljdk/internal/javac/PreviewFeature;") { (JF_PREVIEW, b"reflective", JF_REFLECTIVE) } else { (0, ty[0..0], 0) }
+        40 => if std.bytes.eq(ty, b"Ljdk/internal/PreviewFeature+Annotation;") { (JF_PREVIEW, b"reflective", JF_REFLECTIVE) } else { (0, ty[0..0], 0) }
+        31 => if std.bytes.eq(ty, b"Ljdk/internal/javac/Restricted;") { (JF_RESTRICTED, ty[0..0], 0) } else { (0, ty[0..0], 0) }
+        42 => if std.bytes.eq(ty, b"Ljdk/internal/javac/Restricted+Annotation;") { (JF_RESTRICTED, ty[0..0], 0) } else { (0, ty[0..0], 0) }
+        25 => if std.bytes.eq(ty, b"Ljdk/internal/ValueBased;") { (JF_VALUE_BASED, ty[0..0], 0) } else { (0, ty[0..0], 0) }
+        36 => if std.bytes.eq(ty, b"Ljdk/internal/ValueBased+Annotation;") { (JF_VALUE_BASED, ty[0..0], 0) } else { (0, ty[0..0], 0) }
+        28 => if std.bytes.eq(ty, b"Lsun/Proprietary+Annotation;") { (JF_PROPRIETARY, ty[0..0], 0) } else { (0, ty[0..0], 0) }
+        _ => (0, ty[0..0], 0)
+    }
+}
+
+/// Reads `JF_*` annotation marks from an attribute bounded strictly to `b[start..end]`.
+/// Constant-pool references still index safely into the full class file bytes `b`.
+fn bin_marks(b: [u8], start: u64, end: u64, at: [u32], an: [u8]) -> u64 {
+    if an.len == 10 && std.bytes.eq(an, b"Deprecated") { return JF_DEPRECATED }
+    if !((an.len == 25 && std.bytes.eq(an, b"RuntimeVisibleAnnotations")) || (an.len == 27 && std.bytes.eq(an, b"RuntimeInvisibleAnnotations"))) { return 0 }
+    let sub = Rd { b: b[0..end], i: start, bad: false }
+    let out: u64 = 0
+    let na = sub.u2()
+    for _i in 0..na {
+        if sub.bad { return out }
+        let ty = bin_bytes(b, bin_utf(b, at, sub.u2()))
+        let (mark, when, extra) = bin_mark_of(ty)
+        out |= mark
+        let ne = sub.u2()
+        for _j in 0..ne {
+            if sub.bad { return out }
+            let el_idx = sub.u2()
+            let tag = sub.u1()
+            let from = sub.i
+            if extra != 0 && tag == 'Z' && std.bytes.eq(bin_bytes(b, bin_utf(b, at, el_idx)), when) {
+                let ci = sub.u2()
+                if ci < at.len && at[ci] >= 1 && at[ci].to_u64() + 4 <= b.len && b[at[ci].to_u64() - 1] == 3 && bin_be32(b, at[ci].to_u64()) == 1 {
+                    out |= extra
+                }
+            }
+            sub.i = from
+            sub.bad = false
+            sub.skip_value(tag, 0)
+        }
+        if sub.bad { break }
+    }
+    out
+}
+
+/// Reads `@Retention`, `@Target`, and `@Repeatable` metadata from an attribute bounded strictly to `b[start..end]`.
+fn bin_anno_says(mut s: AnnoSays, b: [u8], start: u64, end: u64, at: [u32]) {
+    let sub = Rd { b: b[0..end], i: start, bad: false }
+    let n = sub.u2()
+    for _i in 0..n {
+        if sub.bad { return }
+        let t = bin_bytes(b, bin_utf(b, at, sub.u2()))
+        let m = sub.u2()
+        for _j in 0..m {
+            if sub.bad { return }
+            let _ = sub.u2()
+            let from = sub.i
+            if t.len == 32 && std.bytes.eq(t, b"Ljava/lang/annotation/Retention;") && sub.u1() == 'e' {
+                let _ = sub.u2()
+                let v = bin_bytes(b, bin_utf(b, at, sub.u2()))
+                if !sub.bad {
+                    s.keep = if v.len == 6 && std.bytes.eq(v, b"SOURCE") { JK_SOURCE } else if v.len == 7 && std.bytes.eq(v, b"RUNTIME") { JK_RUNTIME } else { JK_CLASS }
+                }
+            } else if t.len == 29 && std.bytes.eq(t, b"Ljava/lang/annotation/Target;") && sub.u1() == '[' {
+                s.targets = 0
+                let k = sub.u2()
+                for _q in 0..k {
+                    if sub.bad { return }
+                    let _ = sub.u1()
+                    let _ = sub.u2()
+                    let ti = sub.u2()
+                    if sub.bad { return }
+                    s.targets |= jd_target_bit(hash(bin_bytes(b, bin_utf(b, at, ti))))
+                }
+            } else if t.len == 33 && std.bytes.eq(t, b"Ljava/lang/annotation/Repeatable;") && sub.u1() == 'c' {
+                let di = sub.u2()
+                if !sub.bad {
+                    let d = bin_bytes(b, bin_utf(b, at, di))
+                    if d.len > 2 { s.box_ = std.text.from_utf8_lossy(d[1..d.len - 1]) }
+                }
+            }
+            sub.i = from
+            sub.bad = false
+            let tag = sub.u1()
+            sub.skip_value(tag, 0)
+            if sub.bad { return }
+        }
+    }
+}
+
+/// Pushes a binary name (`java/util/Map$$Entry`) with `/` and `$$` converted to `.`.
+fn push_dots_bytes(s: [u8], mut out: Vec<u8>) {
+    for c in s { out.push(if c == '/' || c == '$' { '.' } else { c }) }
+}
+
+/// Converts a single JVM type descriptor or generic signature at `b[i..]` into Java type syntax in `out`.
+pub fn sig_type_into(b: [u8], mut i: u64, mut out: Vec<u8>) {
+    if i >= b.len { return }
+    let dims: u64 = 0
+    while i < b.len && b[i] == '[' { dims += 1; i += 1 }
+    if i >= b.len { return }
+    let c = b[i]
+    i += 1
+    if c == 'T' {
+        let a = i
+        while i < b.len && b[i] != ';' { i += 1 }
+        out.push_bytes(b[a..i])
+        if i < b.len { i += 1 }
+    } else if c == 'L' {
+        while i < b.len {
+            let x = b[i]
+            if x == ';' { i += 1; break }
+            if x == '/' || x == '$' || x == '.' { out.push('.'); i += 1; continue }
+            if x == '<' {
+                out.push('<')
+                i += 1
+                let first = true
+                while i < b.len && b[i] != '>' {
+                    if !first { out.push_bytes(b", ") }
+                    first = false
+                    let w = b[i]
+                    if w == '*' { out.push('?'); i += 1; continue }
+                    if w == '+' { out.push_bytes(b"? extends "); i += 1 }
+                    else if w == '-' { out.push_bytes(b"? super "); i += 1 }
+                    if i < b.len && b[i] != '>' { sig_type_into(b, mut i, mut out) }
+                }
+                out.push('>')
+                if i < b.len { i += 1 }
+                continue
+            }
+            out.push(x)
+            i += 1
+        }
+    } else {
+        match c {
+            'B' => out.push_bytes(b"byte")
+            'C' => out.push_bytes(b"char")
+            'D' => out.push_bytes(b"double")
+            'F' => out.push_bytes(b"float")
+            'I' => out.push_bytes(b"int")
+            'J' => out.push_bytes(b"long")
+            'S' => out.push_bytes(b"short")
+            'Z' => out.push_bytes(b"boolean")
+            'V' => out.push_bytes(b"void")
+            _ => {}
+        }
+    }
+    for _d in 0..dims { out.push_bytes(b"[]") }
+}
+
+/// Converts `<T:Ljava/lang/Object;U::LFoo;>` into `T, U extends Foo` (without outer `<...>`).
+pub fn sig_params_inner_into(b: [u8], mut i: u64, mut out: Vec<u8>) {
+    if i >= b.len || b[i] != '<' { return }
+    i += 1
+    let start_len = out.len()
+    let tmp: Vec<u8> = Vec.with_capacity(64)
+    while i < b.len && b[i] != '>' {
+        if out.len() > start_len { out.push_bytes(b", ") }
+        let a = i
+        while i < b.len && b[i] != ':' { i += 1 }
+        out.push_bytes(b[a..i])
+        let first = true
+        while i < b.len && b[i] == ':' {
+            i += 1
+            if i < b.len && b[i] == ':' { continue }
+            tmp.clear()
+            sig_type_into(b, mut i, mut tmp)
+            if tmp.len() == 0 || (tmp.len() == 16 && std.bytes.eq(tmp.view_of(), b"java.lang.Object") && !(first && i < b.len && b[i] == ':')) {
+                continue
+            }
+            out.push_bytes(if first { b" extends " } else { b" & " })
+            out.push_bytes(tmp.view_of())
+            first = false
+        }
+    }
+    if i < b.len { i += 1 }
+}
+
+/// Skips one JVM type descriptor or generic signature starting at `b[i]`.
+pub fn skip_jvm_type(b: [u8], mut i: u64) {
+    while i < b.len && b[i] == '[' { i += 1 }
+    if i >= b.len { return }
+    let c = b[i]
+    i += 1
+    if c == 'T' {
+        while i < b.len && b[i] != ';' { i += 1 }
+        if i < b.len { i += 1 }
+    } else if c == 'L' {
+        let depth: u64 = 0
+        while i < b.len {
+            let x = b[i]
+            i += 1
+            if x == '<' { depth += 1 }
+            else if x == '>' && depth > 0 { depth -= 1 }
+            else if x == ';' && depth == 0 { break }
+        }
+    }
+}
+
+/// Scans `(...)` in a JVM method descriptor/signature starting at `i0` (at `'('`).
+/// Returns `(param_count, first_param_start, rparen_pos, last_is_array)`.
+pub fn scan_jvm_params(b: [u8], i0: u64, skip_first: bool) -> (u64, u64, u64, bool) {
+    let i = i0
+    let skip = skip_first
+    if i >= b.len || b[i] != '(' { return (0, i, i, false) }
+    i += 1
+    let first_start = i
+    let n: u64 = 0
+    let last_is_array = false
+    while i < b.len && b[i] != ')' {
+        let p_start = i
+        skip_jvm_type(b, mut i)
+        if skip && n == 0 {
+            first_start = i
+            skip = false
+            continue
+        }
+        last_is_array = p_start < b.len && b[p_start] == '['
+        n += 1
+    }
+    (n, first_start, i, last_is_array)
+}
+
+@derive(Copy)
+struct BinField { flags: u64, name: BinSpan, desc: BinSpan, sig: BinSpan, konst: u8, bits: u64, text: BinSpan }
+
+struct BinMethod { flags: u64, name: BinSpan, desc: BinSpan, sig: BinSpan, throws: Vec<BinSpan> }
+
+/// Direct binary `.class` -> `(File, ClassFacts)` for `name` and all nested classes in `unit`.
+pub fn class_file_direct(unit: Vec<(str, Vec<u8>)>, name: str, facts: bool) -> (File, ClassFacts) {
+    let f = File.new(.Java)
+    let cf = ClassFacts { on: facts }
+    // Package name
+    let nb = std.bytes.of_str(name)
+    let c = nb.len
+    while c > 0 && nb[c - 1] != '/' { c -= 1 }
+    if c > 0 {
+        let pk_buf: Vec<u8> = Vec.with_capacity(c - 1)
+        push_dots_bytes(nb[0..c - 1], mut pk_buf)
+        f.pkg = f.put_bytes(pk_buf.view_of())
+    }
+    let pos: u32 = 1
+    let scratch: Vec<u8> = Vec.with_capacity(256)
+    emit_bin_class(unit, name, 0, NONE, 0, mut pos, mut f, mut cf, mut scratch)
+    f.size = pos
+    (f, cf)
+}
+
+fn emit_bin_class(unit: Vec<(str, Vec<u8>)>, name: str, depth: u64, parent: u32, own_h: u32, mut pos: u32, mut f: File, mut cf: ClassFacts, mut scratch: Vec<u8>) {
+    if depth > 6 { return }
+    let at = unit.len()
+    for i in 0..unit.len() { if unit[i].0 == name { at = i; break } }
+    if at == unit.len() { return }
+    let b = unit[at].1.view_of()
+    if b.len < 10 || bin_be32(b, 0) != 0xCAFEBABE { return }
+    let (at_v, p0) = bin_pool(b, 8) ?? return
+    let cp = at_v.view_of()
+    let r = Rd { b, i: p0, bad: false }
+    if 8 > b.len - r.i { return }
+    let flags = r.u2()
+    let me_s = bin_cls(b, cp, r.u2())
+    let me_b = bin_bytes(b, me_s)
+    let sup_s = bin_cls(b, cp, r.u2())
+    let ni = r.u2()
+    if r.bad || ni * 2 > b.len - r.i { return }
+    let if_spans: Vec<BinSpan> = Vec.with_capacity(ni)
+    for _i in 0..ni { if_spans.push(bin_cls(b, cp, r.u2())) }
+
+    // Fields
+    if 2 > b.len - r.i { return }
+    let nf = r.u2()
+    let fields: Vec<BinField> = Vec.with_capacity(nf)
+    for _i in 0..nf {
+        if r.bad || 8 > b.len - r.i { return }
+        let fl = r.u2()
+        let nm_s = bin_utf(b, cp, r.u2())
+        let ds_s = bin_utf(b, cp, r.u2())
+        let na = r.u2()
+        let is_enum = fl & 0x4000 != 0
+        let nm_b = bin_bytes(b, nm_s)
+        let visible = (fl & 0x5002 == 0) && can_name_bytes(nm_b)
+        if !is_enum && !visible {
+            for _j in 0..na {
+                if 6 > b.len - r.i { return }
+                let len = bin_be32(b, r.i + 2)
+                r.i += 6
+                if len > b.len - r.i { return }
+                r.i += len
+            }
+            continue
+        }
+        let sig_s = BinSpan {}
+        let konst: u8 = 0
+        let bits: u64 = 0
+        let ktext = BinSpan {}
+        for _j in 0..na {
+            if r.bad || 6 > b.len - r.i { return }
+            let an_s = bin_utf(b, cp, bin_be16(b, r.i))
+            let len = bin_be32(b, r.i + 2)
+            r.i += 6
+            if len > b.len - r.i { return }
+            let end = r.i + len
+            let an = bin_bytes(b, an_s)
+            if an.len == 9 && std.bytes.eq(an, b"Signature") {
+                if r.i + 2 <= end { sig_s = bin_utf(b, cp, r.u2()) }
+            } else if an.len == 13 && std.bytes.eq(an, b"ConstantValue") {
+                if r.i + 2 <= end {
+                    let ci = r.u2()
+                    if fl & 8 != 0 && ci < cp.len && cp[ci] >= 1 && cp[ci].to_u64() + 4 <= b.len && ds_s.len > 0 {
+                        let a = cp[ci].to_u64()
+                        let tag = b[a - 1]
+                        let ds_b = bin_bytes(b, ds_s)
+                        let c0 = ds_b[0]
+                        // JVMS 4.7.2 Table 4.7.2-A: constant-pool tag must match the field descriptor.
+                        let ok = match tag {
+                            3 => ds_b.len == 1 && (c0 == 'B' || c0 == 'C' || c0 == 'I' || c0 == 'S' || c0 == 'Z')
+                            4 => ds_b.len == 1 && c0 == 'F'
+                            5 => ds_b.len == 1 && c0 == 'J'
+                            6 => ds_b.len == 1 && c0 == 'D'
+                            8 => ds_b.len == 18 && std.bytes.eq(ds_b, b"Ljava/lang/String;")
+                            _ => false
+                        }
+                        if ok {
+                            if tag == 3 || tag == 4 {
+                                bits = bin_be32(b, a)
+                                konst = c0
+                            } else if tag == 5 || tag == 6 {
+                                if a + 8 <= b.len { bits = (bin_be32(b, a) << 32) | bin_be32(b, a + 4); konst = c0 }
+                            } else {
+                                let sidx = bin_be16(b, a)
+                                let ss = bin_utf(b, cp, sidx)
+                                if ss.at > 0 { ktext = ss; konst = 's' }
+                            }
+                        }
+                    }
+                }
+            } else if an.len == 10 && std.bytes.eq(an, b"Deprecated") {
+                fl |= JF_DEPRECATED
+            } else if bin_is_runtime_annotations(an) {
+                fl |= bin_marks(b, r.i, end, cp, an) | JF_ANNOTATED
+            }
+            r.i = end
+            r.bad = false
+        }
+        fields.push(BinField { flags: fl, name: nm_s, desc: ds_s, sig: sig_s, konst, bits, text: ktext })
+    }
+
+    // Methods
+    if 2 > b.len - r.i { return }
+    let nm_cnt = r.u2()
+    let methods: Vec<BinMethod> = Vec.with_capacity(nm_cnt)
+    for _i in 0..nm_cnt {
+        if r.bad || 8 > b.len - r.i { return }
+        let fl = r.u2()
+        let nm_s = bin_utf(b, cp, r.u2())
+        let ds_s = bin_utf(b, cp, r.u2())
+        let na = r.u2()
+        let nm_b = bin_bytes(b, nm_s)
+        let is_hidden = fl & 0x1002 == 0x1000
+        let is_clinit = nm_b.len == 8 && std.bytes.eq(nm_b, b"<clinit>")
+        let is_init = nm_b.len == 6 && std.bytes.eq(nm_b, b"<init>")
+        let visible = !is_clinit && (fl & 0x1002 == 0) && (is_init || (fl & 0x400 != 0) || can_name_bytes(nm_b))
+        if !is_hidden && !visible {
+            for _j in 0..na {
+                if 6 > b.len - r.i { return }
+                let len = bin_be32(b, r.i + 2)
+                r.i += 6
+                if len > b.len - r.i { return }
+                r.i += len
+            }
+            continue
+        }
+        let sig_s = BinSpan {}
+        let throws: Vec<BinSpan> = []
+        for _j in 0..na {
+            if r.bad || 6 > b.len - r.i { return }
+            let an_s = bin_utf(b, cp, bin_be16(b, r.i))
+            let len = bin_be32(b, r.i + 2)
+            r.i += 6
+            if len > b.len - r.i { return }
+            let end = r.i + len
+            let an = bin_bytes(b, an_s)
+            // Fast path: skip `Code` without parsing bytecode.
+            if an.len == 4 && std.bytes.eq(an, b"Code") {
+                r.i = end
+                r.bad = false
+                continue
+            }
+            if an.len == 9 && std.bytes.eq(an, b"Signature") {
+                if r.i + 2 <= end { sig_s = bin_utf(b, cp, r.u2()) }
+            } else if an.len == 10 && std.bytes.eq(an, b"Exceptions") {
+                if r.i + 2 <= end {
+                    let k = r.u2()
+                    if k * 2 <= end - r.i {
+                        for _q in 0..k { throws.push(bin_cls(b, cp, r.u2())) }
+                    }
+                }
+            } else if an.len == 10 && std.bytes.eq(an, b"Deprecated") {
+                fl |= JF_DEPRECATED
+            } else if bin_is_runtime_annotations(an) {
+                fl |= bin_marks(b, r.i, end, cp, an) | JF_ANNOTATED
+            }
+            r.i = end
+            r.bad = false
+        }
+        methods.push(BinMethod { flags: fl, name: nm_s, desc: ds_s, sig: sig_s, throws })
+    }
+
+    // Class attributes
+    let cls_sig = BinSpan {}
+    let own: Option<u64> = .None
+    let inner: Vec<str> = []
+    let hid: Vec<str> = []
+    let permits: Vec<BinSpan> = []
+    let parts: Vec<(BinSpan, BinSpan)> = []
+    let says = AnnoSays {}
+    if 2 > b.len - r.i { return }
+    let na = r.u2()
+    for _i in 0..na {
+        if r.bad || 6 > b.len - r.i { return }
+        let an_s = bin_utf(b, cp, bin_be16(b, r.i))
+        let len = bin_be32(b, r.i + 2)
+        r.i += 6
+        if len > b.len - r.i { return }
+        let end = r.i + len
+        let from = r.i
+        let an = bin_bytes(b, an_s)
+        if an.len == 9 && std.bytes.eq(an, b"Signature") {
+            if r.i + 2 <= end { cls_sig = bin_utf(b, cp, r.u2()) }
+        } else if an.len == 10 && std.bytes.eq(an, b"Deprecated") {
+            flags |= JF_DEPRECATED
+        } else if an.len == 6 && std.bytes.eq(an, b"Record") {
+            flags |= JF_RECORD
+            if r.i + 2 <= end {
+                let m = r.u2()
+                for _j in 0..m {
+                    if 6 > end - r.i { return }
+                    let x = bin_utf(b, cp, r.u2())
+                    let y = bin_utf(b, cp, r.u2())
+                    parts.push((x, y))
+                    let ka = r.u2()
+                    for _k in 0..ka {
+                        if 6 > end - r.i { return }
+                        let _ = r.u2()
+                        let l = r.u4()
+                        if l > end - r.i { return }
+                        r.i += l
+                    }
+                }
+            }
+        } else if an.len == 19 && std.bytes.eq(an, b"PermittedSubclasses") {
+            if r.i + 2 <= end {
+                let m = r.u2()
+                if m * 2 <= end - r.i {
+                    for _j in 0..m { permits.push(bin_cls(b, cp, r.u2())) }
+                }
+            }
+        } else if an.len == 12 && std.bytes.eq(an, b"InnerClasses") {
+            if r.i + 2 <= end {
+                let m = r.u2()
+                if m * 8 <= end - r.i {
+                    for _j in 0..m {
+                        let ic = r.u2()
+                        let oc = r.u2()
+                        let inm = r.u2()
+                        let fl2 = r.u2()
+                        let nm2_s = bin_cls(b, cp, ic)
+                        let nm2_b = bin_bytes(b, nm2_s)
+                        if nm2_b.len == me_b.len && std.bytes.eq(nm2_b, me_b) { own = .Some(fl2) }
+                        // JVMS 4.7.6: direct member classes have outer_class == me and non-zero inner_name_index.
+                        if oc != 0 && inm != 0 {
+                            let ob = bin_bytes(b, bin_cls(b, cp, oc))
+                            if ob.len == me_b.len && std.bytes.eq(ob, me_b) {
+                                if fl2 & 0x1002 == 0 { inner.push(std.text.from_utf8_lossy(nm2_b)) }
+                                else if fl2 & 0x1000 == 0 { hid.push(std.text.from_utf8_lossy(nm2_b)) }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if bin_is_runtime_annotations(an) {
+            flags |= bin_marks(b, from, end, cp, an)
+            if flags & 0x2000 != 0 && an.len == 25 && std.bytes.eq(an, b"RuntimeVisibleAnnotations") {
+                bin_anno_says(mut says, b, from, end, cp)
+            }
+        }
+        r.i = end
+        r.bad = false
+    }
+
+    // Emit class Sym + ClassFact directly.
+    let nb = std.bytes.of_str(name)
+    let sk = nb.len
+    while sk > 0 && nb[sk - 1] != '/' && (depth == 0 || nb[sk - 1] != '$') { sk -= 1 }
+    let simple_b = nb[sk..]
+    let simple_txt = f.put_bytes(simple_b)
+    let simple_h = hash(simple_b)
+
+    let ann = flags & 0x2000 != 0
+    let iface = flags & 0x200 != 0
+    let en = flags & 0x4000 != 0
+    let own_fl = own ?? flags
+    let needs_outer = depth > 0 && own is .Some(_) && own_fl & 8 == 0 && !iface && !en
+
+    let sym_fl: u16 = 0
+    if own_fl & 4 != 0 { sym_fl |= S_PROTECTED }
+    else if own_fl & 2 != 0 { sym_fl |= S_PRIVATE }
+    else if own_fl & 1 != 0 { sym_fl |= S_PUBLIC }
+    if depth > 0 && !needs_outer { sym_fl |= S_STATIC }
+    // Enums with abstract methods carry ACC_ABSTRACT in bytecode, not in Java source declarations.
+    if flags & 0x400 != 0 && !iface && !en { sym_fl |= S_ABSTRACT }
+    if flags & 0x10 != 0 && !en { sym_fl |= S_FINAL }
+    if permits.len() > 0 && !en { sym_fl |= S_SEALED }
+
+    let kind: u8 = if iface { K_INTERFACE } else if en { K_ENUM } else { K_CLASS }
+
+    // Class tparams and bases (`ty`)
+    let tp_txt = Txt {}
+    let ty_txt = Txt {}
+    if ann {
+        ty_txt = f.put_bytes(b"java.lang.annotation.Annotation")
+    }
+    if cls_sig.len > 0 {
+        let sb = bin_bytes(b, cls_sig)
+        let si: u64 = 0
+        if sb[0] == '<' {
+            scratch.clear()
+            sig_params_inner_into(sb, mut si, mut scratch)
+            if scratch.len() > 0 { tp_txt = f.put_bytes(scratch.view_of()) }
+        }
+        if !ann {
+            scratch.clear()
+            let sup_tmp: Vec<u8> = Vec.with_capacity(64)
+            sig_type_into(sb, mut si, mut sup_tmp)
+            let has_sup = !iface && !en && sup_tmp.len() > 0 && !(sup_tmp.len() == 16 && std.bytes.eq(sup_tmp.view_of(), b"java.lang.Object"))
+            if has_sup { scratch.push_bytes(sup_tmp.view_of()) }
+            let first_if = true
+            while si < sb.len {
+                if first_if {
+                    if has_sup { scratch.push_bytes(if iface { b", " } else { b" implements " }) }
+                    first_if = false
+                } else {
+                    scratch.push_bytes(b", ")
+                }
+                sig_type_into(sb, mut si, mut scratch)
+            }
+            if scratch.len() > 0 { ty_txt = f.put_bytes(scratch.view_of()) }
+        }
+    } else if !ann {
+        scratch.clear()
+        let sup_b = bin_bytes(b, sup_s)
+        let has_sup = !iface && !en && sup_b.len > 0 && !(sup_b.len == 16 && std.bytes.eq(sup_b, b"java/lang/Object"))
+        if has_sup { push_dots_bytes(sup_b, mut scratch) }
+        for k in 0..if_spans.len() {
+            if k == 0 {
+                if has_sup { scratch.push_bytes(if iface { b", " } else { b" implements " }) }
+            } else {
+                scratch.push_bytes(b", ")
+            }
+            push_dots_bytes(bin_bytes(b, if_spans[k]), mut scratch)
+        }
+        if scratch.len() > 0 { ty_txt = f.put_bytes(scratch.view_of()) }
+    }
+
+    // Sealed permits
+    let permits_txt = Txt {}
+    if permits.len() > 0 && !en {
+        scratch.clear()
+        for k in 0..permits.len() {
+            if k > 0 { scratch.push_bytes(b", ") }
+            push_dots_bytes(bin_bytes(b, permits[k]), mut scratch)
+        }
+        permits_txt = f.put_bytes(scratch.view_of())
+    }
+
+    let cls_start = pos
+    pos += 1
+    let cls_sym = f.syms.len().to_u32()
+    f.syms.push(Sym {
+        name: simple_txt, ty: ty_txt, tparams: tp_txt, params: permits_txt,
+        h: simple_h, own: own_h, parent,
+        at: cls_start, start: cls_start, head: cls_start, end: cls_start,
+        flags: sym_fl, kind,
+    })
+
+    if cf.on {
+        let cf_flags = if own is .Some(_) { own_fl & 0xffff | flags & 0xffff0000 | JF_NESTED } else { flags }
+        let parts_txt = Txt {}
+        if parts.len() > 0 {
+            let from = cf.text.len()
+            for p in parts {
+                cf.text.push_bytes(bin_bytes(b, p.0))
+                cf.text.push(':')
+                cf.text.push_bytes(bin_bytes(b, p.1))
+                cf.text.push(' ')
+            }
+            parts_txt = Txt { at: from.to_u32(), len: (cf.text.len() - from).to_u32() }
+        }
+        let desc_txt = cf.put(nb)
+        let more_from = cf.text.len()
+        if sup_s.len > 0 { cf.text.push_bytes(bin_bytes(b, sup_s)); cf.text.push(';') }
+        for is_s in if_spans { cf.text.push_bytes(bin_bytes(b, is_s)); cf.text.push(';') }
+        let more_txt = Txt { at: more_from.to_u32(), len: (cf.text.len() - more_from).to_u32() }
+        let fidx = cf.facts.len().to_u32()
+        cf.last = fidx
+        cf.facts.push(ClassFact { at: cls_start, flags: cf_flags.to_u32(), desc: desc_txt, more: more_txt, parts: parts_txt })
+        while cf.of.len() <= cls_sym.to_u64() { cf.of.push(0) }
+        cf.of[cls_sym.to_u64()] = fidx + 1
+        if ann { cf.annos.push((fidx, says)) }
+    }
+
+    // Enum constants
+    if en {
+        for fd in fields {
+            if fd.flags & 0x4000 == 0 { continue }
+            let nm_b = bin_bytes(b, fd.name)
+            let p = pos
+            pos += 1
+            let si = f.syms.len().to_u32()
+            f.syms.push(Sym {
+                name: f.put_bytes(nm_b), ty: simple_txt, h: hash(nm_b),
+                own: simple_h, parent: cls_sym,
+                at: p, start: p, head: p, end: p,
+                flags: S_STATIC, kind: K_VARIANT,
+            })
+            if cf.on { cf_push_field(mut cf, si, p, b, fd) }
+        }
+    }
+
+    // Fields (lazy descriptor/signature with 0x01 prefix)
+    for fd in fields {
+        if fd.flags & 0x5002 != 0 { continue }
+        let nm_b = bin_bytes(b, fd.name)
+        if !can_name_bytes(nm_b) { continue }
+        let ffl: u16 = 0
+        if fd.flags & 1 != 0 && !iface { ffl |= S_PUBLIC } else if fd.flags & 4 != 0 { ffl |= S_PROTECTED }
+        if fd.flags & 8 != 0 { ffl |= S_STATIC }
+        if fd.flags & 0x10 != 0 { ffl |= S_FINAL }
+        if fd.flags & 0x400 != 0 && !iface { ffl |= S_ABSTRACT }
+        if iface {
+            ffl |= S_STATIC | S_FINAL
+            if ffl & (S_PRIVATE | S_PROTECTED) == 0 { ffl |= S_PUBLIC }
+        }
+        // Lazy: store 0x01 + raw JVM signature (or descriptor) bytes.
+        let raw_ty = if fd.sig.len > 0 { bin_bytes(b, fd.sig) } else { bin_bytes(b, fd.desc) }
+        let ty_at = f.text.len().to_u32()
+        f.text.push_byte(1u8)
+        f.text.push_bytes(raw_ty)
+        let fty = Txt { at: ty_at, len: (raw_ty.len + 1).to_u32() }
+
+        let p = pos
+        pos += 1
+        let si = f.syms.len().to_u32()
+        f.syms.push(Sym {
+            name: f.put_bytes(nm_b), ty: fty, h: hash(nm_b),
+            own: simple_h, parent: cls_sym,
+            at: p, start: p, head: p, end: p,
+            flags: ffl, kind: K_FIELD,
+        })
+        if cf.on { cf_push_field(mut cf, si, p, b, fd) }
+    }
+
+    // Methods & Constructors (lazy descriptors/signatures with 0x01 prefix)
+    let poly = (nb.len == 29 && std.bytes.eq(nb, b"java/lang/invoke/MethodHandle")) || (nb.len == 26 && std.bytes.eq(nb, b"java/lang/invoke/VarHandle"))
+    for m in methods {
+        if cf.on && m.flags & 0x1002 == 0x1000 {
+            cf_push_hidden(mut cf, b, m)
+        }
+        if m.flags & 0x1002 != 0 { continue }
+        let nm_b = bin_bytes(b, m.name)
+        if nm_b.len == 8 && std.bytes.eq(nm_b, b"<clinit>") { continue }
+        let is_ctor = nm_b.len == 6 && std.bytes.eq(nm_b, b"<init>")
+        if !is_ctor && m.flags & 0x400 == 0 && !can_name_bytes(nm_b) { continue }
+
+        let mfl: u16 = 0
+        if m.flags & 1 != 0 && !iface { mfl |= S_PUBLIC } else if m.flags & 4 != 0 { mfl |= S_PROTECTED }
+        if m.flags & 8 != 0 { mfl |= S_STATIC }
+        if m.flags & 0x10 != 0 { mfl |= S_FINAL }
+        if m.flags & 0x400 != 0 && !iface { mfl |= S_ABSTRACT }
+        if iface && m.flags & 0x408 == 0 { mfl |= S_BODY }
+
+        let raw_s = if m.sig.len > 0 { bin_bytes(b, m.sig) } else { bin_bytes(b, m.desc) }
+        let si_pos: u64 = 0
+        let mtp = Txt {}
+        if si_pos < raw_s.len && raw_s[si_pos] == '<' {
+            scratch.clear()
+            sig_params_inner_into(raw_s, mut si_pos, mut scratch)
+            if scratch.len() > 0 { mtp = f.put_bytes(scratch.view_of()) }
+        }
+        let skip_first = needs_outer && is_ctor && m.sig.len == 0
+        let (pcnt, pfrom, rparen, last_is_array) = scan_jvm_params(raw_s, si_pos, skip_first)
+        // Treat ACC_VARARGS as variadic only when the last parameter is an array descriptor.
+        let varargs = m.flags & 0x80 != 0 && pcnt > 0 && last_is_array
+        let pmin: u8 = if pcnt > 250 { 0 } else if varargs { (pcnt - 1).to_u8() } else { pcnt.to_u8() }
+        let pmax: u8 = if pcnt > 250 || varargs { 255 } else { pcnt.to_u8() }
+
+        let ret_start = if rparen < raw_s.len { rparen + 1 } else { raw_s.len }
+        let ret_end = ret_start
+        if ret_end < raw_s.len { skip_jvm_type(raw_s, mut ret_end) }
+
+        // Lazy return type: 0x01 + raw JVM return type bytes (empty for constructors).
+        let mty = Txt {}
+        if !is_ctor && ret_end > ret_start {
+            let at0 = f.text.len().to_u32()
+            f.text.push_byte(1u8)
+            f.text.push_bytes(raw_s[ret_start..ret_end])
+            mty = Txt { at: at0, len: (ret_end - ret_start + 1).to_u32() }
+        }
+
+        // Lazy params + throws: 0x01 + flags_byte + raw_params + ')' + optional throws ('^' + jvm_type).
+        let mparams = Txt {}
+        let has_throws = m.throws.len() > 0
+        if pcnt > 0 || has_throws {
+            let at0 = f.text.len().to_u32()
+            f.text.push_byte(1u8)
+            let pflags: u8 = (if varargs { 1u8 } else { 0u8 }) | (if has_throws { 2u8 } else { 0u8 })
+            f.text.push_byte(pflags)
+            if rparen > pfrom { f.text.push_bytes(raw_s[pfrom..rparen]) }
+            f.text.push_byte(')')
+            if has_throws {
+                if ret_end < raw_s.len && raw_s[ret_end] == '^' {
+                    f.text.push_bytes(raw_s[ret_end..])
+                } else {
+                    for ex in m.throws {
+                        f.text.push_byte('^')
+                        f.text.push_byte('L')
+                        f.text.push_bytes(bin_bytes(b, ex))
+                        f.text.push_byte(';')
+                    }
+                }
+            }
+            mparams = Txt { at: at0, len: (f.text.len().to_u32() - at0) }
+        }
+
+        let p = pos
+        pos += 1
+        let msym = f.syms.len().to_u32()
+        let mname = if is_ctor { simple_txt } else { f.put_bytes(nm_b) }
+        let mh = if is_ctor { simple_h } else { hash(nm_b) }
+        f.syms.push(Sym {
+            name: mname, ty: mty, tparams: mtp, params: mparams,
+            h: mh, own: simple_h, parent: cls_sym,
+            at: p, start: p, head: p, end: p,
+            flags: mfl, kind: if is_ctor { K_CTOR } else { K_METHOD },
+            pmin, pmax,
+        })
+        if cf.on {
+            let desc_b = bin_bytes(b, m.desc)
+            let extra: u64 = if poly && m.flags & 0x180 == 0x180 && desc_b.len >= 21 && std.bytes.eq(desc_b[0..21], b"([Ljava/lang/Object;)") { JF_POLY } else { 0 }
+            cf_push_method(mut cf, msym, p, b, m, extra)
+        }
+    }
+
+    // Nested classes
+    for k in inner {
+        if nested_in(k, name) { emit_bin_class(unit, k, depth + 1, cls_sym, simple_h, mut pos, mut f, mut cf, mut scratch) }
+    }
+    for k in hid {
+        if nested_in(k, name) {
+            if has_class(unit, k) {
+                emit_bin_class(unit, k, depth + 1, cls_sym, simple_h, mut pos, mut f, mut cf, mut scratch)
+            } else {
+                let hname = std.bytes.of_str(k)[name.len() + 1..]
+                let p = pos
+                pos += 1
+                f.syms.push(Sym {
+                    name: f.put_bytes(hname), h: hash(hname), own: simple_h, parent: cls_sym,
+                    at: p, start: p, head: p, end: p,
+                    flags: S_PRIVATE | S_STATIC, kind: K_CLASS,
+                })
+            }
+        }
+    }
+    f.syms[cls_sym.to_u64()].end = pos
+}
+
+fn cf_push_field(mut cf: ClassFacts, sym_idx: u32, at: u32, b: [u8], fd: BinField) {
+    let desc = cf.put(bin_bytes(b, fd.desc))
+    let bits = fd.bits
+    if fd.konst == 's' {
+        let s = cf.put(bin_bytes(b, fd.text))
+        bits = s.at.to_u64() << 32 | s.len.to_u64()
+    }
+    let fidx = cf.facts.len().to_u32()
+    cf.facts.push(ClassFact { at, flags: fd.flags.to_u32(), desc, konst: fd.konst, bits })
+    while cf.of.len() <= sym_idx.to_u64() { cf.of.push(0) }
+    cf.of[sym_idx.to_u64()] = fidx + 1
+}
+
+fn cf_push_method(mut cf: ClassFacts, sym_idx: u32, at: u32, b: [u8], m: BinMethod, extra: u64) {
+    let desc = cf.put(bin_bytes(b, m.desc))
+    let more = Txt {}
+    if m.throws.len() > 0 {
+        let from = cf.text.len()
+        for ex in m.throws { cf.text.push_bytes(bin_bytes(b, ex)); cf.text.push(';') }
+        more = Txt { at: from.to_u32(), len: (cf.text.len() - from).to_u32() }
+    }
+    let fidx = cf.facts.len().to_u32()
+    cf.facts.push(ClassFact { at, flags: (m.flags | extra).to_u32(), desc, more })
+    while cf.of.len() <= sym_idx.to_u64() { cf.of.push(0) }
+    cf.of[sym_idx.to_u64()] = fidx + 1
+}
+
+fn cf_push_hidden(mut cf: ClassFacts, b: [u8], m: BinMethod) {
+    let desc = cf.put(bin_bytes(b, m.desc))
+    let more = Txt {}
+    if m.throws.len() > 0 {
+        let from = cf.text.len()
+        for ex in m.throws { cf.text.push_bytes(bin_bytes(b, ex)); cf.text.push(';') }
+        more = Txt { at: from.to_u32(), len: (cf.text.len() - from).to_u32() }
+    }
+    let name = cf.put(bin_bytes(b, m.name))
+    cf.hidden.push((cf.last, ClassFact { at: 0, flags: m.flags.to_u32(), name, desc, more }))
+}
