@@ -1,0 +1,426 @@
+// Pure cached unit tests for `@Delegate` soundness fixes #3 (`seen_owner` subtype-replace),
+// #5 (`host_final_sigs`), and #6 (`host_super_sigs`).
+namespace langserve
+
+priv const JDQ2_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() {}
+    public final Class<?> getClass() { return null; }
+    public int hashCode() { return 0; }
+    public boolean equals(Object obj) { return false; }
+    protected Object clone() throws CloneNotSupportedException { return null; }
+    public String toString() { return ""; }
+    public final void notify() {}
+    public final void notifyAll() {}
+    public final void wait() throws InterruptedException {}
+    public final void wait(long timeout) throws InterruptedException {}
+    public final void wait(long timeout, int nanos) throws InterruptedException {}
+    protected void finalize() throws Throwable {}
+}
+public class Throwable {}
+public class Exception extends Throwable {}
+public class RuntimeException extends Exception {}
+public class Error extends Throwable {}
+public class InterruptedException extends Exception {}
+public class CloneNotSupportedException extends Exception {}
+public final class Class<T> {}
+public final class String implements java.io.Serializable, Comparable<String>, CharSequence {
+    public String() {}
+    public int length() { return 0; }
+}
+public abstract class Number implements java.io.Serializable {
+    public Number() {}
+}
+public final class Integer extends Number implements Comparable<Integer> {
+    public Integer() {}
+}
+public interface Comparable<T> {
+    int compareTo(T o);
+}
+public interface CharSequence {}
+public @interface Deprecated {}
+"#
+
+priv const JDQ2_IO: str = r#"package java.io;
+public interface Serializable {}
+public class IOException extends Exception {}
+"#
+
+priv const JDQ2_SQL: str = r#"package java.sql;
+public class SQLException extends Exception {}
+"#
+
+priv fn jdq2_world(extra: [(str, str)]) -> World {
+    let w = World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w.proj.jdk_ver = 25
+    w.proj.java_ver = 21
+    ja_put(mut w, "/jdk/src/java/lang/Lang.java", JDQ2_LANG)
+    ja_put(mut w, "/jdk/src/java/io/Io.java", JDQ2_IO)
+    ja_put(mut w, "/jdk/src/java/sql/Sql.java", JDQ2_SQL)
+    for f in extra {
+        ja_put(mut w, f.0, f.1)
+    }
+    w
+}
+
+priv fn jdq2_site(host: str, field: str, inc: Vec<str>, exc: Vec<str>) -> DelegateSite {
+    DelegateSite {
+        host_class: host.clone(),
+        field_name: field.clone(),
+        include_types: inc.clone(),
+        exclude_types: exc.clone(),
+        ann_at: 0,
+    }
+}
+
+priv fn jdq2_find_member(res: DelegateResult, name: str) -> Option<DelegateMember> {
+    for i in 0..res.members.len() {
+        let m = res.members[i]
+        if m.name == name {
+            let ptypes: Vec<str> = []
+            for j in 0..m.param_types.len() { ptypes.push(m.param_types[j].clone()) }
+            let pnames: Vec<str> = []
+            for j in 0..m.param_names.len() { pnames.push(m.param_names[j].clone()) }
+            let ts: Vec<str> = []
+            for j in 0..m.throws_types.len() { ts.push(m.throws_types[j].clone()) }
+            return .Some(DelegateMember {
+                name: m.name.clone(),
+                tparams_decl: m.tparams_decl.clone(),
+                return_type: m.return_type.clone(),
+                param_types: ptypes,
+                param_names: pnames,
+                is_varargs: m.is_varargs,
+                throws_types: ts,
+                is_deprecated: m.is_deprecated,
+                is_void: m.is_void,
+            })
+        }
+    }
+    .None
+}
+
+test "jdq2/seen_owner subtype replace across multi-root, diamond, and class-wins" { provide { Never } {
+    let src = r#"package p;
+import java.io.IOException;
+import java.sql.SQLException;
+interface Parent {
+    Object f() throws IOException;
+}
+interface Child extends Parent {
+    @Deprecated
+    String f();
+}
+interface UnrelRet {
+    Integer f();
+}
+interface UnrelThrow {
+    String f() throws SQLException;
+}
+abstract class Diamond implements Parent, Child {}
+class Impl implements Child, UnrelRet, UnrelThrow {
+    public String f() { return ""; }
+}
+class PlainBase {
+    public String f() { return ""; }
+}
+class SubImpl extends PlainBase implements Parent {}
+class HostMulti {
+    private Impl d;
+}
+class HostSub extends PlainBase {
+    private Impl d;
+}
+class HostDiamond {
+    private Diamond d;
+}
+class HostClassWins {
+    private SubImpl d;
+}
+"#
+    let w = jdq2_world([("/w/src/p/Overrides.java", src)])
+    let q = Q.new(w)
+
+    // `Parent` listed before `Child`: `Child.f()` replaces stale `Parent.f()`.
+    let r_pc = q.java_delegate_members(jdq2_site("p/HostMulti", "d", ["p/Parent", "p/Child"], []))
+    assert r_pc.refusal == ""
+    assert r_pc.members.len() == 1
+    let m_pc = jdq2_find_member(r_pc, "f") ?? { assert false; return }
+    assert m_pc.return_type == "java.lang.String"
+    assert m_pc.throws_types.len() == 0
+    assert m_pc.is_deprecated
+
+    // `Child` listed before `Parent`: `Parent.f()` is skipped and `Child.f()` wins.
+    let r_cp = q.java_delegate_members(jdq2_site("p/HostMulti", "d", ["p/Child", "p/Parent"], []))
+    assert r_cp.refusal == ""
+    assert r_cp.members.len() == 1
+    let m_cp = jdq2_find_member(r_cp, "f") ?? { assert false; return }
+    assert m_cp.return_type == "java.lang.String"
+    assert m_cp.throws_types.len() == 0
+    assert m_cp.is_deprecated
+
+    // Single-root diamond where `Parent` precedes `Child` in BFS `kin_r`: `Child.f()` replaces `Parent.f()`.
+    let r_dia = q.java_delegate_members(jdq2_site("p/HostDiamond", "d", [], []))
+    assert r_dia.refusal == ""
+    let m_dia = jdq2_find_member(r_dia, "f") ?? { assert false; return }
+    assert m_dia.return_type == "java.lang.String"
+    assert m_dia.throws_types.len() == 0
+    assert m_dia.is_deprecated
+
+    // `Child.f()` replaces `Parent.f()` before `host_super_sigs` validates against `PlainBase.f()`.
+    let r_sub = q.java_delegate_members(jdq2_site("p/HostSub", "d", ["p/Parent", "p/Child"], []))
+    assert r_sub.refusal == ""
+    let m_sub = jdq2_find_member(r_sub, "f") ?? { assert false; return }
+    assert m_sub.return_type == "java.lang.String"
+    assert m_sub.throws_types.len() == 0
+
+    // Single-root class-wins-over-interface when `PlainBase` does not extend `Parent`.
+    let r_cw = q.java_delegate_members(jdq2_site("p/HostClassWins", "d", [], []))
+    assert r_cw.refusal == ""
+    let m_cw = jdq2_find_member(r_cw, "f") ?? { assert false; return }
+    assert m_cw.return_type == "java.lang.String"
+    assert m_cw.throws_types.len() == 0
+
+    // Unrelated conflicting owners must still refuse.
+    assert q.java_delegate_members(jdq2_site("p/HostMulti", "d", ["p/Child", "p/UnrelRet"], [])).refusal == "conflicting delegate method"
+    assert q.java_delegate_members(jdq2_site("p/HostMulti", "d", ["p/Child", "p/UnrelThrow"], [])).refusal == "ambiguous throws across delegated interfaces"
+} }
+
+test "jdq2/host_final_sigs checks direct, transitive, visibility, and generic erasures" { provide { Never } {
+    let base_src = r#"package a;
+public class Base {
+    public final void pubLocked() {}
+    protected final void protLocked() {}
+    final void pkgLocked() {}
+}
+"#
+    let same_pkg_src = r#"package a;
+public interface WantPub { void pubLocked(); }
+public interface WantProt { void protLocked(); }
+public interface WantPkg { void pkgLocked(); }
+public class SamePkgMid extends Base {}
+public class SamePkgHost extends SamePkgMid {
+    private WantPub wp;
+    private WantProt wpr;
+    private WantPkg wpk;
+}
+public class DirectFinalHost {
+    private WantPub wp;
+    public final void pubLocked() {}
+}
+public class GenFinalBase<T> {
+    public final void lock(T x) {}
+}
+public interface WantStrLock { void lock(String x); }
+public interface WantObjLock { void lock(Object x); }
+public class GenFinalHost extends GenFinalBase<String> {
+    private WantStrLock ws;
+    private WantObjLock wo;
+}
+"#
+    let other_pkg_src = r#"package b;
+import a.Base;
+import a.WantProt;
+import a.WantPkg;
+public class OtherPkgHost extends Base {
+    private WantProt wpr;
+    private WantPkg wpk;
+}
+"#
+    let w = jdq2_world([
+        ("/w/src/a/Base.java", base_src),
+        ("/w/src/a/Same.java", same_pkg_src),
+        ("/w/src/b/Other.java", other_pkg_src),
+    ])
+    let q = Q.new(w)
+
+    // Transitive `public final`, `protected final`, and same-package package-private `final` refuse.
+    assert q.java_delegate_members(jdq2_site("a/SamePkgHost", "wp", [], [])).refusal == "cannot override final host method"
+    assert q.java_delegate_members(jdq2_site("a/SamePkgHost", "wpr", [], [])).refusal == "cannot override final host method"
+    assert q.java_delegate_members(jdq2_site("a/SamePkgHost", "wpk", [], [])).refusal == "cannot override final host method"
+
+    // Cross-package `protected final` still refuses, while package-private `final` is not inherited.
+    assert q.java_delegate_members(jdq2_site("b/OtherPkgHost", "wpr", [], [])).refusal == "cannot override final host method"
+    let r_pkg = q.java_delegate_members(jdq2_site("b/OtherPkgHost", "wpk", [], []))
+    assert r_pkg.refusal == ""
+    assert jdq2_find_member(r_pkg, "pkgLocked") is .Some(_)
+
+    // Direct `final` method on the host class itself is skipped (not refused).
+    let r_dir = q.java_delegate_members(jdq2_site("a/DirectFinalHost", "wp", [], []))
+    assert r_dir.refusal == ""
+    assert jdq2_find_member(r_dir, "pubLocked") is .None
+
+    // Generic `final` superclass method blocks both substituted (`String`) and raw erased (`Object`) signatures.
+    assert q.java_delegate_members(jdq2_site("a/GenFinalHost", "ws", [], [])).refusal == "cannot override final host method"
+    assert q.java_delegate_members(jdq2_site("a/GenFinalHost", "wo", [], [])).refusal == "cannot override final host method"
+} }
+
+test "jdq2/host_super_sigs validates return, throws, static, generic, and interface inheritance" { provide { Never } {
+    let src = r#"package p;
+import java.io.IOException;
+class RetBase {
+    public int compute() { return 0; }
+}
+interface HasStrCompute {
+    String compute();
+}
+class ThrowsBase {
+    public void work() {}
+}
+class BroadThrowsBase {
+    public void work() throws Exception {}
+}
+interface HasIoWork {
+    void work() throws IOException;
+}
+interface HasRtWork {
+    void work() throws RuntimeException;
+}
+class StaticBase {
+    public static void util() {}
+}
+interface IfaceStatic {
+    static void util() {}
+}
+interface HasUtil {
+    void util();
+}
+class ObjBase {
+    public Object get() { return null; }
+}
+interface HasStrGet {
+    String get();
+}
+interface HasId {
+    <U> U id(U x);
+}
+class NonGenIdBase {
+    public Object id(Object x) { return x; }
+}
+class GenPutBase<T> {
+    public void put(T x) {}
+}
+interface HasObjPut {
+    void put(Object x);
+}
+interface HasStrPut {
+    void put(String x);
+}
+class BadRetHost extends RetBase {
+    private HasStrCompute d;
+}
+class BadIfaceRetHost implements HasStrCompute {
+    private RetBase d;
+}
+class BadThrowsHost extends ThrowsBase {
+    private HasIoWork d;
+}
+class OkNarrowThrowsHost extends BroadThrowsBase {
+    private HasIoWork d;
+}
+class OkUncheckedThrowsHost extends ThrowsBase {
+    private HasRtWork d;
+}
+class OkSameIfaceHost implements HasIoWork {
+    private HasIoWork d;
+}
+class BadStaticHost extends StaticBase {
+    private HasUtil d;
+}
+class OkIfaceStaticHost implements IfaceStatic {
+    private HasUtil d;
+}
+class OkCovariantRetHost extends ObjBase {
+    private HasStrGet d;
+}
+class BadTpMismatchHost extends NonGenIdBase {
+    private HasId d;
+}
+class BadErasedClashHost extends GenPutBase<String> {
+    private HasObjPut d;
+}
+class OkGenOverrideHost extends GenPutBase<String> {
+    private HasStrPut d;
+}
+"#
+    let w = jdq2_world([("/w/src/p/SuperSigs.java", src)])
+    let q = Q.new(w)
+
+    // Incompatible return types refuse on both superclass and superinterface inheritance.
+    assert q.java_delegate_members(jdq2_site("p/BadRetHost", "d", [], [])).refusal == "conflicting host superclass method"
+    assert q.java_delegate_members(jdq2_site("p/BadIfaceRetHost", "d", [], [])).refusal == "conflicting host superclass method"
+
+    // Broadening checked throws refuses; narrowing, unchecked, and exact interface match succeed.
+    assert q.java_delegate_members(jdq2_site("p/BadThrowsHost", "d", [], [])).refusal == "conflicting host superclass method"
+    assert q.java_delegate_members(jdq2_site("p/OkNarrowThrowsHost", "d", [], [])).refusal == ""
+    assert q.java_delegate_members(jdq2_site("p/OkUncheckedThrowsHost", "d", [], [])).refusal == ""
+    let r_same = q.java_delegate_members(jdq2_site("p/OkSameIfaceHost", "d", [], []))
+    assert r_same.refusal == ""
+    assert jdq2_find_member(r_same, "work") is .Some(_)
+
+    // Superclass static method refuses; interface static method is not inherited so succeeds.
+    assert q.java_delegate_members(jdq2_site("p/BadStaticHost", "d", [], [])).refusal == "cannot override static host method"
+    let r_ist = q.java_delegate_members(jdq2_site("p/OkIfaceStaticHost", "d", [], []))
+    assert r_ist.refusal == ""
+    assert jdq2_find_member(r_ist, "util") is .Some(_)
+
+    // Covariant return type succeeds.
+    let r_cov = q.java_delegate_members(jdq2_site("p/OkCovariantRetHost", "d", [], []))
+    assert r_cov.refusal == ""
+    let m_cov = jdq2_find_member(r_cov, "get") ?? { assert false; return }
+    assert m_cov.return_type == "java.lang.String"
+
+    // Generic/non-generic signature mismatch refuses.
+    assert q.java_delegate_members(jdq2_site("p/BadTpMismatchHost", "d", [], [])).refusal == "conflicting host superclass method"
+
+    // Parameterized superclass blocks raw erased clash (`Object`) while allowing matching substituted signature (`String`).
+    assert q.java_delegate_members(jdq2_site("p/BadErasedClashHost", "d", [], [])).refusal == "conflicting host superclass method"
+    let r_gen = q.java_delegate_members(jdq2_site("p/OkGenOverrideHost", "d", [], []))
+    assert r_gen.refusal == ""
+    assert jdq2_find_member(r_gen, "put") is .Some(_)
+} }
+
+test "jdq2/at_host allows same-top private member type and refuses cross-top or shadowed root" { provide { Never } {
+    let src = r#"package p;
+class Outer {
+    private static class Secret {}
+    interface HasSecret {
+        Secret getSecret();
+    }
+    static class SecretBase {
+        public Secret getSecret() { return null; }
+    }
+    static class Host extends SecretBase {
+        private HasSecret d;
+    }
+}
+class SiblingHost {
+    private Outer.HasSecret d;
+}
+interface HasStr {
+    String label();
+}
+class ShadowHost {
+    static class java {}
+    private HasStr d;
+}
+"#
+    let w = jdq2_world([("/w/src/p/AtHost.java", src)])
+    let q = Q.new(w)
+
+    // Same top-level enclosing type (`Outer`): `Outer.Secret` is accessible from `Outer.Host`,
+    // both when printing the delegate return type and when validating against `SecretBase.getSecret()`.
+    let r_ok = q.java_delegate_members(jdq2_site("p/Outer$$Host", "d", [], []))
+    assert r_ok.refusal == ""
+    let m_ok = jdq2_find_member(r_ok, "getSecret") ?? { assert false; return }
+    assert m_ok.return_type == "p.Outer.Secret"
+
+    // Different top-level class in the same file cannot access `Outer.Secret`.
+    assert q.java_delegate_members(jdq2_site("p/SiblingHost", "d", [], [])).refusal == "inaccessible type"
+
+    // Member type `ShadowHost.java` shadows the `java` root of `java.lang.String`.
+    assert q.java_delegate_members(jdq2_site("p/ShadowHost", "d", [], [])).refusal == "shadowed root type"
+} }

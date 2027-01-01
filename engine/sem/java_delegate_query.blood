@@ -321,7 +321,7 @@ pub fn Q.java_resolve_type_binary(mut q: Q, d: Doc, tok_at: u32, tok_end: u32) -
         env: Env {},
     }
     let t = q.java_type_at(cx, a, b)
-    let bad = q.missed != saved_missed || q.doubt || q.tired
+    let bad = q.missed != saved_missed || q.doubt || q.tired || q.jt.tired
 
     q.at_file = saved_at_file
     q.at_sym = saved_at_sym
@@ -476,6 +476,7 @@ priv fn delegate_tparams_decl(
     sup_args: [Ty],
     sup_raw: bool,
     host_file: u32,
+    host_sym: u32,
     host_scope: [Ref],
     m_in_scope: [Ref],
 ) -> Result<str, str> needs { Stop } {
@@ -498,7 +499,7 @@ priv fn delegate_tparams_decl(
         for bi in 0..bs.len() {
             let b0 = q.java_foreign_own(bs[bi].clone(), sup_r, m_r)
             let b1 = if sup_raw { q.java_erased(b0) } else { java_subst_own(move b0, sup_r, sup_args) }
-            let bs_s = q.java_source_ty(b1, host_file, m_in_scope, false, 0, false)?
+            let bs_s = q.java_source_ty(b1, host_file, m_in_scope, false, 0, false, host_sym)?
             b_strs.push(bs_s)
         }
         if b_strs.len() == 0 || (b_strs.len() == 1 && b_strs[0] == "java.lang.Object") {
@@ -508,6 +509,227 @@ priv fn delegate_tparams_decl(
         }
     }
     .Ok("<${std.text.join(parts, ", ")}> ")
+}
+
+/// Returns `true` if `t` or any nested type argument is a wildcard or capture marker.
+/// Returns `true` when nesting exceeds the cap so callers fail closed.
+priv fn ty_has_wildcard(t: Ty, depth: u32) -> bool {
+    if depth > 16 { return true }
+    if t.w != 0 || (t.k == TY_INST && t.ptr == 1) { return true }
+    for a in t.args {
+        if ty_has_wildcard(a, depth + 1) { return true }
+    }
+    false
+}
+
+const D_NO_IDX: u64 = 0xffffffffffffffff
+
+priv struct HostSuperMethod {
+    r: Ref
+    sup_r: Ref
+    sup_args: Vec<Ty>
+    sup_raw: bool
+    is_static: bool
+    is_final: bool
+    is_erased_clash: bool
+    next: u64
+}
+
+priv struct DelegateMeta {
+    ret_ty: Ty
+    throws_tys: Vec<Ty>
+}
+
+/// Returns `true` when type symbols `a` and `b` are declared in the same Java package.
+priv fn delegate_same_pkg(q: Q, a: Ref, b: Ref) -> bool {
+    let af = a.file.to_u64()
+    let bf = b.file.to_u64()
+    if af >= q.w.x.files.len() || bf >= q.w.x.files.len() { return false }
+    if q.w.x.files[af].pkg_h != q.w.x.files[bf].pkg_h { return false }
+    q.w.x.str_of(a.file, q.w.x.files[af].file.pkg) == q.w.x.str_of(b.file, q.w.x.files[bf].file.pkg)
+}
+
+priv fn delegate_push_host_super(
+    mut map: Map<str, u64>,
+    mut list: Vec<HostSuperMethod>,
+    key: str,
+    r: Ref,
+    sup_r: Ref,
+    sup_args: Vec<Ty>,
+    sup_raw: bool,
+    is_static: bool,
+    is_final: bool,
+    is_erased_clash: bool,
+) {
+    let next = match map.lookup(key.clone()) {
+        .Some(idx) => idx
+        .None => D_NO_IDX
+    }
+    let new_idx = list.len()
+    list.push(HostSuperMethod {
+        r,
+        sup_r,
+        sup_args,
+        sup_raw,
+        is_static,
+        is_final,
+        is_erased_clash,
+        next,
+    })
+    map.insert(key, new_idx)
+}
+
+/// Conservative Java subtype check for return-type covariance and `throws` narrowing.
+/// Returns `true` only when `sub_ty` is definitely assignable to `sup_ty`.
+priv fn delegate_ty_covariant_of(mut q: Q, sub_ty: Ty, sup_ty: Ty) -> bool needs { Stop } {
+    if !sub_ty.known() || !sup_ty.known() { return false }
+    if sub_ty.is_b("void") || sup_ty.is_b("void") { return false }
+    let obj = q.java_lang("Object")
+    let sup_is_obj = sup_ty.k == TY_INST && sup_ty.args.len() == 0 && obj.r.file != NONE && sup_ty.r == obj.r
+    if sup_is_obj {
+        return sub_ty.k == TY_INST || sub_ty.k == TY_TYPE || sub_ty.is_b("array")
+    }
+    if (sub_ty.k == TY_INST || sub_ty.k == TY_TYPE) && (sup_ty.k == TY_INST || sup_ty.k == TY_TYPE) {
+        if sub_ty.r.file == NONE || sub_ty.r.sym == NONE || sup_ty.r.file == NONE || sup_ty.r.sym == NONE {
+            return false
+        }
+        if sub_ty.args.len() == 0 && sup_ty.args.len() == 0 {
+            return q.java_is_sub(sub_ty.r, sup_ty.r)
+        }
+    }
+    false
+}
+
+/// Returns `true` when `ex_ty` is definitely an unchecked Java exception (`RuntimeException` or `Error`).
+priv fn delegate_ex_unchecked(mut q: Q, ex_ty: Ty) -> bool needs { Stop } {
+    if (ex_ty.k != TY_INST && ex_ty.k != TY_TYPE) || ex_ty.r.file == NONE || ex_ty.r.sym == NONE {
+        return false
+    }
+    let rt = q.java_lang("RuntimeException")
+    if rt.r.file != NONE && q.java_is_sub(ex_ty.r, rt.r) { return true }
+    let er = q.java_lang("Error")
+    if er.r.file != NONE && q.java_is_sub(ex_ty.r, er.r) { return true }
+    false
+}
+
+/// Checks one winning delegate method against every inherited host supertype method sharing its erased signature.
+/// Returns `""` when compatible, or a short refusal reason when emitting the delegate method would be invalid.
+priv fn delegate_check_host_super(
+    mut q: Q,
+    head_idx: u64,
+    host_super_methods: [HostSuperMethod],
+    host_file: u32,
+    host_sym: u32,
+    host_scope: [Ref],
+    tparams_decl: str,
+    ret_ty: Ty,
+    return_type: str,
+    throws_tys: [Ty],
+    throws_types: [str],
+    missed0: u64,
+) -> str needs { Stop } {
+    let idx = head_idx
+    while idx != D_NO_IDX {
+        let hs_r = host_super_methods[idx].r
+        let hs_sup_r = host_super_methods[idx].sup_r
+        let hs_sup_raw = host_super_methods[idx].sup_raw
+        let hs_is_static = host_super_methods[idx].is_static
+        let hs_is_final = host_super_methods[idx].is_final
+        let hs_is_erased_clash = host_super_methods[idx].is_erased_clash
+        let hs_sup_args: Vec<Ty> = []
+        for ai in 0..host_super_methods[idx].sup_args.len() {
+            hs_sup_args.push(host_super_methods[idx].sup_args[ai].clone())
+        }
+        let next_idx = host_super_methods[idx].next
+        idx = next_idx
+
+        if hs_is_static { return "cannot override static host method" }
+        if hs_is_final { return "cannot override final host method" }
+        if hs_is_erased_clash { return "conflicting host superclass method" }
+
+        let hs_y = q.w.x.sym(hs_r)
+        let hs_in_scope: Vec<Ref> = []
+        for sr in host_scope { hs_in_scope.push(sr) }
+        if !hs_sup_raw && hs_y.tparams.len > 0 { hs_in_scope.push(hs_r) }
+
+        let hs_tparams = match delegate_tparams_decl(
+            mut q, hs_r, hs_sup_r, hs_sup_args.view_of(), hs_sup_raw,
+            host_file, host_sym, host_scope, hs_in_scope.view_of(),
+        ) {
+            .Ok(s) => s
+            .Err(_) => {
+                if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+                    return "incomplete supertype hierarchy"
+                }
+                return "conflicting host superclass method"
+            }
+        }
+        if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+            return "incomplete supertype hierarchy"
+        }
+        if hs_tparams != tparams_decl {
+            return "conflicting host superclass method"
+        }
+
+        let hs_raw_ret = q.java_sig(hs_r)
+        if !hs_raw_ret.known() { return "unresolved return type" }
+        let hs_ret0 = q.java_foreign_own(hs_raw_ret, hs_sup_r, hs_r)
+        let hs_ret1 = if hs_sup_raw { q.java_erased(hs_ret0) } else { java_subst_own(move hs_ret0, hs_sup_r, hs_sup_args.view_of()) }
+        let hs_return_type = match q.java_source_ty(hs_ret1.clone(), host_file, hs_in_scope.view_of(), false, 0, false, host_sym) {
+            .Ok(s) => s
+            .Err(why) => { return why }
+        }
+        if hs_return_type != return_type {
+            if !delegate_ty_covariant_of(mut q, ret_ty.clone(), hs_ret1) {
+                return "conflicting host superclass method"
+            }
+            if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+                return "incomplete supertype hierarchy"
+            }
+        }
+
+        let (hs_raw_exs, hs_ex_sure) = q.java_throws(hs_r)
+        if !hs_ex_sure { return "incomplete throws clause" }
+        if throws_types.len > 0 {
+            let hs_ex_tys: Vec<Ty> = []
+            let hs_ex_strs: Vec<str> = []
+            for ex in hs_raw_exs {
+                let ex0 = q.java_foreign_own(ex.clone(), hs_sup_r, hs_r)
+                let ex1 = if hs_sup_raw { q.java_erased(ex0) } else { java_subst_own(move ex0, hs_sup_r, hs_sup_args.view_of()) }
+                let ex_s = match q.java_source_ty(ex1.clone(), host_file, hs_in_scope.view_of(), false, 0, false, host_sym) {
+                    .Ok(s) => s
+                    .Err(why) => { return why }
+                }
+                hs_ex_tys.push(ex1)
+                hs_ex_strs.push(ex_s)
+            }
+            if !delegate_same_str_set(hs_ex_strs.view_of(), throws_types) {
+                for ti in 0..throws_tys.len {
+                    let ex_ty = throws_tys[ti]
+                    if delegate_ex_unchecked(mut q, ex_ty.clone()) {
+                        if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+                            return "incomplete supertype hierarchy"
+                        }
+                        continue
+                    }
+                    let covered = false
+                    for hi in 0..hs_ex_tys.len() {
+                        if throws_types[ti] == hs_ex_strs[hi] || delegate_ty_covariant_of(mut q, ex_ty.clone(), hs_ex_tys[hi].clone()) {
+                            covered = true
+                            break
+                        }
+                    }
+                    if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+                        return "incomplete supertype hierarchy"
+                    }
+                    if !covered {
+                        return "conflicting host superclass method"
+                    }
+                }
+            }
+        }
+    }
+    ""
 }
 
 /// Computes all public non-static delegating methods for `site`.
@@ -565,16 +787,20 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
     if (field_y.flags & S_STATIC) != 0 { return delegate_refuse("delegate field missing or static") }
 
     let field_ty = q.java_sig(field_r)
-    if !field_ty.known() || q.missed != missed0 || q.doubt || q.tired {
+    if !field_ty.known() || q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
         return delegate_refuse("unresolved delegate field type")
     }
-    if field_ty.w != 0 { return delegate_refuse("wildcard or capture field type") }
+    if ty_has_wildcard(field_ty, 0) { return delegate_refuse("wildcard or capture field type") }
     if field_ty.is_b("&") { return delegate_refuse("intersection field type") }
     if (field_ty.k != TY_INST && field_ty.k != TY_TYPE) || field_ty.r.file == NONE || field_ty.r.sym == NONE {
         return delegate_refuse("unsupported delegate field type")
     }
     let field_sym_y = q.w.x.sym(field_ty.r)
     if field_sym_y.name.len == 0 { return delegate_refuse("anonymous class") }
+    let field_line_id = q.java_line(field_ty.r)
+    if !q.line(field_line_id).sure || q.line(field_line_id).missed || q.line(field_line_id).doubt || q.line(field_line_id).kin.len() > 400 || q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+        return delegate_refuse("incomplete supertype hierarchy")
+    }
 
     // 2. Determine included root types.
     let roots: Vec<Ty> = []
@@ -585,13 +811,39 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
             let b = site.include_types[i].clone()
             let inc_r = q.java_class_by_binary(b) ?? return delegate_refuse("unresolved @Delegate types entry")
             if q.java_as(field_ty.clone(), inc_r) is .Some(sub_ty) {
-                if q.missed != missed0 || q.doubt || q.tired {
+                if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
                     return delegate_refuse("incomplete supertype hierarchy")
+                }
+                if ty_has_wildcard(sub_ty, 0) {
+                    return delegate_refuse("wildcard or capture @Delegate types entry")
                 }
                 roots.push(sub_ty)
             } else {
                 return delegate_refuse("field type not assignable to @Delegate types")
             }
+        }
+    }
+
+    for ri in 0..roots.len() {
+        let rr = roots[ri].r
+        if q.java_has_lombok_delegate(rr) {
+            return delegate_refuse("chained or cyclic @Delegate")
+        }
+        let rid = q.java_line(rr)
+        if !q.line(rid).sure || q.line(rid).missed || q.line(rid).doubt || q.line(rid).kin.len() > 400 || q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+            return delegate_refuse("incomplete supertype hierarchy")
+        }
+    }
+
+    let host_chk_id = q.java_line(host_r)
+    if !q.line(host_chk_id).sure || q.line(host_chk_id).missed || q.line(host_chk_id).doubt || q.line(host_chk_id).kin.len() > 400 || q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+        return delegate_refuse("incomplete supertype hierarchy")
+    }
+    let hckn = q.line(host_chk_id).kin_r.len()
+    for hi in 0..hckn {
+        let hsup_r = q.line(host_chk_id).kin_r[hi]
+        if q.java_has_lombok_delegate(hsup_r) {
+            return delegate_refuse("chained or cyclic @Delegate")
         }
     }
 
@@ -601,20 +853,51 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
         let b = site.exclude_types[i].clone()
         let ex_r = q.java_class_by_binary(b) ?? return delegate_refuse("unresolved @Delegate excludes entry")
         let ex_id = q.java_line(ex_r)
-        if !q.line(ex_id).sure || q.line(ex_id).missed || q.missed != missed0 || q.doubt || q.tired {
+        if !q.line(ex_id).sure || q.line(ex_id).missed || q.line(ex_id).doubt || q.line(ex_id).kin.len() > 400 || q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
             return delegate_refuse("incomplete supertype hierarchy")
         }
-        let ex_raw = q.java_arity(ex_r) > 0
+        let ex_opt = q.java_as(field_ty.clone(), ex_r)
+        if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+            return delegate_refuse("incomplete supertype hierarchy")
+        }
         let ex_root = Ty { k: TY_INST, r: ex_r }
+        let ex_raw = false
+        match ex_opt {
+            .Some(er) => {
+                if ty_has_wildcard(er, 0) {
+                    return delegate_refuse("wildcard or capture excludes type")
+                }
+                let arity = q.java_arity(ex_r)
+                if er.args.len() == 0 && arity > 0 {
+                    ex_raw = true
+                } else if er.args.len() < arity {
+                    return delegate_refuse("unresolved @Delegate excludes type arguments")
+                }
+                ex_root = er.clone()
+            }
+            .None => {
+                let ex_scope = delegate_scope_chain(q, ex_r)
+                for sr in ex_scope {
+                    if q.java_arity(sr) > 0 {
+                        return delegate_refuse("unresolved @Delegate excludes type arguments")
+                    }
+                }
+            }
+        }
         let kn = q.line(ex_id).kin_r.len()
         for k in 0..(kn + 1) {
             let sup_r = if k == 0 { ex_r } else { q.line(ex_id).kin_r[k - 1] }
+            if q.java_has_lombok_delegate(sup_r) {
+                return delegate_refuse("chained or cyclic @Delegate")
+            }
+            let sup_y = q.w.x.sym(sup_r)
             let sup_args = delegate_sup_args(q, ex_root.clone(), ex_id, k, ex_raw)
             let sup_raw = ex_raw || (sup_args.len() == 0 && q.java_arity(sup_r) > 0)
             let ms = delegate_direct_methods(q, sup_r)
             for m_r in ms {
                 let m_y = q.w.x.sym(m_r)
                 if (m_y.flags & (S_STATIC | S_PRIVATE)) != 0 { continue }
+                if sup_y.kind != K_INTERFACE && (m_y.flags & S_PUBLIC) == 0 { continue }
                 let ff = delegate_fact_flags(q, m_r)
                 if (ff & (D_ACC_BRIDGE | D_ACC_SYNTHETIC)) != 0 { continue }
                 let raw_ps = q.java_params_of(m_r)
@@ -644,52 +927,112 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
         let m_name = q.w.x.name(m_r)
         match delegate_erased_key(mut q, m_name, raw_ps.view_of()) {
             .Ok(key) => { host_sigs.insert(key, true) }
-            .Err(_) => {}
+            .Err(why) => { return delegate_refuse(why) }
         }
     }
 
     let host_final_sigs: Map<str, bool> = Map.new()
+    let host_super_sigs: Map<str, u64> = Map.new()
+    let host_super_methods: Vec<HostSuperMethod> = []
     let host_id = q.java_line(host_r)
-    if q.line(host_id).sure && !q.line(host_id).missed {
-        let host_self = q.java_self(host_r)
-        let hkn = q.line(host_id).kin_r.len()
-        for ki in 0..hkn {
-            let sup_r = q.line(host_id).kin_r[ki]
-            if q.w.x.sym(sup_r).kind == K_INTERFACE { continue }
-            let sup_args = delegate_sup_args(q, host_self.clone(), host_id, ki + 1, false)
-            let sup_raw = sup_args.len() == 0 && q.java_arity(sup_r) > 0
-            let ms = delegate_direct_methods(q, sup_r)
-            for m_r in ms {
-                let m_y = q.w.x.sym(m_r)
-                if (m_y.flags & S_FINAL) == 0 || (m_y.flags & (S_STATIC | S_PRIVATE)) != 0 { continue }
-                let raw_ps = q.java_params_of(m_r)
-                let sub_ps: Vec<Ty> = []
-                for p in raw_ps {
-                    let p0 = q.java_foreign_own(p.clone(), sup_r, m_r)
-                    let p1 = if sup_raw { q.java_erased(p0) } else { java_subst_own(move p0, sup_r, sup_args.view_of()) }
-                    sub_ps.push(p1)
+    if !q.line(host_id).sure || q.line(host_id).missed {
+        return delegate_refuse("incomplete supertype hierarchy")
+    }
+    let host_self = q.java_self(host_r)
+    let hkn = q.line(host_id).kin_r.len()
+    for ki in 0..hkn {
+        let sup_r = q.line(host_id).kin_r[ki]
+        let is_iface = q.w.x.sym(sup_r).kind == K_INTERFACE
+        let sup_args = delegate_sup_args(q, host_self.clone(), host_id, ki + 1, false)
+        let sup_raw = sup_args.len() == 0 && q.java_arity(sup_r) > 0
+        let same_pkg = is_iface || delegate_same_pkg(q, sup_r, host_r)
+        let ms = delegate_direct_methods(q, sup_r)
+        for m_r in ms {
+            let m_y = q.w.x.sym(m_r)
+            if (m_y.flags & S_PRIVATE) != 0 { continue }
+            let is_static = (m_y.flags & S_STATIC) != 0
+            let is_final = !is_iface && (m_y.flags & S_FINAL) != 0
+            // Static interface methods are not inherited (JLS 9.4).
+            if is_iface && is_static { continue }
+            // Package-private superclass methods in another package are not inherited (JLS 8.4.8.1).
+            if !is_iface && (m_y.flags & (S_PUBLIC | S_PROTECTED)) == 0 && !same_pkg { continue }
+            let ff = delegate_fact_flags(q, m_r)
+            // Non-final bridge/synthetic methods are bytecode artifacts (keep final bridges to block overrides).
+            if !is_final && (ff & (D_ACC_BRIDGE | D_ACC_SYNTHETIC)) != 0 { continue }
+
+            let raw_ps = q.java_params_of(m_r)
+            let sub_ps: Vec<Ty> = []
+            let raw_erased_ps: Vec<Ty> = []
+            for p in raw_ps {
+                let p0 = q.java_foreign_own(p.clone(), sup_r, m_r)
+                if !sup_raw {
+                    raw_erased_ps.push(q.java_erased(p0.clone()))
                 }
-                let m_name = q.w.x.name(m_r)
-                match delegate_erased_key(mut q, m_name, sub_ps.view_of()) {
-                    .Ok(key) => {
-                        if !is_object_method_key(key.clone()) {
-                            host_final_sigs.insert(key, true)
-                        }
+                let p1 = if sup_raw { q.java_erased(p0) } else { java_subst_own(move p0, sup_r, sup_args.view_of()) }
+                sub_ps.push(p1)
+            }
+            let m_name = q.w.x.name(m_r)
+            let sub_key = match delegate_erased_key(mut q, m_name.clone(), sub_ps.view_of()) {
+                .Ok(key) => key
+                .Err(why) => { return delegate_refuse(why) }
+            }
+            if !is_object_method_key(sub_key.clone()) {
+                if is_final && !is_static {
+                    host_final_sigs.insert(sub_key.clone(), true)
+                }
+                let sa: Vec<Ty> = []
+                for a in sup_args { sa.push(a.clone()) }
+                delegate_push_host_super(
+                    mut host_super_sigs, mut host_super_methods,
+                    sub_key.clone(), m_r, sup_r, sa, sup_raw,
+                    is_static, is_final, false,
+                )
+            }
+            if !sup_raw {
+                let raw_key = match delegate_erased_key(mut q, m_name, raw_erased_ps.view_of()) {
+                    .Ok(key) => key
+                    .Err(why) => { return delegate_refuse(why) }
+                }
+                if raw_key != sub_key && !is_object_method_key(raw_key.clone()) {
+                    if is_final && !is_static {
+                        host_final_sigs.insert(raw_key.clone(), true)
                     }
-                    .Err(_) => {}
+                    delegate_push_host_super(
+                        mut host_super_sigs, mut host_super_methods,
+                        raw_key, m_r, sup_r, [], sup_raw,
+                        is_static, is_final, true,
+                    )
                 }
             }
         }
+    }
+    if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+        return delegate_refuse("incomplete supertype hierarchy")
     }
 
     // 4. Collect candidate delegating methods from `roots` nearest-first.
     let host_scope = delegate_scope_chain(q, host_r)
     let members: Vec<DelegateMember> = []
+    let member_keys: Vec<str> = []
+    let member_meta: Vec<DelegateMeta> = []
     let seen_sigs: Map<str, u64> = Map.new()
     let seen_root: Vec<u64> = []
+    let seen_owner: Vec<Ref> = []
 
     for root_idx in 0..roots.len() {
         let root = roots[root_idx].clone()
+        // `Ty` does not carry enclosing-instance type arguments, so a non-static inner
+        // delegate of a generic outer class cannot be safely substituted or emitted.
+        // (`Q.java_inner` ignores static boundaries; `delegate_scope_chain` stops at them,
+        // and the `K_CLASS` check avoids refusing classes nested inside generic interfaces.)
+        if q.java_inner(root.r) {
+            let r_scope = delegate_scope_chain(q, root.r)
+            for sr in r_scope {
+                if sr != root.r && q.w.x.sym(sr).kind == K_CLASS && q.java_arity(sr) > 0 {
+                    return delegate_refuse("enclosing generic inner delegate")
+                }
+            }
+        }
         let line_id = q.java_line(root.r)
         if !q.line(line_id).sure || q.line(line_id).missed || q.missed != missed0 || q.doubt || q.tired {
             return delegate_refuse("incomplete supertype hierarchy")
@@ -698,6 +1041,9 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
         let kn = q.line(line_id).kin_r.len()
         for k in 0..(kn + 1) {
             let sup_r = if k == 0 { root.r } else { q.line(line_id).kin_r[k - 1] }
+            if q.java_has_lombok_delegate(sup_r) {
+                return delegate_refuse("chained or cyclic @Delegate")
+            }
             let sup_y = q.w.x.sym(sup_r)
             let sup_args = delegate_sup_args(q, root.clone(), line_id, k, root_raw)
             let sup_raw = root_raw || (sup_args.len() == 0 && q.java_arity(sup_r) > 0)
@@ -728,10 +1074,35 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
                     return delegate_refuse("cannot override final host method")
                 }
 
-                // Same-root nearer declaration wins immediately.
+                // Prefer the most specific owner across diamonds and multi-root overrides.
                 let dup_prev: Option<u64> = seen_sigs.lookup(sig_key.clone())
+                let replace_idx: Option<u64> = .None
                 if dup_prev is .Some(prev_idx) {
-                    if seen_root[prev_idx] == root_idx { continue }
+                    let prev_owner = seen_owner[prev_idx]
+                    if sup_r == prev_owner {
+                        if seen_root[prev_idx] == root_idx { continue }
+                    } else if q.java_is_sub(prev_owner, sup_r) {
+                        if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+                            return delegate_refuse("incomplete supertype hierarchy")
+                        }
+                        continue
+                    } else if q.java_is_sub(sup_r, prev_owner) {
+                        if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+                            return delegate_refuse("incomplete supertype hierarchy")
+                        }
+                        replace_idx = .Some(prev_idx)
+                    } else if seen_root[prev_idx] == root_idx {
+                        if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+                            return delegate_refuse("incomplete supertype hierarchy")
+                        }
+                        if sup_y.kind != K_INTERFACE && q.w.x.sym(prev_owner).kind == K_INTERFACE {
+                            replace_idx = .Some(prev_idx)
+                        } else {
+                            continue
+                        }
+                    } else if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
+                        return delegate_refuse("incomplete supertype hierarchy")
+                    }
                 }
 
                 let m_in_scope: Vec<Ref> = []
@@ -740,7 +1111,7 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
 
                 let tparams_decl = match delegate_tparams_decl(
                     mut q, m_r, sup_r, sup_args.view_of(), sup_raw,
-                    host_r.file, host_scope.view_of(), m_in_scope.view_of(),
+                    host_r.file, host_r.sym, host_scope.view_of(), m_in_scope.view_of(),
                 ) {
                     .Ok(s) => s
                     .Err(why) => { return delegate_refuse(why) }
@@ -750,7 +1121,7 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
                 if !raw_ret.known() { return delegate_refuse("unresolved return type") }
                 let ret0 = q.java_foreign_own(raw_ret, sup_r, m_r)
                 let ret1 = if sup_raw { q.java_erased(ret0) } else { java_subst_own(move ret0, sup_r, sup_args.view_of()) }
-                let return_type = match q.java_source_ty(ret1.clone(), host_r.file, m_in_scope.view_of(), true, 0, false) {
+                let return_type = match q.java_source_ty(ret1.clone(), host_r.file, m_in_scope.view_of(), false, 0, false, host_r.sym) {
                     .Ok(s) => s
                     .Err(why) => { return delegate_refuse(why) }
                 }
@@ -768,7 +1139,7 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
                     } else {
                         sub_ps[pi].clone()
                     }
-                    let ps_s = match q.java_source_ty(pt, host_r.file, m_in_scope.view_of(), true, 0, false) {
+                    let ps_s = match q.java_source_ty(pt, host_r.file, m_in_scope.view_of(), false, 0, false, host_r.sym) {
                         .Ok(s) => s
                         .Err(why) => { return delegate_refuse(why) }
                     }
@@ -778,19 +1149,21 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
 
                 let (raw_exs, ex_sure) = q.java_throws(m_r)
                 if !ex_sure { return delegate_refuse("incomplete throws clause") }
+                let throws_tys: Vec<Ty> = []
                 let throws_types: Vec<str> = []
                 for ex in raw_exs {
                     let ex0 = q.java_foreign_own(ex.clone(), sup_r, m_r)
                     let ex1 = if sup_raw { q.java_erased(ex0) } else { java_subst_own(move ex0, sup_r, sup_args.view_of()) }
-                    let ex_s = match q.java_source_ty(ex1, host_r.file, m_in_scope.view_of(), false, 0, false) {
+                    let ex_s = match q.java_source_ty(ex1.clone(), host_r.file, m_in_scope.view_of(), false, 0, false, host_r.sym) {
                         .Ok(s) => s
                         .Err(why) => { return delegate_refuse(why) }
                     }
+                    throws_tys.push(ex1)
                     throws_types.push(ex_s)
                 }
 
-                if dup_prev is .Some(prev_idx) {
-                    if members[prev_idx].return_type != return_type || members[prev_idx].tparams_decl != tparams_decl {
+                if dup_prev is .Some(prev_idx) && replace_idx is .None {
+                    if members[prev_idx].return_type != return_type || members[prev_idx].tparams_decl != tparams_decl || members[prev_idx].is_varargs != is_varargs {
                         return delegate_refuse("conflicting delegate method")
                     }
                     if !delegate_same_str_set(members[prev_idx].throws_types.view_of(), throws_types.view_of()) {
@@ -800,10 +1173,7 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
                 }
 
                 let is_deprecated = (ff & JF_DEPRECATED.to_u32()) != 0 || delegate_source_deprecated(mut q, m_r)
-                let out_idx = members.len()
-                seen_sigs.insert(sig_key, out_idx)
-                seen_root.push(root_idx)
-                members.push(DelegateMember {
+                let new_m = DelegateMember {
                     name: m_name,
                     tparams_decl,
                     return_type,
@@ -813,12 +1183,48 @@ priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0
                     throws_types,
                     is_deprecated,
                     is_void,
-                })
+                }
+                let new_meta = DelegateMeta { ret_ty: ret1, throws_tys }
+                if replace_idx is .Some(ridx) {
+                    seen_root[ridx] = root_idx
+                    seen_owner[ridx] = sup_r
+                    members[ridx] = new_m
+                    member_meta[ridx] = new_meta
+                } else {
+                    let out_idx = members.len()
+                    seen_sigs.insert(sig_key.clone(), out_idx)
+                    seen_root.push(root_idx)
+                    seen_owner.push(sup_r)
+                    members.push(new_m)
+                    member_keys.push(sig_key)
+                    member_meta.push(new_meta)
+                }
             }
         }
     }
 
-    if q.missed != missed0 || q.doubt || q.tired {
+    // 5. Verify every winning delegate method against inherited host supertype signatures.
+    for mi in 0..members.len() {
+        if host_super_sigs.lookup(member_keys[mi].clone()) is .Some(head_idx) {
+            let why = delegate_check_host_super(
+                mut q,
+                head_idx,
+                host_super_methods.view_of(),
+                host_r.file,
+                host_r.sym,
+                host_scope.view_of(),
+                members[mi].tparams_decl.clone(),
+                member_meta[mi].ret_ty.clone(),
+                members[mi].return_type.clone(),
+                member_meta[mi].throws_tys.view_of(),
+                members[mi].throws_types.view_of(),
+                missed0,
+            )
+            if why.len() > 0 { return delegate_refuse(why) }
+        }
+    }
+
+    if q.missed != missed0 || q.doubt || q.tired || q.jt.tired {
         return delegate_refuse("incomplete resolution")
     }
     DelegateResult { members, refusal: "" }

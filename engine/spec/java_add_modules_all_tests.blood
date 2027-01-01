@@ -1,0 +1,170 @@
+/// Pure cached unit tests for `--add-modules ALL-DEFAULT` and `ALL-SYSTEM` in `link_modules`,
+/// including `--limit-modules` filtering, deterministic sorted `g.more` / `g.incubating` order,
+/// `jdk.incubator.*` warning collection, conservative refusal of non-incubator `!by_default`
+/// system modules, existing `ALL-MODULE-PATH` support, and refusal of unknown `ALL-*` tokens.
+namespace langserve
+
+priv fn jama_layer(with_opt: bool) -> JdkLayer {
+    let base = ModuleFile { name: "java.base", exports: ["java/lang"] }
+    let sql = ModuleFile { name: "java.sql", reads: ["java.base"], exports: ["java/sql"] }
+    let extra = ModuleFile { name: "jdk.extra", reads: ["java.base"], exports: ["px"] }
+    let inc = ModuleFile { name: "jdk.incubator.vec", reads: ["java.base"], exports: ["pv"], by_default: false }
+    let infos: Vec<ModuleFile> = [base, sql, extra, inc]
+    if with_opt {
+        infos.push(ModuleFile { name: "mod.opt", reads: ["java.base"], exports: ["po"], by_default: false })
+    }
+    JdkLayer { home: "", release: 24, jdk: 24, mods: ["java.base", "java.sql"], infos }
+}
+
+test "langserve.java/add_modules_all_default_unnamed_and_named" {
+    let l = jama_layer(false)
+
+    // Unnamed module with ALL-DEFAULT resolves default modules only (no jdk.extra, no incubator).
+    let gu = link_modules(l, ModuleOpts { add: ["ALL-DEFAULT"] }, .None, [])
+    assert gu.refused == ""
+    assert gu.has("java.lang") && gu.has("java.sql")
+    assert !gu.has("px") && !gu.has("pv")
+    assert gu.more.is_empty() && gu.incubating.is_empty()
+
+    // Named module with ALL-DEFAULT resolves default modules into the graph so --add-reads can target java.sql.
+    let gn = link_modules(
+        l,
+        ModuleOpts { add: ["ALL-DEFAULT"], reads: [("m", ["java.sql"])] },
+        .Some(ModuleDecl.read(b"module m { }")),
+        []
+    )
+    assert gn.refused == ""
+    assert gn.named && !gn.unnamed
+    assert gn.has("java.lang") && gn.has("java.sql")
+    assert !gn.has("px") && !gn.has("pv")
+    assert gn.more.is_empty() && gn.incubating.is_empty()
+
+    // Non-default jdk.extra is not added to the graph by ALL-DEFAULT.
+    let gn_extra = link_modules(
+        l,
+        ModuleOpts { add: ["ALL-DEFAULT"], reads: [("m", ["jdk.extra"])] },
+        .Some(ModuleDecl.read(b"module m { }")),
+        []
+    )
+    assert gn_extra.refused == "--add-reads of jdk.extra"
+}
+
+test "langserve.java/add_modules_all_system_and_incubator" {
+    let l = jama_layer(false)
+
+    // Unnamed module with ALL-SYSTEM includes non-default system modules in sorted order and records jdk.incubator.* in incubating.
+    let gu = link_modules(l, ModuleOpts { add: ["ALL-SYSTEM"] }, .None, [])
+    assert gu.refused == ""
+    assert gu.has("java.lang") && gu.has("java.sql") && gu.has("px") && gu.has("pv")
+    assert gu.incubating == ["jdk.incubator.vec"]
+    assert gu.more == ["jdk.extra", "jdk.incubator.vec"]
+
+    // Unsorted/reversed infos (LIFO pops z, a, extra) produce deterministic sorted more and incubating order.
+    let rev_infos: Vec<ModuleFile> = [
+        ModuleFile { name: "jdk.extra", reads: ["java.base"], exports: ["px"] },
+        ModuleFile { name: "jdk.incubator.a", reads: ["java.base"], exports: ["pa"], by_default: false },
+        ModuleFile { name: "jdk.incubator.z", reads: ["java.base"], exports: ["pz"], by_default: false },
+        ModuleFile { name: "java.base", exports: ["java/lang"] },
+    ]
+    let l_rev = JdkLayer { home: "", release: 24, jdk: 24, mods: ["java.base"], infos: rev_infos }
+    let g_rev = link_modules(l_rev, ModuleOpts { add: ["ALL-SYSTEM"] }, .None, [])
+    assert g_rev.refused == ""
+    assert g_rev.incubating == ["jdk.incubator.a", "jdk.incubator.z"]
+    assert g_rev.more == ["jdk.extra", "jdk.incubator.a", "jdk.incubator.z"]
+
+    // Named module with ALL-SYSTEM populates graph/more/incubating without granting implicit readability.
+    let gn = link_modules(
+        l,
+        ModuleOpts { add: ["ALL-SYSTEM"], reads: [("m", ["jdk.extra"])] },
+        .Some(ModuleDecl.read(b"module m { }")),
+        []
+    )
+    assert gn.refused == ""
+    assert gn.has("java.lang") && gn.has("px")
+    assert !gn.has("java.sql") && !gn.has("pv")
+    assert gn.incubating == ["jdk.incubator.vec"]
+    assert gn.more == ["jdk.extra", "jdk.incubator.vec"]
+
+    // Requiring the incubator module alongside ALL-SYSTEM does not duplicate it in incubating.
+    let g_dup = link_modules(
+        l,
+        ModuleOpts { add: ["ALL-SYSTEM"] },
+        .Some(ModuleDecl.read(b"module m { requires jdk.incubator.vec; }")),
+        []
+    )
+    assert g_dup.refused == ""
+    assert g_dup.has("pv")
+    assert g_dup.incubating == ["jdk.incubator.vec"]
+}
+
+test "langserve.java/add_modules_all_non_incubator_opt_and_limit_modules" {
+    let l_opt = jama_layer(true)
+
+    // Non-incubator !by_default module in l.infos is conservatively refused under ALL-SYSTEM.
+    assert link_modules(l_opt, ModuleOpts { add: ["ALL-SYSTEM"] }, .None, []).refused == "module mod.opt"
+    assert link_modules(l_opt, ModuleOpts { add: ["ALL-SYSTEM"] }, .Some(ModuleDecl.read(b"module m { }")), []).refused == "module mod.opt"
+
+    // --limit-modules excludes mod.opt and jdk.extra from ALL-SYSTEM while keeping java.sql and jdk.incubator.vec.
+    let g_lim_sys = link_modules(
+        l_opt,
+        ModuleOpts { add: ["ALL-SYSTEM"], limit: .Some(["java.sql", "jdk.incubator.vec"]) },
+        .None,
+        []
+    )
+    assert g_lim_sys.refused == ""
+    assert g_lim_sys.has("java.lang") && g_lim_sys.has("java.sql") && g_lim_sys.has("pv")
+    assert !g_lim_sys.has("px") && !g_lim_sys.has("po")
+    assert g_lim_sys.incubating == ["jdk.incubator.vec"]
+    assert g_lim_sys.more == ["jdk.incubator.vec"]
+
+    // --limit-modules excludes jdk.incubator.vec too when not in the limit set.
+    let g_lim_no_inc = link_modules(
+        l_opt,
+        ModuleOpts { add: ["ALL-SYSTEM"], limit: .Some(["jdk.extra"]) },
+        .None,
+        []
+    )
+    assert g_lim_no_inc.refused == ""
+    assert g_lim_no_inc.has("java.lang") && g_lim_no_inc.has("px")
+    assert !g_lim_no_inc.has("java.sql") && !g_lim_no_inc.has("pv") && !g_lim_no_inc.has("po")
+    assert g_lim_no_inc.incubating.is_empty()
+    assert g_lim_no_inc.more == ["jdk.extra"]
+
+    // --limit-modules filters ALL-DEFAULT so excluded java.sql cannot be read by a named module.
+    let g_lim_def = link_modules(
+        l_opt,
+        ModuleOpts { add: ["ALL-DEFAULT"], limit: .Some(["java.base"]), reads: [("m", ["java.sql"])] },
+        .Some(ModuleDecl.read(b"module m { }")),
+        []
+    )
+    assert g_lim_def.refused == "--add-reads of java.sql"
+
+    // ALL-DEFAULT with --limit-modules java.base still succeeds when java.sql is not requested.
+    let g_lim_def_ok = link_modules(
+        l_opt,
+        ModuleOpts { add: ["ALL-DEFAULT"], limit: .Some(["java.base"]) },
+        .Some(ModuleDecl.read(b"module m { }")),
+        []
+    )
+    assert g_lim_def_ok.refused == ""
+    assert g_lim_def_ok.more.is_empty() && g_lim_def_ok.incubating.is_empty()
+}
+
+test "langserve.java/add_modules_all_module_path_and_unknown_refused" {
+    let l = jama_layer(false)
+    let lib = PathModule { file: ModuleFile { name: "lib", reads: ["java.base"], exports: ["lib/api"] }, path: "lib.jar", automatic: false }
+
+    // Existing ALL-MODULE-PATH support remains intact.
+    let g_mp = link_modules(
+        l,
+        ModuleOpts { add: ["ALL-MODULE-PATH"], reads: [("m", ["lib"])] },
+        .Some(ModuleDecl.read(b"module m { }")),
+        [lib]
+    )
+    assert g_mp.refused == "" && g_mp.has("lib.api")
+
+    // Unknown ALL-* tokens remain refused cleanly, alone or combined with ALL-DEFAULT/ALL-SYSTEM.
+    assert link_modules(l, ModuleOpts { add: ["ALL-BOGUS"] }, .None, []).refused == "--add-modules ALL-BOGUS"
+    assert link_modules(l, ModuleOpts { add: ["ALL-DEFAULT", "ALL-BOGUS"] }, .None, []).refused == "--add-modules ALL-BOGUS"
+    assert link_modules(l, ModuleOpts { add: ["ALL-SYSTEM", "ALL-UNKNOWN"] }, .Some(ModuleDecl.read(b"module m { }")), []).refused == "--add-modules ALL-UNKNOWN"
+}

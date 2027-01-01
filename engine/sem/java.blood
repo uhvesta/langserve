@@ -522,14 +522,14 @@ pub fn past_ann_text(b: [u8], i: u64) -> u64 {
     b.len
 }
 
-@inline priv fn java_tparam_ident_byte(c: u8) -> bool { ident_byte(c) || c == '$' }
+@inline fn java_tparam_ident_byte(c: u8) -> bool { ident_byte(c) || c == '$' }
 
 /// Advances past a `//...` or `/*...*/` comment at `i` in `b`, or returns `i` if none starts there.
 priv fn java_tparam_skip_comment(b: [u8], i: u64) -> u64 {
     if i + 1 >= b.len { return i }
     if b[i] == '/' && b[i + 1] == '/' {
         let j = i + 2
-        while j < b.len && b[j] != '\n' { j += 1 }
+        while j < b.len && b[j] != '\n' && b[j] != '\r' { j += 1 }
         return j
     }
     if b[i] == '/' && b[i + 1] == '*' {
@@ -622,7 +622,19 @@ pub fn java_subst(t: Ty, of: Ref, args: [Ty]) -> Ty {
         let a = args[t.ptr.to_u64()].clone()
         // JLS 4.5.1 / 5.1.10: nested wildcards (including `? extends (? extends A)` and
         // `? super (? super A)`) capture a fresh type variable rather than collapsing.
-        if t.w != 0 && a.known() { a.w = if a.w == 0 || (a.w == W_LOWER && (t.w == W_EXTENDS || t.w == W_SUPER)) { t.w } else { W_MIXED } }
+        if t.w != 0 && a.known() {
+            let outer_w = t.w
+            let inner_w = a.w
+            a.w = if inner_w == 0 || (inner_w == W_LOWER && !(a.k == TY_INST && a.ptr == 1) && (outer_w == W_EXTENDS || outer_w == W_SUPER)) { outer_w } else { W_MIXED }
+            if a.w == W_MIXED && a.k == TY_INST {
+                if a.ptr == 0 {
+                    if outer_w == W_EXTENDS && inner_w == W_EXTENDS { a.ptr = 2 }
+                    else if outer_w == W_SUPER && inner_w == W_SUPER { a.ptr = 3 }
+                } else if (a.ptr == 2 && outer_w != W_EXTENDS) || (a.ptr == 3 && outer_w != W_SUPER) {
+                    a.ptr = 0
+                }
+            }
+        }
         return a
     }
     if t.args.len() == 0 { return t.clone() }
@@ -684,6 +696,31 @@ pub fn Q.java_bound_open(mut q: Q, v0: Ty) -> bool needs { Stop } {
     true
 }
 
+/// Advances past Java whitespace and `//...` / `/*...*/` comments starting at `i0` in `b`.
+fn java_bounds_skip_ws(b: [u8], i0: u64) -> u64 {
+    let i = i0
+    while i < b.len {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0Cu8 {
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < b.len {
+            if b[i + 1] == '/' {
+                i += 2
+                while i < b.len && b[i] != '\n' && b[i] != '\r' { i += 1 }
+                continue
+            }
+            if b[i + 1] == '*' {
+                let next = java_tparam_skip_comment(b, i)
+                if next > i { i = next; continue }
+            }
+        }
+        break
+    }
+    i
+}
+
 /// The bounds of a type parameter; `Object` when it has none.
 pub fn Q.java_bounds(mut q: Q, v: Ty) -> Vec<Ty> needs { Stop } {
     if v.r.file == NONE || v.r.sym == NONE { return [q.java_lang("Object")] }
@@ -701,9 +738,8 @@ pub fn Q.java_bounds(mut q: Q, v: Ty) -> Vec<Ty> needs { Stop } {
     let b = f.bytes(y.tparams)
     let parts: Vec<Txt> = []
     if nm.len() > 0 && tparam_at(b, hash_str(nm)) is .Some(p) {
-        let i = p.2
-        while i < b.len && b[i] == ' ' { i += 1 }
-        if i + 8 < b.len && std.bytes.eq(b[i..i + 7], b"extends") {
+        let i = java_bounds_skip_ws(b, p.2)
+        if i < b.len && b.len - i > 8 && std.bytes.eq(b[i..i + 7], b"extends") && !java_tparam_ident_byte(b[i + 7]) {
             let a = i + 7
             let k = a
             let d: u64 = 0
@@ -762,6 +798,7 @@ pub fn Q.java_written(mut q: Q, r: Ref) -> (Vec<Ty>, bool) needs { Stop } {
         let n = toks.len() - 1
         let a: u64 = 0
         let i: u64 = 0
+        let anon_idx: Vec<u64> = []
         while i <= n {
             let k = toks[i]
             if i == n || is_punct(k, COMMA) || (k.kind == T_IDENT && k.h == JV_IMPLEMENTS) {
@@ -778,7 +815,11 @@ pub fn Q.java_written(mut q: Q, r: Ref) -> (Vec<Ty>, bool) needs { Stop } {
                         if anon_diamond_unk {
                             for bi in 0..b.args.len() { if b.args[bi].known() { anon_diamond_unk = false; break } }
                         }
-                        if !anon_diamond_unk && java_bad_arg(b) { sure = false }
+                        if anon_diamond_unk {
+                            anon_idx.push(out.len())
+                        } else if java_bad_arg(b) {
+                            sure = false
+                        }
                         out.push(b)
                     } else {
                         let known_missing = q.missed == missed0 && (
@@ -796,6 +837,17 @@ pub fn Q.java_written(mut q: Q, r: Ref) -> (Vec<Ty>, bool) needs { Stop } {
         q.jt.scratch_toks = toks
         src.clear()
         q.jt.scratch_bytes = src
+        for oi in anon_idx {
+            let br = out[oi].r
+            let arity = out[oi].args.len()
+            if arity > 0 {
+                let inferred = q.ja_anon_diamond_ty(r, br, arity)
+                if inferred.k == TY_INST && inferred.r == br && inferred.args.len() == arity {
+                    if java_bad_arg(inferred) { sure = false }
+                    out[oi].args = inferred.args
+                }
+            }
+        }
     }
     if y.flags & S_RECORD != 0 {
         let e = q.java_lang("Record")
@@ -819,7 +871,9 @@ priv fn java_is_jdk_internal_path(path: str) -> bool {
 pub fn Q.java_line(mut q: Q, r: Ref) -> u32 needs { Stop } {
     if r == q.jt.last_line_r { return q.jt.last_line_id }
     if q.w.line_of.lookup(r) is .Some(i) {
-        if !q.w.lines[i.to_u64()].missed {
+        if q.w.lines[i.to_u64()].missed {
+            q.missed += 1
+        } else {
             q.jt.last_line_r = r
             q.jt.last_line_id = i
         }
@@ -834,11 +888,16 @@ pub fn Q.java_line(mut q: Q, r: Ref) -> u32 needs { Stop } {
         }
         return i | LINE_OWN
     }
+    if q.over(60) {
+        q.missed += 1
+        let id = q.lines.len().to_u32()
+        q.lines.push(Line { kin: [], direct: 0, sure: false, doubt: false, missed: true })
+        return id | LINE_OWN
+    }
     let id = q.lines.len().to_u32()
     // A cycle meets this unfinished answer.
     q.lines.push(Line { kin: [], direct: 0, sure: false, doubt: false, missed: false })
     q.line_of.insert(r, id)
-    if q.over(60) { return id | LINE_OWN }
     let fuel = q.fuel
     let depth = q.depth
     let argc = q.argc
@@ -917,6 +976,8 @@ pub fn Q.java_line(mut q: Q, r: Ref) -> u32 needs { Stop } {
     if !o_missed {
         q.jt.last_line_r = r
         q.jt.last_line_id = id | LINE_OWN
+    } else if q.jt.last_line_r == r {
+        q.jt.last_line_r = NOWHERE
     }
     q.nesting -= 1
     q.fuel = fuel
@@ -1034,11 +1095,15 @@ pub fn Q.java_is_sub(mut q: Q, a: Ref, b: Ref) -> bool needs { Stop } {
     if a == b { return true }
     let key = SubKey { a, b }
     if q.jt.sub_memo.lookup(key) is .Some(v) { return v }
+    let missed = q.missed
+    let doubt = q.doubt
     let id = q.java_line(a)
     let hit = false
     let kn = q.line(id).kin_r.len()
     for ki in 0..kn { if q.line(id).kin_r[ki] == b { hit = true; break } }
-    if !q.line(id).missed { q.jt.sub_memo.insert(key, hit) }
+    if q.missed == missed && q.doubt == doubt && !q.line(id).missed && !q.line(id).doubt && (hit || q.line(id).sure) {
+        q.jt.sub_memo.insert(key, hit)
+    }
     hit
 }
 
@@ -1467,9 +1532,12 @@ pub fn Q.java_file_has_lombok(mut q: Q, file: u32) -> bool {
     }
     let st = q.jt.lombok_files[fi]
     if st != 0 { return st == 2 }
+    let m0 = q.missed
     let text: Vec<u8> = q.text(file) ?? []
     let has_lb = file_lombok(q.w.x.files[fi].file, text)
-    q.jt.lombok_files[fi] = if has_lb { 2 } else { 1 }
+    if q.missed == m0 {
+        q.jt.lombok_files[fi] = if has_lb { 2 } else { 1 }
+    }
     has_lb
 }
 
@@ -2798,10 +2866,10 @@ priv fn Q.java_fill_bound(mut q: Q, fn_r: Ref, j: u64, b0: Ty, binds: [Ty], obj:
 }
 
 /// Whether `rte` (`RuntimeException`) is a subtype of every upper bound in `bs` (JLS 18.4).
-fn Q.java_rte_fits_all(mut q: Q, bs: [Ty], own: Ref, fargs: [Ty], rte: Ty) -> bool needs { Stop } {
+fn Q.java_rte_fits_all(mut q: Q, bs: [Ty], own: Ref, fargs: [Ty], rte: Ty, raw_own: bool) -> bool needs { Stop } {
     if rte.k != TY_INST { return false }
     for bi in 0..bs.len {
-        let bd_s = if fargs.len == 0 && has_var(bs[bi], own) { q.java_subst_raw(bs[bi], own, fargs) } else { java_subst(bs[bi], own, fargs) }
+        let bd_s = if raw_own && fargs.len == 0 && has_var(bs[bi], own) { q.java_subst_raw(bs[bi], own, fargs) } else { java_subst(bs[bi], own, fargs) }
         if bd_s.k != TY_INST || q.java_goes(bd_s, rte) != FITS { return false }
     }
     true
@@ -2864,6 +2932,22 @@ pub fn Q.java_result(mut q: Q, f: Ty, binds: Vec<Ty>) -> Ty needs { Stop } {
                     cap_args[ei] = plain
                     t = java_subst(t, own, cap_args)
                     cap_arr = true
+                } else if ei < f.args.len() && f.args[ei].w == W_SUPER {
+                    // JLS 5.1.10 / 4.10.3: capture-converting `Box<? super L>` yields `Box<CAP#1>`
+                    // whose upper bound is the declared upper bound of `T` (or `java.lang.Object`).
+                    let bs = q.java_bounds(elem)
+                    let ub = if bs.len() > 0 && bs[0].known() { java_subst(bs[0], own, f.args) } else { q.java_lang("Object") }
+                    if ub.w == W_EXTENDS {
+                        ub = java_plain(ub)
+                    } else if ub.w != 0 {
+                        ub = q.java_lang("Object")
+                    }
+                    if ub.known() {
+                        let cap_args = f.args.clone()
+                        cap_args[ei] = ub
+                        t = java_subst(t, own, cap_args)
+                        cap_arr = true
+                    }
                 }
             }
         }
@@ -3004,7 +3088,7 @@ priv fn Q.java_again(mut q: Q, cx: Cx, f: Ty, lp: u64, ps: [Ty], mut binds: Vec<
     if q.over(8) || q.to_given.len() > 4 { return }
     let y = q.w.x.sym(f.r)
     let own = Ref { file: f.r.file, sym: y.parent }
-    let is_diamond = lp >= 2 && is_punct(cx.toks[lp - 1], GT) && is_punct(cx.toks[lp - 2], LT)
+    let is_diamond = lp >= 2 && lp < cx.toks.len && y.kind == K_CTOR && is_punct(cx.toks[lp], LP) && is_punct(cx.toks[lp - 1], GT) && is_punct(cx.toks[lp - 2], LT)
     let raw_own = y.flags & S_STATIC == 0 && !is_diamond && f.args.len() == 0 && own.file != NONE && own.sym != NONE && q.java_arity(own) > 0
     let args = java_commas(cx.toks, lp + 1, past_group(cx.toks, lp) - 1)
     for k in 0..args.len() - 1 {
@@ -3105,7 +3189,7 @@ priv fn Q.java_binds_in(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<
     let args = java_commas(cx.toks, lp + 1, e - 1)
     let ps = q.java_params_of(f.r)
     if ps.len() == 0 && n > 0 { return binds }
-    let is_diamond = lp >= 2 && is_punct(cx.toks[lp - 1], GT) && is_punct(cx.toks[lp - 2], LT)
+    let is_diamond = lp >= 2 && lp < cx.toks.len && y.kind == K_CTOR && is_punct(cx.toks[lp], LP) && is_punct(cx.toks[lp - 1], GT) && is_punct(cx.toks[lp - 2], LT)
     let raw_own = y.flags & S_STATIC == 0 && !is_diamond && f.args.len() == 0 && own.file != NONE && own.sym != NONE && q.java_arity(own) > 0
     q.busy.push(bkey)
     q.nesting += 1
@@ -3122,7 +3206,9 @@ priv fn Q.java_binds_in(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<
             let at = java_lambda_params(cx.toks, a)
             let _ = z
             let qs = q.java_params_of(m.r)
-            for i in 0..at.len() - 1 { if i < qs.len() && at[i + 1] - 2 > at[i] { let t = q.java_type_at(cx, at[i], at[i + 1] - 2); let qsi = q.java_subst_raw(qs[i], own2, m.args); q.java_unify(qsi, t, f.r, mut binds, 0) } }
+            if at.len() > 0 {
+                for i in 0..at.len() - 1 { if i < qs.len() && at[i + 1] - 2 > at[i] { let t = q.java_type_at(cx, at[i], at[i + 1] - 2); let qsi = q.java_subst_raw(qs[i], own2, m.args); q.java_unify(qsi, t, f.r, mut binds, 0) } }
+            }
         }
     }
     let rerun_mref: u64 = 0
@@ -3552,7 +3638,7 @@ priv fn Q.java_binds_in(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<
                         if tx.k == TY_VAR && tx.r == f.r && tx.ptr == sa2[j].ptr { is_thrown = true; break }
                     }
                     if (bs.len() == 1 || (is_thrown && bs.len() > 0)) && b0.k == TY_INST && !java_is_obj_ref(b0, q.w.x) {
-                        let fill = if is_thrown && q.java_rte_fits_all(bs.view_of(), own, f.args.view_of(), rte) {
+                        let fill = if is_thrown && q.java_rte_fits_all(bs.view_of(), own, f.args.view_of(), rte, raw_own) {
                             rte.clone()
                         } else {
                             q.java_fill_bound(f.r, j, b0, binds.view_of(), obj)
@@ -3586,7 +3672,7 @@ priv fn Q.java_binds_in(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<
                         if is_thrown {
                             let b0 = if raw_own { q.java_subst_raw(bs[0], own, f.args) } else { java_subst(bs[0], own, f.args) }
                             let rte = q.java_lang("RuntimeException")
-                            if b0.k == TY_INST && !java_is_obj_ref(b0, q.w.x) && !q.java_rte_fits_all(bs.view_of(), own, f.args.view_of(), rte) {
+                            if b0.k == TY_INST && !java_is_obj_ref(b0, q.w.x) && !q.java_rte_fits_all(bs.view_of(), own, f.args.view_of(), rte, raw_own) {
                                 let obj = q.java_lang("Object")
                                 let fill = q.java_fill_bound(f.r, j, b0, binds.view_of(), obj)
                                 while binds.len() <= j { binds.push(Ty {}) }
@@ -3613,7 +3699,7 @@ priv fn Q.java_binds_in(mut q: Q, cx: Cx, f: Ty, lp: u64, lambdas: bool) -> Vec<
                         let bs = q.java_bounds(sa2[j])
                         if bs.len() == 0 { continue }
                         let b0 = if raw_own { q.java_subst_raw(bs[0], own, f.args) } else { java_subst(bs[0], own, f.args) }
-                        if b0.k == TY_INST && !java_is_obj_ref(b0, q.w.x) && !q.java_rte_fits_all(bs.view_of(), own, f.args.view_of(), rte) {
+                        if b0.k == TY_INST && !java_is_obj_ref(b0, q.w.x) && !q.java_rte_fits_all(bs.view_of(), own, f.args.view_of(), rte, raw_own) {
                             let fill = q.java_fill_bound(f.r, j, b0, binds.view_of(), obj)
                             while binds.len() <= j { binds.push(Ty {}) }
                             binds[j] = fill
@@ -3654,8 +3740,10 @@ pub fn java_typed_lambda(toks: [Tok], a: u64) -> bool {
 priv fn Q.java_want(mut q: Q, cx: Cx, f: Ty, lp: u64, e: u64, mut binds: Vec<Ty>, had_unk: bool, waits: u64) needs { Stop } {
     let y = q.w.x.sym(f.r)
     let own = Ref { file: f.r.file, sym: y.parent }
+    let is_diamond = lp >= 2 && lp < cx.toks.len && y.kind == K_CTOR && is_punct(cx.toks[lp], LP) && is_punct(cx.toks[lp - 1], GT) && is_punct(cx.toks[lp - 2], LT)
+    let raw_own = y.flags & S_STATIC == 0 && !is_diamond && f.args.len() == 0 && own.file != NONE && own.sym != NONE && q.java_arity(own) > 0
     let sig = q.java_sig(f.r)
-    let ret = if y.flags & S_STATIC == 0 { q.java_subst_raw(sig, own, f.args) } else { java_subst(sig, own, f.args) }
+    let ret = if raw_own { q.java_subst_raw(sig, own, f.args) } else { java_subst(sig, own, f.args) }
     if e >= cx.toks.len { return }
     let n = cx.toks[e]
     if !java_unbound(ret, f.r, binds) {
@@ -3735,7 +3823,7 @@ priv fn Q.java_want(mut q: Q, cx: Cx, f: Ty, lp: u64, e: u64, mut binds: Vec<Ty>
                                 let p0 = if var_k { ps_arg[ps_arg.len() - 1].clone() } else if k < ps_arg.len() { ps_arg[k].clone() } else { continue }
                                 if !has_var(p0, f.r) { continue }
                                 if sh != ARG_VALUE { ok = false; break }
-                                let p_eff = if y.flags & S_STATIC == 0 { q.java_subst_raw(p0, own, f.args) } else { java_subst(p0, own, f.args) }
+                                let p_eff = if raw_own { q.java_subst_raw(p0, own, f.args) } else { java_subst(p0, own, f.args) }
                                 let arg_ty = java_boxed(mut q, q.expr(cx, ak, bk))
                                 let whole = var_k && n_arg == ps_arg.len() && (arg_ty.is_b("array") && !(arg_ty.arg(0).k == TY_BUILTIN && !arg_ty.arg(0).is_b("array") && p_eff.arg(0).k == TY_VAR) || !arg_ty.known())
                                 let pt = if var_k && !whole { p_eff.arg(0) } else { p_eff }
@@ -3825,14 +3913,14 @@ priv fn Q.java_want(mut q: Q, cx: Cx, f: Ty, lp: u64, e: u64, mut binds: Vec<Ty>
         for j in 0..self_args.len() {
             if j < binds.len() && binds[j].known() || j < 64 && (waits >> j) & 1 == 1 { continue }
             let bs = q.java_bounds(self_args[j])
-            let b0 = if bs.len() == 0 { Ty {} } else if y.flags & S_STATIC == 0 { q.java_subst_raw(bs[0], own, f.args) } else { java_subst(bs[0], own, f.args) }
+            let b0 = if bs.len() == 0 { Ty {} } else if raw_own { q.java_subst_raw(bs[0], own, f.args) } else { java_subst(bs[0], own, f.args) }
             if b0.k != TY_INST || q.is_java(b0, JV_OBJECT) { continue }
             let is_thrown = false
             for tx in fts {
                 if tx.k == TY_VAR && tx.r == f.r && tx.ptr == self_args[j].ptr { is_thrown = true; break }
             }
             if bs.len() != 1 && !is_thrown { continue }
-            let rte_fits = q.java_rte_fits_all(bs.view_of(), own, f.args.view_of(), rte)
+            let rte_fits = q.java_rte_fits_all(bs.view_of(), own, f.args.view_of(), rte, raw_own)
             if !is_thrown && rte_fits {
                 for pk in fps {
                     if q.java_sam(pk) is .Some(sam) {
@@ -3890,7 +3978,7 @@ priv fn Q.java_want(mut q: Q, cx: Cx, f: Ty, lp: u64, e: u64, mut binds: Vec<Ty>
             for j in 0..self_args.len() {
                 if j < binds.len() && binds[j].known() { continue }
                 let bs = q.java_bounds(self_args[j])
-                let b0 = if bs.len() != 1 { Ty {} } else if y.flags & S_STATIC == 0 { q.java_subst_raw(bs[0], own, f.args) } else { java_subst(bs[0], own, f.args) }
+                let b0 = if bs.len() != 1 { Ty {} } else if raw_own { q.java_subst_raw(bs[0], own, f.args) } else { java_subst(bs[0], own, f.args) }
                 if b0.k != TY_INST || q.is_java(b0, JV_OBJECT) { continue }
                 while binds.len() <= j { binds.push(Ty {}) }
                 binds[j] = q.java_fill_bound(f.r, j, b0, binds.view_of(), obj)
@@ -3939,7 +4027,7 @@ priv fn Q.java_want(mut q: Q, cx: Cx, f: Ty, lp: u64, e: u64, mut binds: Vec<Ty>
         for j in 0..self_args.len() {
             if j >= binds.len() || !binds[j].known() { continue }
             let bs = q.java_bounds(self_args[j])
-            let b0 = if bs.len() != 1 { Ty {} } else if y.flags & S_STATIC == 0 { q.java_subst_raw(bs[0], own, f.args) } else { java_subst(bs[0], own, f.args) }
+            let b0 = if bs.len() != 1 { Ty {} } else if raw_own { q.java_subst_raw(bs[0], own, f.args) } else { java_subst(bs[0], own, f.args) }
             if b0.k == TY_INST && !java_is_obj_ref(b0, q.w.x) {
                 let b = b0.clone()
                 let bargs: Vec<Ty> = []
@@ -4288,6 +4376,108 @@ pub fn Q.java_sam(mut q: Q, t: Ty) -> Option<Ty> needs { Stop } {
         return .Some(Ty { k: TY_FUNC, r: abs[0].r, args: abs[0].args.clone() })
     }
     .None
+}
+
+/// All non-overridden abstract methods of functional interface `t` that are override-equivalent
+/// to `m` (including `m` itself), and whether the interface hierarchy was complete (JLS 9.9).
+pub fn Q.java_sam_peers(mut q: Q, t: Ty, m: Ref) -> (Vec<Ref>, bool) needs { Stop } {
+    if m.file == NONE || m.sym == NONE { return ([], false) }
+    if t.is_b("&") {
+        let picked = Ty {}
+        let found = false
+        for p in t.args {
+            if p.k != TY_INST { return ([], false) }
+            if q.java_sam(p) is .Some(_) {
+                if found { return ([], false) }
+                picked = p.clone()
+                found = true
+            }
+        }
+        if !found { return ([], false) }
+        return q.java_sam_peers(picked, m)
+    }
+    if t.k != TY_INST || q.w.x.sym(t.r).kind != K_INTERFACE { return ([], false) }
+    let id = q.java_line(t.r)
+    if !q.line(id).whole || q.line(id).kin_r.len() > 400 { return ([], false) }
+    let n = q.line(id).kin_r.len()
+    let match_args = q.java_self(t.r).args
+    let m_own = Ref { file: m.file, sym: q.w.x.sym(m).parent }
+    let m_h = q.w.x.sym(m).h
+    let m_found = false
+    let m_cand0 = JCand { r: m, args: [] }
+    for k in 0..=n {
+        let r = if k == 0 { t.r } else { q.line(id).kin_r[k - 1] }
+        if r != m_own { continue }
+        let m_args: Vec<Ty> = []
+        if k == 0 {
+            m_args = match_args.clone()
+        } else if (q.line(id).kin_f[k - 1] & 2) != 0 {
+            for a in q.line(id).kin[k - 1].args { m_args.push(java_subst(a, t.r, match_args)) }
+        }
+        m_cand0 = JCand { r: m, args: m_args }
+        m_found = true
+        break
+    }
+    if !m_found { return ([], false) }
+    let m_defs: Vec<JCand> = []
+    for k in 0..=n {
+        let r = if k == 0 { t.r } else { q.line(id).kin_r[k - 1] }
+        let sy0 = q.w.x.files[r.file.to_u64()].file.syms[r.sym.to_u64()]
+        if sy0.kind != K_INTERFACE { continue }
+        let r_end = sy0.end
+        let r_len = q.w.x.files[r.file.to_u64()].file.syms.len()
+        for i in r.sym.to_u64() + 1..r_len {
+            let y = q.w.x.files[r.file.to_u64()].file.syms[i]
+            let (y_start, y_parent, y_kind, y_flags, y_h) = (y.start, y.parent, y.kind, y.flags, y.h)
+            if y_start >= r_end { break }
+            if y_parent != r.sym || y_kind != K_METHOD || y_h != m_h || y_flags & (S_STATIC | S_PRIVATE) != 0 { continue }
+            let sref = Ref { file: r.file, sym: i.to_u32() }
+            if !q.java_abstract(sref) {
+                let m_args: Vec<Ty> = []
+                if k == 0 {
+                    m_args = match_args.clone()
+                } else if (q.line(id).kin_f[k - 1] & 2) != 0 {
+                    for a in q.line(id).kin[k - 1].args { m_args.push(java_subst(a, t.r, match_args)) }
+                }
+                m_defs.push(JCand { r: sref, args: m_args })
+            }
+        }
+    }
+    let peers: Vec<Ref> = []
+    for k in 0..=n {
+        let r = if k == 0 { t.r } else { q.line(id).kin_r[k - 1] }
+        let sy0 = q.w.x.files[r.file.to_u64()].file.syms[r.sym.to_u64()]
+        if sy0.kind != K_INTERFACE { continue }
+        let r_end = sy0.end
+        let r_len = q.w.x.files[r.file.to_u64()].file.syms.len()
+        for i in r.sym.to_u64() + 1..r_len {
+            let y = q.w.x.files[r.file.to_u64()].file.syms[i]
+            let (y_start, y_parent, y_kind, y_flags, y_h) = (y.start, y.parent, y.kind, y.flags, y.h)
+            if y_start >= r_end { break }
+            if y_parent != r.sym || y_kind != K_METHOD || y_h != m_h || y_flags & (S_STATIC | S_PRIVATE) != 0 { continue }
+            let sref = Ref { file: r.file, sym: i.to_u32() }
+            if !q.java_abstract(sref) { continue }
+            let m_args: Vec<Ty> = []
+            if k == 0 {
+                m_args = match_args.clone()
+            } else if (q.line(id).kin_f[k - 1] & 2) != 0 {
+                for a in q.line(id).kin[k - 1].args { m_args.push(java_subst(a, t.r, match_args)) }
+            }
+            let m_cand = JCand { r: sref, args: m_args }
+            let overridden = false
+            for d in m_defs {
+                let d_own = Ref { file: d.r.file, sym: q.w.x.sym(d.r).parent }
+                if d_own != r && q.java_is_sub(r, d_own) { continue }
+                if q.java_same_params(d, m_cand) { overridden = true; break }
+            }
+            if overridden { continue }
+            if sref == m || q.java_same_params(m_cand0, m_cand) {
+                peers.push(sref)
+            }
+        }
+    }
+    if peers.len() == 0 { return ([], false) }
+    (peers, true)
 }
 
 /// The type of the lambda parameter `l`, from what the lambda is passed to or assigned to.
@@ -5966,6 +6156,38 @@ priv fn is_anon_new(toks: [Tok], lp: u64) -> bool {
     e < toks.len && is_punct(toks[e], LC)
 }
 
+/// Checks whether `ub` has every known type argument strictly contained by `tgt`,
+/// recursing only into same-head invariant parameterized arguments that still contain unknowns.
+priv fn Q.java_fits_known(mut q: Q, tgt: Ty, ub: Ty, depth: u32) -> bool needs { Stop } {
+    if depth > 32 { return false }
+    if !tgt.known() { return false }
+    if !ub.known() { return true }
+    if ub.w == 0 && tgt.w == 0 && ub.ptr == 0 && tgt.ptr == 0 && ub.k == TY_INST && tgt.k == TY_INST && ub.r == tgt.r && ub.r.file != NONE && ub.r.sym != NONE && ub.args.len() == tgt.args.len() && java_has_unk(ub, 0) {
+        if q.burn() { return false }
+        for ai in 0..ub.args.len() {
+            if !q.java_fits_known(tgt.args[ai], ub.args[ai], depth + 1) { return false }
+            if q.doubt || q.tired || q.cut || q.fuel == 0 { return false }
+        }
+        return !q.doubt && !q.tired && !q.cut && q.fuel > 0
+    }
+    q.java_contains(tgt, ub) == FITS && !q.doubt && !q.tired && !q.cut && q.fuel > 0
+}
+
+/// Checks the `W_LOWER` unknown-arg fallback: views `bj` as `tgt.r`, requires matching non-empty
+/// arity, clean query flags with remaining fuel, and every known slot strictly fitting `tgt`.
+priv fn Q.java_lower_fits_unknown(mut q: Q, tgt: Ty, bj: Ty) -> bool needs { Stop } {
+    if bj.ptr != 0 || tgt.ptr != 0 || q.doubt || q.tired || q.cut || q.fuel == 0 { return false }
+    if q.java_as(bj, tgt.r) is .Some(ub) && ub.args.len() > 0 && ub.args.len() == tgt.args.len() {
+        if q.doubt || q.tired || q.cut || q.fuel == 0 { return false }
+        for ai in 0..ub.args.len() {
+            if !q.java_fits_known(tgt.args[ai], ub.args[ai], 0) { return false }
+            if q.doubt || q.tired || q.cut || q.fuel == 0 { return false }
+        }
+        return !q.doubt && !q.tired && !q.cut && q.fuel > 0
+    }
+    false
+}
+
 /// Computes the constructed type of a `new T<...>(...)` expression whose type name is at `i`.
 pub fn Q.java_new_expr_ty(mut q: Q, cx: Cx, i: u64) -> Ty needs { Stop } {
     let s = i
@@ -6134,11 +6356,14 @@ pub fn Q.java_new_expr_ty(mut q: Q, cx: Cx, i: u64) -> Ty needs { Stop } {
                             } else if (binds[j].w == W_MIXED || binds[j].w == W_LOWER) && target.args[j].w == 0 {
                                 let bj = java_strip_lower(binds[j])
                                 let tgt = target.args[j]
+                                let nu0 = q.no_unchecked
+                                q.no_unchecked = true
                                 let g = if binds[j].w == W_LOWER { q.java_goes(tgt, bj) } else { q.java_goes(bj, tgt) }
                                 let fits = g == FITS
-                                if !fits && binds[j].w == W_LOWER && g == UNSURE && has_unknown(bj) && bj.k == TY_INST && bj.r.file != NONE && bj.r.sym != NONE && bj.w == 0 && tgt.k == TY_INST && tgt.r.file != NONE && tgt.r.sym != NONE && !q.doubt && !q.tired && !q.cut {
-                                    if q.java_as(bj, tgt.r) is .Some(ub) && ub.args.len() == tgt.args.len() && !q.doubt && !q.tired && !q.cut { fits = true }
+                                if !fits && binds[j].w == W_LOWER && g == UNSURE && has_unknown(bj) && bj.k == TY_INST && bj.r.file != NONE && bj.r.sym != NONE && bj.w == 0 && tgt.k == TY_INST && tgt.r.file != NONE && tgt.r.sym != NONE && !q.doubt && !q.tired && !q.cut && q.fuel > 0 {
+                                    fits = q.java_lower_fits_unknown(tgt, bj)
                                 }
+                                q.no_unchecked = nu0
                                 if fits { binds[j] = tgt.clone() }
                             }
                         }
@@ -6152,11 +6377,14 @@ pub fn Q.java_new_expr_ty(mut q: Q, cx: Cx, i: u64) -> Ty needs { Stop } {
                             } else if (binds[j].w == W_MIXED || binds[j].w == W_LOWER) && u.args[j].w == 0 {
                                 let bj = java_strip_lower(binds[j])
                                 let tgt = u.args[j]
+                                let nu0 = q.no_unchecked
+                                q.no_unchecked = true
                                 let g = if binds[j].w == W_LOWER { q.java_goes(tgt, bj) } else { q.java_goes(bj, tgt) }
                                 let fits = g == FITS
-                                if !fits && binds[j].w == W_LOWER && g == UNSURE && has_unknown(bj) && bj.k == TY_INST && bj.r.file != NONE && bj.r.sym != NONE && bj.w == 0 && tgt.k == TY_INST && tgt.r.file != NONE && tgt.r.sym != NONE && !q.doubt && !q.tired && !q.cut {
-                                    if q.java_as(bj, tgt.r) is .Some(ub) && ub.args.len() == tgt.args.len() && !q.doubt && !q.tired && !q.cut { fits = true }
+                                if !fits && binds[j].w == W_LOWER && g == UNSURE && has_unknown(bj) && bj.k == TY_INST && bj.r.file != NONE && bj.r.sym != NONE && bj.w == 0 && tgt.k == TY_INST && tgt.r.file != NONE && tgt.r.sym != NONE && !q.doubt && !q.tired && !q.cut && q.fuel > 0 {
+                                    fits = q.java_lower_fits_unknown(tgt, bj)
                                 }
+                                q.no_unchecked = nu0
                                 if fits { binds[j] = tgt.clone() }
                             }
                         }
@@ -6285,6 +6513,11 @@ priv fn Q.java_lub(mut q: Q, ts: Vec<Ty>) -> Ty needs { Stop } {
 pub fn Q.java_lub_obj(mut q: Q, a: Ty, b: Ty) -> Ty needs { Stop } { q.java_lub_obj_d(a, b, 0) }
 
 priv fn Q.java_lub_obj_d(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop } {
+    if !a.known() || !b.known() || q.burn() { return Ty {} }
+    if a.is_b("void") || b.is_b("void") { return Ty {} }
+    if a.is_b("null") { return b.clone() }
+    if b.is_b("null") { return a.clone() }
+    if a.k == TY_VAR && b.k == TY_VAR && (a.r.file != NONE || a.r.sym != NONE) && a.r == b.r && a.name == b.name && (a.r.file != NONE && a.name.len() > 0 || a.ptr == b.ptr) && a.w == b.w { return a.clone() }
     if a.is_b("array") || b.is_b("array") { return q.java_lub_array(a, b, depth) }
     let (us, vs): (Vec<Ty>, Vec<Ty>) = ([], [])
     if !q.java_upper_in(a, mut us, 0) || !q.java_upper_in(b, mut vs, 0) { return Ty {} }
@@ -6292,20 +6525,6 @@ priv fn Q.java_lub_obj_d(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop 
     if us.len() != 1 || vs.len() != 1 { return q.java_lub_least(us, vs, depth) }
     if a.r == b.r {
         if a.args.len() == 0 || b.args.len() == 0 {
-            if a.args.len() == 0 && b.args.len() > 0 {
-                let all_wild = true
-                for ta in b.args {
-                    if !(ta.k == TY_INST && ta.ptr == 1 && ta.w == W_EXTENDS) { all_wild = false; break }
-                }
-                if all_wild { return b.clone() }
-            }
-            if b.args.len() == 0 && a.args.len() > 0 {
-                let all_wild = true
-                for ta in a.args {
-                    if !(ta.k == TY_INST && ta.ptr == 1 && ta.w == W_EXTENDS) { all_wild = false; break }
-                }
-                if all_wild { return a.clone() }
-            }
             return Ty { k: TY_INST, r: a.r }
         }
         if a.args.len() != b.args.len() { return Ty { k: TY_INST, r: a.r } }
@@ -6325,21 +6544,23 @@ priv fn Q.java_lub_obj_d(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop 
         let out_args: Vec<Ty> = []
         for i in 0..a.args.len() {
             if !a.args[i].known() || !b.args[i].known() {
-                out_args.push(if a.args[i].known() { a.args[i].clone() } else if b.args[i].known() { b.args[i].clone() } else { Ty {} })
+                out_args.push(Ty {})
             } else if q.java_same(a.args[i], b.args[i]) == FITS {
                 out_args.push(a.args[i].clone())
-            } else if depth < 6 && a.args[i].k == TY_INST && b.args[i].k == TY_INST && a.args[i].w != W_SUPER && b.args[i].w != W_SUPER {
+            } else if depth < 6 && a.args[i].k == TY_INST && b.args[i].k == TY_INST && a.args[i].w != W_SUPER && b.args[i].w != W_SUPER && a.args[i].w != W_LOWER && b.args[i].w != W_LOWER && a.args[i].w != W_MIXED && b.args[i].w != W_MIXED {
+                let missed = q.missed
                 let sub = q.java_lub_obj_d(java_plain(a.args[i]), java_plain(b.args[i]), depth + 1)
                 if sub.k == TY_INST || depth < 2 && sub.is_b("&") {
-                    if a.args[i].r != b.args[i].r || sub.is_b("&") {
-                        sub.w = W_EXTENDS
-                        if java_is_obj_ref(sub, q.w.x) { sub.ptr = 1 }
-                    }
+                    sub.w = W_EXTENDS
+                    if java_is_obj_ref(sub, q.w.x) { sub.ptr = 1 }
                     out_args.push(sub)
-                } else if obj.k == TY_INST { out_args.push(Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_EXTENDS }) }
+                } else if q.missed != missed || q.fuel == 0 || q.tired || q.rung() { return Ty {} }
+                else if obj.k == TY_INST { out_args.push(Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_EXTENDS }) }
                 else { return Ty {} }
             } else if obj.k == TY_INST {
-                let sub = if depth < 2 && a.args[i].w != W_SUPER && b.args[i].w != W_SUPER && a.args[i].w != W_MIXED && b.args[i].w != W_MIXED { q.java_lub_obj_d(java_plain(a.args[i]), java_plain(b.args[i]), depth + 1) } else { Ty {} }
+                let missed = q.missed
+                let sub = if depth < 2 && a.args[i].w != W_SUPER && b.args[i].w != W_SUPER && a.args[i].w != W_LOWER && b.args[i].w != W_LOWER && a.args[i].w != W_MIXED && b.args[i].w != W_MIXED { q.java_lub_obj_d(java_plain(a.args[i]), java_plain(b.args[i]), depth + 1) } else { Ty {} }
+                if !sub.known() && (q.missed != missed || q.fuel == 0 || q.tired || q.rung()) { return Ty {} }
                 if (sub.k == TY_INST || sub.is_b("&")) && !java_is_obj_ref(sub, q.w.x) { sub.w = W_EXTENDS; out_args.push(sub) }
                 else { out_args.push(Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_EXTENDS }) }
             } else {
@@ -6349,8 +6570,6 @@ priv fn Q.java_lub_obj_d(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop 
         }
         return Ty { k: TY_INST, r: a.r, args: out_args }
     }
-    if q.java_is_sub(a.r, b.r) { return b.clone() }
-    if q.java_is_sub(b.r, a.r) { return a.clone() }
     q.java_lub_least(us, vs, depth)
 }
 
@@ -6415,7 +6634,11 @@ priv fn Q.java_lub_least(mut q: Q, us: Vec<Ty>, vs: Vec<Ty>, depth: u32) -> Ty n
     if least.len() == 0 { return obj }
     if least.len() == 1 { return q.java_lub_as(us, vs, least[0], depth) }
     let parts: Vec<Ty> = []
-    for i in q.java_parts_order(least) { parts.push(q.java_lub_as(us, vs, least[i], depth)) }
+    for i in q.java_parts_order(least) {
+        let p = q.java_lub_as(us, vs, least[i], depth)
+        if !p.known() { return Ty {} }
+        parts.push(p)
+    }
     Ty.of("&", move parts)
 }
 
@@ -6433,6 +6656,9 @@ pub fn Q.java_parts_order(mut q: Q, rs: Vec<Ref>) -> Vec<u64> needs { Stop } {
 
 /// The same when one of them is an array (JLS 4.10.3).
 priv fn Q.java_lub_array(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop } {
+    if !a.known() || !b.known() || a.is_b("void") || b.is_b("void") { return Ty {} }
+    if a.is_b("null") { return b.clone() }
+    if b.is_b("null") { return a.clone() }
     if a.is_b("array") && b.is_b("array") {
         let (x, y) = (a.arg(0), b.arg(0))
         if !x.known() || !y.known() || depth > 6 { return Ty {} }
@@ -6443,6 +6669,15 @@ priv fn Q.java_lub_array(mut q: Q, a: Ty, b: Ty, depth: u32) -> Ty needs { Stop 
         }
     }
     let c = if a.is_b("array") { b.clone() } else { a.clone() }
+    if !c.is_b("array") {
+        let cus: Vec<Ty> = []
+        if !q.java_upper_in(c, mut cus, 0) { return Ty {} }
+        for cu in cus {
+            let cid = q.java_line(cu.r)
+            if q.line(cid).missed { q.missed += 1; return Ty {} }
+            if !q.line(cid).whole { return Ty {} }
+        }
+    }
     let parts: Vec<Ty> = []
     let near = q.java_class("java.io.Serializable", NONE)
     let copy = q.java_lang("Cloneable")
@@ -6465,7 +6700,7 @@ fn Q.java_full_name(q: Q, r: Ref) -> str {
 }
 
 /// How many interfaces the longest chain of them above interface `r` has.
-priv fn Q.java_chain(mut q: Q, r: Ref) -> u64 needs { Stop } {
+pub fn Q.java_chain(mut q: Q, r: Ref) -> u64 needs { Stop } {
     // Layered Kahn peeling from interfaces with no superinterfaces left in `left` (O(V + E), preserves cycle behavior).
     let id = q.java_line(r)
     let left: Vec<Ref> = []
@@ -6526,9 +6761,14 @@ priv fn Q.java_lub_as(mut q: Q, us: Vec<Ty>, vs: Vec<Ty>, r: Ref, depth: u32) ->
     let same = true
     for i in 0..ua.args.len() { if q.java_same(ua.args[i], ub.args[i]) != FITS { same = false; break } }
     if same { return ua }
-    if depth > 1 { return Ty { k: TY_INST, r } }
-    let u = q.java_lub_obj_d(ua, ub, depth + 1)
-    if u.known() { u } else { plain }
+    if depth > 1 {
+        let obj = q.java_lang("Object")
+        if obj.k != TY_INST { return Ty {} }
+        let wilds: Vec<Ty> = []
+        for _i in 0..ua.args.len() { wilds.push(Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_EXTENDS }) }
+        return Ty { k: TY_INST, r, args: wilds }
+    }
+    q.java_lub_obj_d(ua, ub, depth + 1)
 }
 
 /// Formats a single substituted type argument as a captured type when it is a wildcard.
@@ -6838,7 +7078,7 @@ priv fn Q.java_mark_ext_cap(mut q: Q, cx: Cx, f: Ty, lp: u64, mut binds: Vec<Ty>
     let args = java_commas(cx.toks, lp + 1, e - 1)
     let sig = q.java_sig(f.r)
     let ret = if y.flags & S_STATIC == 0 { q.java_subst_raw(sig, own, f.args) } else { java_subst(sig, own, f.args) }
-    let sv = receiver_start(cx.toks, lp - 1, .Java)
+    let sv = if lp > 0 { receiver_start(cx.toks, lp - 1, .Java) } else { 0 }
     let exact_tgt: Vec<bool> = []
     for _ in 0..binds.len() { exact_tgt.push(false) }
     if sv > 0 && ret.k == TY_INST {

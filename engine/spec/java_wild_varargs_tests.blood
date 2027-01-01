@@ -1,0 +1,410 @@
+/// Pure cached unit tests for Wave 4b wildcard and varargs parity fixes:
+/// - `neg_types/WildcardArrayAssign`: `Q.java_result` captures `W_SUPER` array returns to upper bound / `Object[]`
+/// - `neg_types/WildcardNestingInvariance`: same-direction nested wildcard captures reject concrete `List<X>` via `MISFIT`
+/// - `java9/SafeVarargsHeapPollution`: `Q.java_loose` / `Q.java_loose_j` preserve `W_EXTENDS` inside `TY_INST`/`JK_INST` type args
+namespace langserve
+
+priv const JWVA_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() {}
+    public String toString() { return ""; }
+}
+public final class String {}
+public abstract class Number {}
+public final class Integer extends Number {}
+"#
+
+priv const JWVA_UTIL: str = r#"package java.util;
+public interface List<E> {}
+"#
+
+priv const JWVA_SRC: str = r#"package p;
+import java.util.List;
+
+class WildcardCases {
+    static class Box<T> {
+        T get() { return null; }
+        T[] toArray() { return null; }
+        T[][] toMatrix() { return null; }
+        void copy(List<? extends T> src) {}
+        void add(List<? super T> dst) {}
+    }
+
+    static class NumBox<T extends Number> {
+        T[] toArray() { return null; }
+    }
+
+    static class CycBox<T extends T> {
+        T[] toArray() { return null; }
+    }
+
+    static <T> List<T> flatten(List<? extends T>... lists) { return null; }
+}
+"#
+
+priv fn jwva_put(mut w: World, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let parsed = parse_java_only(bytes.view_of(), false)
+    let _ = w.x.put(path, move parsed, path.starts_with("/jdk"), .Some(move bytes), 0, 0)
+}
+
+priv fn jwva_world() -> World {
+    let w = World.new()
+    w.root = "/w"
+    w.jars_known = true
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w.proj.jdk_ver = 25
+    jwva_put(mut w, "/jdk/src/java/lang/Lang.java", JWVA_LANG)
+    jwva_put(mut w, "/jdk/src/java/util/List.java", JWVA_UTIL)
+    jwva_put(mut w, "/w/p/WildcardCases.java", JWVA_SRC)
+    w
+}
+
+priv fn jwva_sym(w: World, path: str, name: str, kind: u8) -> Ref {
+    let fid = w.x.find(path) ?? return NOWHERE
+    let n = w.x.files[fid.to_u64()].file.syms.len()
+    for i in 0..n {
+        let r = Ref { file: fid, sym: i.to_u32() }
+        if w.x.sym(r).kind == kind && w.x.name(r) == name { return r }
+    }
+    NOWHERE
+}
+
+priv fn jwva_method(w: World, path: str, owner_name: str, name: str) -> Ref {
+    let fid = w.x.find(path) ?? return NOWHERE
+    let owner = jwva_sym(w, path, owner_name, K_CLASS)
+    if owner.sym == NONE { return NOWHERE }
+    let n = w.x.files[fid.to_u64()].file.syms.len()
+    for i in 0..n {
+        let r = Ref { file: fid, sym: i.to_u32() }
+        let y = w.x.sym(r)
+        if y.kind == K_METHOD && y.parent == owner.sym && w.x.name(r) == name { return r }
+    }
+    NOWHERE
+}
+
+priv fn jwva_sub1(t: Ty, of: Ref, a: Ty) -> Ty {
+    let one: [Ty; 1] = [a.clone()]
+    java_subst(t, of, one[0..1])
+}
+
+priv fn jwva_list1(mut p: JPool, id: u32) -> u32 {
+    let one: [u32; 1] = [id]
+    p.list(one[0..1])
+}
+
+test "w4b/wildcard_array_assign_super_and_controls" { provide { Never } {
+    let w = jwva_world()
+    let box_to_array = jwva_method(w, "/w/p/WildcardCases.java", "Box", "toArray")
+    let box_to_matrix = jwva_method(w, "/w/p/WildcardCases.java", "Box", "toMatrix")
+    let box_get = jwva_method(w, "/w/p/WildcardCases.java", "Box", "get")
+    let numbox_to_array = jwva_method(w, "/w/p/WildcardCases.java", "NumBox", "toArray")
+    let cycbox_to_array = jwva_method(w, "/w/p/WildcardCases.java", "CycBox", "toArray")
+    assert box_to_array.sym != NONE && box_to_matrix.sym != NONE && box_get.sym != NONE
+    assert numbox_to_array.sym != NONE && cycbox_to_array.sym != NONE
+
+    let q = Q.new(w)
+    let obj = q.java_lang("Object")
+    let num = q.java_lang("Number")
+    let int_t = q.java_lang("Integer")
+    let str_t = q.java_lang("String")
+    assert obj.known() && num.known() && int_t.known() && str_t.known()
+
+    let num_arr = Ty.of("array", [num.clone()])
+    let int_arr = Ty.of("array", [int_t.clone()])
+    let str_arr = Ty.of("array", [str_t.clone()])
+    let obj_arr = Ty.of("array", [obj.clone()])
+    let num_mat = Ty.of("array", [num_arr.clone()])
+    let obj_mat = Ty.of("array", [obj_arr.clone()])
+
+    let num_sup = Ty { k: TY_INST, r: num.r, w: W_SUPER }
+    let num_ext = Ty { k: TY_INST, r: num.r, w: W_EXTENDS }
+    let int_sup = Ty { k: TY_INST, r: int_t.r, w: W_SUPER }
+
+    // `Box<? super Number>.toArray()` returns `Object[]`, so `Number[] xs = ...` is MISFIT.
+    let res_sup = q.java_result(Ty { k: TY_FUNC, r: box_to_array, args: [num_sup.clone()] }, [])
+    assert res_sup.is_b("array") && res_sup.arg(0).known() && q.is_java(res_sup.arg(0), JV_OBJECT) && res_sup.arg(0).w == 0
+    assert q.java_goes(num_arr.clone(), res_sup.clone()) == MISFIT
+    assert q.java_goes(obj_arr.clone(), res_sup.clone()) == FITS
+
+    // `Box<? super Number>.toMatrix()` returns `Object[][]`.
+    let res_mat = q.java_result(Ty { k: TY_FUNC, r: box_to_matrix, args: [num_sup.clone()] }, [])
+    assert res_mat.is_b("array") && res_mat.arg(0).is_b("array") && q.is_java(res_mat.arg(0).arg(0), JV_OBJECT)
+    assert q.java_goes(num_mat, res_mat.clone()) == MISFIT
+    assert q.java_goes(obj_mat, res_mat) == FITS
+
+    // Bounded `NumBox<T extends Number>` with `NumBox<? super Integer>.toArray()` returns `Number[]`.
+    let res_bounded = q.java_result(Ty { k: TY_FUNC, r: numbox_to_array, args: [int_sup] }, [])
+    assert res_bounded.is_b("array") && res_bounded.arg(0).known() && res_bounded.arg(0).r == num.r && res_bounded.arg(0).w == 0
+    assert q.java_goes(num_arr.clone(), res_bounded.clone()) == FITS
+    assert q.java_goes(int_arr.clone(), res_bounded.clone()) == MISFIT
+    assert q.java_goes(str_arr, res_bounded) == MISFIT
+
+    // Cyclic bound `CycBox<T extends T>` with `CycBox<? super Number>.toArray()` safely falls back to `Object[]`.
+    let res_cyc = q.java_result(Ty { k: TY_FUNC, r: cycbox_to_array, args: [num_sup.clone()] }, [])
+    assert res_cyc.is_b("array") && res_cyc.arg(0).known() && q.is_java(res_cyc.arg(0), JV_OBJECT) && res_cyc.arg(0).w == 0
+    assert q.java_goes(num_arr.clone(), res_cyc.clone()) == MISFIT
+    assert q.java_goes(obj_arr, res_cyc) == FITS
+
+    // Existing `W_EXTENDS`, plain, and non-array behaviors are preserved.
+    let res_ext = q.java_result(Ty { k: TY_FUNC, r: box_to_array, args: [num_ext] }, [])
+    assert res_ext.is_b("array") && res_ext.arg(0).r == num.r && res_ext.arg(0).w == 0
+    assert q.java_goes(num_arr.clone(), res_ext.clone()) == FITS
+    assert q.java_goes(int_arr, res_ext) == MISFIT
+
+    let res_plain = q.java_result(Ty { k: TY_FUNC, r: box_to_array, args: [num.clone()] }, [])
+    assert res_plain.is_b("array") && res_plain.arg(0).r == num.r && res_plain.arg(0).w == 0
+    assert q.java_goes(num_arr, res_plain) == FITS
+
+    let res_get = q.java_result(Ty { k: TY_FUNC, r: box_get, args: [num_sup] }, [])
+    assert res_get.known() && q.is_java(res_get, JV_OBJECT) && res_get.w == 0
+} }
+
+test "w4b/wildcard_nesting_invariance_and_controls" { provide { Never } {
+    let w = jwva_world()
+    let box_r = jwva_sym(w, "/w/p/WildcardCases.java", "Box", K_CLASS)
+    let list_r = jwva_sym(w, "/jdk/src/java/util/List.java", "List", K_INTERFACE)
+    assert box_r.sym != NONE && list_r.sym != NONE
+
+    let q = Q.new(w)
+    let obj = q.java_lang("Object")
+    let num = q.java_lang("Number")
+    let int_t = q.java_lang("Integer")
+    let str_t = q.java_lang("String")
+    assert obj.known() && num.known() && int_t.known() && str_t.known()
+
+    let num_ext = Ty { k: TY_INST, r: num.r, w: W_EXTENDS }
+    let num_sup = Ty { k: TY_INST, r: num.r, w: W_SUPER }
+    let num_mix0 = Ty { k: TY_INST, r: num.r, w: W_MIXED }
+    let any = Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_EXTENDS }
+    let cap_q = Ty { k: TY_INST, r: obj.r, ptr: 1, w: W_LOWER }
+
+    let var_ext = Ty { k: TY_VAR, r: box_r, name: "T", ptr: 0, w: W_EXTENDS }
+    let var_sup = Ty { k: TY_VAR, r: box_r, name: "T", ptr: 0, w: W_SUPER }
+    let list_ext_t = Ty { k: TY_INST, r: list_r, args: [var_ext.clone()] }
+    let list_sup_t = Ty { k: TY_INST, r: list_r, args: [var_sup.clone()] }
+
+    let list_num = Ty { k: TY_INST, r: list_r, args: [num.clone()] }
+    let list_int = Ty { k: TY_INST, r: list_r, args: [int_t.clone()] }
+    let list_obj = Ty { k: TY_INST, r: list_r, args: [obj.clone()] }
+    let list_num_ext = Ty { k: TY_INST, r: list_r, args: [num_ext.clone()] }
+    let list_num_sup = Ty { k: TY_INST, r: list_r, args: [num_sup.clone()] }
+
+    // Same-direction nested wildcard captures are tagged ptr == 2 (extends) and ptr == 3 (super).
+    let sub_ext_ext = jwva_sub1(list_ext_t.clone(), box_r, num_ext.clone())
+    let sub_sup_sup = jwva_sub1(list_sup_t.clone(), box_r, num_sup.clone())
+    assert sub_ext_ext.arg(0).w == W_MIXED && sub_ext_ext.arg(0).ptr == 2
+    assert sub_sup_sup.arg(0).w == W_MIXED && sub_sup_sup.arg(0).ptr == 3
+
+    // `b1.copy(nums)` and `b2.add(nums)` (and `List<Integer>`) are strictly rejected as MISFIT.
+    assert q.java_goes(sub_ext_ext.clone(), list_num.clone()) == MISFIT
+    assert q.java_goes(sub_ext_ext.clone(), list_int.clone()) == MISFIT
+    assert q.java_goes(sub_ext_ext.clone(), list_obj.clone()) == MISFIT
+    assert q.java_goes(sub_sup_sup.clone(), list_num.clone()) == MISFIT
+    assert q.java_goes(sub_sup_sup.clone(), list_int) == MISFIT
+
+    // Valid control: `CAP#2 <: Object`, so `List<Object>` is not falsely rejected for `? super CAP#2`.
+    assert q.java_goes(sub_sup_sup.clone(), list_obj.clone()) == UNSURE
+
+    // Wildcard arguments remain UNSURE.
+    assert q.java_goes(sub_ext_ext, list_num_ext.clone()) == UNSURE
+    assert q.java_goes(sub_sup_sup, list_num_sup.clone()) == UNSURE
+
+    // Opposite-direction nested wildcards keep ptr == 0 and stay UNSURE (never falsely reject valid calls).
+    let sub_ext_sup = jwva_sub1(list_ext_t.clone(), box_r, num_sup.clone())
+    let sub_sup_ext = jwva_sub1(list_sup_t.clone(), box_r, num_ext.clone())
+    assert sub_ext_sup.arg(0).w == W_MIXED && sub_ext_sup.arg(0).ptr == 0
+    assert sub_sup_ext.arg(0).w == W_MIXED && sub_sup_ext.arg(0).ptr == 0
+    assert q.java_goes(sub_ext_sup, list_num.clone()) == UNSURE
+    assert q.java_goes(sub_sup_ext, list_num.clone()) == UNSURE
+
+    // 3-level nesting: opposite-direction outer wildcard resets ptr 2/3 -> 0 (UNSURE);
+    // same-direction outer wildcard preserves ptr 2/3.
+    let sub_ext_ext_arg = jwva_sub1(var_ext.clone(), box_r, num_ext.clone())
+    let sub_sup_sup_arg = jwva_sub1(var_sup.clone(), box_r, num_sup.clone())
+    assert sub_ext_ext_arg.w == W_MIXED && sub_ext_ext_arg.ptr == 2
+    assert sub_sup_sup_arg.w == W_MIXED && sub_sup_sup_arg.ptr == 3
+
+    let sub_sup_ext_ext = jwva_sub1(list_sup_t.clone(), box_r, sub_ext_ext_arg.clone())
+    let sub_ext_sup_sup = jwva_sub1(list_ext_t.clone(), box_r, sub_sup_sup_arg.clone())
+    assert sub_sup_ext_ext.arg(0).w == W_MIXED && sub_sup_ext_ext.arg(0).ptr == 0
+    assert sub_ext_sup_sup.arg(0).w == W_MIXED && sub_ext_sup_sup.arg(0).ptr == 0
+    assert q.java_goes(sub_sup_ext_ext.clone(), list_obj.clone()) == UNSURE
+    assert q.java_goes(sub_sup_ext_ext, list_num.clone()) == UNSURE
+    assert q.java_goes(sub_ext_sup_sup.clone(), list_obj.clone()) == UNSURE
+    assert q.java_goes(sub_ext_sup_sup, list_num.clone()) == UNSURE
+
+    let sub_ext_ext_ext = jwva_sub1(list_ext_t, box_r, sub_ext_ext_arg)
+    let sub_sup_sup_sup = jwva_sub1(list_sup_t, box_r, sub_sup_sup_arg)
+    assert sub_ext_ext_ext.arg(0).w == W_MIXED && sub_ext_ext_ext.arg(0).ptr == 2
+    assert sub_sup_sup_sup.arg(0).w == W_MIXED && sub_sup_sup_sup.arg(0).ptr == 3
+    assert q.java_goes(sub_ext_ext_ext.clone(), list_num.clone()) == MISFIT
+    assert q.java_goes(sub_ext_ext_ext, list_obj.clone()) == MISFIT
+    assert q.java_goes(sub_sup_sup_sup.clone(), list_num.clone()) == MISFIT
+    assert q.java_goes(sub_sup_sup_sup, list_obj) == UNSURE
+
+    // Internal inference W_MIXED (ptr == 0) and capture-of-? (ptr == 1) remain UNSURE.
+    assert q.java_contains(num_mix0.clone(), num.clone()) == UNSURE
+    assert q.java_contains(any.clone(), num_mix0.clone()) == UNSURE
+    assert q.java_contains(str_t, num_mix0) == UNSURE
+    let sub_cap_ext = jwva_sub1(var_ext.clone(), box_r, cap_q)
+    assert sub_cap_ext.w == W_MIXED && sub_cap_ext.ptr == 1
+    assert q.java_contains(sub_cap_ext, num.clone()) == UNSURE
+
+    // Never clobber TY_VAR.ptr when substituting a type variable with a wildcard.
+    let other_u = Ty { k: TY_VAR, r: list_r, name: "U", ptr: 1, w: W_EXTENDS }
+    let sub_tv = jwva_sub1(var_ext, box_r, other_u)
+    assert sub_tv.k == TY_VAR && sub_tv.w == W_MIXED && sub_tv.ptr == 1
+
+    // `JPool.subst` parity for same-direction and opposite-direction nested wildcards.
+    let obj_j = q.jt.inst(obj.r, 0, 0)
+    let num_j = q.jt.inst(num.r, 0, 0)
+    let num_ext_j = q.jt.inst(num.r, 0, W_EXTENDS)
+    let num_sup_j = q.jt.inst(num.r, 0, W_SUPER)
+    let var_ext_j = q.jt.var(box_r, 0, W_EXTENDS)
+    let var_sup_j = q.jt.var(box_r, 0, W_SUPER)
+    let l_ve_j = jwva_list1(mut q.jt, var_ext_j)
+    let l_vs_j = jwva_list1(mut q.jt, var_sup_j)
+    let l_obj_j = jwva_list1(mut q.jt, obj_j)
+    let l_num_j = jwva_list1(mut q.jt, num_j)
+    let list_ext_t_j = q.jt.inst(list_r, l_ve_j, 0)
+    let list_sup_t_j = q.jt.inst(list_r, l_vs_j, 0)
+    let list_obj_j = q.jt.inst(list_r, l_obj_j, 0)
+    let list_num_j = q.jt.inst(list_r, l_num_j, 0)
+    let l_ext_j = jwva_list1(mut q.jt, num_ext_j)
+    let l_sup_j = jwva_list1(mut q.jt, num_sup_j)
+
+    let sub_ext_ext_j = q.jt.subst(list_ext_t_j, box_r, l_ext_j)
+    let sub_sup_sup_j = q.jt.subst(list_sup_t_j, box_r, l_sup_j)
+    let sub_ext_sup_j = q.jt.subst(list_ext_t_j, box_r, l_sup_j)
+    let e_l_j = q.jt.g(sub_ext_ext_j).list
+    let s_l_j = q.jt.g(sub_sup_sup_j).list
+    let o_l_j = q.jt.g(sub_ext_sup_j).list
+    let e_arg_id = q.jt.at(e_l_j, 0)
+    let s_arg_id = q.jt.at(s_l_j, 0)
+    let e_arg_j = q.jt.g(e_arg_id)
+    let s_arg_j = q.jt.g(s_arg_id)
+    let o_arg_j = q.jt.g(q.jt.at(o_l_j, 0))
+    assert e_arg_j.w == W_MIXED && e_arg_j.aux == 2
+    assert s_arg_j.w == W_MIXED && s_arg_j.aux == 3
+    assert o_arg_j.w == W_MIXED && o_arg_j.aux == 0
+    assert q.java_goes_j(sub_ext_ext_j, list_num_j) == MISFIT
+    assert q.java_goes_j(sub_sup_sup_j, list_num_j) == MISFIT
+    assert q.java_goes_j(sub_ext_sup_j, list_num_j) == UNSURE
+
+    // `JPool.subst` 3-level nesting parity.
+    let l_ee_j = jwva_list1(mut q.jt, e_arg_id)
+    let l_ss_j = jwva_list1(mut q.jt, s_arg_id)
+    let sub_sup_ee_j = q.jt.subst(list_sup_t_j, box_r, l_ee_j)
+    let sub_ext_ss_j = q.jt.subst(list_ext_t_j, box_r, l_ss_j)
+    let sub_ext_ee_j = q.jt.subst(list_ext_t_j, box_r, l_ee_j)
+    let sub_sup_ss_j = q.jt.subst(list_sup_t_j, box_r, l_ss_j)
+    let see_arg_j = q.jt.g(q.jt.at(q.jt.g(sub_sup_ee_j).list, 0))
+    let ess_arg_j = q.jt.g(q.jt.at(q.jt.g(sub_ext_ss_j).list, 0))
+    let eee_arg_j = q.jt.g(q.jt.at(q.jt.g(sub_ext_ee_j).list, 0))
+    let sss_arg_j = q.jt.g(q.jt.at(q.jt.g(sub_sup_ss_j).list, 0))
+    assert see_arg_j.w == W_MIXED && see_arg_j.aux == 0
+    assert ess_arg_j.w == W_MIXED && ess_arg_j.aux == 0
+    assert eee_arg_j.w == W_MIXED && eee_arg_j.aux == 2
+    assert sss_arg_j.w == W_MIXED && sss_arg_j.aux == 3
+    assert q.java_goes_j(sub_sup_ee_j, list_obj_j) == UNSURE
+    assert q.java_goes_j(sub_sup_ee_j, list_num_j) == UNSURE
+    assert q.java_goes_j(sub_ext_ss_j, list_obj_j) == UNSURE
+    assert q.java_goes_j(sub_ext_ss_j, list_num_j) == UNSURE
+    assert q.java_goes_j(sub_ext_ee_j, list_num_j) == MISFIT
+    assert q.java_goes_j(sub_ext_ee_j, list_obj_j) == MISFIT
+    assert q.java_goes_j(sub_sup_ss_j, list_num_j) == MISFIT
+    assert q.java_goes_j(sub_sup_ss_j, list_obj_j) == UNSURE
+} }
+
+test "w4b/safe_varargs_java_loose_preserves_w_extends_in_type_args" { provide { Never } {
+    let w = jwva_world()
+    let flatten_r = jwva_method(w, "/w/p/WildcardCases.java", "WildcardCases", "flatten")
+    let box_r = jwva_sym(w, "/w/p/WildcardCases.java", "Box", K_CLASS)
+    let list_r = jwva_sym(w, "/jdk/src/java/util/List.java", "List", K_INTERFACE)
+    assert flatten_r.sym != NONE && box_r.sym != NONE && list_r.sym != NONE
+
+    let q = Q.new(w)
+    let obj = q.java_lang("Object")
+    let str_t = q.java_lang("String")
+    assert obj.known() && str_t.known()
+
+    let cand = JCand { r: flatten_r, args: [] }
+    let cand_j = JCandJ { r: flatten_r, args: 0 }
+    let other_cand = JCand { r: box_r, args: [] }
+    let other_cand_j = JCandJ { r: box_r, args: 0 }
+
+    let tv_ext = Ty { k: TY_VAR, r: flatten_r, name: "T", ptr: 0, w: W_EXTENDS }
+    let tv_sup = Ty { k: TY_VAR, r: flatten_r, name: "T", ptr: 0, w: W_SUPER }
+    let tv_inv = Ty { k: TY_VAR, r: flatten_r, name: "T", ptr: 0, w: 0 }
+
+    let param_ext = Ty.of("array", [Ty { k: TY_INST, r: list_r, args: [tv_ext.clone()] }])
+    let param_sup = Ty.of("array", [Ty { k: TY_INST, r: list_r, args: [tv_sup.clone()] }])
+    let param_inv = Ty.of("array", [Ty { k: TY_INST, r: list_r, args: [tv_inv.clone()] }])
+    let param_bare = Ty.of("array", [tv_ext.clone()])
+
+    let arg_ext = Ty.of("array", [Ty { k: TY_INST, r: list_r, args: [Ty { k: TY_INST, r: str_t.r, w: W_EXTENDS }] }])
+    let arg_plain = Ty.of("array", [Ty { k: TY_INST, r: list_r, args: [str_t.clone()] }])
+
+    // `Q.java_loose` turns `List<? extends T>[]` into `List<?>[]`, matching phase 0 strictly.
+    let loose_ext = q.java_loose(param_ext.clone(), cand.clone())
+    assert loose_ext.is_b("array") && loose_ext.arg(0).k == TY_INST
+    let l_arg0 = loose_ext.arg(0).arg(0)
+    assert l_arg0.known() && q.is_java(l_arg0, JV_OBJECT) && l_arg0.ptr == 1 && l_arg0.w == W_EXTENDS
+    assert q.java_takes(param_ext.clone(), JArg { ty: arg_ext.clone() }, cand.clone(), true) == FITS
+    assert q.java_takes(param_ext.clone(), JArg { ty: arg_plain.clone() }, cand.clone(), true) == FITS
+
+    // Controls: `W_SUPER`, invariant `T`, top-level `TY_VAR`, bare `T[]`, and non-free `T` stay unchanged.
+    assert !q.java_loose(param_sup.clone(), cand.clone()).arg(0).arg(0).known()
+    assert !q.java_loose(param_inv.clone(), cand.clone()).arg(0).arg(0).known()
+    assert !q.java_loose(tv_ext.clone(), cand.clone()).known()
+    assert !q.java_loose(param_bare, cand).arg(0).known()
+    let kept = q.java_loose(param_ext, other_cand)
+    assert kept.arg(0).arg(0).k == TY_VAR && kept.arg(0).arg(0).w == W_EXTENDS
+
+    // `Q.java_loose_j` / `Q.java_takes_j` parity.
+    let tv_ext_j = q.jt.var(flatten_r, 0, W_EXTENDS)
+    let tv_sup_j = q.jt.var(flatten_r, 0, W_SUPER)
+    let tv_inv_j = q.jt.var(flatten_r, 0, 0)
+    let l_pe_j = jwva_list1(mut q.jt, tv_ext_j)
+    let l_ps_j = jwva_list1(mut q.jt, tv_sup_j)
+    let l_pi_j = jwva_list1(mut q.jt, tv_inv_j)
+    let pe_elem_j = q.jt.inst(list_r, l_pe_j, 0)
+    let ps_elem_j = q.jt.inst(list_r, l_ps_j, 0)
+    let pi_elem_j = q.jt.inst(list_r, l_pi_j, 0)
+    let param_ext_j = q.jt.array(pe_elem_j, 0)
+    let param_sup_j = q.jt.array(ps_elem_j, 0)
+    let param_inv_j = q.jt.array(pi_elem_j, 0)
+    let str_ext_j = q.jt.inst(str_t.r, 0, W_EXTENDS)
+    let str_j = q.jt.inst(str_t.r, 0, 0)
+    let l_ae_j = jwva_list1(mut q.jt, str_ext_j)
+    let l_ap_j = jwva_list1(mut q.jt, str_j)
+    let ae_elem_j = q.jt.inst(list_r, l_ae_j, 0)
+    let ap_elem_j = q.jt.inst(list_r, l_ap_j, 0)
+    let arg_ext_j = q.jt.array(ae_elem_j, 0)
+    let arg_plain_j = q.jt.array(ap_elem_j, 0)
+
+    let loose_ext_j = q.java_loose_j(param_ext_j, cand_j)
+    let ln = q.jt.g(loose_ext_j)
+    assert ln.k == JK_ARRAY && (ln.fl & (JTF_UNK | JTF_VAR)) == 0
+    let elem_n = q.jt.g(ln.list)
+    let arg0_n = q.jt.g(q.jt.at(elem_n.list, 0))
+    assert arg0_n.k == JK_INST && arg0_n.file == obj.r.file && arg0_n.sym == obj.r.sym && arg0_n.w == W_EXTENDS && arg0_n.aux == 1
+    assert q.java_takes_j(param_ext_j, JArgJ { ty: arg_ext_j }, JArg { ty: Ty {} }, cand_j, true) == FITS
+    assert q.java_takes_j(param_ext_j, JArgJ { ty: arg_plain_j }, JArg { ty: Ty {} }, cand_j, true) == FITS
+
+    // `W_SUPER`, invariant `T`, top-level `JK_VAR`, and non-free `T` controls.
+    let loose_sup_j = q.java_loose_j(param_sup_j, cand_j)
+    let loose_inv_j = q.java_loose_j(param_inv_j, cand_j)
+    let lsup_list = q.jt.g(q.jt.g(loose_sup_j).list).list
+    let linv_list = q.jt.g(q.jt.g(loose_inv_j).list).list
+    assert q.jt.at(lsup_list, 0) == JT_UNK
+    assert q.jt.at(linv_list, 0) == JT_UNK
+    assert q.java_loose_j(tv_ext_j, cand_j) == JT_UNK
+    let kept_j = q.java_loose_j(param_ext_j, other_cand_j)
+    let kept_list = q.jt.g(q.jt.g(kept_j).list).list
+    let kept_a0 = q.jt.g(q.jt.at(kept_list, 0))
+    assert kept_a0.k == JK_VAR && kept_a0.w == W_EXTENDS
+} }

@@ -242,7 +242,7 @@ priv fn Q.ja_ty_uncached(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> (Ty, bool) 
     match n.k {
         J_CALL => {
             if tok.kind == T_IDENT && (tok.h == KW_THIS || tok.h == KW_SUPER) { return (Ty.builtin("void"), true) }
-            if ja_may_carry(tok.h) && n.f & JF_RECV != 0 && q.ja_carries(cx, mut a, id, n) { return (q.ja_carried(cx, mut a, id), true) }
+            if ja_may_carry(tok.h) && n.f & JF_RECV != 0 && q.ja_carries(cx, mut a, id, n) { return (q.ja_carried(cx, mut a, id, false), true) }
         }
         J_PAREN => return q.ja_ty_uncached(cx, mut a, a.c.tree.kid(n, 0))
         J_INDEX => {
@@ -407,6 +407,7 @@ const JX_CARRIES: [u32; 33] = [hash(b"invoke"), hash(b"invokeExact"), hash(b"get
 
 /// Whether call `id` runs a signature polymorphic method, one of `MethodHandle` or `VarHandle` (JLS 15.12.3).
 priv fn Q.ja_carries(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode) -> bool needs { Stop } {
+    if n.n == 0 { return false }
     let on = q.jattr_ty(cx, mut a, a.c.tree.kid(n, 0))
     if on.k != TY_INST || on.r.file == NONE || on.r.sym == NONE { return false }
     let y = q.w.x.sym(on.r)
@@ -414,10 +415,12 @@ priv fn Q.ja_carries(mut q: Q, cx: Cx, mut a: JAttr, id: u32, n: JNode) -> bool 
 }
 
 /// What a signature polymorphic call gives: what it declares, unless that is `Object`; then where it stands says.
-priv fn Q.ja_carried(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> Ty needs { Stop } {
+/// When `strict` is true, returns an unknown `Ty {}` if `ex_find` did not cleanly resolve.
+priv fn Q.ja_carried(mut q: Q, cx: Cx, mut a: JAttr, id: u32, strict: bool) -> Ty needs { Stop } {
     q.ja_enter(cx)
     let h = q.ex_find(cx, mut a.c, id, a.c.tree.node(id))
-    if h.r.file == NONE || !is_callable(q.w.x.sym(h.r).kind) { return Ty {} }
+    if h.r.file == NONE || h.r.sym == NONE || !is_callable(q.w.x.sym(h.r).kind) { return Ty {} }
+    if strict && (!h.ok || h.bad) { return Ty {} }
     let ret = q.java_sig(h.r)
     if !q.is_java(ret, JV_OBJECT) { return ret }
     let k = a.around(id)
@@ -430,16 +433,41 @@ priv fn Q.ja_carried(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> Ty needs { Stop
         if ci != NONE && a.c.tree.node(ci).k == J_CASE && a.c.tree.node(ci).f & JF_ARROW != 0 && ja_gives(a, a.around(ci)) { return ret }
         return Ty.builtin("void")
     }
-    if p.k == J_LAMBDA {
-        if a.solving.len() >= JA_SOLVING || a.solving.contains(id) { return Ty {} }
-        a.solving.push(id)
-        let f = q.jattr_sam(cx, mut a, k)
-        let _ = try a.solving.pop()
-        if f.ok && f.ret.is_b("void") { return Ty.builtin("void") }
-        return ret
-    }
     if p.k == J_CAST && p.x == 1 { return q.jattr_ty(cx, mut a, k) }
     ret
+}
+
+/// The carried return type of signature-polymorphic call `id` (`MethodHandle` or `VarHandle`, JLS 15.12.3):
+/// returns `void` for a statement expression (unwrapping parentheses), the cast target when directly cast,
+/// the declared return type otherwise (including expression lambda bodies `() -> mh.invokeExact()`, which
+/// carry `java.lang.Object` per JDK 24 bytecode), and `.None` when `id` is not a signature-polymorphic call
+/// or its carried type cannot be determined.
+pub fn Q.jattr_carried(mut q: Q, cx: Cx, mut a: JAttr, id: u32) -> Option<Ty> needs { Stop } {
+    if id == NONE || id.to_u64() >= a.c.tree.nodes.len() { return .None }
+    let n = a.c.tree.node(id)
+    if n.k != J_CALL || n.f & JF_RECV == 0 || n.n == 0 || n.t == NONE || n.t.to_u64() >= cx.toks.len { return .None }
+    if !ja_may_carry(cx.toks[n.t.to_u64()].h) { return .None }
+    let saved_missed = q.missed
+    let saved_tired = q.tired
+    let saved_jt_tired = q.jt.tired
+    let saved_doubt = q.doubt
+    let saved_fuel = q.fuel
+    q.doubt = false
+    let t = Ty {}
+    let tripped = false
+    if q.ja_carries(cx, mut a, id, n) {
+        tripped = q.missed != saved_missed || q.doubt || q.tired || q.jt.tired
+        if !tripped {
+            t = q.ja_carried(cx, mut a, id, true)
+            tripped = q.missed != saved_missed || q.doubt || q.tired || q.jt.tired
+        }
+    }
+    q.missed = saved_missed
+    q.tired = saved_tired
+    q.jt.tired = saved_jt_tired
+    q.doubt = saved_doubt
+    q.fuel = saved_fuel
+    if tripped || !t.known() { .None } else { .Some(t) }
 }
 
 /// Whether `id` is the type of `X::new` or `X.class`.
@@ -1024,26 +1052,69 @@ fn Q.ja_subst_val(mut q: Q, t: Ty, of: Ref, args: [Ty]) -> Ty needs { Stop } {
     java_plain(s)
 }
 
-/// What the function of `f` may throw, with the type arguments that it has there, and whether that is all.
-pub fn Q.jattr_throws(mut q: Q, f: JSam) -> (Vec<Ty>, bool) needs { Stop } {
-    let (ts, sure) = q.java_throws(f.m)
-    let own = Ref { file: f.m.file, sym: q.w.x.sym(f.m).parent }
-    let up = q.java_as(f.target, own) ?? Ty {}
+/// What declared method `m` may throw as seen through `target`, and whether that is all.
+priv fn Q.ja_method_throws(mut q: Q, target: Ty, m: Ref) -> (Vec<Ty>, bool) needs { Stop } {
+    let (ts, sure) = q.java_throws(m)
+    let own = Ref { file: m.file, sym: q.w.x.sym(m).parent }
+    let up = q.java_as(target, own) ?? Ty {}
+    let raw_own = up.args.len() == 0 && q.java_arity(own) > 0
     let out: Vec<Ty> = []
     for t in ts {
-        if up.args.len() == 0 { out.push(t.clone()); continue }
+        if raw_own {
+            let e = q.java_erased(t)
+            if !e.known() { sure = false } else { out.push(e) }
+            continue
+        }
+        if up.args.len() == 0 {
+            if !t.known() { sure = false } else { out.push(t.clone()) }
+            continue
+        }
         let s = java_subst(t, own, up.args)
-        if t.k == TY_VAR && t.r == own && (s.w == W_SUPER || s.w == W_MIXED || s.w == W_EXTENDS && q.is_java(s, JV_OBJECT)) {
+        let u = if t.k == TY_VAR && t.r == own && (s.w == W_SUPER || s.w == W_MIXED || s.w == W_EXTENDS && q.is_java(s, JV_OBJECT)) {
             let b = q.java_bounds(t)
-            out.push(if b.len() == 0 { q.java_lang("Object") } else {
+            if b.len() == 0 { q.java_lang("Object") } else {
                 let b0 = java_subst(b[0], own, up.args)
                 if !b0.known() || b0.w != 0 && b0.w != W_LOWER { q.java_erased(b[0]) } else { java_plain(b0) }
-            })
+            }
         } else {
-            out.push(java_plain(s))
+            java_plain(s)
         }
+        if !u.known() { sure = false } else { out.push(u) }
     }
     (out, sure)
+}
+
+/// What the function of `f` may throw, intersected across all override-equivalent abstract methods
+/// of `f.target` with the type arguments that it has there, and whether that is all (JLS 9.9).
+pub fn Q.jattr_throws(mut q: Q, f: JSam) -> (Vec<Ty>, bool) needs { Stop } {
+    if f.m.file == NONE || f.m.sym == NONE { return ([], false) }
+    let target = f.target.clone()
+    if target.is_b("&") {
+        let picked = Ty {}
+        let found = false
+        for p in target.args {
+            if p.k != TY_INST { return ([], false) }
+            if q.java_sam(p) is .Some(_) {
+                if found { return ([], false) }
+                picked = p.clone()
+                found = true
+            }
+        }
+        if !found { return ([], false) }
+        target = picked
+    }
+    let (peers, peers_ok) = q.java_sam_peers(target, f.m)
+    if !peers_ok || peers.len() == 0 { return ([], false) }
+    let (allowed, sure) = q.ja_method_throws(target, peers[0])
+    if !sure { return ([], false) }
+    for i in 1..peers.len() {
+        let (mts, msure) = q.ja_method_throws(target, peers[i])
+        if !msure { return ([], false) }
+        let (both, bok) = q.ex_intersect_throws(allowed, mts)
+        if !bok { return ([], false) }
+        allowed = both
+    }
+    (allowed, true)
 }
 
 /// What the method or constructor call `id` runs; also what an enum constant, `J_ECONST`, does. Unless `k` is `JM_NONE` the
@@ -2124,6 +2195,81 @@ fn Q.ja_other(mut q: Q, file: u32) -> Option<JAttr> needs { Stop } {
     if t is .Some(s) { .Some(JAttr.open(file, s)) } else { .None }
 }
 
+/// Infers the type arguments of an anonymous diamond class `r` (`new C<>(..) { ... }`)
+/// from its enclosing `J_NEW` node in `r.file`, returning `Ty {}` when unresolvable.
+pub fn Q.ja_anon_diamond_ty(mut q: Q, r: Ref, base_r: Ref, arity: u64) -> Ty needs { Stop } {
+    if arity == 0 || r.file == NONE || r.sym == NONE || q.w.x.files[r.file.to_u64()].external { return Ty {} }
+    if q.jt.anon_busy.len() >= 4 || q.jt.anon_busy.contains(r) || q.over(14) { return Ty {} }
+    q.jt.anon_busy.push(r)
+    let a = if q.ja_other(r.file) is .Some(b) { b } else {
+        let _ = try q.jt.anon_busy.pop()
+        return Ty {}
+    }
+    let was_argc = q.argc
+    let was_af = q.at_file
+    let was_as = q.at_sym
+    let was_doubt = q.doubt
+    let was_shared = q.shared
+    let was_fuel = q.fuel
+    let was_depth = q.depth
+    let was_nesting = q.nesting
+    let was_jref_file = q.jt.jref_file
+    let saved_lam: Vec<(u32, Ty)> = []
+    std.mem.swap(mut q.lam_given, mut saved_lam)
+    q.nesting += 1
+    q.fuel = 4000
+    q.depth = 0
+    q.argc = NONE
+    q.doubt = false
+    q.shared = 0
+    let t = q.ja_anon_diamond_in(mut a, r, base_r, arity)
+    // Restore rather than decrement: `ja_anon_diamond_cx` calls `ja_enter` -> `jc_fresh`, which resets `q.nesting = 0`.
+    q.nesting = was_nesting
+    std.mem.swap(mut q.lam_given, mut saved_lam)
+    q.jt.next_file(was_jref_file)
+    q.argc = was_argc
+    q.at_file = was_af
+    q.at_sym = was_as
+    q.doubt = was_doubt
+    q.shared = was_shared
+    q.fuel = was_fuel
+    q.depth = was_depth
+    q.jt.others.insert(r.file, a)
+    let _ = try q.jt.anon_busy.pop()
+    t
+}
+
+priv fn Q.ja_anon_diamond_in(mut q: Q, mut a: JAttr, r: Ref, base_r: Ref, arity: u64) -> Ty needs { Stop } {
+    q.ja_name(mut a)
+    let body_id = a.decls.lookup(r.sym) ?? return Ty {}
+    let new_id = a.around(body_id)
+    if new_id == NONE { return Ty {} }
+    let nn = a.c.tree.node(new_id)
+    if nn.k != J_NEW || nn.f & JF_BODY == 0 { return Ty {} }
+    let d = std.mem.replace<Doc>(mut a.d, Doc.none())
+    let t = q.ja_anon_diamond_cx(d.cx(), mut a, new_id, base_r, arity)
+    a.d = d
+    t
+}
+
+priv fn Q.ja_anon_diamond_cx(mut q: Q, cx: Cx, mut a: JAttr, new_id: u32, base_r: Ref, arity: u64) -> Ty needs { Stop } {
+    q.ja_enter(cx)
+    let dt = q.ja_diamond_ty(cx, mut a, new_id)
+    if ja_valid_diamond(dt, base_r, arity) { return dt }
+    q.ja_enter(cx)
+    let jt = q.jattr_ty(cx, mut a, new_id)
+    if ja_valid_diamond(jt, base_r, arity) { return jt }
+    Ty {}
+}
+
+priv fn ja_valid_diamond(t: Ty, base_r: Ref, arity: u64) -> bool {
+    if t.k != TY_INST || t.r != base_r || t.args.len() != arity { return false }
+    for ai in 0..arity {
+        if !t.args[ai].known() || t.args[ai].w != 0 || has_unknown(t.args[ai]) || java_has_lower(t.args[ai]) { return false }
+    }
+    true
+}
+
 priv fn Q.ja_field_in(mut q: Q, mut a: JAttr, r: Ref) -> JConst needs { Stop } {
     let d = std.mem.replace<Doc>(mut a.d, Doc.none())
     let v = q.ja_field(d.cx(), mut a, r)
@@ -2405,8 +2551,9 @@ pub fn Q.jattr_implicit_name(q: Q, file: u32) -> str {
 
 /// The binary name of a class: `a/b/Outer$$Inner`; empty when it is not known.
 pub fn Q.jattr_binary(mut q: Q, r: Ref) -> str needs { Stop } {
-    if r.file == NONE { return "" }
+    if r.file == NONE || r.file.to_u64() >= q.w.x.files.len() { return "" }
     if r.sym == NONE { return q.jattr_implicit_name(r.file) }
+    if r.sym.to_u64() >= q.w.x.files[r.file.to_u64()].file.syms.len() { return "" }
     if q.jt.bins.lookup(r) is .Some(s) { return s }
     let is_implicit = ja_is_implicit(q.w.x.files[r.file.to_u64()])
     let stem = if is_implicit { ja_implicit_stem(q.w.x.files[r.file.to_u64()]) } else { "" }
@@ -2426,9 +2573,11 @@ pub fn Q.jattr_binary(mut q: Q, r: Ref) -> str needs { Stop } {
 /// The type that type `s` is in, and what its binary name adds to that one's; NONE and the whole name for a top-level one.
 /// And whether it is one or a member, and not local or anonymous.
 priv fn ja_tail(f: File, s: u32, is_implicit: bool, stem: str) -> (u32, str, bool) {
+    if s == NONE || s.to_u64() >= f.syms.len() { return (NONE, "", true) }
     let y = f.syms[s.to_u64()]
     let p = y.parent
-    while p != NONE && !is_type_kind(f.syms[p.to_u64()].kind) { p = f.syms[p.to_u64()].parent }
+    while p != NONE && p.to_u64() < f.syms.len() && !is_type_kind(f.syms[p.to_u64()].kind) { p = f.syms[p.to_u64()].parent }
+    if p != NONE && p.to_u64() >= f.syms.len() { return (NONE, "", true) }
     let name = f.str_of(y.name)
     if p == NONE {
         if is_implicit {
