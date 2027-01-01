@@ -1,0 +1,263 @@
+/// Pure cached unit tests for JEP 511 module-import graph resolution (`engine/idx/mod_graph.blood`).
+namespace langserve
+
+priv fn mg_mod(
+    name: str,
+    reads: Vec<str>,
+    passes: Vec<str>,
+    exports: Vec<str>,
+    exports_to: Vec<(str, Vec<str>)>,
+) -> ModuleFile {
+    ModuleFile { name, reads, passes, exports, exports_to }
+}
+
+priv fn mg_put(mut ms: Map<str, ModuleFile>, m: ModuleFile) {
+    let key = m.name.clone()
+    ms.insert(key, m.clone())
+}
+
+priv fn mg_assert_pkgs(got: Vec<ModPkg>, want: Vec<str>) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i].pkg == want[i]
+        assert got[i].pkg_h == hash_str(want[i])
+    }
+}
+
+priv fn mg_assert_strs(got: Vec<str>, want: Vec<str>) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+test "mod_graph/direct_exports_and_normalization" {
+    let ms: Map<str, ModuleFile> = Map.new()
+    mg_put(mut ms, mg_mod(
+        "java.base",
+        [],
+        [],
+        ["java/util", "java/lang", "java/util", "", "java/io"],
+        [],
+    ))
+    let res = resolve_mod_import(ms, "java.base", "")
+    assert res.found
+    mg_assert_pkgs(res.pkgs, ["java.io", "java.lang", "java.util"])
+    mg_assert_strs(res.visited, ["java.base"])
+    mg_assert_strs(res.missing, [])
+}
+
+test "mod_graph/qualified_exports_allowed_denied_and_self" {
+    let ms: Map<str, ModuleFile> = Map.new()
+    mg_put(mut ms, mg_mod(
+        "m.core",
+        [],
+        [],
+        ["m/api"],
+        [
+            ("m/friend", ["m.app", "m.core"]),
+            ("m/other", ["m.other"]),
+            ("m/api", ["m.app"]),
+            ("m/unnamed", ["ALL-UNNAMED"]),
+        ],
+    ))
+
+    // Named allowed module sees unqualified + qualified-to-m.app (deduped m.api).
+    let r_app = resolve_mod_import(ms, "m.core", "m.app")
+    assert r_app.found
+    mg_assert_pkgs(r_app.pkgs, ["m.api", "m.friend"])
+
+    // Named denied module sees only unqualified exports.
+    let r_stranger = resolve_mod_import(ms, "m.core", "m.stranger")
+    assert r_stranger.found
+    mg_assert_pkgs(r_stranger.pkgs, ["m.api"])
+
+    // Self-import sees unqualified + exports qualified to itself, never other-only.
+    let r_self = resolve_mod_import(ms, "m.core", "m.core")
+    assert r_self.found
+    mg_assert_pkgs(r_self.pkgs, ["m.api", "m.friend"])
+
+    // Unnamed module never satisfies qualified `exports ... to ...` (not even `"ALL-UNNAMED"`).
+    let r_unnamed = resolve_mod_import(ms, "m.core", "")
+    assert r_unnamed.found
+    mg_assert_pkgs(r_unnamed.pkgs, ["m.api"])
+}
+
+test "mod_graph/requires_transitive_chain_and_qualified_target" {
+    let ms: Map<str, ModuleFile> = Map.new()
+    mg_put(mut ms, mg_mod("java.base", [], [], ["java/lang", "java/util"], []))
+    mg_put(mut ms, mg_mod(
+        "m.leaf",
+        ["java.base"],
+        [],
+        ["leaf/pub"],
+        [("leaf/qual", ["m.consumer"]), ("leaf/midonly", ["m.mid"])],
+    ))
+    mg_put(mut ms, mg_mod(
+        "m.mid",
+        ["java.base", "m.leaf"],
+        ["m.leaf"],
+        ["mid/pub"],
+        [],
+    ))
+    mg_put(mut ms, mg_mod(
+        "m.top",
+        ["java.base", "m.mid"],
+        ["m.mid"],
+        ["top/pub"],
+        [],
+    ))
+
+    // Qualified export on transitive leaf checks against the importing module (`m.consumer`), not `m.mid`.
+    let r_consumer = resolve_mod_import(ms, "m.top", "m.consumer")
+    assert r_consumer.found
+    mg_assert_pkgs(r_consumer.pkgs, ["leaf.pub", "leaf.qual", "mid.pub", "top.pub"])
+    mg_assert_strs(r_consumer.visited, ["m.leaf", "m.mid", "m.top"])
+    mg_assert_strs(r_consumer.missing, [])
+
+    let r_other = resolve_mod_import(ms, "m.top", "m.other")
+    assert r_other.found
+    mg_assert_pkgs(r_other.pkgs, ["leaf.pub", "mid.pub", "top.pub"])
+}
+
+test "mod_graph/non_transitive_requires_not_reexported" {
+    let ms: Map<str, ModuleFile> = Map.new()
+    mg_put(mut ms, mg_mod("java.base", [], [], ["java/lang", "java/util"], []))
+    mg_put(mut ms, mg_mod("java.xml", ["java.base"], [], ["org/w3c/dom"], []))
+    mg_put(mut ms, mg_mod("java.logging", ["java.base"], [], ["java/util/logging"], []))
+    mg_put(mut ms, mg_mod(
+        "java.sql",
+        ["java.base", "java.logging", "java.xml"],
+        ["java.xml"],
+        ["java/sql", "javax/sql"],
+        [],
+    ))
+
+    let res = resolve_mod_import(ms, "java.sql", "")
+    assert res.found
+    // `java.base` and `java.logging` are non-transitive requires and must NOT appear.
+    mg_assert_pkgs(res.pkgs, ["java.sql", "javax.sql", "org.w3c.dom"])
+    mg_assert_strs(res.visited, ["java.sql", "java.xml"])
+    mg_assert_strs(res.missing, [])
+}
+
+test "mod_graph/diamond_and_cycles_terminate_deduped" {
+    let ms: Map<str, ModuleFile> = Map.new()
+    // Diamond: a -> b, a -> c, b -> d, c -> d, plus overlapping export p.shared and missing x.gone via both paths.
+    mg_put(mut ms, mg_mod("a", ["b", "c"], ["b", "c", "a"], ["p/a", "p/shared"], []))
+    mg_put(mut ms, mg_mod("b", ["d", "x.gone"], ["d", "x.gone", "c"], ["p/b", "p/shared"], []))
+    mg_put(mut ms, mg_mod("c", ["d", "x.gone"], ["d", "x.gone", "a"], ["p/c"], []))
+    mg_put(mut ms, mg_mod("d", ["b"], ["b"], ["p/d", "p/shared"], []))
+
+    let res = resolve_mod_import(ms, "a", "m.caller")
+    assert res.found
+    mg_assert_pkgs(res.pkgs, ["p.a", "p.b", "p.c", "p.d", "p.shared"])
+    mg_assert_strs(res.visited, ["a", "b", "c", "d"])
+    mg_assert_strs(res.missing, ["x.gone"])
+}
+
+test "mod_graph/unnamed_module_and_automatic_module" {
+    let ms: Map<str, ModuleFile> = Map.new()
+    mg_put(mut ms, mg_mod("auto.lib", [], [], ["com/auto/b", "com/auto/a"], []))
+    mg_put(mut ms, mg_mod(
+        "named.lib",
+        ["auto.lib"],
+        ["auto.lib"],
+        ["com/named/api"],
+        [("com/named/internal", ["named.friend"])],
+    ))
+
+    let res = resolve_mod_import(ms, "named.lib", "")
+    assert res.found
+    mg_assert_pkgs(res.pkgs, ["com.auto.a", "com.auto.b", "com.named.api"])
+    mg_assert_strs(res.visited, ["auto.lib", "named.lib"])
+    mg_assert_strs(res.missing, [])
+}
+
+test "mod_graph/missing_root_empty_and_partial_transitive" {
+    let ms: Map<str, ModuleFile> = Map.new()
+    mg_put(mut ms, mg_mod("m.a", ["m.ghost2", "m.ghost1"], ["m.ghost2", "m.ghost1"], ["a/pkg"], []))
+
+    // Missing root module.
+    let r_miss = resolve_mod_import(ms, "no.such.module", "")
+    assert !r_miss.found
+    mg_assert_pkgs(r_miss.pkgs, [])
+    mg_assert_strs(r_miss.visited, [])
+    mg_assert_strs(r_miss.missing, ["no.such.module"])
+
+    // Empty root module name.
+    let r_empty = resolve_mod_import(ms, "", "")
+    assert !r_empty.found
+    mg_assert_pkgs(r_empty.pkgs, [])
+    mg_assert_strs(r_empty.visited, [])
+    mg_assert_strs(r_empty.missing, [])
+
+    // Present root with missing `requires transitive` targets: root still `found`, exports preserved, missing sorted.
+    let r_part = resolve_mod_import(ms, "m.a", "")
+    assert r_part.found
+    mg_assert_pkgs(r_part.pkgs, ["a.pkg"])
+    mg_assert_strs(r_part.visited, ["m.a"])
+    mg_assert_strs(r_part.missing, ["m.ghost1", "m.ghost2"])
+
+    // `resolve_mod_imports` reports `found == false` if any root is missing and deduplicates shared missing targets.
+    let targets: Vec<str> = ["m.a", "m.ghost1", "m.ghost3"]
+    let r_multi = resolve_mod_imports(ms, targets.view_of(), "")
+    assert !r_multi.found
+    mg_assert_pkgs(r_multi.pkgs, ["a.pkg"])
+    mg_assert_strs(r_multi.visited, ["m.a"])
+    mg_assert_strs(r_multi.missing, ["m.ghost1", "m.ghost2", "m.ghost3"])
+
+    // Empty target list is vacuously found.
+    let no_targets: Vec<str> = []
+    let r_none = resolve_mod_imports(ms, no_targets.view_of(), "")
+    assert r_none.found
+    mg_assert_pkgs(r_none.pkgs, [])
+    mg_assert_strs(r_none.visited, [])
+    mg_assert_strs(r_none.missing, [])
+}
+
+test "mod_graph/deterministic_order_independent_of_insertion" {
+    let m1: Map<str, ModuleFile> = Map.new()
+    mg_put(mut m1, mg_mod("z.mod", [], ["m.b", "m.a"], ["z/p2", "z/p1"], []))
+    mg_put(mut m1, mg_mod("m.b", [], ["miss.y", "miss.x"], ["b/p2", "b/p1"], [("q/b", ["caller"])]))
+    mg_put(mut m1, mg_mod("m.a", [], ["miss.z"], ["a/p2", "a/p1"], [("q/a", ["caller"])]))
+
+    let m2: Map<str, ModuleFile> = Map.new()
+    mg_put(mut m2, mg_mod("m.a", [], ["miss.z"], ["a/p1", "a/p2"], [("q/a", ["caller"])]))
+    mg_put(mut m2, mg_mod("m.b", [], ["miss.x", "miss.y"], ["b/p1", "b/p2"], [("q/b", ["caller"])]))
+    mg_put(mut m2, mg_mod("z.mod", [], ["m.a", "m.b"], ["z/p1", "z/p2"], []))
+
+    let r1 = resolve_mod_import(m1, "z.mod", "caller")
+    let r2 = resolve_mod_import(m2, "z.mod", "caller")
+    assert r1.found && r2.found
+    mg_assert_pkgs(r1.pkgs, ["a.p1", "a.p2", "b.p1", "b.p2", "q.a", "q.b", "z.p1", "z.p2"])
+    mg_assert_pkgs(r2.pkgs, ["a.p1", "a.p2", "b.p1", "b.p2", "q.a", "q.b", "z.p1", "z.p2"])
+    mg_assert_strs(r1.visited, ["m.a", "m.b", "z.mod"])
+    mg_assert_strs(r2.visited, ["m.a", "m.b", "z.mod"])
+    mg_assert_strs(r1.missing, ["miss.x", "miss.y", "miss.z"])
+    mg_assert_strs(r2.missing, ["miss.x", "miss.y", "miss.z"])
+}
+
+test "mod_graph/reads_closure_for_module_not_read" {
+    let ms: Map<str, ModuleFile> = Map.new()
+    mg_put(mut ms, mg_mod("java.base", [], [], ["java/lang"], []))
+    mg_put(mut ms, mg_mod("m.secret", [], [], ["secret/pkg"], []))
+    mg_put(mut ms, mg_mod("m.trans2", ["m.secret"], [], ["t2/pkg"], []))
+    mg_put(mut ms, mg_mod("m.trans1", ["m.trans2"], ["m.trans2"], ["t1/pkg"], []))
+    mg_put(mut ms, mg_mod("m.lib", ["m.secret", "m.trans1"], ["m.trans1"], ["lib/pkg"], []))
+    mg_put(mut ms, mg_mod("m.app", ["m.lib"], [], ["app/pkg"], []))
+
+    // Unnamed module returns empty set (caller uses `World.default_mods`).
+    let unnamed = mod_reads_closure(ms, "")
+    assert !unnamed.contains("java.base")
+    assert !unnamed.contains("m.app")
+
+    // Named module reads itself, implicit java.base, direct requires, and transitive `passes`.
+    let reads = mod_reads_closure(ms, "m.app")
+    assert reads.contains("m.app")
+    assert reads.contains("java.base")
+    assert reads.contains("m.lib")
+    assert reads.contains("m.trans1")
+    assert reads.contains("m.trans2")
+    assert !reads.contains("m.secret")
+}
