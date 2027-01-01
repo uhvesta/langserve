@@ -44,36 +44,167 @@ pub fn JavaSession.open(units: Vec<JavaUnit>, classpath: Vec<str>, java_home: st
     .Ok(JavaSession.open_with(j, units, classpath))
 }
 
-/// The same with a JDK that is open. Everything that the check needs is loaded then, so what follows is pure.
-pub fn JavaSession.open_with(j: Jdk, units: Vec<JavaUnit>, classpath: Vec<str>) -> JavaSession needs { std.sys.Fs } {
+/// The same with a JDK that is open. Everything that the check needs is loaded then, so what follows is pure. Without `lombok`
+/// its annotations make no members, as when no annotation processors run.
+pub fn JavaSession.open_with(j: Jdk, units: Vec<JavaUnit>, classpath: Vec<str>, lombok: bool = true) -> JavaSession needs { std.sys.Fs } {
+    let s = JavaSession.indexed(j, units, classpath, lombok)
+    s.check(j)
+    s
+}
+
+/// `units` parsed and indexed and no more: `check` does the rest. Between the two a caller can ask what they mention and
+/// `replace` some, as a compiler that writes the members of annotations itself.
+pub fn JavaSession.indexed(j: Jdk, units: Vec<JavaUnit>, classpath: Vec<str>, lombok: bool = true) -> JavaSession needs { std.sys.Fs } {
     let ws = langserve.Workspace.for_java(j.layer, classpath, true)
+    ws.w.proj.java_ver = j.layer.release
+    ws.w.no_lombok = !lombok
     let stored: Vec<JavaUnit> = Vec.with_capacity(units.len())
+    for u in units {
+        let _ = ws.put(u.path, u.source)
+        stored.push(JavaUnit { path: u.path.clone(), source: u.source.clone() })
+    }
+    let named = stored.len()
+    JavaSession { ws, units: stored, release: j.layer.release.to_u32(), named }
+}
+
+/// Whether `word` is an identifier of unit `i`; in a comment or a string it is none.
+pub fn JavaSession.mentions(s: JavaSession, i: u64, word: str) -> bool {
+    let id = s.ws.w.x.find(s.units[i].path) ?? return false
+    s.ws.w.x.files[id.to_u64()].file.mentions(langserve.hash(std.bytes.of_str(word)))
+}
+
+/// Gives unit `i` another text, before `check`.
+pub fn JavaSession.replace(mut s: JavaSession, i: u64, source: str) {
+    let path = s.units[i].path.clone()
+    let _ = s.ws.put(path, source)
+    s.units[i].source = source.clone()
+}
+
+/// Loads what the units need and checks them.
+pub fn JavaSession.check(mut s: JavaSession, j: Jdk) needs { std.sys.Fs } {
     let ids: Vec<u32> = []
+    let left: Vec<u64> = []
+    for i in 0..s.units.len() {
+        if s.ws.w.x.find(s.units[i].path) is .Some(id) { ids.push(id) }
+        left.push(i)
+    }
+    s.tree.claim(mut s.ws.w, ids)
+    if s.ws.w.java_view is .Some(_) { s.tree.check_imports(s.ws.w, ids) }
+    let wants = s.ws.w.java_named(ids)
+    let _ = s.ws.load_java(j.layer, mut s.tree, wants, mut s.read)
+    s.settle(j, left)
+    s.ws.w.closed = true
+}
+
+/// The same for a compiler: a source that is needed and found in one of `places` is compiled with the others, as javac does.
+/// `units` then has it behind the first `named`, which are those given. `odd()` says when javac may have taken another file.
+pub fn JavaSession.open_at(j: Jdk, units: Vec<JavaUnit>, places: langserve.JavaPlaces, lombok: bool = true) -> JavaSession needs { std.sys.Fs } {
+    let (ws, tree) = langserve.Workspace.for_java_tree(j.layer, places)
+    ws.w.no_lombok = !lombok
+    JavaSession.start(j, units, move ws, move tree)
+}
+
+priv fn JavaSession.start(j: Jdk, units: Vec<JavaUnit>, move ws: langserve.Workspace, move tree: langserve.JavaTree) -> JavaSession needs { std.sys.Fs } {
+    ws.w.proj.java_ver = j.layer.release
+    let ids: Vec<u32> = []
+    let kept: Vec<JavaUnit> = Vec.with_capacity(units.len())
+    let left: Vec<u64> = []
+    let from = ws.w.x.files.len()
     for u in units {
         let _ = ws.put(u.path, u.source)
         if ws.w.x.find(u.path) is .Some(id) { ids.push(id) }
-        stored.push(JavaUnit { path: u.path.clone(), source: u.source.clone() })
+        left.push(kept.len())
+        kept.push(JavaUnit { path: u.path.clone(), source: u.source.clone() })
     }
-    ws.w.own_java(ids)
+    tree.claim(mut ws.w, ids)
+    tree.heed(mut ws, j.layer, from)
+    if ws.w.java_view is .Some(_) { tree.check_imports(ws.w, ids) }
     let read: Vec<(u64, u32)> = []
-    let _ = ws.load_classes(j.layer, ws.w.java_named(ids), mut read)
-    let left: Vec<u64> = []
-    let per: Vec<Vec<JavaDiag>> = []
-    for i in 0..units.len() { left.push(i); per.push([]) }
+    let _ = ws.load_java(j.layer, mut tree, ws.w.java_named(ids), mut read)
+    let named = kept.len()
+    let s = JavaSession { ws, units: kept, release: j.layer.release.to_u32(), found: .Some([]), read, rounds: 0, named, tree }
+    s.settle(j, left)
+    s
+}
+
+/// Loads what `wants` asks for, and checks the sources that this brings in. Whether anything was loaded.
+pub fn JavaSession.load_more(mut s: JavaSession, j: Jdk, wants: Vec<langserve.Want>) -> bool needs { std.sys.Fs } {
+    let n = s.ws.load_java(j.layer, mut s.tree, wants, mut s.read)
+    s.settle(j, [])
+    n > 0
+}
+
+/// Why it is not certain that javac would take the same sources, or "".
+pub fn JavaSession.odd(s: JavaSession) -> str { s.tree.odd.clone() }
+
+/// Whether the class with this binary name exists but is in a package that the sources may not name.
+pub fn JavaSession.hides(s: JavaSession, name: str) -> bool { s.ws.w.java_hidden(langserve.binary_key(name)) }
+
+/// Looks over the packages of the sources and, when `m` is given, the module declaration in `path`: why it is an error or not
+/// certain, or "". The classes that it needs are loaded.
+pub fn JavaSession.check_module(mut s: JavaSession, j: Jdk, m: Option<langserve.ModuleDecl>, path: str) -> str needs { std.sys.Fs } {
+    let pkgs: Set<u32> = Set.new()
+    let none = langserve.hash_str("")
+    for i in 0..s.units.len() {
+        let e = s.ws.w.x.files[(s.ws.w.x.find(s.units[i].path) ?? continue).to_u64()]
+        let any = false
+        for y in e.file.syms { if y.parent == langserve.NONE && (y.kind == langserve.K_CLASS || y.kind == langserve.K_INTERFACE || y.kind == langserve.K_ENUM) { any = true } }
+        if any { pkgs.insert(e.pkg_h) }
+        if !any { continue }
+        if e.pkg_h == none && (m is .Some(_) || (if s.ws.w.java_view is .Some(v) { v.own.len() > 0 } else { false })) { return "a class without a package in a module" }
+        if s.ws.w.java_view is .Some(v) { if v.open.contains(e.pkg_h) { return "a package that another module has" } }
+    }
+    let d = m ?? return ""
+    let id = s.ws.w.x.find(path) ?? return "$path is not indexed"
     let round: u32 = 0
-    while left.len() > 0 {
+    let closed = s.ws.w.closed
+    loop {
+        let (why, wants) = module_round(s.ws.w, id, d, pkgs)
+        if wants.is_empty() || round == 16 { s.ws.w.closed = closed; return why }
         round += 1
-        if round > 64 { ws.w.closed = true }
-        let (again, wants) = check_round(ws.w, units, left, mut per)
-        if again.len() == 0 { break }
+        if !s.load_more(j, wants) { round = 16; s.ws.w.closed = true }
+    }
+}
+
+priv fn module_round(w: langserve.World, id: u32, m: langserve.ModuleDecl, pkgs: Set<u32>) -> (str, Vec<langserve.Want>) { provide { langserve.Never } {
+    let q = langserve.Q.new(w)
+    let src: Vec<u8> = if w.x.files[id.to_u64()].text is .Some(t) { t.clone() } else { [] }
+    let doc = langserve.Doc.open(id, .Java, src)
+    let why = q.java_module_bodies(doc.cx(), m, pkgs)
+    let wants: Vec<langserve.Want> = []
+    for x in q.want { wants.push(x.clone()) }
+    (why, wants)
+} }
+
+/// Checks the units `left` and the sources taken in meanwhile until nothing is asked for any more.
+priv fn JavaSession.settle(mut s: JavaSession, j: Jdk, move left: Vec<u64>) needs { std.sys.Fs } {
+    let per: Vec<Vec<JavaDiag>> = []
+    for _ in s.units { per.push([]) }
+    let closed = s.ws.w.closed
+    s.ws.w.closed = false
+    let round: u32 = 0
+    loop {
+        for id in std.mem.take(mut s.tree.taken) {
+            let e = s.ws.w.x.files[id.to_u64()]
+            let text = if e.text is .Some(t) { std.text.from_utf8_lossy(t) } else { "" }
+            left.push(s.units.len())
+            s.units.push(JavaUnit { path: e.path.clone(), source: text })
+            per.push([])
+        }
+        if left.len() == 0 { break }
+        round += 1
+        if round > 64 { s.ws.w.closed = true }
+        let (again, wants) = check_round(s.ws.w, s.units, left, mut per)
+        if again.len() == 0 { left = []; continue }
         // What is asked for and cannot be had is not asked for again.
-        let _ = ws.load_classes(j.layer, wants, mut read)
+        let _ = s.ws.load_java(j.layer, mut s.tree, wants, mut s.read)
         left = again
     }
-    ws.w.closed = true
-    let found: Vec<JavaDiag> = []
+    s.ws.w.closed = closed || round > 0
+    s.rounds += round
+    let found: Vec<JavaDiag> = std.mem.replace(mut s.found, .None) ?? []
     for v in move per { for d in move v { found.push(d) } }
-    JavaSession { ws, units: stored, release: j.layer.release.to_u32(), found: .Some(found), read, rounds: round }
+    s.found = .Some(found)
 }
 
 /// Checks the units `left` and puts what it finds in `per`. Those that rest on a class that is not loaded yet are for the next

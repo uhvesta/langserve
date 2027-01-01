@@ -5,6 +5,7 @@ namespace langserve
 /// (JLS 7.4.3): with a class `org.w3c.dom.Extra` there, `--release 8` finds it and `--release 9` does not. A package that is
 /// not exported hides nothing.
 pub fn World.offer_jdk(mut w: World, l: JdkLayer) {
+    if w.java_view is .Some(_) { w.offer_jdk_view(l); return }
     let path = std.mem.replace<ClassTable>(mut w.jar_classes, l.tops.clone())
     w.jdk_shut = l.shut.clone()
     let p = Offer {}
@@ -24,6 +25,19 @@ fn World.offer(mut w: World, l: JdkLayer, mut o: Offer, k: u64, at: u64) {
     w.jar_classes.insert(k, at)
 }
 
+/// The same where modules say what is seen: the module's own classes come first, then what is open, then the rest, which only
+/// class files can name.
+fn World.offer_jdk_view(mut w: World, l: JdkLayer) {
+    for k in l.tops.keys() {
+        if w.jar_classes.contains(k) && !w.java_hidden(k) && !w.jdk_only(l, (k >> 32).to_u32()) { continue }
+        w.jar_classes.insert(k, l.tops.lookup(k) ?? continue)
+    }
+    // A package that is the JDK's has no other classes.
+    let gone: Vec<u64> = []
+    for k in w.jar_classes.keys() { if w.jdk_only(l, (k >> 32).to_u32()) && !l.tops.contains(k) { gone.push(k) } }
+    for k in gone { let _ = w.jar_classes.remove(k) }
+}
+
 /// A workspace for sources in memory with the JDK `l` and the jars `classpath`. Classes are read when something asks.
 pub fn Workspace.for_java(l: JdkLayer, classpath: Vec<str>, facts: bool) -> Workspace needs { std.sys.Fs } {
     let ws = Workspace.over(World.new())
@@ -35,6 +49,18 @@ pub fn Workspace.for_java(l: JdkLayer, classpath: Vec<str>, facts: bool) -> Work
     ws.w.offer_jdk(l)
     ws.w.jars_known = true
     ws
+}
+
+/// The same with sources too, and directories that are looked into only where a name asks for it.
+pub fn Workspace.for_java_tree(l: JdkLayer, p: JavaPlaces) -> (Workspace, JavaTree) needs { std.sys.Fs } {
+    let ws = Workspace.over(World.new())
+    ws.w.proj.java_home = l.home.clone()
+    ws.w.proj.sure = 1u16 << Lang.Java.id()
+    ws.w.proj.classpath = p.classpath.clone()
+    ws.w.keep_facts = true
+    let t = ws.java_tree(l, p)
+    ws.w.jars_known = true
+    (ws, t)
 }
 
 /// The key of the top-level class that has the binary name `name`, or is around the one that has.
@@ -100,30 +126,106 @@ pub fn World.own_java(mut w: World, files: Vec<u32>) {
     for k in ks { let _ = w.jar_classes.remove(k) }
 }
 
-/// The classes that the sources `files` name in imports, and in `java.lang`: what a check asks for first.
+priv const JAVA_IO: u32 = hash(b"java.io")
+priv const JAVA_CORE_LANG: [u32; 9] = [
+    hash(b"Object"),
+    hash(b"String"),
+    hash(b"Class"),
+    hash(b"Void"),
+    hash(b"Enum"),
+    hash(b"Record"),
+    hash(b"Throwable"),
+    hash(b"RuntimeException"),
+    hash(b"Cloneable"),
+]
+priv const JAVA_CORE_SERIAL: u32 = hash(b"Serializable")
+
+/// Emits `class_key` candidates for every dotted prefix split `(pkg, name)` of `p`,
+/// so nested type imports (`pkg.Outer.Inner`, `pkg.Outer.*`) and static imports
+/// (`pkg.Foo.*`, `pkg.Outer.Inner.MEMBER`) resolve to their enclosing top-level class.
+priv fn push_import_prefixes(p: [u8], mut ks: Vec<u64>) {
+    let end = p.len
+    while end > 0 {
+        let dot = end
+        while dot > 0 && p[dot - 1] != '.' { dot -= 1 }
+        if dot < end {
+            let pkg = if dot > 0 { hash(p[0..dot - 1]) } else { hash(b"") }
+            ks.push(class_key(pkg, hash(p[dot..end])))
+        }
+        end = if dot > 0 { dot - 1 } else { 0 }
+    }
+}
+
+/// Adds `k` to `out` when it is present and visible in `w.jar_classes`, not a source entry, and not yet emitted.
+priv fn push_visible_class(w: World, k: u64, mut seen: Set<u64>, mut out: Vec<Want>) {
+    if !w.jar_classes.contains(k) || (w.jar_classes.lookup(k) ?? 0) >> 32 == SOURCE_JAR || w.java_hidden(k) || !seen.insert(k) { return }
+    out.push(.Class(k))
+}
+
+/// The classes that the sources `files` name in imports, in their own package, in `java.lang`,
+/// and the unconditionally queried core classes: what a check asks for first.
 pub fn World.java_named(w: World, files: Vec<u32>) -> Vec<Want> {
+    if files.len() == 0 { return [] }
     let out: Vec<Want> = []
     let seen: Set<u64> = Set.new()
+    for h in JAVA_CORE_LANG { push_visible_class(w, class_key(JAVA_LANG, h), mut seen, mut out) }
+    push_visible_class(w, class_key(JAVA_IO, JAVA_CORE_SERIAL), mut seen, mut out)
     for id in files {
-        let f = w.x.files[id.to_u64()].file
+        let e = w.x.files[id.to_u64()]
+        let f = e.file
         let ks: Vec<u64> = []
         for m in f.imports {
+            if m.level != 0 { continue }
+            let p = f.bytes(m.path)
             if m.flags & I_STAR != 0 {
-                if m.flags & I_STATIC == 0 { let p = hash(f.bytes(m.path)); for h in f.uses { ks.push(class_key(p, h)) } }
-            } else if m.flags & I_STATIC != 0 {
-                let p = f.bytes(m.path)
-                let dot = p.len
-                while dot > 0 && p[dot - 1] != '.' { dot -= 1 }
-                if dot > 1 { ks.push(class_key(hash(p[0..dot - 1]), hash(p[dot..]))) }
-            } else { ks.push(class_key(hash(f.bytes(m.path)), hash(f.bytes(m.name)))) }
+                if m.flags & I_STATIC == 0 {
+                    let ph = hash(p)
+                    for h in f.uses { ks.push(class_key(ph, h)) }
+                }
+                push_import_prefixes(p, mut ks)
+            } else {
+                if m.flags & I_STATIC == 0 { ks.push(class_key(hash(p), hash(f.bytes(m.name)))) }
+                push_import_prefixes(p, mut ks)
+            }
         }
-        for h in f.uses { ks.push(class_key(JAVA_LANG, h)) }
-        for k in ks {
-            if !w.jar_classes.contains(k) || w.jdk_shut.contains((k >> 32).to_u32()) || !seen.insert(k) { continue }
-            out.push(.Class(k))
+        let my_pkg = e.pkg_h
+        for h in f.uses {
+            if my_pkg != JAVA_LANG { ks.push(class_key(my_pkg, h)) }
+            ks.push(class_key(JAVA_LANG, h))
         }
+        for k in ks { push_visible_class(w, k, mut seen, mut out) }
     }
     out
+}
+
+/// Resolves a packed `class_key` to its binary name for tracing without hot-path overhead.
+pub fn Workspace.java_class_name(ws: Workspace, l: JdkLayer, s: JarShelf, k: u64) -> str {
+    let a = ws.w.jar_classes.lookup(k) ?? return "<missing>"
+    let jar_i = a >> 32
+    let idx = a & 0xffffffff
+    if jar_i == JDK_JAR {
+        if idx >= l.ents.len() { return "<missing>" }
+        return std.text.from_utf8_lossy(l.name(idx))
+    }
+    if jar_i < ws.on_shelf.len() {
+        let j = s.jars.get_view_str(ws.on_shelf[jar_i]) ?? return "<missing>"
+        if j.jar is .Some(x) { return jar_class_at(x, idx) }
+        return "<missing>"
+    }
+    if jar_i < ws.jars.len() { return jar_class_at(ws.jars[jar_i], idx) }
+    "<missing>"
+}
+
+priv fn jar_class_at(x: Jar, idx: u64) -> str {
+    if x.cd.is_empty() {
+        let keys = x.dir.keys_view()
+        return if idx < keys.len() { keys[idx].clone() } else { "<missing>" }
+    }
+    if idx + 46 <= x.cd.len() && le32(x.cd, idx) == 0x02014b50 {
+        let n = le16(x.cd, idx + 28)
+        if idx + 46 + n <= x.cd.len() && n >= x.skip() + 6 { return x.name(idx.to_u32()) }
+    }
+    "<missing>"
 }
 
 /// What the class file says of `r`, a class of the JDK or of a jar or a member of one. None for what is in a source.
