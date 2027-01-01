@@ -2829,16 +2829,34 @@ priv fn Q.jp_dominates(mut q: Q, prev: JPt, cur: JPt, depth: u32) -> bool needs 
     true
 }
 
+/// Whether primitive types in switch patterns and selectors (JEP 455/488/507 preview) are enabled.
+/// Strictly gated on explicit `java_ver >= 23`; unknown (`0`) and Java <= 22 follow JLS 21.
+priv fn Q.java_prim_pat(q: Q) -> bool {
+    q.w.proj.java_ver >= 23
+}
+
+/// Whether type pattern `pat` unconditionally dominates selector or later pattern type `target`
+/// without cross-covering between primitive and reference types (matching `jp_dominates`).
+priv fn Q.jc_pat_covers(mut q: Q, pat: Ty, target: Ty) -> bool needs { Stop } {
+    if !pat.known() || !target.known() { return false }
+    let ep = q.java_erased(pat)
+    let tp = java_plain(target)
+    if java_rank_of(ep) < 99 || java_rank_of(tp) < 99 {
+        return java_rank_of(ep) < 99 && java_rank_of(tp) < 99 && ep.name == tp.name
+    }
+    q.java_goes(ep, tp) == FITS
+}
+
 /// Whether any preceding unconditional type or record pattern dominates selector type `on`.
 priv fn Q.jc_uncond_dom(mut q: Q, on: Ty, seen_pats: [Ty], seen_rec_uncond: [Ref]) -> bool needs { Stop } {
     if !on.known() || q.doubt || (seen_pats.len() == 0 && seen_rec_uncond.len() == 0) { return false }
-    let bx = java_boxed(mut q, on)
+    let plain = java_plain(on)
     for sp in seen_pats {
-        if q.java_goes(q.java_erased(sp), bx) == FITS { return true }
+        if q.jc_pat_covers(sp, plain) { return true }
     }
-    if bx.k == TY_INST {
+    if plain.k == TY_INST {
         for rr in seen_rec_uncond {
-            if q.java_is_sub(bx.r, rr) { return true }
+            if q.java_is_sub(plain.r, rr) { return true }
         }
     }
     false
@@ -2853,6 +2871,9 @@ priv fn Q.jc_switch(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, value: b
     let u = q.java_unboxed(on)
     let r = java_rank_of(u)
     // Patterns and null/default switches take any reference type (JLS 21 §14.11); constants on boxed boolean/long/float/double do not.
+    // Primitive boolean/long/float/double selectors require Java 23+ preview (JEP 455/488/507).
+    let prim_pat = q.java_prim_pat()
+    let on_prim = java_rank_of(on) < 99
     let plain = true
     let has_const_label = false
     for i in 1..n.n.to_u64() {
@@ -2863,7 +2884,7 @@ priv fn Q.jc_switch(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, value: b
             else if !(e.k == J_LIT && cx.toks[e.a.to_u64()].h == KW_NULL) { has_const_label = true }
         }
     }
-    if on.known() && plain && (r == 0 || r > 3 && r < 99) && (java_rank_of(on) < 99 || has_const_label) { c.jc_err_bad_switch_type(q, cx, s, on) }
+    if on.known() && (r == 0 || r > 3 && r < 99) && (if on_prim { !prim_pat } else { plain && has_const_label }) { c.jc_err_bad_switch_type(q, cx, s, on) }
     if value { c.yields.push(Ty {}) }
     let seen: Set<i64> = Set.new()
     let words: Set<u32> = Set.new()
@@ -2914,18 +2935,29 @@ priv fn Q.jc_switch(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, value: b
             let en = c.tree.node(e)
             if en.k == J_PAT || en.k == J_RECPAT {
                 let t = q.jc_ty(cx, c, c.tree.kid(en, 0))
-                if on.known() && !(r < 99 && java_rank_of(on) < 99) {
-                    if q.java_casts(t, on) == MISFIT { c.jc_err_cannot_convert(q, cx, e, "type-mismatch", on, t) }
+                if on.known() && t.known() {
+                    let t_prim = java_rank_of(t) < 99
+                    if !prim_pat && (on_prim || t_prim) {
+                        c.jc_err_cannot_convert(q, cx, e, "type-mismatch", on, t)
+                    } else if on_prim && t_prim {
+                        let on_r = java_rank_of(on)
+                        let t_r = java_rank_of(t)
+                        if (on_r == 0) != (t_r == 0) {
+                            c.jc_err_cannot_convert(q, cx, e, "type-mismatch", on, t)
+                        }
+                    } else if q.java_casts(t, on) == MISFIT {
+                        c.jc_err_cannot_convert(q, cx, e, "type-mismatch", on, t)
+                    }
                 }
                 if en.k == J_PAT && t.known() {
                     let dom = false
                     let et = q.java_erased(t)
                     for sp in seen_pats {
-                        if q.java_goes(q.java_erased(sp), et) == FITS { dom = true; break }
+                        if q.jc_pat_covers(sp, et) { dom = true; break }
                     }
                     if dom {
                         c.at(q, cx, e, "dominated-label", "this case label is dominated by a preceding case label")
-                    } else if defaults > 0 && unguarded && on.known() && !q.doubt && q.java_goes(et, java_boxed(mut q, on)) == FITS {
+                    } else if defaults > 0 && unguarded && on.known() && !q.doubt && q.jc_pat_covers(et, java_plain(on)) {
                         c.at(q, cx, e, "dominated-label", "switch has both an unconditional pattern and a default label")
                     } else if unguarded {
                         seen_pats.push(t.clone())
@@ -2940,7 +2972,7 @@ priv fn Q.jc_switch(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, value: b
                     if !dom && t.known() {
                         let et = q.java_erased(t)
                         for sp in seen_pats {
-                            if q.java_goes(q.java_erased(sp), et) == FITS { dom = true; break }
+                            if q.jc_pat_covers(sp, et) { dom = true; break }
                         }
                     }
                     let cur_pt = if !dom && (seen_jpts.len() > 0 || unguarded) { q.jp_of(cx, c, e, 0) } else { JPt { k: PT_WHO } }
@@ -2952,8 +2984,8 @@ priv fn Q.jc_switch(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, value: b
                     if dom {
                         c.at(q, cx, e, "dominated-label", "this case label is dominated by a preceding case label")
                     } else if defaults > 0 && uncond && unguarded && on.known() && !rec_doubt && t.k == TY_INST {
-                        let bx = java_boxed(mut q, on)
-                        if bx.k == TY_INST && q.java_is_sub(bx.r, t.r) {
+                        let plain_on = java_plain(on)
+                        if plain_on.k == TY_INST && q.java_is_sub(plain_on.r, t.r) {
                             c.at(q, cx, e, "dominated-label", "switch has both an unconditional pattern and a default label")
                         } else {
                             seen_rec_uncond.push(t.r)
