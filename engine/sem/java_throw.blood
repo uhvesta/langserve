@@ -87,7 +87,6 @@ priv fn Q.ex_intersect_throws(mut q: Q, allowed: Vec<Ty>, ts: Vec<Ty>) -> (Vec<T
                     if q.ex_under(b, x) == FITS && q.ex_under(x, b) == FITS { seen = true; break }
                 }
                 if !seen { both.push(b.clone()) }
-                break
             }
         }
     }
@@ -515,6 +514,51 @@ priv fn writes(cx: Cx, c: JCheck, id: u32, h: u32) -> bool {
     false
 }
 
+/// Collects the substituted `throws` list of one `close()` declaration `r` viewed on receiver `t`.
+/// Uses `known_args` when `use_known_args` is true (for `h.r`), otherwise resolves `t` as `r`'s owner via `java_as`.
+priv fn Q.ex_close_decl_throws(mut q: Q, t: Ty, r: Ref, known_args: Vec<Ty>, use_known_args: bool) -> (Vec<Ty>, bool) needs { Stop } {
+    let y = q.w.x.sym(r)
+    if !is_callable(y.kind) { return ([], true) }
+    let y_parent = y.parent
+    let (ts, tok) = q.java_throws(r)
+    if !tok { return ([], false) }
+    let own = Ref { file: r.file, sym: y_parent }
+    let args = if use_known_args { known_args } else if q.java_as(t, own) is .Some(as_ty) { as_ty.args } else { [] }
+    let out: Vec<Ty> = []
+    for x in ts {
+        let u = java_plain(java_subst(x, own, args))
+        if !u.known() || (u.k == TY_VAR && !q.java_inside(u.r)) { return ([], false) }
+        out.push(u)
+    }
+    (out, true)
+}
+
+/// Resolves the effective `throws` clause for a `close()` hit `hit` on receiver `t`,
+/// intersecting across conflicting inherited abstract 0-arg `close()` declarations in `hit.others`
+/// (JLS 9.4.1.3 / 14.20.3.1).
+priv fn Q.ex_close_throws(mut q: Q, t: Ty, hit: JHit, shared: bool) -> (Vec<Ty>, bool) needs { Stop } {
+    let (allowed, ok) = q.ex_close_decl_throws(t, hit.r, hit.args.clone(), true)
+    if !ok { return ([], false) }
+    if !q.java_abstract(hit.r) { return (allowed, true) }
+    let has_other = false
+    for m in hit.others {
+        if m == hit.r { continue }
+        let my = q.w.x.sym(m)
+        if my.kind != K_METHOD || my.pmin != 0 || my.pmax != 0 || my.flags & S_STATIC != 0 { continue }
+        if !q.java_abstract(m) { continue }
+        has_other = true
+        let (mts, mok) = q.ex_close_decl_throws(t, m, [], false)
+        if !mok { return ([], false) }
+        let (both, bok) = q.ex_intersect_throws(allowed, mts)
+        if !bok { return ([], false) }
+        allowed = both
+    }
+    // If `q.shared > 0` without conflicting peers in `hit.others` (e.g. a merge path that dropped them),
+    // treat the abstract `close()` throws clause as uncertain rather than picking one arbitrarily.
+    if shared && !has_other { return ([], false) }
+    (allowed, true)
+}
+
 /// Adds what implicitly closing a try-with-resources variable of type `t` throws (JLS 14.20.3.1).
 priv fn Q.ex_close_of(mut q: Q, t: Ty, k: u32, mut inner: Vec<JEx>, depth: u32) needs { Stop } {
     if depth > 12 { inner.push(JEx { t: k, who: true }); return }
@@ -534,28 +578,20 @@ priv fn Q.ex_close_of(mut q: Q, t: Ty, k: u32, mut inner: Vec<JEx>, depth: u32) 
             if b.k != TY_INST { inner.push(JEx { t: k, who: true }); return }
             if !q.java_is_sub(b.r, ac.r) { continue }
             any_ac = true
+            q.shared = 0
             let h = q.java_method(b, JX_CLOSE, 0, JArgs { on: true })
+            let shared = q.shared > 0
             let up = q.java_line(b.r)
             let known = h.def == DEF_SYM && (q.line(up).sure || q.w.x.sym(b.r).kind == K_INTERFACE || !q.java_abstract(h.r))
-            if !known || h.weak || h.vague { inner.push(JEx { t: k, who: true }); sure = false; continue }
-            let y = q.w.x.sym(h.r)
-            if !is_callable(y.kind) { continue }
-            let y_parent = y.parent
-            let (ts, tok) = q.java_throws(h.r)
-            if !tok { inner.push(JEx { t: k, who: true }); sure = false; continue }
-            let own = Ref { file: h.r.file, sym: y_parent }
-            let bts: Vec<Ty> = []
-            let b_ok = true
-            for x in ts {
-                let u = java_plain(java_subst(x, own, h.ty.args))
-                if !u.known() || (u.k == TY_VAR && !q.java_inside(u.r)) { inner.push(JEx { t: k, who: true }); sure = false; b_ok = false; break }
-                bts.push(u)
-            }
-            if !b_ok { continue }
+            let hit = JHit { r: h.r, args: h.ty.args.clone(), ok: known && !h.weak && !h.vague, others: h.more.clone() }
+            if !hit.ok { inner.push(JEx { t: k, who: true }); sure = false; continue }
+            if !is_callable(q.w.x.sym(hit.r).kind) { continue }
+            let (bts, b_ok) = q.ex_close_throws(b, hit, shared)
+            if !b_ok { inner.push(JEx { t: k, who: true }); sure = false; continue }
             if !has_allowed { allowed = bts; has_allowed = true }
             else {
                 let (both, bok) = q.ex_intersect_throws(allowed, bts)
-                if !bok { sure = false }
+                if !bok { inner.push(JEx { t: k, who: true }); sure = false }
                 allowed = both
             }
         }
@@ -566,11 +602,20 @@ priv fn Q.ex_close_of(mut q: Q, t: Ty, k: u32, mut inner: Vec<JEx>, depth: u32) 
         return
     }
     if t.k != TY_INST { inner.push(JEx { t: k, who: true }); return }
+    q.shared = 0
     let h = q.java_method(t, JX_CLOSE, 0, JArgs { on: true })
+    let shared = q.shared > 0
     // A superclass that is not at hand may have the one that runs.
     let up = q.java_line(t.r)
     let known = h.def == DEF_SYM && (q.line(up).sure || q.w.x.sym(t.r).kind == K_INTERFACE || !q.java_abstract(h.r))
-    q.ex_of(JHit { r: h.r, args: h.ty.args.clone(), ok: known && !h.weak && !h.vague }, k, mut inner)
+    let hit = JHit { r: h.r, args: h.ty.args.clone(), ok: known && !h.weak && !h.vague, others: h.more.clone() }
+    if !hit.ok {
+        q.ex_of(hit, k, mut inner)
+        return
+    }
+    let (ts, tok) = q.ex_close_throws(t, hit, shared)
+    if !tok { inner.push(JEx { t: k, who: true }); return }
+    for et in ts { inner.push(JEx { ty: et, t: k }) }
 }
 
 priv fn Q.ex_try(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, mut out: Vec<JEx>) needs { Stop } {
