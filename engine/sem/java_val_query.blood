@@ -1,0 +1,557 @@
+namespace langserve
+
+// ---- Lombok `val` query API (`Q.java_val_types`)
+//
+// Pure, read-only `JCheck` pass that resolves caller-supplied `ValSite` byte spans to strict,
+// import-independent FQN Java source types via `Q.java_resolve_val_type` without mutating
+// normal `JV_VAR` diagnostics or polluting `Q`'s cached local/range tables.
+
+/// One `lombok.val` occurrence discovered by a caller in a compilation unit.
+/// All offsets are 0-based byte offsets into the document source.
+@derive(Copy)
+pub struct ValSite {
+    /// Start byte offset of the `val` (or `lombok.val`) type token span.
+    pub type_at: u32
+    /// End byte offset (exclusive) of the `val` (or `lombok.val`) type token span.
+    pub type_end: u32
+    /// Start byte offset of the declared variable name identifier.
+    pub name_at: u32
+    /// `VAL_LOCAL`, `VAL_FOREACH`, or `VAL_TRY_RES`.
+    pub kind: u8
+    /// `true` if `final` was already written before `val` (avoid emitting `final final`).
+    pub has_final: bool
+}
+
+/// Resolution result for a single `ValSite`.
+pub struct ValTypeResult {
+    pub type_at: u32
+    pub type_end: u32
+    pub name_at: u32
+    /// Fully qualified, valid Java source type (e.g. `"java.util.List<java.lang.String>"`),
+    /// or `Option.None` if this site cannot be safely rewritten.
+    pub ty: Option<str>
+    /// Empty when `ty` is `.Some(_)`; short diagnostic reason when `.None`
+    /// (e.g. `"capture"`, `"anonymous"`, `"intersection"`, `"unresolved"`, `"lambda"`).
+    pub reason: str
+}
+
+/// Internal per-document state active only during `Q.java_val_types`.
+pub struct ValCtx {
+    pub val_map: Map<u32, u64>
+    pub sites: Vec<ValSite>
+    pub out: Vec<ValTypeResult>
+    pub in_scope_tp: Vec<Ref> = []
+    pub doc_file: u32 = NONE
+    pub in_try_res: bool = false
+}
+
+priv fn val_make_err(s: ValSite, why: str) -> ValTypeResult {
+    ValTypeResult { type_at: s.type_at, type_end: s.type_end, name_at: s.name_at, ty: .None, reason: why.clone() }
+}
+
+priv fn val_make_ok(s: ValSite, ty: str) -> ValTypeResult {
+    ValTypeResult { type_at: s.type_at, type_end: s.type_end, name_at: s.name_at, ty: .Some(ty.clone()), reason: "" }
+}
+
+priv fn val_type_skip_anns(cx: Cx, a: u64, b: u64) -> u64 {
+    let i = a
+    while i < b && is_punct(cx.toks[i], AT) {
+        let z = past_ann(cx.toks, i)
+        if z <= i { break }
+        i = z
+    }
+    i
+}
+
+priv fn val_type_has_brackets(cx: Cx, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        if is_punct(cx.toks[i], LB) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn val_tn_match_tok(cx: Cx, tn: JNode) -> u64 {
+    if tn.k != J_TYPE || tn.b <= tn.a { return cx.toks.len }
+    let a = tn.a.to_u64()
+    let b = tn.b.to_u64()
+    if b > cx.toks.len { return cx.toks.len }
+    let ti = val_type_skip_anns(cx, a, b)
+    if ti >= b { return cx.toks.len }
+    ti
+}
+
+fn JCheck.val_find_type_node(c: JCheck, cx: Cx, tn: JNode) -> Option<u64> {
+    if c.val_ctx is .Some(vc) {
+        let ti = val_tn_match_tok(cx, tn)
+        if ti >= cx.toks.len { return .None }
+        return vc.val_map.lookup(cx.toks[ti].at)
+    }
+    .None
+}
+
+fn JCheck.val_hit_node(c: JCheck, cx: Cx, n: JNode) -> Option<u64> {
+    if c.val_ctx is .None || n.n == 0 { return .None }
+    let tn = c.tree.node(c.tree.kid(n, 0))
+    c.val_find_type_node(cx, tn)
+}
+
+fn JCheck.val_set_try_res(mut c: JCheck, v: bool) {
+    if std.mem.replace<Option<ValCtx>>(mut c.val_ctx, .None) is .Some(vc) {
+        vc.in_try_res = v
+        c.val_ctx = .Some(vc)
+    }
+}
+
+priv fn JCheck.val_take_try_res(mut c: JCheck) -> bool {
+    let out = false
+    if std.mem.replace<Option<ValCtx>>(mut c.val_ctx, .None) is .Some(vc) {
+        out = vc.in_try_res
+        vc.in_try_res = false
+        c.val_ctx = .Some(vc)
+    }
+    out
+}
+
+fn JCheck.val_enter_tp(mut c: JCheck, r: Ref, clear_first: bool) -> Option<Vec<Ref>> {
+    if std.mem.replace<Option<ValCtx>>(mut c.val_ctx, .None) is .Some(vc) {
+        let saved: Vec<Ref> = []
+        for x in vc.in_scope_tp { saved.push(x) }
+        if clear_first { vc.in_scope_tp.clear() }
+        if r.file != NONE && r.sym != NONE {
+            let n = vc.in_scope_tp.len()
+            if n == 0 || !(vc.in_scope_tp[n - 1] == r) { vc.in_scope_tp.push(r) }
+        }
+        c.val_ctx = .Some(vc)
+        return .Some(saved)
+    }
+    .None
+}
+
+fn JCheck.val_leave_tp(mut c: JCheck, move saved: Option<Vec<Ref>>) {
+    if saved is .Some(prev) {
+        if std.mem.replace<Option<ValCtx>>(mut c.val_ctx, .None) is .Some(vc) {
+            vc.in_scope_tp = prev
+            c.val_ctx = .Some(vc)
+        }
+    }
+}
+
+priv fn JCheck.val_record(mut c: JCheck, site_idx: u64, move res: ValTypeResult) {
+    if std.mem.replace<Option<ValCtx>>(mut c.val_ctx, .None) is .Some(vc) {
+        if site_idx < vc.out.len() { vc.out[site_idx] = res }
+        c.val_ctx = .Some(vc)
+    }
+}
+
+priv fn JCheck.val_site_at(c: JCheck, site_idx: u64) -> Option<ValSite> {
+    if c.val_ctx is .Some(vc) {
+        if site_idx < vc.sites.len() { return .Some(vc.sites[site_idx]) }
+    }
+    .None
+}
+
+priv fn JCheck.val_doc_file(c: JCheck) -> u32 {
+    if c.val_ctx is .Some(vc) { vc.doc_file } else { NONE }
+}
+
+priv fn JCheck.val_copy_tp(c: JCheck) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    if c.val_ctx is .Some(vc) {
+        for r in vc.in_scope_tp { out.push(r) }
+    }
+    out
+}
+
+priv fn JCheck.val_set_tp(mut c: JCheck, move tp: Vec<Ref>) {
+    if std.mem.replace<Option<ValCtx>>(mut c.val_ctx, .None) is .Some(vc) {
+        vc.in_scope_tp = tp
+        c.val_ctx = .Some(vc)
+    }
+}
+
+/// Returns `true` when `t` is either unresolved (no `lombok.jar` on classpath) or resolves to
+/// top-level `lombok.val`. Any other type in scope means `val` is shadowed.
+priv fn Q.is_lombok_val_ty(q: Q, t: Ty) -> bool {
+    if !t.known() { return true }
+    if t.k != TY_INST && t.k != TY_TYPE { return false }
+    if t.r.file == NONE || t.r.sym == NONE { return false }
+    let rf = t.r.file.to_u64()
+    if rf >= q.w.x.files.len() { return false }
+    let f = q.w.x.files[rf].file
+    if t.r.sym.to_u64() >= f.syms.len() { return false }
+    let y = f.syms[t.r.sym.to_u64()]
+    if y.parent != NONE { return false }
+    let pkg = q.w.x.str_of(t.r.file, f.pkg)
+    let nm = q.w.x.name(t.r)
+    pkg == "lombok" && nm == "val"
+}
+
+/// Checks whether `val` at token range `[a, b)` is shadowed by a non-`lombok.val` type in scope,
+/// without leaking missing-symbol side effects into the caller's resolution state.
+priv fn Q.val_check_shadowed(mut q: Q, cx: Cx, a: u64, b: u64) -> Result<(), str> needs { Stop } {
+    let missed0 = q.missed
+    let doubt0 = q.doubt
+    let want0 = q.want.len()
+    let t = q.java_type_at(cx, a, b)
+    q.missed = missed0
+    q.doubt = doubt0
+    q.want.truncate(want0)
+    if !q.is_lombok_val_ty(t) { return .Err("val shadowed by type in scope") }
+    .Ok(())
+}
+
+/// Builds the in-scope enclosing class type-parameter owner chain for `class_sym`,
+/// ordered outermost to innermost. Stops at static/interface/enum/record boundaries.
+priv fn Q.val_scope_chain(q: Q, file: u32, class_sym: u32, is_static: bool) -> Vec<Ref> {
+    let rev: Vec<Ref> = []
+    if !is_static && file != NONE && file.to_u64() < q.w.x.files.len() {
+        let syms_len = q.w.x.files[file.to_u64()].file.syms.len()
+        let cur = class_sym
+        let guard: u32 = 0
+        while cur != NONE && cur.to_u64() < syms_len && guard < 16 {
+            let cr = Ref { file, sym: cur }
+            let cy = q.w.x.sym(cr)
+            rev.push(cr)
+            if cy.kind != K_CLASS || (cy.flags & (S_STATIC | S_RECORD)) != 0 { break }
+            if cy.parent == cur { break }
+            cur = cy.parent
+            guard += 1
+        }
+    }
+    let out: Vec<Ref> = []
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i])
+    }
+    out
+}
+
+priv fn Q.val_check_autocloseable(mut q: Q, cx: Cx, eff_ty: Ty, is_null_lit: bool) -> Result<(), str> needs { Stop } {
+    if is_null_lit { return .Err("not AutoCloseable") }
+    if eff_ty.k == TY_BUILTIN && !eff_ty.is_b("array") { return .Err("not AutoCloseable") }
+    let has_ref = (eff_ty.k == TY_INST || eff_ty.k == TY_TYPE) && eff_ty.r.file != NONE && eff_ty.r.sym != NONE
+    if q.jc_opened(cx, eff_ty, "AutoCloseable") == MISFIT && !(q.java_older_jdk() && has_ref && q.java_androids(eff_ty.r)) {
+        return .Err("not AutoCloseable")
+    }
+    .Ok(())
+}
+
+/// Handles a matched `VAL_LOCAL` or `VAL_TRY_RES` node inside `Q.jc_vars`.
+fn Q.jc_val_local(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, tn: JNode, site_idx: u64) needs { Stop } {
+    let in_try_res = c.val_take_try_res()
+    let site = c.val_site_at(site_idx) ?? return
+    let doc_file = c.val_doc_file()
+    let ti = val_tn_match_tok(cx, tn)
+    let tb = tn.b.to_u64()
+    if ti >= cx.toks.len || tb == 0 || tb > cx.toks.len {
+        c.val_record(site_idx, val_make_err(site, "invalid site span"))
+        return
+    }
+    let has_type_brackets = val_type_has_brackets(cx, ti, tb)
+    let tn_end = cx.toks[tb - 1].end
+    if !val_ast_kind_matches(site.kind, J_LOCAL) {
+        c.val_record(site_idx, val_make_err(site, "val site kind mismatch"))
+        return
+    }
+    if in_try_res && site.kind != VAL_TRY_RES {
+        c.val_record(site_idx, val_make_err(site, "val site kind mismatch"))
+        return
+    }
+    if !in_try_res && site.kind == VAL_TRY_RES {
+        c.val_record(site_idx, val_make_err(site, "val site kind mismatch"))
+        return
+    }
+    if has_type_brackets {
+        c.val_record(site_idx, val_make_err(site, "array brackets on variable"))
+        return
+    }
+    if tn_end != site.type_end {
+        c.val_record(site_idx, val_make_err(site, "site span mismatch"))
+        return
+    }
+    let decls: u32 = if n.n > 0 { n.n - 1 } else { 0 }
+    if decls == 0 {
+        c.val_record(site_idx, val_make_err(site, "missing declarator"))
+        return
+    }
+    let v = c.tree.node(c.tree.kid(n, 1))
+    match val_check_decl(site.kind, decls, v.n, v.x) {
+        .Ok(_) => {}
+        .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
+    }
+    if v.t.to_u64() >= cx.toks.len {
+        c.val_record(site_idx, val_make_err(site, "invalid declarator"))
+        return
+    }
+    let v_at = cx.toks[v.t.to_u64()].at
+    if v_at != site.name_at {
+        c.val_record(site_idx, val_make_err(site, "name offset mismatch"))
+        return
+    }
+    match q.val_check_shadowed(cx, ti, tb) {
+        .Ok(_) => {}
+        .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
+    }
+
+    q.jc_fresh()
+    q.jc_declare(cx, mut c, v.t)
+    let k = c.tree.kid(v, 0)
+    let missed0 = q.missed
+    q.jc_x(cx, mut c, k)
+    let b = c.tree.node(c.bare(k))
+    let is_null_lit = b.k == J_LIT && b.a.to_u64() < cx.toks.len && cx.toks[b.a.to_u64()].h == KW_NULL
+    match val_check_init_expr(b.k, is_null_lit) {
+        .Ok(_) => {}
+        .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
+    }
+    let raw_ty = if is_null_lit { Ty.builtin("null") } else { q.jc_ty(cx, c, k) }
+    match val_check_site_state(missed0.to_u32(), q.missed.to_u32(), q.doubt, q.tired) {
+        .Ok(_) => {}
+        .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
+    }
+    if !is_null_lit && raw_ty.is_b("void") {
+        c.val_record(site_idx, val_make_err(site, "void initializer"))
+        return
+    }
+    let eff_ty = val_effective_ty(raw_ty, is_null_lit)
+    if site.kind == VAL_TRY_RES {
+        match q.val_check_autocloseable(cx, eff_ty.clone(), is_null_lit) {
+            .Ok(_) => {}
+            .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
+        }
+    }
+    let tp = c.val_copy_tp()
+    match q.java_resolve_val_type(eff_ty.clone(), doc_file, tp.view_of()) {
+        .Ok(fqn) => {
+            let bind_ty = if is_null_lit { q.java_lang("Object") } else { eff_ty }
+            if bind_ty.known() { q.val_tys.insert(v_at, bind_ty) }
+            c.val_record(site_idx, val_make_ok(site, fqn))
+        }
+        .Err(why) => {
+            c.val_record(site_idx, val_make_err(site, why))
+        }
+    }
+}
+
+/// Handles a matched `VAL_FOREACH` site inside `Q.jc_s`.
+fn Q.jc_val_foreach(mut q: Q, cx: Cx, mut c: JCheck, n: JNode, p: JNode, ptn: JNode, site_idx: u64) needs { Stop } {
+    let site = c.val_site_at(site_idx) ?? return
+    let doc_file = c.val_doc_file()
+    let k = c.tree.kid(n, 1)
+    let ti = val_tn_match_tok(cx, ptn)
+    let tb = ptn.b.to_u64()
+    if ti >= cx.toks.len || tb == 0 || tb > cx.toks.len {
+        c.val_record(site_idx, val_make_err(site, "invalid site span"))
+        q.jc_x(cx, mut c, k)
+        return
+    }
+    let has_type_brackets = val_type_has_brackets(cx, ti, tb)
+    let tn_end = cx.toks[tb - 1].end
+    if !val_ast_kind_matches(site.kind, J_FOREACH) {
+        c.val_record(site_idx, val_make_err(site, "val site kind mismatch"))
+        q.jc_x(cx, mut c, k)
+        return
+    }
+    if has_type_brackets || p.x > 0 {
+        c.val_record(site_idx, val_make_err(site, "array brackets on variable"))
+        q.jc_x(cx, mut c, k)
+        return
+    }
+    if tn_end != site.type_end {
+        c.val_record(site_idx, val_make_err(site, "site span mismatch"))
+        q.jc_x(cx, mut c, k)
+        return
+    }
+    if p.t.to_u64() >= cx.toks.len {
+        c.val_record(site_idx, val_make_err(site, "invalid declarator"))
+        q.jc_x(cx, mut c, k)
+        return
+    }
+    let p_at = cx.toks[p.t.to_u64()].at
+    if p_at != site.name_at {
+        c.val_record(site_idx, val_make_err(site, "name offset mismatch"))
+        q.jc_x(cx, mut c, k)
+        return
+    }
+    match q.val_check_shadowed(cx, ti, tb) {
+        .Ok(_) => {}
+        .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); q.jc_x(cx, mut c, k); return }
+    }
+
+    let missed0 = q.missed
+    q.jc_x(cx, mut c, k)
+    let t = q.jc_ty(cx, c, k)
+    match val_check_site_state(missed0.to_u32(), q.missed.to_u32(), q.doubt, q.tired) {
+        .Ok(_) => {}
+        .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
+    }
+    match val_check_foreach_iterable(t.clone()) {
+        .Ok(_) => {}
+        .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
+    }
+    let is_arr = t.is_b("array")
+    if !is_arr && (t.k == TY_BUILTIN || q.jc_opened(cx, t.clone(), "Iterable") == MISFIT) {
+        c.val_record(site_idx, val_make_err(site, "non-iterable"))
+        return
+    }
+    let e = Ty {}
+    if is_arr {
+        e = t.arg(0)
+    } else if t.args.len() == 0 && t.k == TY_INST && q.java_self(t.r).args.len() > 0 {
+        e = q.java_lang("Object")
+    } else {
+        let got = Ty {}
+        if t.k == TY_INST {
+            let it_ty = q.java_lang("Iterable")
+            if it_ty.k == TY_INST {
+                if q.java_as(t.clone(), it_ty.r) is .Some(u) {
+                    if u.args.len() == 1 && u.args[0].known() {
+                        let a0 = u.args[0]
+                        if a0.w == W_MIXED {
+                            c.val_record(site_idx, val_make_err(site, "mixed wildcard capture"))
+                            return
+                        }
+                        if a0.w == W_LOWER && (a0.k == TY_INST || a0.k == TY_TYPE) && a0.ptr != 0 {
+                            c.val_record(site_idx, val_make_err(site, "captured wildcard"))
+                            return
+                        }
+                        got = q.java_value(a0)
+                    }
+                }
+            }
+        }
+        e = if got.known() { got } else { q.java_value(q.element(cx, t)) }
+    }
+    match val_check_site_state(missed0.to_u32(), q.missed.to_u32(), q.doubt, q.tired) {
+        .Ok(_) => {}
+        .Err(why) => { c.val_record(site_idx, val_make_err(site, why)); return }
+    }
+    let eff_ty = val_effective_ty(e, false)
+    let tp = c.val_copy_tp()
+    match q.java_resolve_val_type(eff_ty.clone(), doc_file, tp.view_of()) {
+        .Ok(fqn) => {
+            if eff_ty.known() { q.val_tys.insert(p_at, eff_ty) }
+            c.val_record(site_idx, val_make_ok(site, fqn))
+        }
+        .Err(why) => {
+            c.val_record(site_idx, val_make_err(site, why))
+        }
+    }
+}
+
+/// Infers strict, import-independent FQN Java source types for `lombok.val` sites in `d`.
+/// Pure and read-only: preserves `q`'s cached local/range tables and never mutates `q.w`.
+pub fn Q.java_val_types(mut q: Q, d: Doc, sites: [ValSite]) -> Vec<ValTypeResult> needs { Stop } {
+    if sites.len == 0 { return [] }
+    let val_map: Map<u32, u64> = Map.new()
+    let site_vec: Vec<ValSite> = Vec.with_capacity(sites.len)
+    let out: Vec<ValTypeResult> = Vec.with_capacity(sites.len)
+    let src_len = d.src.len()
+    for i in 0..sites.len {
+        let s = sites[i]
+        site_vec.push(s)
+        if !val_kind_ok(s.kind) {
+            out.push(val_make_err(s, "invalid val site kind"))
+        } else if s.type_at >= s.type_end || s.type_end.to_u64() > src_len {
+            out.push(val_make_err(s, "invalid site span"))
+        } else if val_map.lookup(s.type_at) is .Some(_) {
+            out.push(val_make_err(s, "duplicate site"))
+        } else {
+            val_map.insert(s.type_at, i)
+            out.push(val_make_err(s, "not visited"))
+        }
+    }
+    if val_map.is_empty() { return out }
+
+    let c = JCheck.new(d)
+    if c.tree.bad.len() > 0 {
+        for i in 0..out.len() {
+            if out[i].reason == "not visited" {
+                let s = site_vec[i]
+                out[i] = val_make_err(s, "parse error")
+            }
+        }
+        return out
+    }
+
+    let saved_val_mode = q.val_mode
+    let saved_val_tys = std.mem.replace<Map<u32, Ty>>(mut q.val_tys, Map.new())
+    let saved_ranges = std.mem.replace<Map<u64, u32>>(mut q.ranges, Map.new())
+    let saved_range_at = std.mem.replace<Vec<(u32, u32, u64)>>(mut q.range_at, [])
+    let saved_range_tys = std.mem.replace<Vec<Ty>>(mut q.range_tys, [])
+    let saved_range_file = q.range_file
+    let saved_jk = std.mem.replace<JKept>(mut q.jk, JKept {})
+    let saved_lt_file = q.jt.local_ty_file
+    let saved_lt_slot = std.mem.replace<Vec<u32>>(mut q.jt.local_ty_slot, [])
+    let saved_lt_vals = std.mem.replace<Vec<(Ty, bool, u32, u64)>>(mut q.jt.local_ty_vals, [])
+    let saved_at_file = q.at_file
+    let saved_at_sym = q.at_sym
+    let saved_missed = q.missed
+    let saved_doubt = q.doubt
+    let saved_tired = q.tired
+    let saved_fuel = q.fuel
+    let saved_depth = q.depth
+    let saved_nesting = q.nesting
+    let saved_want_len = q.want.len()
+
+    q.val_mode = true
+    q.range_file = NONE
+    q.jt.local_ty_file = NONE
+    q.at_file = d.file
+    q.at_sym = NONE
+
+    let cx = d.cx()
+    let vc = ValCtx { val_map, sites: site_vec, out, doc_file: d.file }
+    c.val_ctx = .Some(vc)
+
+    let all: Vec<(u32, u32)> = []
+    c.units_in(cx, c.tree.root, NONE, mut all, 0)
+    for i in 0..all.len() {
+        let u = all[i].0
+        let class_sym = all[i].1
+        let un = c.tree.node(u)
+        if un.k == J_CLASS { continue }
+        let is_static = un.f & JF_STATIC != 0
+        if un.k == J_FIELDS && d.file != NONE && d.file.to_u64() < q.w.x.files.len() && class_sym != NONE && class_sym.to_u64() < q.w.x.files[d.file.to_u64()].file.syms.len() {
+            if q.w.x.sym(Ref { file: d.file, sym: class_sym }).kind == K_INTERFACE { is_static = true }
+        }
+        c.val_set_tp(q.val_scope_chain(d.file, class_sym, is_static))
+        c.class = class_sym
+        c.base = 0
+        c.names.clear()
+        c.deep = 0
+        q.jc_fresh()
+        q.jk_rest()
+        q.jc_member(cx, mut c, u)
+    }
+
+    let result: Vec<ValTypeResult> = []
+    if std.mem.replace<Option<ValCtx>>(mut c.val_ctx, .None) is .Some(done_vc) {
+        result = done_vc.out
+    }
+
+    q.val_mode = saved_val_mode
+    q.val_tys = saved_val_tys
+    q.ranges = saved_ranges
+    q.range_at = saved_range_at
+    q.range_tys = saved_range_tys
+    q.range_file = saved_range_file
+    q.jk = saved_jk
+    q.jt.local_ty_file = saved_lt_file
+    q.jt.local_ty_slot = saved_lt_slot
+    q.jt.local_ty_vals = saved_lt_vals
+    q.at_file = saved_at_file
+    q.at_sym = saved_at_sym
+    q.missed = saved_missed
+    q.doubt = saved_doubt
+    q.tired = saved_tired
+    q.fuel = saved_fuel
+    q.depth = saved_depth
+    q.nesting = saved_nesting
+    q.want.truncate(saved_want_len)
+
+    result
+}

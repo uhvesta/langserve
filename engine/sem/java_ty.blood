@@ -121,6 +121,8 @@ pub struct JavaImports {
     pub type_stars: Vec<JStarImp>
     /// Star static imports (`import static Foo.*;`).
     pub static_stars: Vec<str>
+    /// Module imports (`import module M;`, JEP 511 / JLS 7.5.5).
+    pub mod_names: Vec<str>
 }
 
 pub fn JavaImports.new() -> JavaImports {
@@ -130,6 +132,7 @@ pub fn JavaImports.new() -> JavaImports {
         type_exact_dup: Map.new(),
         type_stars: [],
         static_stars: [],
+        mod_names: [],
     }
 }
 
@@ -231,6 +234,8 @@ pub struct JPool {
     pub qline_bloom: Vec<(u8, JBloom)>
     pub imps: Vec<JavaImports>
     pub imp_of: Vec<u32>
+    /// Cached expanded package hashes for `from_mod + "\n" + target_mod` (JEP 511 `import module`).
+    pub mod_pkgs_memo: Map<str, Vec<u32>> = Map.new()
     pub bounds_memo: Map<BoundKey, Vec<Ty>>
     pub throws_memo: Map<Ref, (Vec<Ty>, bool)> = Map.new()
     /// Methods whose type parameters' bounds, all in `bounds_memo`, name none of its type parameters.
@@ -532,7 +537,7 @@ pub fn JPool.trim(mut p: JPool, limit: u64) {
     if p.tp_memo.len() > limit * 4 { p.tp_memo.clear(); p.tps.clear(); p.tp_r0 = NOWHERE; p.tp_r1 = NOWHERE }
     if p.throws_memo.len() > limit * 4 { p.throws_memo.clear() }
     if p.ann_meta.len() > limit * 4 { p.ann_meta.clear(); p.ann_meta_miss.clear() }
-    if p.imps.len() > 2048 { p.imps.clear(); p.imp_of.clear() }
+    if p.imps.len() > 2048 { p.imps.clear(); p.imp_of.clear(); p.mod_pkgs_memo.clear() }
     p.gen.trim(limit * 4)
 }
 
@@ -841,13 +846,13 @@ pub fn Q.jty_from(mut q: Q, t: Ty) -> u32 {
 }
 
 pub fn Q.jty_list_from(mut q: Q, args: [Ty]) -> u32 {
-    if args.len() == 0 { return 0 }
-    if args.len() <= 8 {
+    if args.len == 0 { return 0 }
+    if args.len <= 8 {
         let few: [u32; 8] = [0; 8]
-        for i in 0..args.len() { few[i] = q.jty_from(args[i]) }
-        return q.jt.list(few[0..args.len()])
+        for i in 0..args.len { few[i] = q.jty_from(args[i]) }
+        return q.jt.list(few[0..args.len])
     }
-    let buf: Vec<u32> = Vec.with_capacity(args.len())
+    let buf: Vec<u32> = Vec.with_capacity(args.len)
     for a in args { buf.push(q.jty_from(a)) }
     q.jt.list(buf.view_of())
 }
@@ -1091,11 +1096,18 @@ pub fn Q.java_imports(mut q: Q, file: u32) -> view JavaImports {
     let slot = q.jt.imp_of[fi]
     if slot == 0 {
         let imps = JavaImports.new()
+        let jv = q.w.proj.java_ver
+        let mod_on = jv == 0 || jv >= 25
         let n = q.w.x.files[fi].file.imports.len()
         for i in 0..n {
             let m = q.w.x.files[fi].file.imports[i]
             let idx = i.to_u32()
-            if m.flags & I_STAR != 0 {
+            if m.level != 0 {
+                if mod_on {
+                    let ms = q.w.x.str_of(file, m.path)
+                    if ms != "" && !imps.mod_names.contains(ms) { imps.mod_names.push(ms) }
+                }
+            } else if m.flags & I_STAR != 0 {
                 if m.flags & I_STATIC != 0 {
                     imps.static_stars.push(q.w.x.str_of(file, m.path))
                 } else {
@@ -1112,6 +1124,12 @@ pub fn Q.java_imports(mut q: Q, file: u32) -> view JavaImports {
                 imps.type_exact_dup.push_entry(m.alias_h, idx)
             }
         }
+        // JEP 512: compact source files implicitly have `import module java.base;` when release is 0 or >= 25.
+        if mod_on && q.w.x.files[fi].bare && q.w.x.files[fi].file.pkg.len == 0 {
+            if !imps.mod_names.contains("java.base") {
+                imps.mod_names.push("java.base")
+            }
+        }
         q.jt.imps.push(imps)
         slot = q.jt.imps.len().to_u32()
         q.jt.imp_of[fi] = slot
@@ -1124,4 +1142,37 @@ pub fn Q.java_imports(mut q: Q, file: u32) -> view JavaImports {
         }
     }
     q.jt.imps[(slot - 1).to_u64()]
+}
+
+/// Returns the deduplicated, sorted package hashes exported by `mod_name` (including
+/// `requires transitive` modules) as seen from `file`'s enclosing module.
+/// Memoized in `q.jt.mod_pkgs_memo` keyed by `from_mod + "\n" + mod_name`.
+pub fn Q.java_mod_pkgs(mut q: Q, file: u32, mod_name: str) -> Vec<u32> {
+    if mod_name == "" { return [] }
+    let missed0 = q.missed
+    let from_mod = q.java_file_mod_name(file)
+    let key = "$from_mod\n$mod_name"
+    if q.missed == missed0 {
+        if q.jt.mod_pkgs_memo.lookup_str(key) is .Some(cached) {
+            return cached.clone()
+        }
+    }
+    let out: Vec<u32> = []
+    if q.w.modules.len() > 0 || q.w.jar_modules.len() > 0 || q.w.x.module_infos.len() > 0 {
+        let has_ws = false
+        for i in 0..q.w.x.module_infos.len() {
+            if !q.w.x.files[q.w.x.module_infos[i].to_u64()].external { has_ws = true; break }
+        }
+        let res = if has_ws || q.w.jar_modules.len() > 0 {
+            let (mods, _) = q.java_mod_map()
+            resolve_mod_import(mods, mod_name, from_mod)
+        } else {
+            resolve_mod_import(q.w.modules, mod_name, from_mod)
+        }
+        for p in res.pkgs { out.push(p.pkg_h) }
+    }
+    if q.missed == missed0 {
+        q.jt.mod_pkgs_memo.insert(key, out.clone())
+    }
+    out
 }

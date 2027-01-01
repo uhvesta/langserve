@@ -42,7 +42,7 @@ pub struct Workspace {
     pub manifests: Vec<str>
     jars: Vec<Jar>
     /// Instead of `jars`: the names of those in a `JarShelf`.
-    on_shelf: Vec<str> = []
+    pub on_shelf: Vec<str> = []
     /// The JDK of `Project.java_sig`.
     jdk: Option<JdkLayer> = .None
     /// Where the directories of JDKs are kept; empty when they are not.
@@ -1140,6 +1140,9 @@ priv fn Workspace.rescan_from(mut ws: Workspace, move p: Project) needs { std.sy
     ws.jars = []
     ws.jdk = .None
     ws.w.jdk_shut.clear()
+    ws.w.modules.clear()
+    ws.w.jar_modules.clear()
+    ws.w.default_mods.clear()
     ws.w.jar_classes.clear()
     ws.w.jar_names = []
     ws.w.jar_at = []
@@ -1860,6 +1863,9 @@ pub fn Workspace.add_jar(mut ws: Workspace, move j: Option<Jar>) {
         if x.path.ends_with(".jmod") && (n == 0 || !ws.jars[n - 1].path.ends_with(".jmod")) { ws.w.jmods = n }
         let is_jdk = x.path.ends_with(".jmod") || x.path.ends_with("/lib/modules")
         for t in x.tops { if is_jdk || !ws.w.jar_classes.contains(t.0) { ws.w.jar_classes.insert(t.0, (n << 32) | t.1.to_u64()) } }
+        if !is_jdk {
+            if x.mod_info is .Some(m) { ws.w.offer_jar_mod(m) }
+        }
         ws.w.jar_names.push(artifact_name(x.path))
         let at = NONE
         if x.path.ends_with(".jar") { for i in (if n > 0 && ws.w.jar_at[n - 1] != NONE { ws.w.jar_at[n - 1].to_u64() } else { 0 })..ws.w.proj.classpath.len() { if ws.w.proj.classpath[i] == x.path { at = i.to_u32(); break } } }
@@ -2047,10 +2053,15 @@ priv fn Workspace.link_java(mut ws: Workspace, bell: Option<view Bell>) needs { 
 }
 
 /// Preloads direct and transitive (up to 2 extra hops) external Java classes referenced by
-/// `f.imports` (and `java.lang` types referenced in `f.uses`) for all Java files in `todo` in
-/// parallel batches before checking starts, avoiding repeated demand-loading rounds and re-checked files.
-priv fn Workspace.preload_java_imports(mut ws: Workspace, todo: Vec<Todo>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
+/// `f.imports` (including tier-5 `import module` and JEP 512 compact-source implicit `java.base`
+/// on hop 0 when release is 0 or >= 25, plus `java.lang` types referenced in `f.uses`) for all
+/// Java files in `todo` in parallel batches before checking starts, avoiding repeated
+/// demand-loading rounds and re-checked files.
+fn Workspace.preload_java_imports(mut ws: Workspace, todo: Vec<Todo>, bell: Option<view Bell>) needs { std.sys.Fs, std.tasks.Tasks } {
     if ws.w.closed || !ws.w.jars_known { return }
+    let jv = ws.w.proj.java_ver
+    let mod_on = jv == 0 || jv >= 25
+    let has_mods = mod_on && (ws.w.modules.len() > 0 || ws.w.jar_modules.len() > 0 || ws.w.x.module_infos.len() > 0)
     let seen: Set<u64> = Set.new()
     let wave: Vec<u32> = []
     for t in todo { wave.push(t.file) }
@@ -2058,10 +2069,21 @@ priv fn Workspace.preload_java_imports(mut ws: Workspace, todo: Vec<Todo>, bell:
         if wave.is_empty() { break }
         if bell is .Some(b) && b.waits() { break }
         let wants: Vec<Want> = []
+        let mod_reqs: Vec<(u32, Vec<str>)> = []
         for fid in wave {
-            let f = ws.w.x.files[fid.to_u64()].file
+            let fi = fid.to_u64()
+            let f = ws.w.x.files[fi].file
             if !(f.lang is .Java) { continue }
+            let track_mods = _hop == 0 && has_mods && !ws.w.x.files[fi].external
+            let mod_names: Vec<str> = []
             for m in f.imports {
+                if m.level != 0 {
+                    if track_mods {
+                        let ms = ws.w.x.str_of(fid, m.path)
+                        if ms != "" && !mod_names.contains(ms) { mod_names.push(ms) }
+                    }
+                    continue
+                }
                 if m.flags & I_STATIC != 0 {
                     let p = f.bytes(m.path)
                     let dot = p.len
@@ -2085,11 +2107,57 @@ priv fn Workspace.preload_java_imports(mut ws: Workspace, todo: Vec<Todo>, bell:
                     }
                 }
             }
+            // JEP 512: compact source files implicitly have `import module java.base;` when release is 0 or >= 25.
+            if track_mods && ws.w.x.files[fi].bare && f.pkg.len == 0 && !mod_names.contains("java.base") {
+                mod_names.push("java.base")
+            }
+            if !mod_names.is_empty() { mod_reqs.push((fid, mod_names)) }
             for h in f.uses {
                 let k = class_key(JAVA_LANG, h)
                 if !seen.contains(k) && ws.w.jar_classes.contains(k) && !ws.w.tried.contains(.Class(k)) && ws.w.x.java_tops(JAVA_LANG, h).is_empty() {
                     seen.insert(k)
                     wants.push(.Class(k))
+                }
+            }
+        }
+        if _hop == 0 && has_mods && !mod_reqs.is_empty() && !(bell is .Some(b) && b.waits()) {
+            let seen_wants: Set<Want> = Set.new()
+            let q = Q.new(ws.w)
+            for ri in 0..mod_reqs.len() {
+                let fid = mod_reqs[ri].0
+                let fi = fid.to_u64()
+                let seen_pkgs: Set<u32> = Set.new()
+                let pkgs: Vec<u32> = []
+                for mi in 0..mod_reqs[ri].1.len() {
+                    let ms = mod_reqs[ri].1[mi].clone()
+                    let mp = q.java_mod_pkgs(fid, ms)
+                    for pk_h in mp {
+                        if seen_pkgs.insert(pk_h) { pkgs.push(pk_h) }
+                    }
+                }
+                if !pkgs.is_empty() {
+                    let uses = q.w.x.files[fi].file.uses
+                    for pk_h in pkgs {
+                        for h in uses {
+                            let k = class_key(pk_h, h)
+                            if !seen.contains(k)
+                                && q.w.jar_classes.lookup(k) is .Some(at)
+                                && at >> 32 != SOURCE_JAR
+                                && !q.w.java_hidden(k)
+                                && !q.w.tried.contains(.Class(k))
+                                && q.w.x.java_tops(pk_h, h).is_empty()
+                            {
+                                seen.insert(k)
+                                wants.push(.Class(k))
+                            }
+                        }
+                    }
+                }
+            }
+            for n in q.want {
+                if n is .Text(_) && !seen_wants.contains(n) && !q.w.tried.contains(n) {
+                    seen_wants.insert(n.clone())
+                    wants.push(n.clone())
                 }
             }
         }
@@ -3565,6 +3633,9 @@ pub fn Workspace.reset_paths(mut ws: Workspace) needs { std.sys.Fs } {
     ws.jars = []
     ws.jdk = .None
     ws.w.jdk_shut.clear()
+    ws.w.modules.clear()
+    ws.w.jar_modules.clear()
+    ws.w.default_mods.clear()
     ws.w.jar_classes.clear()
     ws.w.jar_names = []
     ws.w.jar_at = []

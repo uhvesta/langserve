@@ -1,0 +1,825 @@
+namespace langserve
+
+// ---- Lombok `@Delegate` query API (`Q.java_delegate_members`, `Q.java_resolve_type_binary`)
+//
+// Pure, read-only query layer built on `Q.java_line`, `Q.java_sig`, `Q.java_params_of`,
+// `Q.java_throws`, `Q.java_bounds`, and `Q.java_source_ty`. Never mutates `q.w` or leaves
+// stale resolution state behind; refuses cleanly with a short reason whenever a site cannot
+// be safely delegated (caller falls back to `javac`).
+//
+// Semantics follow Lombok's MIT-licensed `@Delegate` documentation:
+// - public non-static methods (plus interface methods), excluding `Object` methods,
+//   constructors, bridges/synthetics, `excludes = {...}`, and methods already declared on host.
+// - generic substitutions and `throws` clauses are preserved and rendered as strict FQNs.
+// - partial results are never emitted; any single refusal refuses the whole `DelegateSite`.
+
+// JVMS Table 4.6-A method access flags stored in the lower 16 bits of `ClassFact.flags`.
+const D_ACC_BRIDGE: u32 = 0x0040
+const D_ACC_VARARGS: u32 = 0x0080
+const D_ACC_SYNTHETIC: u32 = 0x1000
+
+const D_H_DELEGATE: u32 = hash(b"Delegate")
+const D_H_LOMBOK: u32 = hash(b"lombok")
+const D_H_EXPERIMENTAL: u32 = hash(b"experimental")
+const D_H_DEPRECATED: u32 = hash(b"Deprecated")
+const D_H_JAVA: u32 = hash(b"java")
+const D_H_LANG: u32 = hash(b"lang")
+
+/// One `@Delegate` field site discovered by a caller in a compilation unit.
+pub struct DelegateSite {
+    /// Binary name of the host class declaring the `@Delegate` field,
+    /// e.g. `"org/example/Foo"` or `"org/example/Outer$Inner"`.
+    pub host_class: str
+    /// Declared name of the `@Delegate` field.
+    pub field_name: str
+    /// Binary names from `types = { A.class, B.class }` (empty if `types` was omitted).
+    pub include_types: Vec<str>
+    /// Binary names from `excludes = { C.class }`.
+    pub exclude_types: Vec<str>
+    /// Source byte offset of the `@Delegate` annotation (for diagnostics / refusal context).
+    pub ann_at: u32
+}
+
+/// One delegating method signature computed by `langserve` for a `@Delegate` field.
+pub struct DelegateMember {
+    /// Method name (never `"<init>"` or `"<clinit>"`).
+    pub name: str
+    /// Generic method type parameters declaration including angle brackets and trailing space
+    /// (e.g. `"<T extends java.lang.Comparable<T>> "`), or `""` if not generic.
+    pub tparams_decl: str
+    /// Fully qualified Java return type (e.g. `"void"`, `"java.lang.String"`, `"T"`).
+    pub return_type: str
+    /// Parameter types in order, fully qualified Java source syntax.
+    /// For varargs (`is_varargs == true`), the last entry is the element type.
+    pub param_types: Vec<str>
+    /// Parameter names (`"arg0"`, `"arg1"`, ...).
+    pub param_names: Vec<str>
+    /// `true` if the method is varargs (`sym.pmax == 255` or `ACC_VARARGS`).
+    pub is_varargs: bool
+    /// Fully qualified thrown exception types from `throws ...` clause (substituted).
+    pub throws_types: Vec<str>
+    /// `true` if the delegated method is annotated `@Deprecated`.
+    pub is_deprecated: bool
+    /// `true` if `return_type == "void"`.
+    pub is_void: bool
+}
+
+/// Result for one `DelegateSite`.
+pub struct DelegateResult {
+    /// Empty when `refusal != ""`.
+    pub members: Vec<DelegateMember>
+    /// Empty on success; non-empty reason when caller must fall back to `javac`.
+    pub refusal: str
+}
+
+priv fn delegate_refuse(why: str) -> DelegateResult {
+    DelegateResult { members: [], refusal: why.clone() }
+}
+
+/// Token-boundary check for `@<target>`, `@<pkg1>.<target>`, or `@<pkg1>.<pkg2>.<target>`
+/// at top-level annotation depth inside Java source header bytes `hdr`.
+/// Ignores comments, string literals, prefix matches (`@DelegateFoo`), and nested annotations.
+fn lb_has_ann_bytes(hdr: [u8], target_h: u32, pkg1_h: u32, pkg2_h: u32) -> bool {
+    if hdr.len == 0 { return false }
+    let toks: Vec<Tok> = []
+    lex(.Java, hdr, mut toks)
+    let n = toks.len()
+    let depth: u32 = 0
+    let i: u64 = 0
+    while i < n {
+        let tk = toks[i]
+        if is_punct(tk, LP) { depth += 1; i += 1; continue }
+        if is_punct(tk, RP) { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if depth == 0 && is_punct(tk, AT) {
+            let j = i + 1
+            if j < n && toks[j].kind == T_IDENT {
+                if toks[j].h == target_h {
+                    if j + 1 >= n || !is_punct(toks[j + 1], DOT) { return true }
+                } else if toks[j].h == pkg1_h && j + 2 < n && is_punct(toks[j + 1], DOT) && toks[j + 2].kind == T_IDENT {
+                    if toks[j + 2].h == target_h {
+                        if j + 3 >= n || !is_punct(toks[j + 3], DOT) { return true }
+                    } else if toks[j + 2].h == pkg2_h && j + 4 < n && is_punct(toks[j + 3], DOT) && toks[j + 4].kind == T_IDENT && toks[j + 4].h == target_h {
+                        if j + 5 >= n || !is_punct(toks[j + 5], DOT) { return true }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Token-boundary check for `@Delegate`, `@lombok.Delegate`, or `@lombok.experimental.Delegate`.
+fn lb_has_delegate_ann_bytes(hdr: [u8]) -> bool {
+    lb_has_ann_bytes(hdr, D_H_DELEGATE, D_H_LOMBOK, D_H_EXPERIMENTAL)
+}
+
+/// Token-boundary check for `@Deprecated` or `@java.lang.Deprecated`.
+priv fn lb_has_deprecated_ann_bytes(hdr: [u8]) -> bool {
+    lb_has_ann_bytes(hdr, D_H_DEPRECATED, D_H_JAVA, D_H_LANG)
+}
+
+/// Builds the JVM binary name (`pkg/Outer$Inner`) for a loaded Java type symbol `r`.
+/// Returns `""` when `r` has no unique stable binary name (compact-source JEP 512 file,
+/// local/anonymous type or ancestor, nesting depth > 64, or parent cycle).
+priv fn java_jvm_binary_name(x: Index, r: Ref) -> str {
+    let rf = r.file.to_u64()
+    if rf >= x.files.len() || r.sym == NONE { return "" }
+    let e = x.files[rf]
+    if e.bare && e.file.pkg.len == 0 { return "" }
+    let pkg = e.file.str_of(e.file.pkg).replace(".", "/")
+    let parts: Vec<str> = []
+    let cur = r.sym
+    let guard: u32 = 0
+    while cur != NONE && cur.to_u64() < e.file.syms.len() {
+        if guard >= 64 { return "" }
+        let s = e.file.syms[cur.to_u64()]
+        if is_type_kind(s.kind) {
+            if s.name.len == 0 || (s.flags & S_LOCAL) != 0 { return "" }
+            parts.push(e.file.str_of(s.name))
+        }
+        if s.parent == cur { return "" }
+        cur = s.parent
+        guard += 1
+    }
+    if parts.len() == 0 { return "" }
+    let chain = ""
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if chain.len() > 0 { chain.push_byte(0x24) }
+        chain.push(parts[i])
+    }
+    if pkg.len() > 0 { "$pkg/$chain" } else { chain }
+}
+
+/// Resolves a JVM binary name (`"org/example/Foo"` or `"org/example/Outer$Inner"`) to a loaded
+/// Java type symbol in `q.w.x`. Skips compact-source (JEP 512) files and local/anonymous nested types.
+pub fn Q.java_class_by_binary(q: Q, name: str) -> Option<Ref> {
+    if name.len() == 0 { return .None }
+    let all = std.bytes.of_str(name.clone())
+    let b = all.view_of()
+    let c = b.len
+    while c > 0 && b[c - 1] != '/' { c -= 1 }
+    let top_end = c
+    while top_end < b.len && (b[top_end] != 0x24 || top_end == c) { top_end += 1 }
+    if top_end == c { return .None }
+    let pkg_s = if c == 0 { "" } else { name[0..c - 1].clone().replace("/", ".") }
+    let pkg_h = hash(std.bytes.of_str(pkg_s))
+    let top_h = hash(b[c..top_end])
+    for r in q.w.x.java_tops(pkg_h, top_h) {
+        if r.file == NONE || r.sym == NONE || r.file.to_u64() >= q.w.x.files.len() { continue }
+        let e = q.w.x.files[r.file.to_u64()]
+        if e.bare && e.file.pkg.len == 0 { continue }
+        if top_end == b.len { return .Some(r) }
+        let syms_len = e.file.syms.len()
+        let at = r.sym
+        let p = top_end
+        let ok = true
+        while p < b.len {
+            if b[p] != 0x24 { ok = false; break }
+            p += 1
+            let seg_a = p
+            while p < b.len && b[p] != 0x24 { p += 1 }
+            if p == seg_a { ok = false; break }
+            let seg_h = hash(b[seg_a..p])
+            let next = NONE
+            for i in 0..syms_len {
+                let y = e.file.syms[i]
+                if y.parent == at && y.h == seg_h && is_type_kind(y.kind) && y.name.len > 0 && (y.flags & S_LOCAL) == 0 {
+                    next = i.to_u32()
+                    break
+                }
+            }
+            if next == NONE { ok = false; break }
+            at = next
+        }
+        if ok { return .Some(Ref { file: r.file, sym: at }) }
+    }
+    .None
+}
+
+/// Builds the enclosing generic type-parameter owner chain for `r`, outermost to innermost.
+/// Stops at static/interface/enum/record boundaries.
+priv fn delegate_scope_chain(q: Q, r: Ref) -> Vec<Ref> {
+    let rev: Vec<Ref> = []
+    if r.file != NONE && r.sym != NONE && r.file.to_u64() < q.w.x.files.len() {
+        let syms_len = q.w.x.files[r.file.to_u64()].file.syms.len()
+        let cur = r.sym
+        let guard: u32 = 0
+        while cur != NONE && cur.to_u64() < syms_len && guard < 16 {
+            let cr = Ref { file: r.file, sym: cur }
+            let cy = q.w.x.sym(cr)
+            rev.push(cr)
+            if cy.kind != K_CLASS || (cy.flags & (S_STATIC | S_RECORD)) != 0 { break }
+            if cy.parent == cur { break }
+            cur = cy.parent
+            guard += 1
+        }
+    }
+    let out: Vec<Ref> = []
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i])
+    }
+    out
+}
+
+/// Finds the innermost enclosing type symbol in `file` covering byte offset `at`.
+priv fn delegate_owner_at(q: Q, file: u32, at: u32) -> u32 {
+    if file == NONE || file.to_u64() >= q.w.x.files.len() { return NONE }
+    let f = q.w.x.files[file.to_u64()].file
+    let best = NONE
+    let best_span: u32 = 0xffffffff
+    for i in 0..f.syms.len() {
+        let y = f.syms[i]
+        if !is_type_kind(y.kind) { continue }
+        if y.start <= at && at < y.end {
+            let span = y.end - y.start
+            if span <= best_span {
+                best = i.to_u32()
+                best_span = span
+            }
+        }
+    }
+    best
+}
+
+/// Returns `true` if `h` names a type parameter declared by any owner in `owners`.
+priv fn delegate_tp_hash_in(mut q: Q, owners: [Ref], h: u32) -> bool {
+    for i in 0..owners.len {
+        let or_ = owners[i]
+        if or_.file == NONE || or_.sym == NONE { continue }
+        let of_ = or_.file.to_u64()
+        if of_ >= q.w.x.files.len() { continue }
+        if or_.sym.to_u64() >= q.w.x.files[of_].file.syms.len() { continue }
+        let rng = q.java_tparams_range(or_)
+        for k in rng.0.to_u64()..(rng.0 + rng.1).to_u64() {
+            if q.jt.tps[k].h == h { return true }
+        }
+    }
+    false
+}
+
+/// Resolves a type-literal name written in `d` at byte span `[tok_at, tok_end)` (without `.class`)
+/// to its JVM binary name (`"org/example/Foo$Bar"`), or `Option.None` if invalid/ambiguous/missing.
+pub fn Q.java_resolve_type_binary(mut q: Q, d: Doc, tok_at: u32, tok_end: u32) -> Option<str> needs { Stop } {
+    if d.file == NONE || d.file.to_u64() >= q.w.x.files.len() { return .None }
+    if tok_at >= tok_end || tok_end.to_u64() > d.src.len() { return .None }
+    let n = d.toks.len()
+    let a = n
+    let b = n
+    for i in 0..n {
+        if d.toks[i].at == tok_at { a = i }
+        if d.toks[i].end == tok_end { b = i + 1; break }
+    }
+    if a >= n || b > n || a >= b { return .None }
+    // Allow only `Ident` or `Ident . Ident ...` (reject generics, wildcards, arrays, primitives).
+    let expect_ident = true
+    for i in a..b {
+        let tk = d.toks[i]
+        if expect_ident {
+            if tk.kind != T_IDENT { return .None }
+            expect_ident = false
+        } else {
+            if !is_punct(tk, DOT) { return .None }
+            expect_ident = true
+        }
+    }
+    if expect_ident { return .None }
+
+    let owner = delegate_owner_at(q, d.file, tok_at)
+    if b == a + 1 && owner != NONE {
+        let scope = delegate_scope_chain(q, Ref { file: d.file, sym: owner })
+        if delegate_tp_hash_in(mut q, scope.view_of(), d.toks[a].h) { return .None }
+    }
+
+    let saved_at_file = q.at_file
+    let saved_at_sym = q.at_sym
+    let saved_missed = q.missed
+    let saved_doubt = q.doubt
+    let saved_tired = q.tired
+    let saved_fuel = q.fuel
+    let saved_depth = q.depth
+    let saved_nesting = q.nesting
+    let saved_want_len = q.want.len()
+
+    q.at_file = d.file
+    q.at_sym = owner
+
+    let none_locals: Vec<Local> = []
+    let none_ord: Vec<u32> = []
+    let cx = Cx {
+        src: d.src.view_of(),
+        toks: d.toks.view_of(),
+        locals: none_locals.view_of(),
+        order: none_ord.view_of(),
+        file: d.file,
+        lang: .Java,
+        owner,
+        env: Env {},
+    }
+    let t = q.java_type_at(cx, a, b)
+    let bad = q.missed != saved_missed || q.doubt || q.tired
+
+    q.at_file = saved_at_file
+    q.at_sym = saved_at_sym
+    q.missed = saved_missed
+    q.doubt = saved_doubt
+    q.tired = saved_tired
+    q.fuel = saved_fuel
+    q.depth = saved_depth
+    q.nesting = saved_nesting
+    q.want.truncate(saved_want_len)
+
+    if bad || !t.known() || (t.k != TY_INST && t.k != TY_TYPE) { return .None }
+    if t.w != 0 || t.ptr != 0 || t.args.len() != 0 { return .None }
+    if t.r.file == NONE || t.r.sym == NONE { return .None }
+    let rf = t.r.file.to_u64()
+    if rf >= q.w.x.files.len() || t.r.sym.to_u64() >= q.w.x.files[rf].file.syms.len() { return .None }
+    let y = q.w.x.sym(t.r)
+    if !is_type_kind(y.kind) || y.name.len == 0 || (y.flags & S_LOCAL) != 0 { return .None }
+    let bin = java_jvm_binary_name(q.w.x, t.r)
+    if bin.len() == 0 { .None } else { .Some(bin) }
+}
+
+/// Renders one erased parameter type to a canonical signature-key segment.
+priv fn delegate_erased_atom(mut q: Q, t0: Ty) -> Result<str, str> needs { Stop } {
+    let e = q.java_erased(t0)
+    if !e.known() { return .Err("unresolved parameter type") }
+    if e.k == TY_BUILTIN {
+        if e.name == "array" {
+            if e.args.len() != 1 { return .Err("invalid array parameter type") }
+            let inner = delegate_erased_atom(mut q, e.args[0])?
+            return .Ok("${inner}[]")
+        }
+        if e.name == "&" || e.name == "null" || e.name == "void" {
+            return .Err("non-value parameter type")
+        }
+        return .Ok(e.name.clone())
+    }
+    if e.k == TY_INST || e.k == TY_TYPE {
+        if e.r.file == NONE || e.r.sym == NONE { return .Err("unresolved parameter type") }
+        let rf = e.r.file.to_u64()
+        if rf >= q.w.x.files.len() || e.r.sym.to_u64() >= q.w.x.files[rf].file.syms.len() {
+            return .Err("unresolved parameter type")
+        }
+        let y = q.w.x.sym(e.r)
+        if !is_type_kind(y.kind) || y.name.len == 0 || (y.flags & S_LOCAL) != 0 {
+            return .Err("anonymous or local parameter type")
+        }
+        let bin = java_jvm_binary_name(q.w.x, e.r)
+        if bin.len() == 0 { return .Err("unresolved parameter type") }
+        return .Ok(bin)
+    }
+    .Err("non-value parameter type")
+}
+
+/// Builds a canonical erased signature key `"name(p0,p1,...)"` from substituted parameter types.
+priv fn delegate_erased_key(mut q: Q, name: str, params: [Ty]) -> Result<str, str> needs { Stop } {
+    let parts: Vec<str> = []
+    for p in params {
+        parts.push(delegate_erased_atom(mut q, p)?)
+    }
+    .Ok("$name(${std.text.join(parts, ",")})")
+}
+
+/// Returns `true` when `erased_key` matches one of `java.lang.Object`'s methods (skipped by Lombok `@Delegate`).
+priv fn is_object_method_key(key: str) -> bool {
+    key == "toString()"
+        || key == "hashCode()"
+        || key == "equals(java/lang/Object)"
+        || key == "wait()"
+        || key == "wait(long)"
+        || key == "wait(long,int)"
+        || key == "notify()"
+        || key == "notifyAll()"
+        || key == "getClass()"
+        || key == "clone()"
+        || key == "finalize()"
+}
+
+priv fn delegate_same_str_set(a: [str], b: [str]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let hit = false
+        for j in 0..b.len {
+            if a[i] == b[j] { hit = true; break }
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Reads `ClassFact.flags` for `r`, or `0` when `r` has no class-file facts.
+priv fn delegate_fact_flags(q: Q, r: Ref) -> u32 {
+    if q.w.class_facts.get_view(r.file) is .Some(t) {
+        if t.get(r.sym) is .Some(f) { return f.flags }
+    }
+    0
+}
+
+/// Checks whether a source method symbol carries `@Deprecated` / `@java.lang.Deprecated`.
+priv fn delegate_source_deprecated(mut q: Q, r: Ref) -> bool {
+    if r.file == NONE || r.file.to_u64() >= q.w.x.files.len() { return false }
+    if q.w.x.files[r.file.to_u64()].external { return false }
+    if q.text(r.file) is .Some(tvec) {
+        let b = tvec.view_of()
+        let y = q.w.x.sym(r)
+        let s = y.start.to_u64()
+        let e = y.at.to_u64()
+        if e > s && e <= b.len {
+            return lb_has_deprecated_ann_bytes(b[s..e])
+        }
+    }
+    false
+}
+
+/// Collects direct `K_METHOD` symbol refs declared on type `r`.
+priv fn delegate_direct_methods(q: Q, r: Ref) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    let rf = r.file.to_u64()
+    if rf >= q.w.x.files.len() { return out }
+    let f = q.w.x.files[rf].file
+    for i in 0..f.syms.len() {
+        let y = f.syms[i]
+        if y.parent == r.sym && y.kind == K_METHOD {
+            out.push(Ref { file: r.file, sym: i.to_u32() })
+        }
+    }
+    out
+}
+
+/// Computes `sup_args` for supertype index `k` (`0` = `root` itself, `k >= 1` = `kin[k - 1]`).
+priv fn delegate_sup_args(q: Q, root: Ty, line_id: u32, k: u64, root_raw: bool) -> Vec<Ty> {
+    let args: Vec<Ty> = []
+    if k == 0 {
+        for a in root.args { args.push(a.clone()) }
+        return args
+    }
+    if root_raw { return args }
+    if (q.line(line_id).kin_f[k - 1] & 2) != 0 {
+        let ka = q.line(line_id).kin[k - 1].args.view_of()
+        for i in 0..ka.len {
+            args.push(java_subst(ka[i], root.r, root.args.view_of()))
+        }
+    }
+    args
+}
+
+/// Formats `<T extends ..., U> ` for generic method `m_r`, checking for name collisions against `host_scope`.
+priv fn delegate_tparams_decl(
+    mut q: Q,
+    m_r: Ref,
+    sup_r: Ref,
+    sup_args: [Ty],
+    sup_raw: bool,
+    host_file: u32,
+    host_scope: [Ref],
+    m_in_scope: [Ref],
+) -> Result<str, str> needs { Stop } {
+    if sup_raw { return .Ok("") }
+    let m_y = q.w.x.sym(m_r)
+    if m_y.tparams.len == 0 { return .Ok("") }
+    let rng = q.java_tparams_range(m_r)
+    if rng.1 == 0 { return .Ok("") }
+    let parts: Vec<str> = []
+    for i in rng.0.to_u64()..(rng.0 + rng.1).to_u64() {
+        let tp = q.jt.tps[i]
+        if delegate_tp_hash_in(mut q, host_scope, tp.h) {
+            return .Err("type param name collision")
+        }
+        let nm = q.jt.names[tp.name.to_u64()].clone()
+        if nm.len() == 0 { return .Err("unnamed method type parameter") }
+        let v = Ty { k: TY_VAR, r: m_r, name: nm.clone(), ptr: tp.idx }
+        let bs = q.java_bounds(v)
+        let b_strs: Vec<str> = []
+        for bi in 0..bs.len() {
+            let b0 = q.java_foreign_own(bs[bi].clone(), sup_r, m_r)
+            let b1 = if sup_raw { q.java_erased(b0) } else { java_subst_own(move b0, sup_r, sup_args) }
+            let bs_s = q.java_source_ty(b1, host_file, m_in_scope, false, 0, false)?
+            b_strs.push(bs_s)
+        }
+        if b_strs.len() == 0 || (b_strs.len() == 1 && b_strs[0] == "java.lang.Object") {
+            parts.push(nm)
+        } else {
+            parts.push("$nm extends ${std.text.join(b_strs, " & ")}")
+        }
+    }
+    .Ok("<${std.text.join(parts, ", ")}> ")
+}
+
+/// Computes all public non-static delegating methods for `site`.
+/// Pure and read-only: preserves `q`'s resolution state and never mutates `q.w`.
+pub fn Q.java_delegate_members(mut q: Q, site: DelegateSite) -> DelegateResult needs { Stop } {
+    if site.host_class.len() == 0 { return delegate_refuse("host class not found") }
+    if site.field_name.len() == 0 { return delegate_refuse("delegate field missing or static") }
+
+    let host_r = q.java_class_by_binary(site.host_class.clone()) ?? return delegate_refuse("host class not found")
+    let host_f = host_r.file.to_u64()
+    if host_f >= q.w.x.files.len() { return delegate_refuse("host class not found") }
+
+    let saved_at_file = q.at_file
+    let saved_at_sym = q.at_sym
+    let saved_missed = q.missed
+    let saved_doubt = q.doubt
+    let saved_tired = q.tired
+    let saved_fuel = q.fuel
+    let saved_depth = q.depth
+    let saved_nesting = q.nesting
+    let saved_want_len = q.want.len()
+
+    q.at_file = host_r.file
+    q.at_sym = host_r.sym
+
+    let res = q.java_delegate_inner(host_r, site, saved_missed)
+
+    q.at_file = saved_at_file
+    q.at_sym = saved_at_sym
+    q.missed = saved_missed
+    q.doubt = saved_doubt
+    q.tired = saved_tired
+    q.fuel = saved_fuel
+    q.depth = saved_depth
+    q.nesting = saved_nesting
+    q.want.truncate(saved_want_len)
+
+    res
+}
+
+priv fn Q.java_delegate_inner(mut q: Q, host_r: Ref, site: DelegateSite, missed0: u64) -> DelegateResult needs { Stop } {
+    // 1. Locate direct non-static field on `host_r`.
+    let field_h = hash(std.bytes.of_str(site.field_name.clone()))
+    let field_r = NOWHERE
+    let host_syms_len = q.w.x.files[host_r.file.to_u64()].file.syms.len()
+    for i in 0..host_syms_len {
+        let fy = q.w.x.files[host_r.file.to_u64()].file.syms[i]
+        if fy.parent == host_r.sym && fy.kind == K_FIELD && fy.h == field_h {
+            field_r = Ref { file: host_r.file, sym: i.to_u32() }
+            break
+        }
+    }
+    if field_r.file == NONE { return delegate_refuse("delegate field missing or static") }
+    let field_y = q.w.x.sym(field_r)
+    if (field_y.flags & S_STATIC) != 0 { return delegate_refuse("delegate field missing or static") }
+
+    let field_ty = q.java_sig(field_r)
+    if !field_ty.known() || q.missed != missed0 || q.doubt || q.tired {
+        return delegate_refuse("unresolved delegate field type")
+    }
+    if field_ty.w != 0 { return delegate_refuse("wildcard or capture field type") }
+    if field_ty.is_b("&") { return delegate_refuse("intersection field type") }
+    if (field_ty.k != TY_INST && field_ty.k != TY_TYPE) || field_ty.r.file == NONE || field_ty.r.sym == NONE {
+        return delegate_refuse("unsupported delegate field type")
+    }
+    let field_sym_y = q.w.x.sym(field_ty.r)
+    if field_sym_y.name.len == 0 { return delegate_refuse("anonymous class") }
+
+    // 2. Determine included root types.
+    let roots: Vec<Ty> = []
+    if site.include_types.len() == 0 {
+        roots.push(field_ty.clone())
+    } else {
+        for i in 0..site.include_types.len() {
+            let b = site.include_types[i].clone()
+            let inc_r = q.java_class_by_binary(b) ?? return delegate_refuse("unresolved @Delegate types entry")
+            if q.java_as(field_ty.clone(), inc_r) is .Some(sub_ty) {
+                if q.missed != missed0 || q.doubt || q.tired {
+                    return delegate_refuse("incomplete supertype hierarchy")
+                }
+                roots.push(sub_ty)
+            } else {
+                return delegate_refuse("field type not assignable to @Delegate types")
+            }
+        }
+    }
+
+    // 3. Collect excluded, host-declared, and inherited final method signatures.
+    let excluded_sigs: Map<str, bool> = Map.new()
+    for i in 0..site.exclude_types.len() {
+        let b = site.exclude_types[i].clone()
+        let ex_r = q.java_class_by_binary(b) ?? return delegate_refuse("unresolved @Delegate excludes entry")
+        let ex_id = q.java_line(ex_r)
+        if !q.line(ex_id).sure || q.line(ex_id).missed || q.missed != missed0 || q.doubt || q.tired {
+            return delegate_refuse("incomplete supertype hierarchy")
+        }
+        let ex_raw = q.java_arity(ex_r) > 0
+        let ex_root = Ty { k: TY_INST, r: ex_r }
+        let kn = q.line(ex_id).kin_r.len()
+        for k in 0..(kn + 1) {
+            let sup_r = if k == 0 { ex_r } else { q.line(ex_id).kin_r[k - 1] }
+            let sup_args = delegate_sup_args(q, ex_root.clone(), ex_id, k, ex_raw)
+            let sup_raw = ex_raw || (sup_args.len() == 0 && q.java_arity(sup_r) > 0)
+            let ms = delegate_direct_methods(q, sup_r)
+            for m_r in ms {
+                let m_y = q.w.x.sym(m_r)
+                if (m_y.flags & (S_STATIC | S_PRIVATE)) != 0 { continue }
+                let ff = delegate_fact_flags(q, m_r)
+                if (ff & (D_ACC_BRIDGE | D_ACC_SYNTHETIC)) != 0 { continue }
+                let raw_ps = q.java_params_of(m_r)
+                let sub_ps: Vec<Ty> = []
+                for p in raw_ps {
+                    let p0 = q.java_foreign_own(p.clone(), sup_r, m_r)
+                    let p1 = if sup_raw { q.java_erased(p0) } else { java_subst_own(move p0, sup_r, sup_args.view_of()) }
+                    sub_ps.push(p1)
+                }
+                let m_name = q.w.x.name(m_r)
+                match delegate_erased_key(mut q, m_name, sub_ps.view_of()) {
+                    .Ok(key) => {
+                        if !is_object_method_key(key.clone()) {
+                            excluded_sigs.insert(key, true)
+                        }
+                    }
+                    .Err(why) => { return delegate_refuse(why) }
+                }
+            }
+        }
+    }
+
+    let host_sigs: Map<str, bool> = Map.new()
+    let host_ms = delegate_direct_methods(q, host_r)
+    for m_r in host_ms {
+        let raw_ps = q.java_params_of(m_r)
+        let m_name = q.w.x.name(m_r)
+        match delegate_erased_key(mut q, m_name, raw_ps.view_of()) {
+            .Ok(key) => { host_sigs.insert(key, true) }
+            .Err(_) => {}
+        }
+    }
+
+    let host_final_sigs: Map<str, bool> = Map.new()
+    let host_id = q.java_line(host_r)
+    if q.line(host_id).sure && !q.line(host_id).missed {
+        let host_self = q.java_self(host_r)
+        let hkn = q.line(host_id).kin_r.len()
+        for ki in 0..hkn {
+            let sup_r = q.line(host_id).kin_r[ki]
+            if q.w.x.sym(sup_r).kind == K_INTERFACE { continue }
+            let sup_args = delegate_sup_args(q, host_self.clone(), host_id, ki + 1, false)
+            let sup_raw = sup_args.len() == 0 && q.java_arity(sup_r) > 0
+            let ms = delegate_direct_methods(q, sup_r)
+            for m_r in ms {
+                let m_y = q.w.x.sym(m_r)
+                if (m_y.flags & S_FINAL) == 0 || (m_y.flags & (S_STATIC | S_PRIVATE)) != 0 { continue }
+                let raw_ps = q.java_params_of(m_r)
+                let sub_ps: Vec<Ty> = []
+                for p in raw_ps {
+                    let p0 = q.java_foreign_own(p.clone(), sup_r, m_r)
+                    let p1 = if sup_raw { q.java_erased(p0) } else { java_subst_own(move p0, sup_r, sup_args.view_of()) }
+                    sub_ps.push(p1)
+                }
+                let m_name = q.w.x.name(m_r)
+                match delegate_erased_key(mut q, m_name, sub_ps.view_of()) {
+                    .Ok(key) => {
+                        if !is_object_method_key(key.clone()) {
+                            host_final_sigs.insert(key, true)
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+
+    // 4. Collect candidate delegating methods from `roots` nearest-first.
+    let host_scope = delegate_scope_chain(q, host_r)
+    let members: Vec<DelegateMember> = []
+    let seen_sigs: Map<str, u64> = Map.new()
+    let seen_root: Vec<u64> = []
+
+    for root_idx in 0..roots.len() {
+        let root = roots[root_idx].clone()
+        let line_id = q.java_line(root.r)
+        if !q.line(line_id).sure || q.line(line_id).missed || q.missed != missed0 || q.doubt || q.tired {
+            return delegate_refuse("incomplete supertype hierarchy")
+        }
+        let root_raw = root.args.len() == 0 && q.java_arity(root.r) > 0
+        let kn = q.line(line_id).kin_r.len()
+        for k in 0..(kn + 1) {
+            let sup_r = if k == 0 { root.r } else { q.line(line_id).kin_r[k - 1] }
+            let sup_y = q.w.x.sym(sup_r)
+            let sup_args = delegate_sup_args(q, root.clone(), line_id, k, root_raw)
+            let sup_raw = root_raw || (sup_args.len() == 0 && q.java_arity(sup_r) > 0)
+            let ms = delegate_direct_methods(q, sup_r)
+            for m_r in ms {
+                let m_y = q.w.x.sym(m_r)
+                if (m_y.flags & (S_STATIC | S_PRIVATE)) != 0 { continue }
+                if sup_y.kind != K_INTERFACE && (m_y.flags & S_PUBLIC) == 0 { continue }
+                let ff = delegate_fact_flags(q, m_r)
+                if (ff & (D_ACC_BRIDGE | D_ACC_SYNTHETIC)) != 0 { continue }
+
+                let raw_ps = q.java_params_of(m_r)
+                let sub_ps: Vec<Ty> = []
+                for p in raw_ps {
+                    let p0 = q.java_foreign_own(p.clone(), sup_r, m_r)
+                    let p1 = if sup_raw { q.java_erased(p0) } else { java_subst_own(move p0, sup_r, sup_args.view_of()) }
+                    sub_ps.push(p1)
+                }
+                let m_name = q.w.x.name(m_r)
+                let sig_key = match delegate_erased_key(mut q, m_name.clone(), sub_ps.view_of()) {
+                    .Ok(key) => key
+                    .Err(why) => { return delegate_refuse(why) }
+                }
+                if is_object_method_key(sig_key.clone()) { continue }
+                if excluded_sigs.contains(sig_key.clone()) { continue }
+                if host_sigs.contains(sig_key.clone()) { continue }
+                if host_final_sigs.contains(sig_key.clone()) {
+                    return delegate_refuse("cannot override final host method")
+                }
+
+                // Same-root nearer declaration wins immediately.
+                let dup_prev: Option<u64> = seen_sigs.lookup(sig_key.clone())
+                if dup_prev is .Some(prev_idx) {
+                    if seen_root[prev_idx] == root_idx { continue }
+                }
+
+                let m_in_scope: Vec<Ref> = []
+                for sr in host_scope { m_in_scope.push(sr) }
+                if !sup_raw && m_y.tparams.len > 0 { m_in_scope.push(m_r) }
+
+                let tparams_decl = match delegate_tparams_decl(
+                    mut q, m_r, sup_r, sup_args.view_of(), sup_raw,
+                    host_r.file, host_scope.view_of(), m_in_scope.view_of(),
+                ) {
+                    .Ok(s) => s
+                    .Err(why) => { return delegate_refuse(why) }
+                }
+
+                let raw_ret = q.java_sig(m_r)
+                if !raw_ret.known() { return delegate_refuse("unresolved return type") }
+                let ret0 = q.java_foreign_own(raw_ret, sup_r, m_r)
+                let ret1 = if sup_raw { q.java_erased(ret0) } else { java_subst_own(move ret0, sup_r, sup_args.view_of()) }
+                let return_type = match q.java_source_ty(ret1.clone(), host_r.file, m_in_scope.view_of(), true, 0, false) {
+                    .Ok(s) => s
+                    .Err(why) => { return delegate_refuse(why) }
+                }
+                let is_void = ret1.is_b("void")
+
+                let is_varargs = m_y.pmax == 255 || (ff & D_ACC_VARARGS) != 0
+                if is_varargs && (sub_ps.len() == 0 || !sub_ps[sub_ps.len() - 1].is_b("array")) {
+                    return delegate_refuse("invalid varargs parameter")
+                }
+                let param_types: Vec<str> = []
+                let param_names: Vec<str> = []
+                for pi in 0..sub_ps.len() {
+                    let pt = if is_varargs && pi + 1 == sub_ps.len() {
+                        sub_ps[pi].arg(0)
+                    } else {
+                        sub_ps[pi].clone()
+                    }
+                    let ps_s = match q.java_source_ty(pt, host_r.file, m_in_scope.view_of(), true, 0, false) {
+                        .Ok(s) => s
+                        .Err(why) => { return delegate_refuse(why) }
+                    }
+                    param_types.push(ps_s)
+                    param_names.push("arg$pi")
+                }
+
+                let (raw_exs, ex_sure) = q.java_throws(m_r)
+                if !ex_sure { return delegate_refuse("incomplete throws clause") }
+                let throws_types: Vec<str> = []
+                for ex in raw_exs {
+                    let ex0 = q.java_foreign_own(ex.clone(), sup_r, m_r)
+                    let ex1 = if sup_raw { q.java_erased(ex0) } else { java_subst_own(move ex0, sup_r, sup_args.view_of()) }
+                    let ex_s = match q.java_source_ty(ex1, host_r.file, m_in_scope.view_of(), false, 0, false) {
+                        .Ok(s) => s
+                        .Err(why) => { return delegate_refuse(why) }
+                    }
+                    throws_types.push(ex_s)
+                }
+
+                if dup_prev is .Some(prev_idx) {
+                    if members[prev_idx].return_type != return_type || members[prev_idx].tparams_decl != tparams_decl {
+                        return delegate_refuse("conflicting delegate method")
+                    }
+                    if !delegate_same_str_set(members[prev_idx].throws_types.view_of(), throws_types.view_of()) {
+                        return delegate_refuse("ambiguous throws across delegated interfaces")
+                    }
+                    continue
+                }
+
+                let is_deprecated = (ff & JF_DEPRECATED.to_u32()) != 0 || delegate_source_deprecated(mut q, m_r)
+                let out_idx = members.len()
+                seen_sigs.insert(sig_key, out_idx)
+                seen_root.push(root_idx)
+                members.push(DelegateMember {
+                    name: m_name,
+                    tparams_decl,
+                    return_type,
+                    param_types,
+                    param_names,
+                    is_varargs,
+                    throws_types,
+                    is_deprecated,
+                    is_void,
+                })
+            }
+        }
+    }
+
+    if q.missed != missed0 || q.doubt || q.tired {
+        return delegate_refuse("incomplete resolution")
+    }
+    DelegateResult { members, refusal: "" }
+}
