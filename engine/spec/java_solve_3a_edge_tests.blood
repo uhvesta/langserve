@@ -1,0 +1,711 @@
+namespace langserve
+
+priv const JSE_LANG: str = r#"package java.lang;
+public class Object {
+    public Object() {}
+    public final Class<?> getClass() { return null; }
+    public String toString() { return ""; }
+    public int hashCode() { return 0; }
+}
+public final class String implements java.io.Serializable, Comparable<String>, CharSequence {
+    public int length() { return 0; }
+}
+public interface CharSequence { int length(); }
+public interface Comparable<T> { int compareTo(T o); }
+public final class Class<T> {
+    public String getName() { return ""; }
+}
+public abstract class Number implements java.io.Serializable { }
+public final class Integer extends Number implements Comparable<Integer> { }
+public final class Double extends Number implements Comparable<Double> { }
+public final class Boolean implements java.io.Serializable, Comparable<Boolean> { }
+public class Throwable { }
+public class RuntimeException extends Throwable { }
+"#
+
+priv const JSE_IO: str = "package java.io; public interface Serializable { }"
+
+priv fn jse_world(extra: [(str, str)]) -> World {
+    let w = World.new()
+    w.root = "/w"
+    w.closed = true
+    w.proj.java_home = "/jdk"
+    w.proj.sure = 1u16 << Lang.Java.id()
+    w.proj.jdk_ver = 25
+    ja_put(mut w, "/jdk/src/java/lang/Lang.java", JSE_LANG)
+    ja_put(mut w, "/jdk/src/java/io/Io.java", JSE_IO)
+    for f in extra {
+        ja_put(mut w, f.0, f.1)
+    }
+    w
+}
+
+priv fn jse_desc(mut q: Q, t: Ty) -> str needs { Stop } {
+    q.jattr_desc(t) ?? "?"
+}
+
+priv fn jse_find_call(cx: Cx, a: JAttr, target: str) -> u32 {
+    for i in 0..a.c.tree.nodes.len() {
+        let n = a.c.tree.nodes[i]
+        if n.k == J_CALL && n.t.to_u64() < cx.toks.len() {
+            let name = std.text.from_utf8_lossy(cx.src[cx.toks[n.t.to_u64()].at.to_u64()..cx.toks[n.t.to_u64()].end.to_u64()])
+            if name == target { return i.to_u32() }
+        }
+    }
+    NONE
+}
+
+priv fn jse_find_span(cx: Cx, a: JAttr, kind: u8, text: str) -> u32 {
+    let i = a.c.tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        let n = a.c.tree.nodes[i]
+        if n.k == kind && n.b > n.a && n.b.to_u64() <= cx.toks.len() {
+            let span = std.text.from_utf8_lossy(cx.src[cx.toks[n.a.to_u64()].at.to_u64()..cx.toks[n.b.to_u64() - 1].end.to_u64()])
+            if span == text { return i.to_u32() }
+        }
+    }
+    NONE
+}
+
+test "java/3a_solve_diamond_edge_cases" {
+    let code = r#"package p;
+class Empty<T> { }
+class Box<T> {
+    Box() { }
+    Box(T value) { }
+}
+class GenCtor<T> {
+    <U> GenCtor(T t, U u) { }
+}
+class Plain { }
+interface Iface<T> { }
+class Use {
+    void f() {
+        Empty<String> e1 = new Empty<>();
+        Box<String> b1 = new Box<>("hi");
+        Box<?> b2 = new Box<>();
+        Box<? extends Number> b3 = new Box<>();
+        Box<? super Integer> b4 = new Box<>();
+        GenCtor<String> g1 = new GenCtor<>("x", 1);
+        Plain p1 = new Plain();
+        Box<String> b5 = new Box<String>();
+        Iface<String> i1 = new Iface<>() { };
+    }
+}
+"#
+    provide { Never } {
+        let w = jse_world([("/w/p/Use.java", code.clone())])
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/p/Use.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code.clone()))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+
+        let id_e1 = jse_find_span(cx, a, J_NEW, "new Empty<>()")
+        let id_b1 = jse_find_span(cx, a, J_NEW, "new Box<>(\"hi\")")
+        let id_b2 = jse_find_span(cx, a, J_NEW, "new Box<>()")
+        let id_g1 = jse_find_span(cx, a, J_NEW, "new GenCtor<>(\"x\", 1)")
+        let id_p1 = jse_find_span(cx, a, J_NEW, "new Plain()")
+        let id_b5 = jse_find_span(cx, a, J_NEW, "new Box<String>()")
+        let id_i1 = jse_find_span(cx, a, J_NEW, "new Iface<>() { }")
+        assert id_e1 != NONE && id_b1 != NONE && id_b2 != NONE
+        assert id_g1 != NONE && id_p1 != NONE && id_b5 != NONE && id_i1 != NONE
+
+        // Collect all three `new Box<>()` nodes in source order (b2, b3, b4).
+        let boxes: Vec<u32> = []
+        for i in 0..a.c.tree.nodes.len() {
+            let n = a.c.tree.nodes[i]
+            if n.k == J_NEW && n.b > n.a && n.b.to_u64() <= cx.toks.len() {
+                let span = std.text.from_utf8_lossy(cx.src[cx.toks[n.a.to_u64()].at.to_u64()..cx.toks[n.b.to_u64() - 1].end.to_u64()])
+                if span == "new Box<>()" { boxes.push(i.to_u32()) }
+            }
+        }
+        assert boxes.len() == 3
+        // Ensure ascending source offset order for b2 (?), b3 (? extends Number), b4 (? super Integer).
+        let b2_id = boxes[0]
+        let b3_id = boxes[1]
+        let b4_id = boxes[2]
+        if a.c.tree.node(b3_id).a < a.c.tree.node(b2_id).a { let tmp = b2_id; b2_id = b3_id; b3_id = tmp }
+        if a.c.tree.node(b4_id).a < a.c.tree.node(b3_id).a { let tmp = b3_id; b3_id = b4_id; b4_id = tmp }
+        if a.c.tree.node(b3_id).a < a.c.tree.node(b2_id).a { let tmp = b2_id; b2_id = b3_id; b3_id = tmp }
+
+        let t_e1 = q.ja_diamond_ty(cx, mut a, id_e1)
+        assert t_e1.k == TY_INST && t_e1.args.len() == 1 && t_e1.args[0].w == 0
+        assert jse_desc(mut q, t_e1.args[0]) == "Ljava/lang/String;"
+
+        let t_b1 = q.ja_diamond_ty(cx, mut a, id_b1)
+        assert t_b1.k == TY_INST && t_b1.args.len() == 1 && t_b1.args[0].w == 0
+        assert jse_desc(mut q, t_b1.args[0]) == "Ljava/lang/String;"
+
+        let t_b2 = q.ja_diamond_ty(cx, mut a, b2_id)
+        assert t_b2.k == TY_INST && t_b2.args.len() == 1 && t_b2.args[0].w == 0
+        assert jse_desc(mut q, t_b2.args[0]) == "Ljava/lang/Object;"
+
+        let t_b3 = q.ja_diamond_ty(cx, mut a, b3_id)
+        assert t_b3.k == TY_INST && t_b3.args.len() == 1 && t_b3.args[0].w == 0
+        assert jse_desc(mut q, t_b3.args[0]) == "Ljava/lang/Number;"
+
+        let t_b4 = q.ja_diamond_ty(cx, mut a, b4_id)
+        assert t_b4.k == TY_INST && t_b4.args.len() == 1 && t_b4.args[0].w == 0
+        assert jse_desc(mut q, t_b4.args[0]) == "Ljava/lang/Integer;"
+
+        // Constructor with its own type parameters, non-generic class, and explicit type arguments return unknown.
+        assert !q.ja_diamond_ty(cx, mut a, id_g1).known()
+        assert !q.ja_diamond_ty(cx, mut a, id_p1).known()
+        assert !q.ja_diamond_ty(cx, mut a, id_b5).known()
+
+        // Anonymous interface diamond skips constructor lookup and infers from target.
+        let t_i1 = q.ja_diamond_ty(cx, mut a, id_i1)
+        assert t_i1.k == TY_INST && t_i1.args.len() == 1 && t_i1.args[0].w == 0
+        assert jse_desc(mut q, t_i1.args[0]) == "Ljava/lang/String;"
+    }
+}
+
+test "java/3a_solve_gives_guards_and_specials" {
+    let code = r#"package p;
+class Box<T> { }
+class Use {
+    static <T> T id(T x) { return x; }
+    static <T> T blank() { return null; }
+    static <T> T idDbl(T x) { return x; }
+    static <T> T idStr(T x) { return x; }
+    static <T> String tag(T x) { return ""; }
+    static <T> Box<? super T> rev(T x) { return null; }
+    void f() {
+        String s1 = id("a");
+        String s2 = Use.<String>id("a");
+        String s3 = tag(123);
+        Object s4 = rev("a");
+        int n1 = blank();
+        int n2 = idDbl(1.5);
+        int n3 = idStr("s");
+    }
+}
+"#
+    provide { Never } {
+        let w = jse_world([("/w/p/Use.java", code.clone())])
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/p/Use.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code.clone()))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+
+        let id_s1 = jse_find_span(cx, a, J_CALL, "id(\"a\")")
+        let id_s2 = jse_find_span(cx, a, J_CALL, "Use.<String>id(\"a\")")
+        let id_tag = jse_find_call(cx, a, "tag")
+        let id_rev = jse_find_call(cx, a, "rev")
+        let id_blank = jse_find_call(cx, a, "blank")
+        let id_dbl = jse_find_call(cx, a, "idDbl")
+        let id_str = jse_find_call(cx, a, "idStr")
+        assert id_s1 != NONE && id_s2 != NONE && id_tag != NONE && id_rev != NONE
+        assert id_blank != NONE && id_dbl != NONE && id_str != NONE
+
+        // Depth limit guard (`JA_SOLVING`).
+        for k in 0..JA_SOLVING {
+            a.solving.push(900000u32 + k.to_u32())
+        }
+        assert !q.ja_gives_ty(cx, mut a, id_s1).known()
+        a.solving = []
+
+        // Cycle guard (`a.solving.contains(id)`).
+        a.solving.push(id_s1)
+        assert !q.ja_gives_ty(cx, mut a, id_s1).known()
+        a.solving = []
+
+        // Cached unknown in `a.solved` is returned immediately when `q.lam_given` is empty.
+        a.solved.insert(id_s1, Ty {})
+        assert !q.ja_gives_ty(cx, mut a, id_s1).known()
+        a.solved = Map.new()
+
+        // Normal solve succeeds and memoizes result.
+        let t_s1 = q.ja_gives_ty(cx, mut a, id_s1)
+        assert jse_desc(mut q, t_s1) == "Ljava/lang/String;"
+        assert a.solved.lookup(id_s1) is .Some(cached_s1) && jse_desc(mut q, cached_s1) == "Ljava/lang/String;"
+
+        // Explicit type arguments and lower-bounded return type return unknown.
+        assert !q.ja_gives_ty(cx, mut a, id_s2).known()
+        assert !q.ja_gives_ty(cx, mut a, id_rev).known()
+
+        // Return type that does not mention `T` skips solving `T` and returns declared return type.
+        let t_tag = q.ja_gives_ty(cx, mut a, id_tag)
+        assert jse_desc(mut q, t_tag) == "Ljava/lang/String;"
+
+        // Primitive target unboxing rule (JLS 18.5.2.1):
+        // - no args -> boxes primitive target `int` to `Integer`
+        // - arg `double` already unboxes -> keeps `Double`
+        // - arg `String` does not unbox -> target `int` forces `Integer`
+        assert jse_desc(mut q, q.ja_gives_ty(cx, mut a, id_blank)) == "Ljava/lang/Integer;"
+        assert jse_desc(mut q, q.ja_gives_ty(cx, mut a, id_dbl)) == "Ljava/lang/Double;"
+        assert jse_desc(mut q, q.ja_gives_ty(cx, mut a, id_str)) == "Ljava/lang/Integer;"
+    }
+}
+
+test "java/3a_solve_no_args_edge_cases" {
+    let pkga_base_code = r#"package pkga;
+public class Base {
+    int pkgMeth() { return 0; }
+}
+"#
+    let pkga_same_code = r#"package pkga;
+public class SamePkg extends Base { }
+"#
+    let use_code = r#"package pkgb;
+import pkga.Base;
+import pkga.SamePkg;
+class OtherPkg extends Base { }
+class Single { int single() { return 0; } }
+interface I1 { }
+class SelfPriv { private int privHere() { return 0; } }
+class SupPriv { private int privUp() { return 0; } }
+class SubPriv extends SupPriv { }
+interface A { String dup(); }
+interface B { String dup(); }
+interface C { Integer dup(); }
+interface SameRet extends A, B { }
+interface DiffRet extends A, C { }
+class HasOver { int ov(int x) { return x; } }
+class Use {
+    Use() { }
+    Use(int x) {
+        this();
+    }
+    <T extends Single, U extends Single & I1> void f(
+        String[] arr,
+        T t,
+        U u,
+        SelfPriv sp,
+        SubPriv sub,
+        OtherPkg other,
+        SamePkg same,
+        SameRet both,
+        DiffRet conflict,
+        HasOver ho
+    ) {
+        arr.hashCode();
+        t.single();
+        u.single();
+        sp.privHere();
+        sub.privUp();
+        other.pkgMeth();
+        same.pkgMeth();
+        both.dup();
+        conflict.dup();
+        ho.ov();
+        ho.ov(1);
+    }
+}
+"#
+    provide { Never } {
+        let w = jse_world([
+            ("/w/pkga/Base.java", pkga_base_code),
+            ("/w/pkga/SamePkg.java", pkga_same_code),
+            ("/w/pkgb/Use.java", use_code.clone()),
+        ])
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/pkgb/Use.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(use_code.clone()))
+        let a = JAttr.open(fid, std.bytes.of_str(use_code))
+        let cx = d.cx()
+
+        let id_arr = jse_find_span(cx, a, J_CALL, "arr.hashCode()")
+        let id_t = jse_find_span(cx, a, J_CALL, "t.single()")
+        let id_u = jse_find_span(cx, a, J_CALL, "u.single()")
+        let id_sp = jse_find_span(cx, a, J_CALL, "sp.privHere()")
+        let id_sub = jse_find_span(cx, a, J_CALL, "sub.privUp()")
+        let id_other = jse_find_span(cx, a, J_CALL, "other.pkgMeth()")
+        let id_same = jse_find_span(cx, a, J_CALL, "same.pkgMeth()")
+        let id_both = jse_find_span(cx, a, J_CALL, "both.dup()")
+        let id_diff = jse_find_span(cx, a, J_CALL, "conflict.dup()")
+        let id_ov0 = jse_find_span(cx, a, J_CALL, "ho.ov()")
+        let id_ov1 = jse_find_span(cx, a, J_CALL, "ho.ov(1)")
+        let id_this = jse_find_span(cx, a, J_CALL, "this()")
+        assert id_arr != NONE && id_t != NONE && id_u != NONE
+        assert id_sp != NONE && id_sub != NONE && id_other != NONE && id_same != NONE
+        assert id_both != NONE && id_diff != NONE && id_ov0 != NONE && id_ov1 != NONE && id_this != NONE
+
+        let h_arr = q.ja_no_args(cx, mut a, a.c.tree.node(id_arr))
+        assert h_arr.ok && q.w.x.name(h_arr.r) == "hashCode"
+
+        let h_t = q.ja_no_args(cx, mut a, a.c.tree.node(id_t))
+        assert h_t.ok && q.w.x.name(h_t.r) == "single"
+
+        // Multi-bound type variable receiver is rejected.
+        assert !q.ja_no_args(cx, mut a, a.c.tree.node(id_u)).ok
+
+        // Private on receiver or superclass is not resolved by ja_no_args.
+        assert !q.ja_no_args(cx, mut a, a.c.tree.node(id_sp)).ok
+        assert !q.ja_no_args(cx, mut a, a.c.tree.node(id_sub)).ok
+
+        // Package-private method blocked across packages, allowed within same package.
+        assert !q.ja_no_args(cx, mut a, a.c.tree.node(id_other)).ok
+        let h_same = q.ja_no_args(cx, mut a, a.c.tree.node(id_same))
+        assert h_same.ok && q.w.x.name(h_same.r) == "pkgMeth"
+
+        // Unrelated interfaces: same return type succeeds, differing return type fails.
+        let h_both = q.ja_no_args(cx, mut a, a.c.tree.node(id_both))
+        assert h_both.ok && q.w.x.name(h_both.r) == "dup"
+        assert !q.ja_no_args(cx, mut a, a.c.tree.node(id_diff)).ok
+
+        // Arity mismatch, non-zero-arg overload, and `this()` are rejected.
+        assert !q.ja_no_args(cx, mut a, a.c.tree.node(id_ov0)).ok
+        assert !q.ja_no_args(cx, mut a, a.c.tree.node(id_ov1)).ok
+        assert !q.ja_no_args(cx, mut a, a.c.tree.node(id_this)).ok
+    }
+}
+
+test "java/3a_solve_no_args_outer_enclosing" {
+    let code = r#"package p;
+class Outer {
+    int outerOnly() { return 1; }
+    int shadowed() { return 2; }
+    class Inner {
+        int shadowed(int x) { return x; }
+        int fieldNotMethod = 0;
+        void g() {
+            outerOnly();
+            shadowed();
+            fieldNotMethod();
+        }
+    }
+}
+"#
+    provide { Never } {
+        let w = jse_world([("/w/p/Outer.java", code.clone())])
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/p/Outer.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code.clone()))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+
+        let id_outer = jse_find_span(cx, a, J_CALL, "outerOnly()")
+        let id_shad = jse_find_span(cx, a, J_CALL, "shadowed()")
+        let id_fld = jse_find_span(cx, a, J_CALL, "fieldNotMethod()")
+        assert id_outer != NONE && id_shad != NONE && id_fld != NONE
+
+        let h_outer = q.ja_no_args(cx, mut a, a.c.tree.node(id_outer))
+        assert h_outer.ok && q.w.x.name(h_outer.r) == "outerOnly"
+
+        // Inner class declares `shadowed(int)`, stopping lookup before enclosing `Outer.shadowed()` (JLS 15.12.1).
+        assert !q.ja_no_args(cx, mut a, a.c.tree.node(id_shad)).ok
+
+        // Fields are ignored by `ja_no_args_in`.
+        assert !q.ja_no_args(cx, mut a, a.c.tree.node(id_fld)).ok
+    }
+}
+
+test "java/3a_solve_plain_arg_edge_cases" {
+    let code = r#"package p;
+class Base { }
+interface I1 { }
+class Box<T> {
+    T value;
+    T get() { return value; }
+}
+class Use {
+    String plainField = "";
+    String plainRet() { return ""; }
+    void voidFn() { }
+    void sink(Object... args) { }
+    <T extends Base & I1> void f(Box<String> box, Object obj, int x, int y, T multiParam) {
+        String localStr = "a";
+        sink(
+            "hello",
+            42,
+            true,
+            null,
+            ("wrapped"),
+            String.class,
+            this,
+            new int[3],
+            new String("a"),
+            x + y,
+            localStr,
+            this.plainField,
+            box.value,
+            this.plainRet(),
+            box.get(),
+            (String) obj,
+            multiParam,
+            this.voidFn()
+        );
+    }
+}
+"#
+    provide { Never } {
+        let w = jse_world([("/w/p/Use.java", code.clone())])
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/p/Use.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code.clone()))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+
+        let id_str = jse_find_span(cx, a, J_LIT, "\"hello\"")
+        let id_int = jse_find_span(cx, a, J_LIT, "42")
+        let id_bool = jse_find_span(cx, a, J_LIT, "true")
+        let id_null = jse_find_span(cx, a, J_LIT, "null")
+        let id_paren = jse_find_span(cx, a, J_PAREN, "(\"wrapped\")")
+        let id_clit = jse_find_span(cx, a, J_CLASSLIT, "String.class")
+        let id_this = jse_find_span(cx, a, J_THIS, "this")
+        let id_narr = jse_find_span(cx, a, J_NEWARR, "new int[3]")
+        let id_new = jse_find_span(cx, a, J_NEW, "new String(\"a\")")
+        let id_bin = jse_find_span(cx, a, J_BIN, "x + y")
+        let id_loc = jse_find_span(cx, a, J_NAME, "localStr")
+        let id_pfld = jse_find_span(cx, a, J_FIELD, "this.plainField")
+        let id_gfld = jse_find_span(cx, a, J_FIELD, "box.value")
+        let id_pret = jse_find_span(cx, a, J_CALL, "this.plainRet()")
+        let id_gret = jse_find_span(cx, a, J_CALL, "box.get()")
+        let id_cast = jse_find_span(cx, a, J_CAST, "(String) obj")
+        let id_multi = jse_find_span(cx, a, J_NAME, "multiParam")
+        let id_void = jse_find_span(cx, a, J_CALL, "this.voidFn()")
+        assert id_str != NONE && id_int != NONE && id_bool != NONE && id_null != NONE
+        assert id_paren != NONE && id_clit != NONE && id_this != NONE && id_narr != NONE
+        assert id_new != NONE && id_bin != NONE && id_loc != NONE && id_pfld != NONE
+        assert id_gfld != NONE && id_pret != NONE && id_gret != NONE && id_cast != NONE
+        assert id_multi != NONE && id_void != NONE
+
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_str)) == "Ljava/lang/String;"
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_int)) == "Ljava/lang/Integer;"
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_bool)) == "Ljava/lang/Boolean;"
+        assert q.ja_plain_arg(cx, mut a, id_null).is_b("null")
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_paren)) == "Ljava/lang/String;"
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_clit)) == "Ljava/lang/Class;"
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_this)) == "Lp/Use;"
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_narr)) == "[I"
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_new)) == "Ljava/lang/String;"
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_bin)) == "Ljava/lang/Integer;"
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_loc)) == "Ljava/lang/String;"
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_pfld)) == "Ljava/lang/String;"
+        assert jse_desc(mut q, q.ja_plain_arg(cx, mut a, id_pret)) == "Ljava/lang/String;"
+
+        // Generic field/call with erased raw sig `Object` != `String`, cast, multi-bound var, and void return unknown.
+        assert !q.ja_plain_arg(cx, mut a, id_gfld).known()
+        assert !q.ja_plain_arg(cx, mut a, id_gret).known()
+        assert !q.ja_plain_arg(cx, mut a, id_cast).known()
+        assert !q.ja_plain_arg(cx, mut a, id_multi).known()
+        assert !q.ja_plain_arg(cx, mut a, id_void).known()
+    }
+}
+
+test "java/3a_solve_passed_ty_and_merge_lambda" {
+    let code = r#"package p;
+interface Fun<A, B> { B on(A a); }
+interface Bi<A> { A op(A a, A b); }
+class M<K, V> { }
+class Use {
+    static int len(String s) { return 0; }
+    static <T> void apply(Fun<T, T> f) { }
+    static <T> void vtake(T seed, Fun<T, T>... fs) { }
+    static <X, U> M<X, U> pairEq(Fun<? super X, ? extends U> v, Bi<U> m, X x) { return null; }
+    static <X, U> M<X, U> pairExt(Fun<? super X, ? extends U> v, Bi<U> m, X x) { return null; }
+    static <X, U> M<X, U> pairBlock(Fun<? super X, ? extends U> v, Bi<U> m, X x) { return null; }
+    void f() {
+        Fun<String, Integer> assigned = x1 -> 1;
+        Use.<String>apply(x2 -> x2);
+        vtake("hi", x3 -> x3);
+        M<String, Object> r1 = pairEq(x4 -> len(x4), (p1, q1) -> p1, "hi");
+        M<String, ? extends Object> r2 = pairExt(x5 -> len(x5), (p2, q2) -> p2, "hi");
+        M<String, ? extends Object> r3 = pairBlock(x6 -> { return len(x6); }, (p3, q3) -> p3, "hi");
+    }
+}
+"#
+    provide { Never } {
+        let w = jse_world([("/w/p/Use.java", code.clone())])
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/p/Use.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code.clone()))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+
+        let id_assign = jse_find_span(cx, a, J_LAMBDA, "x1 -> 1")
+        let id_explicit = jse_find_span(cx, a, J_LAMBDA, "x2 -> x2")
+        let id_vararg = jse_find_span(cx, a, J_LAMBDA, "x3 -> x3")
+        let id_eq = jse_find_span(cx, a, J_LAMBDA, "(p1, q1) -> p1")
+        let id_ext = jse_find_span(cx, a, J_LAMBDA, "(p2, q2) -> p2")
+        let id_block = jse_find_span(cx, a, J_LAMBDA, "(p3, q3) -> p3")
+        assert id_assign != NONE && id_explicit != NONE && id_vararg != NONE
+        assert id_eq != NONE && id_ext != NONE && id_block != NONE
+
+        // Non-call parent and explicit type args return unknown.
+        assert !q.ja_passed_ty(cx, mut a, id_assign).known()
+        assert !q.ja_passed_ty(cx, mut a, id_explicit).known()
+
+        // Depth and cycle guards on `ja_passed_ty`.
+        for k in 0..JA_SOLVING {
+            a.solving.push(910000u32 + k.to_u32())
+        }
+        assert !q.ja_passed_ty(cx, mut a, id_vararg).known()
+        a.solving = []
+        a.solving.push(id_vararg)
+        assert !q.ja_passed_ty(cx, mut a, id_vararg).known()
+        a.solving = []
+
+        // Varargs element type unwrapping (`Fun<T, T>...` with seed `"hi"` -> `Fun<String, String>`).
+        let t_vararg = q.ja_passed_ty(cx, mut a, id_vararg)
+        assert t_vararg.k == TY_INST && t_vararg.args.len() == 2
+        assert jse_desc(mut q, t_vararg.args[0]) == "Ljava/lang/String;"
+        assert jse_desc(mut q, t_vararg.args[1]) == "Ljava/lang/String;"
+        assert a.solved.lookup(id_vararg) is .Some(_)
+
+        // Exact target `M<String, Object>` resolves merge lambda to `Bi<Object>`.
+        let t_eq = q.ja_passed_ty(cx, mut a, id_eq)
+        assert t_eq.k == TY_INST && t_eq.args.len() == 1 && t_eq.args[0].w == 0
+        assert jse_desc(mut q, t_eq.args[0]) == "Ljava/lang/Object;"
+
+        // Under `? extends Object`, sibling expression lambda `x5 -> len(x5)` resolves merge lambda to `Bi<Integer>`.
+        let t_ext = q.ja_passed_ty(cx, mut a, id_ext)
+        assert t_ext.k == TY_INST && t_ext.args.len() == 1 && t_ext.args[0].w == 0
+        assert jse_desc(mut q, t_ext.args[0]) == "Ljava/lang/Integer;"
+
+        // Sibling block lambda `x6 -> { return len(x6); }` is not inspected early, leaving `U` unsolved.
+        let t_block = q.ja_passed_ty(cx, mut a, id_block)
+        assert t_block.k == TY_INST && t_block.args.len() == 1 && t_block.args[0].k == TY_VAR
+    }
+}
+
+test "java/3a_solve_param_and_tie_edge_cases" {
+    let code = r#"package p;
+interface Fun<A, B> { B on(A a); }
+interface Bi<A> { A op(A a, A b); }
+interface Sup<S> { S get(); }
+class M<K, V> { }
+class TM<K, V> extends M<K, V> { }
+class Base { }
+class Sub extends Base { }
+class Alpha { }
+class Beta { }
+class Use {
+    static <T> T idStr(T x) { return x; }
+    static <T> T idInt(T x) { return x; }
+    static <T> T pickSub(T a, T b) { return a; }
+    static <T> T pickLub(T a, T b) { return a; }
+    static <T extends Comparable<T>> T selfMax(T a, T b) { return a; }
+    static <K, U, Y extends M<K, U>> Y makeMap(Fun<K, U> f, Bi<U> m, Sup<Y> s) { return null; }
+    static <K, U, Y extends M<K, U>> Y makeMapObj(Fun<K, U> f, Bi<U> m, Sup<Y> s) { return null; }
+    void f(Sub sub, Base base, Alpha alpha, Beta beta) {
+        idStr("hi");
+        idInt(1);
+        pickSub(sub, base);
+        pickLub(alpha, beta);
+        Use.<String>idStr("hi");
+        selfMax("a", "b");
+        M<String, Object> r1 = makeMap(x1 -> null, (p1, q1) -> p1, TM::new);
+        Object r2 = makeMapObj(x2 -> null, (p2, q2) -> p2, TM::new);
+    }
+}
+"#
+    provide { Never } {
+        let w = jse_world([("/w/p/Use.java", code.clone())])
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/p/Use.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code.clone()))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+
+        let id_str = jse_find_span(cx, a, J_CALL, "idStr(\"hi\")")
+        let id_int = jse_find_call(cx, a, "idInt")
+        let id_sub = jse_find_call(cx, a, "pickSub")
+        let id_lub = jse_find_call(cx, a, "pickLub")
+        let id_exp = jse_find_span(cx, a, J_CALL, "Use.<String>idStr(\"hi\")")
+        let id_self = jse_find_call(cx, a, "selfMax")
+        let id_mm1 = jse_find_call(cx, a, "makeMap")
+        let id_l1 = jse_find_span(cx, a, J_LAMBDA, "(p1, q1) -> p1")
+        let id_l2 = jse_find_span(cx, a, J_LAMBDA, "(p2, q2) -> p2")
+        assert id_str != NONE && id_int != NONE && id_sub != NONE && id_lub != NONE
+        assert id_exp != NONE && id_self != NONE && id_mm1 != NONE && id_l1 != NONE && id_l2 != NONE
+
+        q.ja_enter(cx)
+        let h_str = q.ex_find(cx, mut a.c, id_str, a.c.tree.node(id_str))
+        assert jse_desc(mut q, q.ja_param(cx, mut a, id_str, a.c.tree.node(id_str), h_str, h_str.r, 0)) == "Ljava/lang/String;"
+        // Out-of-range type parameter index returns unknown.
+        assert !q.ja_param(cx, mut a, id_str, a.c.tree.node(id_str), h_str, h_str.r, 99).known()
+
+        q.ja_enter(cx)
+        let h_int = q.ex_find(cx, mut a.c, id_int, a.c.tree.node(id_int))
+        assert jse_desc(mut q, q.ja_param(cx, mut a, id_int, a.c.tree.node(id_int), h_int, h_int.r, 0)) == "Ljava/lang/Integer;"
+
+        q.ja_enter(cx)
+        let h_sub = q.ex_find(cx, mut a.c, id_sub, a.c.tree.node(id_sub))
+        assert jse_desc(mut q, q.ja_param(cx, mut a, id_sub, a.c.tree.node(id_sub), h_sub, h_sub.r, 0)) == "Lp/Base;"
+
+        q.ja_enter(cx)
+        let h_lub = q.ex_find(cx, mut a.c, id_lub, a.c.tree.node(id_lub))
+        assert jse_desc(mut q, q.ja_param(cx, mut a, id_lub, a.c.tree.node(id_lub), h_lub, h_lub.r, 0)) == "Ljava/lang/Object;"
+
+        q.ja_enter(cx)
+        let h_exp = q.ex_find(cx, mut a.c, id_exp, a.c.tree.node(id_exp))
+        assert !q.ja_param(cx, mut a, id_exp, a.c.tree.node(id_exp), h_exp, h_exp.r, 0).known()
+
+        // Self-referential bound `<T extends Comparable<T>>` returns unknown.
+        q.ja_enter(cx)
+        let h_self = q.ex_find(cx, mut a.c, id_self, a.c.tree.node(id_self))
+        assert !q.ja_param(cx, mut a, id_self, a.c.tree.node(id_self), h_self, h_self.r, 0).known()
+
+        // `ja_param` passes `whole = false`, so dependent bound `Y extends M<K, U>` yields unknown for `U`.
+        q.ja_enter(cx)
+        let h_mm1 = q.ex_find(cx, mut a.c, id_mm1, a.c.tree.node(id_mm1))
+        assert !q.ja_param(cx, mut a, id_mm1, a.c.tree.node(id_mm1), h_mm1, h_mm1.r, 1).known()
+
+        // `ja_passed_ty` passes `whole = true`: `ja_tie` extracts `U = Object` from target `M<String, Object>`
+        // even with unparameterized `TM::new`.
+        let t_l1 = q.ja_passed_ty(cx, mut a, id_l1)
+        assert t_l1.k == TY_INST && t_l1.args.len() == 1 && t_l1.args[0].w == 0
+        assert jse_desc(mut q, t_l1.args[0]) == "Ljava/lang/Object;"
+
+        // With target `Object`, `ja_tie` gets no equality bound and rejects raw `TM::new`, leaving `U` unsolved.
+        let t_l2 = q.ja_passed_ty(cx, mut a, id_l2)
+        assert t_l2.k == TY_INST && t_l2.args.len() == 1 && t_l2.args[0].k == TY_VAR
+    }
+}
+
+test "java/3a_solve_target_only_wildcards_and_throws" {
+    let code = r#"package p;
+class Box<T> { }
+class Use {
+    static <E extends Throwable> void thrower() throws E { }
+    static <E extends Throwable> void noThrow() { }
+    static <T> Box<T> empty1() { return null; }
+    static <T> Box<T> empty2() { return null; }
+    static <T> void accept(Box<T> b) { }
+    static <T> Box<T> echoBox(Box<T> b) { return b; }
+    void f() throws Throwable {
+        thrower();
+        noThrow();
+        accept(empty1());
+        Box<? extends Number> out = echoBox(empty2());
+    }
+}
+"#
+    provide { Never } {
+        let w = jse_world([("/w/p/Use.java", code.clone())])
+        let q = Q.new(w)
+        let fid = q.w.x.find("/w/p/Use.java") ?? { assert false; return }
+        let d = Doc.open(fid, .Java, std.bytes.of_str(code.clone()))
+        let a = JAttr.open(fid, std.bytes.of_str(code))
+        let cx = d.cx()
+
+        let id_throw = jse_find_call(cx, a, "thrower")
+        let id_nothrow = jse_find_call(cx, a, "noThrow")
+        let id_e1 = jse_find_call(cx, a, "empty1")
+        let id_e2 = jse_find_call(cx, a, "empty2")
+        assert id_throw != NONE && id_nothrow != NONE && id_e1 != NONE && id_e2 != NONE
+
+        // JLS 18.1.3 / 18.4: type parameter named in `throws` clause returns unknown rather than its declared bound.
+        q.ja_enter(cx)
+        let h_throw = q.ex_find(cx, mut a.c, id_throw, a.c.tree.node(id_throw))
+        assert !q.ja_param(cx, mut a, id_throw, a.c.tree.node(id_throw), h_throw, h_throw.r, 0).known()
+
+        q.ja_enter(cx)
+        let h_nothrow = q.ex_find(cx, mut a.c, id_nothrow, a.c.tree.node(id_nothrow))
+        assert jse_desc(mut q, q.ja_param(cx, mut a, id_nothrow, a.c.tree.node(id_nothrow), h_nothrow, h_nothrow.r, 0)) == "Ljava/lang/Throwable;"
+
+        // `ja_place` (`ja_only_plain`) supplies `?` when unconstrained and `? extends Number` from single upper bound.
+        let t_e1 = q.ja_gives_ty(cx, mut a, id_e1)
+        assert t_e1.k == TY_INST && t_e1.args.len() == 1 && t_e1.args[0].w == 0
+        assert jse_desc(mut q, t_e1.args[0]) == "Ljava/lang/Object;"
+
+        let t_e2 = q.ja_gives_ty(cx, mut a, id_e2)
+        assert t_e2.k == TY_INST && t_e2.args.len() == 1 && t_e2.args[0].w == 0
+        assert jse_desc(mut q, t_e2.args[0]) == "Ljava/lang/Number;"
+    }
+}
