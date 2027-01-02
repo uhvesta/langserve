@@ -1,0 +1,314 @@
+/// Pure in-memory unit tests for JLS 11.2 / 14.20 / 18.4 soundness fixes
+/// in `engine/sem/java_throw.blood` and `engine/sem/java_ex.blood`.
+namespace langserve
+
+priv fn jts_ws(sure: bool, main_src: str) -> Workspace {
+    let ws = Workspace.new()
+    ws.w.closed = true
+    ws.w.proj.java_home = "/none"
+    if sure { ws.w.proj.sure = 1u16 << Lang.Java.id() }
+    let _ = ws.put("java/lang/Object.java", "package java.lang;\npublic class Object {}\n")
+    let _ = ws.put("java/lang/String.java", "package java.lang;\npublic final class String {}\n")
+    let _ = ws.put("java/lang/Integer.java", "package java.lang;\npublic final class Integer {}\n")
+    let _ = ws.put("java/lang/Throwable.java", "package java.lang;\npublic class Throwable {}\n")
+    let _ = ws.put("java/lang/Exception.java", "package java.lang;\npublic class Exception extends Throwable {}\n")
+    let _ = ws.put("java/lang/RuntimeException.java", "package java.lang;\npublic class RuntimeException extends Exception {}\n")
+    let _ = ws.put("java/lang/Error.java", "package java.lang;\npublic class Error extends Throwable {}\n")
+    let _ = ws.put("java/lang/AutoCloseable.java", "package java.lang;\npublic interface AutoCloseable {\n    void close() throws Exception;\n}\n")
+    let _ = ws.put("java/io/IOException.java", "package java.io;\npublic class IOException extends java.lang.Exception {}\n")
+    let _ = ws.put("java/io/Closeable.java", "package java.io;\npublic interface Closeable extends java.lang.AutoCloseable {\n    void close() throws IOException;\n}\n")
+    let _ = ws.put("java/sql/SQLException.java", "package java.sql;\npublic class SQLException extends java.lang.Exception {}\n")
+    let _ = ws.put("Repro.java", main_src)
+    ws
+}
+
+priv fn jts_check(sure: bool, comp: bool, main_src: str) -> Vec<Diag> { provide { Never } {
+    let ws = jts_ws(sure, main_src)
+    ws.comprehensive = comp
+    let f = ws.w.x.find("Repro.java") ?? return []
+    ws.ask({ q => if q.doc(f) is .Some(d) { q.check(d) } else { [] } })
+} }
+
+priv fn jts_count(ds: Vec<Diag>, code: str, needle: str) -> u64 {
+    let n: u64 = 0
+    for d in ds {
+        if d.code == code && (needle == "" || d.msg.contains(needle)) { n += 1 }
+    }
+    n
+}
+
+test "java/throw_soundness_ex_try_unsure" {
+    // Missing base in inner try: UNSURE must neither emit false unreported-exception nor suppress into spurious never-thrown.
+    let src_unsure = r#"import java.io.IOException;
+import java.sql.SQLException;
+class Repro {
+    static class Mystery extends MissingBase {}
+    void plain() {
+        try {
+            try {
+                throw new Mystery();
+            } catch (IOException e) {}
+        } catch (SQLException s) {}
+    }
+    void rethrow() {
+        try {
+            try {
+                throw new Mystery();
+            } catch (IOException e) {
+                throw e;
+            }
+        } catch (SQLException s) {}
+    }
+}
+"#
+    let ds_u = jts_check(true, false, src_unsure)
+    assert jts_count(ds_u, "unreported-exception", "") == 0
+    assert jts_count(ds_u, "never-thrown", "SQLException") == 0
+
+    // Positive/negative twin with known checked exception.
+    let src_sure = r#"import java.io.IOException;
+import java.sql.SQLException;
+class Repro {
+    void caught() {
+        try {
+            try {
+                throw new IOException();
+            } catch (IOException e) {}
+        } catch (SQLException s) {}
+    }
+    void missed() {
+        try {
+            throw new IOException();
+        } catch (SQLException s) {}
+    }
+}
+"#
+    let ds_s = jts_check(true, false, src_sure)
+    assert jts_count(ds_s, "never-thrown", "SQLException") == 1
+    assert jts_count(ds_s, "unreported-exception", "exception IOException;") == 1
+}
+
+test "java/throw_soundness_comprehensive_missing_base" {
+    // Even in comprehensive mode, a class with a missing base must stay UNSURE (no unreported-exception).
+    let src_missing = r#"class CustomEx extends MissingParent {}
+class Repro {
+    void f() { throw new CustomEx(); }
+}
+"#
+    let ds_m = jts_check(true, true, src_missing)
+    assert jts_count(ds_m, "unreported-exception", "") == 0
+
+    // Twin: a complete checked exception subtype still reports unreported-exception in comprehensive mode.
+    let src_complete = r#"class CustomEx extends Exception {}
+class Repro {
+    void bad() { throw new CustomEx(); }
+    void ok() throws CustomEx { throw new CustomEx(); }
+}
+"#
+    let ds_c = jts_check(true, true, src_complete)
+    assert jts_count(ds_c, "unreported-exception", "exception CustomEx;") == 1
+}
+
+test "java/throw_soundness_generic_throws_no_lower_and_unknown_lower" {
+    // No lower bound with checked upper bound must report IOException.
+    let src_checked = r#"import java.io.IOException;
+class Repro {
+    static <E extends IOException> void f() throws E {}
+    void bad() { f(); }
+    void ok() throws IOException { f(); }
+}
+"#
+    let ds_c = jts_check(true, false, src_checked)
+    assert jts_count(ds_c, "unreported-exception", "exception IOException;") == 1
+
+    // Unconstrained Exception bound without lower bound resolves to RuntimeException (JLS 18.4).
+    let src_unchecked = r#"class Repro {
+    static <E extends Exception> void f() throws E {}
+    void ok() { f(); }
+}
+"#
+    let ds_u = jts_check(true, false, src_unchecked)
+    assert jts_count(ds_u, "unreported-exception", "") == 0
+
+    // Intersection bound where RuntimeException does not satisfy all bounds must fail closed / report checked bound.
+    let src_inter = r#"class Repro {
+    interface Tag {}
+    static <E extends Exception & Tag> void f() throws E {}
+    void bad() { f(); }
+    void ok() throws Exception { f(); }
+}
+"#
+    let ds_i = jts_check(true, false, src_inter)
+    assert jts_count(ds_i, "unreported-exception", "exception Exception;") == 1
+
+    // Lower-bounded call with unknown argument must fail closed (no spurious never-thrown).
+    let src_has_lower = r#"import java.sql.SQLException;
+class Repro {
+    static <E extends Exception> void f(E e) throws E {}
+    void unsureArg() {
+        try {
+            f(unknownArg);
+        } catch (SQLException e) {}
+    }
+    void knownRuntime() {
+        try {
+            f(new RuntimeException());
+        } catch (SQLException e) {}
+    }
+}
+"#
+    let ds_l = jts_check(true, false, src_has_lower)
+    assert jts_count(ds_l, "never-thrown", "SQLException") == 1
+}
+
+test "java/throw_soundness_ex_close_missing_base_and_tyvar_inter" {
+    // Missing superinterface or superclass must not be bypassed by kind == K_INTERFACE or concrete close().
+    let src_missing = r#"import java.io.IOException;
+import java.sql.SQLException;
+class Repro {
+    interface CloseMissingIface extends MissingIface, AutoCloseable {
+        @Override void close() throws IOException;
+    }
+    static class CloseMissingCls extends MissingBase implements AutoCloseable {
+        @Override public void close() throws IOException {}
+    }
+    void iface(CloseMissingIface r) {
+        try (CloseMissingIface x = r) {}
+        catch (SQLException e) {}
+    }
+    void cls(CloseMissingCls r) {
+        try (CloseMissingCls x = r) {}
+        catch (SQLException e) {}
+    }
+}
+"#
+    let ds_m = jts_check(true, false, src_missing)
+    assert jts_count(ds_m, "unreported-exception", "") == 0
+    assert jts_count(ds_m, "never-thrown", "SQLException") == 0
+
+    // Positive/negative twin with sure interface.
+    let src_sure = r#"import java.io.IOException;
+import java.sql.SQLException;
+class Repro {
+    interface CloseIO extends AutoCloseable {
+        @Override void close() throws IOException;
+    }
+    void bad(CloseIO r) {
+        try (CloseIO x = r) {}
+        catch (SQLException e) {}
+    }
+    void ok(CloseIO r) throws IOException {
+        try (CloseIO x = r) {}
+    }
+}
+"#
+    let ds_s = jts_check(true, false, src_sure)
+    assert jts_count(ds_s, "unreported-exception", "exception IOException;") == 1
+    assert jts_count(ds_s, "never-thrown", "SQLException") == 1
+
+    // TY_VAR intersection bound must not return early after the first TY_VAR bound.
+    let src_tv = r#"import java.io.Closeable;
+import java.io.IOException;
+import java.sql.SQLException;
+class Repro {
+    interface CloseIO extends AutoCloseable { @Override void close() throws IOException; }
+    interface CloseSQL extends AutoCloseable { @Override void close() throws SQLException; }
+    <U, T extends U & Closeable> void nonAcFirst(T r) {
+        try (T x = r) {}
+    }
+    <U extends CloseIO, T extends U & CloseSQL> void disjoint(T r) {
+        try (T x = r) {}
+        catch (IOException e) {}
+    }
+}
+"#
+    let ds_tv = jts_check(true, false, src_tv)
+    assert jts_count(ds_tv, "unreported-exception", "exception IOException;") == 1
+    assert jts_count(ds_tv, "never-thrown", "exception IOException ") == 1
+}
+
+test "java/throw_soundness_twr_annotated_var" {
+    let src = r#"import java.io.IOException;
+import java.sql.SQLException;
+class Repro {
+    @interface Ann {}
+    interface CloseIO extends AutoCloseable { @Override void close() throws IOException; }
+    interface CloseNone extends AutoCloseable { @Override void close(); }
+    static CloseIO openIO() { return null; }
+    static CloseNone openNone() { return null; }
+    void badAnnotated() {
+        try (@Ann var r = openIO()) {}
+        catch (SQLException e) {}
+    }
+    void badPlain() {
+        try (var r = openIO()) {}
+    }
+    void okAnnotated() {
+        try (@Ann var r = openNone()) {}
+        catch (IOException e) {}
+    }
+}
+"#
+    let ds = jts_check(true, false, src)
+    assert jts_count(ds, "unreported-exception", "exception IOException;") == 2
+    assert jts_count(ds, "never-thrown", "SQLException") == 1
+    assert jts_count(ds, "never-thrown", "IOException") == 1
+}
+
+test "java/throw_soundness_super_ctor_throws" {
+    // Missing implements interface must not suppress checking the resolved superclass constructor's throws.
+    let src_missing_iface = r#"import java.io.IOException;
+class Repro {
+    static class ThrowingBase {
+        ThrowingBase() throws IOException {}
+    }
+    static class BadSub extends ThrowingBase implements MissingIface {}
+    static class OkSub extends ThrowingBase implements MissingIface {
+        OkSub() throws IOException {}
+    }
+}
+"#
+    let ds_mi = jts_check(true, false, src_missing_iface)
+    assert jts_count(ds_mi, "unreported-exception", "exception IOException;") == 1
+
+    // Multiple accessible varargs constructors with no exact 0-arg constructor must fail closed.
+    let src_ambig = r#"import java.io.IOException;
+import java.sql.SQLException;
+class Repro {
+    static class AmbBase {
+        AmbBase(String... a) throws IOException {}
+        AmbBase(Integer... a) throws SQLException {}
+    }
+    static class AmbSub extends AmbBase {}
+}
+"#
+    let ds_a = jts_check(true, false, src_ambig)
+    assert jts_count(ds_a, "unreported-exception", "") == 0
+
+    // Exact 0-arg constructor takes precedence over varargs constructors.
+    let src_exact = r#"import java.io.IOException;
+import java.sql.SQLException;
+class Repro {
+    static class ExactBase {
+        ExactBase(String... a) throws SQLException {}
+        ExactBase() throws IOException {}
+    }
+    static class ExactSub extends ExactBase {}
+}
+"#
+    let ds_e = jts_check(true, false, src_exact)
+    assert jts_count(ds_e, "unreported-exception", "exception IOException;") == 1
+    assert jts_count(ds_e, "unreported-exception", "exception SQLException;") == 0
+
+    // Single accessible varargs constructor still reports its throws clause.
+    let src_single = r#"import java.io.IOException;
+class Repro {
+    static class SingleVarBase {
+        SingleVarBase(String... a) throws IOException {}
+    }
+    static class SingleVarSub extends SingleVarBase {}
+}
+"#
+    let ds_sv = jts_check(true, false, src_single)
+    assert jts_count(ds_sv, "unreported-exception", "exception IOException;") == 1
+}
