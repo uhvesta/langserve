@@ -27,20 +27,21 @@ fn Q.ex_checked(mut q: Q, t: Ty) -> u8 needs { Stop } {
     if a.k != TY_INST || b.k != TY_INST { return UNSURE }
     if q.java_is_sub(t.r, a.r) || q.java_is_sub(t.r, b.r) { return MISFIT }
     let id = q.java_line(t.r)
+    let l = q.line(id)
+    if l.missing_base || l.missed || l.doubt || !l.sure { return UNSURE }
     let thr = q.java_lang("Throwable")
-    if thr.k != TY_INST || !q.java_is_sub(t.r, thr.r) {
-        return if q.comprehensive && !q.line(id).sure { FITS } else { UNSURE }
-    }
-    if q.line(id).sure || q.comprehensive { FITS } else { UNSURE }
+    if thr.k != TY_INST || !q.java_is_sub(t.r, thr.r) { return UNSURE }
+    FITS
 }
 
 fn Q.ex_under(mut q: Q, t: Ty, u: Ty) -> u8 needs { Stop } { if t.k == TY_VAR && u.k == TY_VAR && t.r == u.r && t.name == u.name { FITS } else { q.java_goes(u, t) } }
 
 /// Whether concrete catch type `t` is assignable to the upper bound of thrown type variable `tv` (JLS 11.2.2 / 11.2.3).
 priv fn Q.ex_var_hits(mut q: Q, tv: Ty, t: Ty, depth: u32) -> u8 needs { Stop } {
-    if depth > 12 || tv.k != TY_VAR || t.k != TY_INST { return MISFIT }
+    if tv.k != TY_VAR || t.k != TY_INST { return MISFIT }
+    if depth > 12 { return UNSURE }
     let bs = q.java_bounds(tv)
-    if bs.len() == 0 { return MISFIT }
+    if bs.len() == 0 { return UNSURE }
     let b = bs[0].clone()
     if b.k == TY_VAR { return q.ex_var_hits(b, t, depth + 1) }
     q.ex_under(t, b)
@@ -375,9 +376,20 @@ priv fn Q.ex_of_call(mut q: Q, cx: Cx, mut c: JCheck, h: JHit, id: u32, n: JNode
                     let plain_sub = if sub.k == TY_INST { Ty { k: TY_INST, r: sub.r } } else { sub.clone() }
                     if rte.k == TY_INST && q.java_goes(plain_sub, rte) == FITS {
                         let ubs = q.java_bounds(u0)
-                        if ubs.len() <= 1 || q.java_rte_fits_all(ubs.view_of(), own, h.args.view_of(), rte, hraw) { continue }
+                        if ubs.len() > 0 && q.java_rte_fits_all(ubs.view_of(), own, h.args.view_of(), rte, hraw) { continue }
+                        let (cb, has_cb) = q.ex_checked_bound(u0, 0)
+                        if has_cb {
+                            if cb.k == TY_INST { out.push(JEx { ty: cb, t: id }) }
+                            else { out.push(JEx { t: id, who: true }) }
+                            continue
+                        }
                     }
                 } else {
+                    let (cb, has_cb) = q.ex_checked_bound(u0, 0)
+                    if has_cb {
+                        if cb.k == TY_INST { out.push(JEx { ty: cb, t: id }) }
+                        else { out.push(JEx { t: id, who: true }) }
+                    }
                     continue
                 }
             }
@@ -391,7 +403,8 @@ priv fn Q.ex_of_call(mut q: Q, cx: Cx, mut c: JCheck, h: JHit, id: u32, n: JNode
                             else { out.push(JEx { t: id, who: true }) }
                         } else {
                             let sub_line = q.java_line(sub.r)
-                            if q.line(sub_line).sure {
+                            let sl = q.line(sub_line)
+                            if sl.sure && !sl.missing_base && !sl.missed && !sl.doubt {
                                 let rep = thr.clone()
                                 let ubs = q.java_bounds(u0)
                                 for ub in ubs {
@@ -414,6 +427,8 @@ priv fn Q.ex_of_call(mut q: Q, cx: Cx, mut c: JCheck, h: JHit, id: u32, n: JNode
                 } else {
                     out.push(JEx { t: id, who: true })
                 }
+            } else {
+                out.push(JEx { t: id, who: true })
             }
         } else {
             let open = u0.k == TY_VAR && !q.java_inside(u0.r) || !u0.known()
@@ -616,62 +631,79 @@ priv fn Q.ex_close_throws(mut q: Q, t: Ty, hit: JHit, shared: bool) -> (Vec<Ty>,
     (allowed, true)
 }
 
-/// Adds what implicitly closing a try-with-resources variable of type `t` throws (JLS 14.20.3.1).
-priv fn Q.ex_close_of(mut q: Q, t: Ty, k: u32, mut inner: Vec<JEx>, depth: u32) needs { Stop } {
-    if depth > 12 { inner.push(JEx { t: k, who: true }); return }
+/// Resolves the effective `throws` clause for implicitly closing a resource of type `t` (JLS 14.20.3.1).
+/// Returns `(throws, is_autocloseable, sure)`.
+priv fn Q.ex_close_throws_of(mut q: Q, t: Ty, depth: u32) -> (Vec<Ty>, bool, bool) needs { Stop } {
+    if depth > 12 { return ([], false, false) }
     if t.k == TY_VAR {
         let bs = q.java_bounds(t)
-        if bs.len() == 0 { inner.push(JEx { t: k, who: true }); return }
+        if bs.len() == 0 { return ([], false, false) }
         let ac = q.java_lang("AutoCloseable")
-        if ac.k != TY_INST { inner.push(JEx { t: k, who: true }); return }
+        if ac.k != TY_INST { return ([], false, false) }
         let any_ac = false
         let has_allowed = false
         let (allowed, sure): (Vec<Ty>, bool) = ([], true)
         for b in bs {
             if b.k == TY_VAR {
-                q.ex_close_of(b, k, mut inner, depth + 1)
-                return
+                let (bts, b_ac, b_ok) = q.ex_close_throws_of(b, depth + 1)
+                if !b_ok {
+                    if b_ac { any_ac = true }
+                    sure = false
+                    continue
+                }
+                if !b_ac { continue }
+                any_ac = true
+                if !has_allowed { allowed = bts; has_allowed = true }
+                else {
+                    let (both, bok) = q.ex_intersect_throws(allowed.clone(), bts)
+                    if !bok { sure = false }
+                    allowed = both
+                }
+                continue
             }
-            if b.k != TY_INST { inner.push(JEx { t: k, who: true }); return }
+            if b.k != TY_INST { return ([], false, false) }
             if !q.java_is_sub(b.r, ac.r) { continue }
             any_ac = true
             q.shared = 0
             let h = q.java_method(b, JX_CLOSE, 0, JArgs { on: true })
             let shared = q.shared > 0
             let up = q.java_line(b.r)
-            let known = h.def == DEF_SYM && (q.line(up).sure || q.w.x.sym(b.r).kind == K_INTERFACE || !q.java_abstract(h.r))
+            let ul = q.line(up)
+            let known = h.def == DEF_SYM && ul.sure && !ul.missing_base && !ul.missed && !ul.doubt
             let hit = JHit { r: h.r, args: h.ty.args.clone(), ok: known && !h.weak && !h.vague, others: h.more.clone() }
-            if !hit.ok { inner.push(JEx { t: k, who: true }); sure = false; continue }
-            if !is_callable(q.w.x.sym(hit.r).kind) { continue }
+            if !hit.ok { sure = false; continue }
+            if !is_callable(q.w.x.sym(hit.r).kind) { sure = false; continue }
             let (bts, b_ok) = q.ex_close_throws(b, hit, shared)
-            if !b_ok { inner.push(JEx { t: k, who: true }); sure = false; continue }
+            if !b_ok { sure = false; continue }
             if !has_allowed { allowed = bts; has_allowed = true }
             else {
                 let (both, bok) = q.ex_intersect_throws(allowed.clone(), bts)
-                if !bok { inner.push(JEx { t: k, who: true }); sure = false }
+                if !bok { sure = false }
                 allowed = both
             }
         }
-        if !any_ac { inner.push(JEx { t: k, who: true }); return }
-        if sure && has_allowed {
-            for et in allowed { inner.push(JEx { ty: et.clone(), t: k }) }
-        }
-        return
+        if !any_ac { return ([], false, sure) }
+        if !sure || !has_allowed { return ([], true, false) }
+        return (allowed, true, true)
     }
-    if t.k != TY_INST { inner.push(JEx { t: k, who: true }); return }
+    if t.k != TY_INST { return ([], false, false) }
     q.shared = 0
     let h = q.java_method(t, JX_CLOSE, 0, JArgs { on: true })
     let shared = q.shared > 0
     // A superclass that is not at hand may have the one that runs.
     let up = q.java_line(t.r)
-    let known = h.def == DEF_SYM && (q.line(up).sure || q.w.x.sym(t.r).kind == K_INTERFACE || !q.java_abstract(h.r))
+    let ul = q.line(up)
+    let known = h.def == DEF_SYM && ul.sure && !ul.missing_base && !ul.missed && !ul.doubt
     let hit = JHit { r: h.r, args: h.ty.args.clone(), ok: known && !h.weak && !h.vague, others: h.more.clone() }
-    if !hit.ok {
-        q.ex_of(hit, k, mut inner)
-        return
-    }
+    if !hit.ok || !is_callable(q.w.x.sym(hit.r).kind) { return ([], true, false) }
     let (ts, tok) = q.ex_close_throws(t.clone(), hit, shared)
-    if !tok { inner.push(JEx { t: k, who: true }); return }
+    (ts, true, tok)
+}
+
+/// Adds what implicitly closing a try-with-resources variable of type `t` throws (JLS 14.20.3.1).
+priv fn Q.ex_close_of(mut q: Q, t: Ty, k: u32, mut inner: Vec<JEx>, depth: u32) needs { Stop } {
+    let (ts, is_ac, sure) = q.ex_close_throws_of(t, depth)
+    if !sure || !is_ac { inner.push(JEx { t: k, who: true }); return }
     for et in ts { inner.push(JEx { ty: et.clone(), t: k }) }
 }
 
@@ -689,7 +721,11 @@ priv fn Q.ex_try(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, mut out: Ve
         if r.k == J_LOCAL {
             let w = c.tree.node(c.tree.kid(r, 0))
             let v = c.tree.node(c.tree.kid(r, 1))
-            if cx.toks[w.a.to_u64()].h != JV_VAR { t = q.jc_ty(cx, c, c.tree.kid(r, 0)) } else if v.n > 0 { t = q.jc_ty(cx, c, c.tree.kid(v, 0)) }
+            let wa = w.a.to_u64()
+            let wb = w.b.to_u64()
+            while wa < wb && wa < cx.toks.len && is_punct(cx.toks[wa], AT) { wa = past_ann(cx.toks, wa) }
+            let is_var = w.a != NONE && wa + 1 == wb && wa < cx.toks.len && cx.toks[wa].kind == T_IDENT && cx.toks[wa].h == JV_VAR
+            if !is_var { t = q.jc_ty(cx, c, c.tree.kid(r, 0)) } else if v.n > 0 { t = q.jc_ty(cx, c, c.tree.kid(v, 0)) }
         } else { t = q.jc_ty(cx, c, k) }
         q.ex_close_of(t, k, mut inner, 0)
     }
@@ -703,6 +739,7 @@ priv fn Q.ex_try(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, mut out: Ve
         let h = c.tree.node(c.tree.kid(n, i))
         let blk = c.tree.kid(h, h.n.to_u64() - 1)
         let again: Vec<Ty> = []
+        let again_who = false
         let before = caught.len()
         for j in 0..h.n.to_u64() - 1 {
             let tk = c.tree.kid(h, j)
@@ -722,13 +759,24 @@ priv fn Q.ex_try(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, mut out: Ve
                 let gone = false
                 for k in 0..before { if q.ex_under(e.ty, caught[k]) == FITS { gone = true } }
                 if gone { continue }
-                if q.ex_under(e.ty, t) == FITS { again.push(e.ty.clone()) } else if q.ex_under(t, e.ty) == FITS || q.ex_var_hits(e.ty, t, 0) == FITS { again.push(t.clone()) }
+                let u_et = q.ex_under(e.ty, t)
+                if u_et == FITS {
+                    again.push(e.ty.clone())
+                } else {
+                    let u_te = q.ex_under(t, e.ty)
+                    let v_et = q.ex_var_hits(e.ty, t, 0)
+                    if u_te == FITS || v_et == FITS {
+                        again.push(t.clone())
+                    } else if u_et == UNSURE || u_te == UNSURE || v_et == UNSURE {
+                        again_who = true
+                    }
+                }
             }
             caught.push(t)
         }
         let ph = cx.toks[h.t.to_u64()].h
         let kept = c.agains.len()
-        if !writes(cx, c, blk, ph) { c.agains.push(JAgain { h: ph, t: h.t, tys: again, who: who || lost }) }
+        if !writes(cx, c, blk, ph) { c.agains.push(JAgain { h: ph, t: h.t, tys: again, who: who || lost || again_who }) }
         else {
             let tys: Vec<Ty> = []
             for k in before..caught.len() { tys.push(caught[k].clone()) }
@@ -743,8 +791,16 @@ priv fn Q.ex_try(mut q: Q, cx: Cx, mut c: JCheck, id: u32, n: JNode, mut out: Ve
     for e in inner {
         if e.who || lost { if !all { out.push(JEx { t: e.t, who: true }) }; continue }
         let gone = false
-        for t in caught { if q.ex_under(e.ty, t) != MISFIT { gone = true; break } }
-        if !gone { out.push(JEx { ty: e.ty.clone(), t: e.t }) }
+        let unsure = false
+        for t in caught {
+            let u = q.ex_under(e.ty, t)
+            if u == FITS { gone = true; break }
+            if u == UNSURE { unsure = true }
+        }
+        if !gone {
+            if unsure { if !all { out.push(JEx { t: e.t, who: true }) } }
+            else { out.push(JEx { ty: e.ty.clone(), t: e.t }) }
+        }
     }
     if n.f & JF_BODY != 0 {
         // A block that never ends normally swallows what was thrown.
@@ -897,17 +953,17 @@ fn Q.ex_class(mut q: Q, cx: Cx, mut c: JCheck, id: u32, all: bool) -> Vec<JEx> n
                 let w = q.java_written(me_ref)
                 let sup_r = NOWHERE
                 let sup_args: Vec<Ty> = []
-                if w.1 {
-                    for b in w.0 {
-                        if b.k == TY_INST && q.w.x.sym(b.r).kind == K_CLASS && !q.is_java(b, JV_OBJECT) {
-                            sup_r = b.r
-                            sup_args = b.args.clone()
-                            break
-                        }
+                for b in w.0 {
+                    if b.k == TY_INST && q.w.x.sym(b.r).kind == K_CLASS && !q.is_java(b, JV_OBJECT) {
+                        sup_r = b.r
+                        sup_args = b.args.clone()
+                        break
                     }
                 }
                 if sup_r.file != NONE {
                     let sup_ctor = NOWHERE
+                    let exact_ctor = false
+                    let ambig_varargs = false
                     let sy0 = q.w.x.files[sup_r.file.to_u64()].file.syms[sup_r.sym.to_u64()]
                     let sfn = q.w.x.files[sup_r.file.to_u64()].file.syms.len()
                     for j in sup_r.sym.to_u64() + 1..sfn {
@@ -916,12 +972,14 @@ fn Q.ex_class(mut q: Q, cx: Cx, mut c: JCheck, id: u32, all: bool) -> Vec<JEx> n
                         if cy.parent == sup_r.sym && cy.kind == K_CTOR && cy.pmin == 0 && q.java_open(cx.file, sup_r, cy, false) {
                             if cy.pmax == 0 {
                                 sup_ctor = Ref { file: sup_r.file, sym: j.to_u32() }
+                                exact_ctor = true
                                 break
                             }
                             if sup_ctor.file == NONE { sup_ctor = Ref { file: sup_r.file, sym: j.to_u32() } }
+                            else { ambig_varargs = true }
                         }
                     }
-                    if sup_ctor.file != NONE {
+                    if sup_ctor.file != NONE && (exact_ctor || !ambig_varargs) {
                         q.jc_fresh()
                         let (st0, sok) = q.java_throws(sup_ctor)
                         if sok && st0.len() > 0 {
